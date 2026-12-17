@@ -1494,6 +1494,8 @@ pub async fn category_pending_progresses(
 }
 
 /// `group_category.unassigned_users.count(:all)` for a Course or Account category.
+/// `User.joins(...)` runs on the current (login) shard: rows on another shard
+/// never count.
 pub async fn category_unassigned_users_count(
     pool: &PgPool,
     context_type: &str,
@@ -1515,14 +1517,14 @@ pub async fn category_unassigned_users_count(
         "Course" => format!(
             "SELECT COUNT(DISTINCT u.id)::bigint FROM users u \
              INNER JOIN enrollments e ON e.user_id = u.id \
-             WHERE e.course_id = $1 AND e.type = 'StudentEnrollment' \
+             WHERE e.course_id = $1 AND e.type = 'StudentEnrollment' AND e.id < 10000000000000 \
                AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
                {not_in}"
         ),
         "Account" => format!(
             "SELECT COUNT(u.id)::bigint FROM users u \
              INNER JOIN user_account_associations uaa ON uaa.user_id = u.id \
-             WHERE uaa.account_id = $1 AND u.workflow_state <> 'deleted' \
+             WHERE uaa.account_id = $1 AND uaa.id < 10000000000000 AND u.workflow_state <> 'deleted' \
                {not_in}"
         ),
         _ => return Ok(0),

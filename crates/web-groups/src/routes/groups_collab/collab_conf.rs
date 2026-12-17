@@ -152,7 +152,7 @@ async fn course_potential_collaborators_action(
     )
     .await?;
 
-    let base_path = format!("/api/v1/courses/{}/potential_collaborators", course.id);
+    let base_path = format!("/api/v1/courses/{}/potential_collaborators", canvas_core::id::GlobalId(course.id).to_param());
     let (page_uids, link) = paginate_slice(&call, &base_path, &all_uids)?;
     let body = super::render_users_with_extras(&call, page_uids, Some(course.id), None, &[], &[], None, None).await?;
     Ok(api::with_link(call.json(Value::Array(body)), &link))
@@ -206,7 +206,7 @@ async fn group_potential_collaborators_action(
     let pool = call.ctx.app.db.default_pool();
     let course_id = (group.context_type == "Course").then_some(group.context_id);
     let all_uids = gdb::group_potential_collaborator_user_ids(pool, group.id, course_id).await?;
-    let base_path = format!("/api/v1/groups/{}/potential_collaborators", group.id);
+    let base_path = format!("/api/v1/groups/{}/potential_collaborators", canvas_core::id::GlobalId(group.id).to_param());
     let (page_uids, link) = paginate_slice(&call, &base_path, &all_uids)?;
 
     let roster = RosterContext::Group { id: group.id, account: group.account_id };

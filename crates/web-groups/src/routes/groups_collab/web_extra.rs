@@ -408,7 +408,7 @@ async fn accept_invitation_action(
         };
         let auto_leader = cat.as_ref().and_then(|c| c.auto_leader.as_deref());
         let now = call.ctx.clock.now_naive();
-        let mut tx = pool.begin().await?;
+        let mut tx = canvas_db::shards::begin_translated(pool, group.id).await?;
         let updated = gdb::update_group_membership(&mut tx, m.id, "accepted", m.moderator, now).await?;
         let allows_multiple = matches!(
             cat.as_ref().and_then(|c| c.role.as_deref()),

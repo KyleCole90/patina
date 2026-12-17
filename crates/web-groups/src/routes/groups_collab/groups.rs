@@ -997,7 +997,7 @@ async fn create_action(
         }
     }
 
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, ctx.id()).await?;
     let group = gdb::insert_group(
         &mut tx,
         &NewGroup {
@@ -1468,7 +1468,7 @@ async fn update_action(
         }
     };
 
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, group.id).await?;
     let updated = gdb::update_group(
         &mut tx,
         &UpdateGroup {
@@ -1498,7 +1498,7 @@ async fn update_action(
         None => updated,
     };
     // `@group.users.touch_all`
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, group.id).await?;
     gdb::touch_group_users(&mut tx, group.id, now).await?;
     tx.commit().await?;
 
@@ -1701,7 +1701,7 @@ async fn destroy_action(
     }
 
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, group.id).await?;
     let deleted = gdb::soft_delete_group(&mut tx, group.id, now).await?;
     gdb::touch_context(&mut tx, &deleted.context_type, deleted.context_id, now).await?;
     tx.commit().await?;
@@ -1816,7 +1816,7 @@ async fn web_add_user_action(
             Err(res) => return Ok(finish_web_resp(res, xhr)),
         };
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, group.id).await?;
     gdb::touch_groups(&mut tx, &[group.id], now).await?;
     tx.commit().await?;
     Ok(finish_web_resp(call.json(group_membership_as_json(&membership)), xhr))

@@ -518,7 +518,7 @@ async fn create_action(
     let uuid = securish_uuid();
     let context_code = ctx.code();
     let first_settings = yaml::encode_ruby(&settings_ruby(&settings));
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, ctx.id).await?;
     let conf_id = gdb::insert_web_conference(
         &mut tx,
         &NewConference {
@@ -1579,7 +1579,7 @@ pub(crate) async fn save_event_conference_at(
             let uuid = securish_uuid();
             let context_code = ctx.code();
             let encoded = yaml::encode_ruby(&settings);
-            let mut tx = pool.begin().await?;
+            let mut tx = canvas_db::shards::begin_translated(pool, ctx.id).await?;
             let conf_id = gdb::insert_web_conference(
                 &mut tx,
                 &NewConference {
@@ -1650,7 +1650,7 @@ pub(crate) async fn save_event_conference_at(
             let type_plugin = a.new_plugin.or(plugin_of_kind(conf.kind.as_deref()));
             merge_before_save(&mut settings, type_plugin, &user);
             let encoded = yaml::encode_ruby(&RubyValue::Hash(settings));
-            let mut tx = pool.begin().await?;
+            let mut tx = canvas_db::shards::begin_translated(pool, ctx.id).await?;
             if let Some(to) = a.move_to {
                 let code = format!("{}_{}", if to.kind() == Kind::Group { "group" } else { "course" }, to.id());
                 gdb::set_web_conference_context_code(&mut tx, *id, &code).await?;
@@ -1776,7 +1776,7 @@ pub(crate) async fn sync_event_conference_in(
             None
         }
     };
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, conf_id).await?;
     for uid in members.iter().filter(|u| !invitees.contains(u)) {
         gdb::upsert_conference_participant(&mut tx, conf_id, *uid, "invitee", root, now).await?;
     }

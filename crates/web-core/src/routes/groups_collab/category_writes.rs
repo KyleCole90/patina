@@ -545,7 +545,7 @@ pub async fn save_category(
     let pool = call.ctx.app.db.default_pool();
     let name = parsed.name.as_deref().unwrap_or("");
     let group_count = parsed.group_count(pool, ctx.id(), None).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, ctx.id()).await?;
     let cat = gdb::insert_group_category(
         &mut tx,
         &NewGroupCategory {

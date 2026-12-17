@@ -522,7 +522,7 @@ pub(super) async fn save_document(
     if let Some(id) = selected {
         lookup = Some(content_item::link(call, ctx_type, ctx_id, root_account_id, id, Some(&doc_url), item.as_ref(), lookup.as_deref()).await?);
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, ctx_id).await?;
     let collab_id = if let Some(c) = old {
         let updated_url = if matched_gdocs { drive_url.as_deref() } else { Some(doc_url.as_str()) };
         let add_author = author.filter(|_| !current.iter().any(|r| r.1 == author))
@@ -593,7 +593,7 @@ pub(super) async fn save_document(
         if saved {
             if old.is_some() { gdb::touch_context(&mut tx, ctx_type, ctx_id, now).await?; }
             tx.commit().await?;
-            tx = pool.begin().await?;
+            tx = canvas_db::shards::begin_translated(pool, ctx_id).await?;
         }
         let Some(token) = refresh else {
             return Ok(api::committed_exception(missing_drive_token(ctx_type, ctx_id), None));
@@ -616,7 +616,7 @@ pub(super) async fn save_document(
                 gdb::set_drive_document(&mut tx, collab_id, &id, &link, &encoded, now).await?;
                 gdb::touch_context(&mut tx, ctx_type, ctx_id, now).await?;
                 tx.commit().await?;
-                tx = pool.begin().await?;
+                tx = canvas_db::shards::begin_translated(pool, ctx_id).await?;
                 doc_url = link;
                 data = Value::String(raw);
                 id

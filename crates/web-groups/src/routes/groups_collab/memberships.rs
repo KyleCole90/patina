@@ -71,7 +71,7 @@ async fn index_action(call: Call, raw_group: String, lang: Option<String>) -> Ou
 
     let pool = call.ctx.app.db.default_pool();
     let list = gdb::list_group_memberships(pool, group.id, &states).await?;
-    let base_path = format!("/api/v1/groups/{}/memberships", group.id);
+    let base_path = format!("/api/v1/groups/{}/memberships", canvas_core::id::GlobalId(group.id).to_param());
     let (page_list, link) = paginate_slice(&call, &base_path, &list)?;
     let rendered = render_memberships_json(&call, &group, page_list, &[], false).await?;
     let arr = rendered.into_iter().map(Value::Object).collect();
@@ -334,7 +334,7 @@ async fn create_diff_tag_memberships(call: Call, group: GroupRow) -> Outcome {
     }
 
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, group.id).await?;
     let added = gdb::bulk_upsert_diff_tag_memberships(
         &mut tx,
         group.id,
@@ -457,7 +457,7 @@ async fn update_action(
 
     let now = call.ctx.clock.now_naive();
     let user_id = mem.user_id;
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, group.id).await?;
     // `update` with no changed attribute leaves updated_at; after_save still touches the group
     let updated = if state_changes || new_mod != mem.moderator {
         gdb::update_group_membership(&mut tx, mem.id, new_state, new_mod, now).await?
@@ -667,7 +667,7 @@ async fn destroy_bulk_action(call: Call, raw_group: String, lang: Option<String>
             None => None,
         };
         let now = call.ctx.clock.now_naive();
-        let mut tx = pool.begin().await?;
+        let mut tx = canvas_db::shards::begin_translated(pool, group.id).await?;
         for m in to_delete {
             let _ = gdb::update_group_membership(&mut tx, m.id, "deleted", m.moderator, now).await?;
         }
@@ -810,7 +810,7 @@ pub(crate) async fn add_user(
     }
     let (membership, just_created) = if let Some(m) = existing {
         if m.workflow_state != "accepted" && effective_state != m.workflow_state {
-            let mut tx = pool.begin().await?;
+            let mut tx = canvas_db::shards::begin_translated(pool, group.id).await?;
             let updated =
                 gdb::update_group_membership(&mut tx, m.id, effective_state, m.moderator, now)
                     .await?;
@@ -860,7 +860,7 @@ pub(crate) async fn add_user(
         }
 
         let uuid = generate_uuid();
-        let mut tx = pool.begin().await?;
+        let mut tx = canvas_db::shards::begin_translated(pool, group.id).await?;
         let created = gdb::insert_group_membership(
             &mut tx,
             group.id,

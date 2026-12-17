@@ -130,8 +130,11 @@ async fn index_action(call: Call, input: ContextInput, lang: Option<String>) -> 
         }
     };
 
-    let categories =
+    let mut categories =
         gdb::list_context_group_categories(pool, ctx.kind(), ctx.id(), non_collab_filter).await?;
+    // `GroupCategory.where(context: @context)` runs on the current (login)
+    // shard, not the context's: another shard's categories never list.
+    categories.retain(|c| canvas_core::id::GlobalId(c.id).shard() == 0);
     let (stem, _) = strip_ext(&raw_id);
     let base_path = match &ctx {
         ContextObj::Course(_) => format!("/api/v1/courses/{stem}/group_categories"),
@@ -1021,7 +1024,7 @@ async fn update_action(
     let group_count = parsed.group_count(pool, ctx.id(), Some(&cat)).await?;
 
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, cat.id).await?;
     let updated = gdb::update_group_category(
         &mut tx,
         cat.id,
@@ -1044,14 +1047,14 @@ async fn update_action(
         if gdb::category_has_active_group_discussions(pool, cat.id).await.map_err(Fallback::after_write)? {
             tx.commit().await.map_err(Fallback::after_write)?;
             refresh_group_discussion_topics(pool, cat.id, &new_groups, now).await?;
-            tx = pool.begin().await.map_err(Fallback::after_write)?;
+            tx = canvas_db::shards::begin_translated(pool, cat.id).await.map_err(Fallback::after_write)?;
         }
         if parsed.assign_unassigned && ctx.as_course().is_some() {
             let multiple = matches!(cat.role.as_deref(), Some("student_organized" | "communities"));
             let dist = distribute_unassigned(&mut tx, &ctx, cat.id, multiple, parsed.by_section, &call, updated.auto_leader.as_deref(), false).await?;
             tx.commit().await.map_err(Fallback::after_write)?;
             finish_assignment(&call, cat.id, &dist, recompute.as_ref(), None, parsed.by_section).await?;
-            tx = pool.begin().await.map_err(Fallback::after_write)?;
+            tx = canvas_db::shards::begin_translated(pool, cat.id).await.map_err(Fallback::after_write)?;
         }
     }
     tx.commit().await?;
@@ -1186,7 +1189,7 @@ async fn destroy_action(
     }
 
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, cat.id).await?;
     let deleted = gdb::soft_delete_group_category(&mut tx, cat.id, now).await?;
     gdb::touch_context(&mut tx, ctx.kind(), ctx.id(), now).await?;
     tx.commit().await?;
@@ -1461,7 +1464,7 @@ async fn bulk_manage_action(call: Call, raw_course: String, lang: Option<String>
 
     destroy_tag_overrides(&call, &delete_ids, ctx.id(), ctx.root_account_id()).await?;
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, ctx.id()).await?;
     let cat = match existing_cat {
         None => {
             gdb::insert_group_category(
@@ -1704,7 +1707,7 @@ async fn clone_with_name_action(call: Call, raw_id: String, lang: Option<String>
 
     let groups = gdb::list_category_groups(pool, cat.id).await?;
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, cat.id).await?;
     let new_cat = gdb::insert_group_category(
         &mut tx,
         &NewGroupCategory {
@@ -1879,7 +1882,7 @@ async fn assign_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     // otherwise it shuffles members and broadcasts
     let pool = call.ctx.app.db.default_pool();
     let recompute = CategoryRecompute::plan(&call, &ctx, cat.id).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, cat.id).await?;
     crate::after_write::note_context(ctx.kind(), ctx.id());
     let dist = distribute_unassigned(&mut tx, &ctx, cat.id, cat.role.as_deref() == Some("communities"),
                                      by_section, &call, cat.auto_leader.as_deref(), true).await?;
@@ -2605,7 +2608,7 @@ pub async fn assign_queued(
     let ctx = super::category_context(call, cat).await?;
     let pool = call.ctx.app.db.default_pool();
     let recompute = CategoryRecompute::plan(call, &ctx, cat.id).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, cat.id).await?;
     let dist = distribute_unassigned(
         &mut tx,
         &ctx,

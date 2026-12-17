@@ -127,7 +127,7 @@ pub(super) async fn authorize(
             gdb::group_potential_collaborator_ids_in(pool, collaboration.context_id, &[me]).await?
         };
         if eligible.is_empty() { return Ok(()) }
-        let mut tx = pool.begin().await?;
+        let mut tx = canvas_db::shards::begin_translated(pool, collaboration.context_id).await?;
         gdb::insert_collaborator_user(&mut tx, collaboration.id, me, service.as_deref(), now).await?;
         tx.commit().await?;
         return Ok(());

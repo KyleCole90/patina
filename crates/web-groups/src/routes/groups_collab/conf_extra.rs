@@ -461,7 +461,7 @@ async fn wimba_admin_settings_redirect(req: &Req, shell: &Shell, conf: &Conferen
         }
         let mut c = super::conf_join::Conf::from_ref(&conf.into())?;
         c.set_conference_key(conf.uuid.clone().unwrap_or_default());
-        let mut tx = pool.begin().await?;
+        let mut tx = canvas_db::shards::begin_translated(pool, conf.id).await?;
         c.save(&mut tx, &conf.context_type, conf.context_id, now).await?;
         tx.commit().await?;
     }
@@ -1064,7 +1064,7 @@ async fn update_action(
         &call, &conf, r.manage_calendar, start_at, end_at,
     ).await?;
     let user_id = conf.user_id.or(Some(me));
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, conf.id).await?;
     edb::update_conference_row(
         &mut tx,
         conf.id,
@@ -1378,7 +1378,7 @@ pub async fn invite_queued(
     } else {
         true
     };
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, ctx_id).await?;
     for uid in &to_invite {
         gdb::upsert_conference_participant(&mut tx, id, *uid, "invitee", root_account_id, now)
             .await?;

@@ -287,7 +287,7 @@ async fn join(
     }
 
     // `add_attendee`: the row keeps `initiator`; anyone attending starts it
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, ctx_id).await?;
     let ptype = if my_type.as_ref().is_some_and(|t| t.as_deref() == Some("initiator")) { "initiator" } else { "attendee" };
     gdb::upsert_conference_participant(&mut tx, row.id, me, ptype, root_account_id, now).await?;
     conf.cur.started_at = conf.cur.started_at.or(Some(now));
@@ -400,7 +400,7 @@ async fn join(
                         // `settings[:create_time] = response[:createTime]; save`
                         let create_time = res.get("createTime").map_or(RubyValue::Nil, bbb::xml_value_to_ruby);
                         conf.settings.set("create_time", create_time);
-                        let mut tx = pool.begin().await?;
+                        let mut tx = canvas_db::shards::begin_translated(pool, ctx_id).await?;
                         conf.save(&mut tx, ctx_type, ctx_id, now).await?;
                         tx.commit().await?;
                         true
@@ -543,7 +543,7 @@ async fn wimba_craft_url(
             return Ok(None);
         }
         conf.set_conference_key(uuid);
-        let mut tx = pool.begin().await?;
+        let mut tx = canvas_db::shards::begin_translated(pool, conf.id).await?;
         conf.save(&mut tx, ctx_type, ctx_id, now).await?;
         tx.commit().await?;
     }
