@@ -13,6 +13,7 @@ mod drive;
 mod content_item;
 mod collab_writes;
 mod conf_extra;
+pub use conf_extra::invite_queued;
 mod conf_join;
 pub(crate) mod conf_writes;
 mod groups;
@@ -783,3 +784,5 @@ pub(crate) fn validation_errors(call: &Call, errors: &[(&str, String)]) -> Respo
 pub(crate) fn params_array(call: &Call, name: &str) -> Vec<String> {
     ruby_array(&call.params, name).unwrap_or_default()
 }
+
+pub use categories::assign_queued;

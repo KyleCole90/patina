@@ -1056,53 +1056,8 @@ async fn update_action(
         vec![]
     };
     let delayed = super::conf_writes::delayed_invite_options(&call, raw_member_ids.len()).await?;
-    let existing_parts = gdb::conference_participants(pool, conf.id).await?;
-    let existing_invitees: Vec<i64> = existing_parts
-        .iter()
-        .filter(|(_, t)| t.as_deref() == Some("invitee"))
-        .map(|(u, _)| *u)
-        .collect();
-    let eligible = match kind {
-        _ if delayed.is_some() => Vec::new(),
-        CtxKind::Course => gdb::course_participating_user_ids(pool, ctx_id, &raw_member_ids).await?,
-        CtxKind::Group => {
-            if let Some(grp) = gdb::find_active_group(pool, ctx_id).await? {
-                if grp.context_type == "Course" {
-                    gdb::group_participating_user_ids_in_course(pool, ctx_id, grp.context_id, &raw_member_ids).await?
-                } else {
-                    raw_member_ids.clone()
-                }
-            } else {
-                vec![]
-            }
-        }
-    };
-    let to_invite: Vec<i64> = eligible.into_iter().filter(|u| !existing_invitees.contains(u)).collect();
-    let invitation = if !to_invite.is_empty() {
-        let avail = match kind {
-            CtxKind::Course => canvas_db::notify_store::course_available(pool, ctx_id).await?,
-            CtxKind::Group => match gdb::find_active_group(pool, ctx_id).await? {
-                Some(grp) if grp.context_type == "Course" => {
-                    gdb::course_available_and_not_concluded(pool, grp.context_id, now).await?
-                }
-                _ => true,
-            },
-        };
-        if avail {
-            let active = match kind {
-                CtxKind::Course => gdb::course_active_member_ids(pool, ctx_id, &to_invite).await?,
-                CtxKind::Group => gdb::group_active_member_ids(pool, ctx_id, &to_invite).await?,
-            };
-            let users: Vec<i64> = to_invite.iter().copied()
-                .filter(|u| active.contains(u) && !existing_parts.iter().any(|(id, _)| id == u))
-                .collect();
-            crate::notifications::plan(pool, "Web Conference Invitation", &users, root_account_id).await?
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let Invitation { existing_parts, existing_invitees, to_invite, invitation } =
+        plan_invites(&call, conf.id, kind, ctx_id, root_account_id, &raw_member_ids, delayed.is_some()).await?;
     let tz = crate::time_parse::request_zone(&call.ctx).await?;
     let (start_at, end_at) = super::conf_writes::conference_dates(&call, Some(&conf), duration).await?;
     let event = super::conf_writes::plan_calendar_change(
@@ -1143,19 +1098,7 @@ async fn update_action(
         gdb::upsert_conference_participant(&mut tx, conf.id, *uid, "invitee", root_account_id, now).await?;
     }
     tx.commit().await?;
-    if let Some((n, plan)) = invitation {
-        let tbl = match kind {
-            CtxKind::Course => "courses",
-            CtxKind::Group => "groups",
-        };
-        let ctx_name = canvas_db::notify_store::names(pool, tbl, &[ctx_id]).await?.pop().unwrap_or_default();
-        let base = crate::notifications::base_url(&call.ctx);
-        let r_inv = super::conf_writes::render_conference_invitation(&base, &kind.path(ctx_id), &ctx_name, &title);
-        crate::notifications::conference_notice(pool, &n, &plan, conf.id, root_account_id, r_inv, &title, now, (&tz.iana, tz.utc_to_local(now)))
-            .await
-            .map_err(Fallback::after_write)?;
-    }
-
+    send_invites(&call, conf.id, kind, ctx_id, root_account_id, &title, &tz, invitation).await?;
     if let Some(change) = event {
         super::conf_writes::apply_calendar_change(&call, &conf, &title, change)
             .await
@@ -1260,4 +1203,202 @@ async fn conference_with_perms_json(
     m.insert("url".into(), json!(format!("{}/conferences/{}", kind.path(ctx_id), c.id)));
     m.insert("join_url".into(), Value::Null);
     Ok(Value::Object(m))
+}
+
+type Broadcast = Option<(
+    canvas_db::notify_store::Notification,
+    canvas_db::notify_store::Plan,
+)>;
+
+struct Invitation {
+    existing_parts: Vec<(i64, Option<String>)>,
+    existing_invitees: Vec<i64>,
+    to_invite: Vec<i64>,
+    invitation: Broadcast,
+}
+
+async fn plan_invites(
+    call: &Call,
+    id: i64,
+    kind: CtxKind,
+    ctx_id: i64,
+    root_account_id: i64,
+    raw_member_ids: &[i64],
+    delayed: bool,
+) -> Result<Invitation, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let existing_parts = gdb::conference_participants(pool, id).await?;
+    let existing_invitees: Vec<i64> = existing_parts
+        .iter()
+        .filter(|(_, t)| t.as_deref() == Some("invitee"))
+        .map(|(u, _)| *u)
+        .collect();
+    let eligible = match kind {
+        _ if delayed => Vec::new(),
+        CtxKind::Course => gdb::course_participating_user_ids(pool, ctx_id, raw_member_ids).await?,
+        CtxKind::Group => {
+            if let Some(grp) = gdb::find_active_group(pool, ctx_id).await? {
+                if grp.context_type == "Course" {
+                    gdb::group_participating_user_ids_in_course(
+                        pool,
+                        ctx_id,
+                        grp.context_id,
+                        raw_member_ids,
+                    )
+                    .await?
+                } else {
+                    raw_member_ids.to_vec()
+                }
+            } else {
+                vec![]
+            }
+        }
+    };
+    let to_invite: Vec<i64> = eligible
+        .into_iter()
+        .filter(|u| !existing_invitees.contains(u))
+        .collect();
+    let invitation = if !to_invite.is_empty() {
+        let avail = match kind {
+            CtxKind::Course => canvas_db::notify_store::course_available(pool, ctx_id).await?,
+            CtxKind::Group => match gdb::find_active_group(pool, ctx_id).await? {
+                Some(grp) if grp.context_type == "Course" => {
+                    gdb::course_available_and_not_concluded(pool, grp.context_id, now).await?
+                }
+                _ => true,
+            },
+        };
+        if avail {
+            let active = match kind {
+                CtxKind::Course => gdb::course_active_member_ids(pool, ctx_id, &to_invite).await?,
+                CtxKind::Group => gdb::group_active_member_ids(pool, ctx_id, &to_invite).await?,
+            };
+            let users: Vec<i64> = to_invite
+                .iter()
+                .copied()
+                .filter(|u| active.contains(u) && !existing_parts.iter().any(|(id, _)| id == u))
+                .collect();
+            crate::notifications::plan(pool, "Web Conference Invitation", &users, root_account_id)
+                .await?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok(Invitation {
+        existing_parts,
+        existing_invitees,
+        to_invite,
+        invitation,
+    })
+}
+
+async fn send_invites(
+    call: &Call,
+    id: i64,
+    kind: CtxKind,
+    ctx_id: i64,
+    root_account_id: i64,
+    title: &str,
+    tz: &crate::routes::calendar::tz::CalTz,
+    invitation: Broadcast,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    if let Some((n, plan)) = invitation {
+        let tbl = match kind {
+            CtxKind::Course => "courses",
+            CtxKind::Group => "groups",
+        };
+        let ctx_name = canvas_db::notify_store::names(pool, tbl, &[ctx_id])
+            .await?
+            .pop()
+            .unwrap_or_default();
+        let base = crate::notifications::base_url(&call.ctx);
+        let r_inv = super::conf_writes::render_conference_invitation(
+            &base,
+            &kind.path(ctx_id),
+            &ctx_name,
+            title,
+        );
+        crate::notifications::conference_notice(
+            pool,
+            &n,
+            &plan,
+            id,
+            root_account_id,
+            r_inv,
+            title,
+            now,
+            (&tz.iana, tz.utc_to_local(now)),
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+    }
+
+    Ok(())
+}
+
+pub async fn invite_queued(
+    call: &Call,
+    id: i64,
+    context: &str,
+    ctx_id: i64,
+    title: &str,
+    root_account_id: i64,
+    ids: Option<Vec<i64>>,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let kind = if context == "Course" {
+        CtxKind::Course
+    } else {
+        CtxKind::Group
+    };
+    let members = match ids {
+        Some(ids) => ids,
+        None if kind == CtxKind::Course => gdb::course_user_ids(pool, ctx_id).await?,
+        None => gdb::group_user_ids(pool, ctx_id).await?,
+    };
+    let Invitation {
+        to_invite,
+        invitation,
+        ..
+    } = plan_invites(call, id, kind, ctx_id, root_account_id, &members, false).await?;
+    let tz = crate::time_parse::request_zone(&call.ctx).await?;
+    let (conference_type, settings) = gdb::conference_settings(pool, id).await?;
+    let valid = if conference_type == "LtiConference" {
+        let settings = super::conf_writes::decode_settings(settings.as_deref())?;
+        let lti = super::conf_writes::lti_settings_of(&settings);
+        super::before::lti_tool_error(&call.ctx, kind.type_name(), ctx_id, lti)
+            .await?
+            .is_none()
+    } else {
+        true
+    };
+    let mut tx = pool.begin().await?;
+    for uid in &to_invite {
+        gdb::upsert_conference_participant(&mut tx, id, *uid, "invitee", root_account_id, now)
+            .await?;
+    }
+    // WebConference#save fills in defaults only after validation.
+    // A missing LTI tool prevents that save, even after adding invitees.
+    if valid {
+        gdb::fill_conference_defaults(&mut tx, id, now).await?;
+    }
+    edb::touch_ctx(&mut tx, context, ctx_id, now).await?;
+    tx.commit().await?;
+    send_invites(
+        call,
+        id,
+        kind,
+        ctx_id,
+        root_account_id,
+        title,
+        &tz,
+        invitation,
+    )
+    .await
 }

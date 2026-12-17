@@ -5096,3 +5096,31 @@ pub async fn migrate_collaboration(pool: &PgPool, id: i64, lookup: &str, now: Na
         .bind(id).bind(lookup).bind(now).execute(pool).await?;
     Ok(())
 }
+
+pub async fn conference_settings(
+    pool: &PgPool,
+    id: i64,
+) -> Result<(String, Option<String>), Error> {
+    sqlx::query_as("SELECT conference_type, settings FROM web_conferences WHERE id=$1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn fill_conference_defaults(
+    tx: &mut PgConnection,
+    id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE web_conferences SET context_code=lower(context_type)||'_'||context_id,
+           added_user_ids=COALESCE(added_user_ids,''), updated_at=$2
+         WHERE id=$1 AND (context_code IS DISTINCT FROM lower(context_type)||'_'||context_id
+                          OR added_user_ids IS NULL)",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}

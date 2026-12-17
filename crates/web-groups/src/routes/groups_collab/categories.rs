@@ -3130,3 +3130,31 @@ mod water_tests {
         assert_eq!(sizes(10, &[(1, Some(2), 0), (2, Some(3), 0)]), [2, 3]);
     }
 }
+
+/// The background path already has a running progress record. Use the
+/// same membership saves, broadcasts and score recomputation as the API.
+pub async fn assign_queued(
+    call: &Call,
+    cat: &GroupCategoryRow,
+    by_section: bool,
+    actor: Option<i64>,
+) -> Result<(), Fallback> {
+    let ctx = super::category_context(call, cat).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let recompute = CategoryRecompute::plan(call, &ctx, cat.id).await?;
+    let mut tx = pool.begin().await?;
+    let dist = distribute_unassigned(
+        &mut tx,
+        &ctx,
+        cat.id,
+        cat.role.as_deref() == Some("communities"),
+        by_section,
+        call,
+        cat.auto_leader.as_deref(),
+        true,
+    )
+    .await?;
+    tx.commit().await?;
+    finish_assignment(call, cat.id, &dist, recompute.as_ref(), actor, by_section).await?;
+    Ok(())
+}
