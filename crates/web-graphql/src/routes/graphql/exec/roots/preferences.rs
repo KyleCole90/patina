@@ -1,5 +1,6 @@
 //! Preferences and read-state mutations for inbox and grade summary clients.
 mod comments;
+mod completion;
 mod messages;
 mod posting;
 mod score;
@@ -51,6 +52,9 @@ fn shape(field: &Sel) -> bool {
                         && c.children.iter().all(|s| {
                             matches!(s.name.as_str(), "__typename" | "_id" | "id" | "name")
                         })
+                }
+                "moduleItem" => {
+                    c.sub && c.children.iter().all(|k| super::supported("ModuleItem", k))
                 }
                 "progress" => {
                     shape(c)
@@ -273,6 +277,10 @@ fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
             "UpdateSubmissionStudentEnteredScoreInput!",
             &[("submissionId", "ID!"), ("enteredScore", "Float!")],
         ),
+        "setModuleItemCompletion" => (
+            "SetModuleItemCompletionInput!",
+            &[("done", "Boolean!"), ("itemId", "ID!"), ("moduleId", "ID!")],
+        ),
         "updateDiscussionThreadReadState" => (
             "UpdateDiscussionThreadReadStateInput!",
             &[("discussionEntryId", "ID!"), ("read", "Boolean!")],
@@ -453,6 +461,11 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
         }
         "deleteSubmissionComment" | "postDraftSubmissionComment" => {
             if let Err(response) = comments::apply(req, field, &input, &mut payload).await {
+                return response;
+            }
+        }
+        "setModuleItemCompletion" => {
+            if let Err(response) = completion::apply(req, field, &input, &mut payload).await {
                 return response;
             }
         }
