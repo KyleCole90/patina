@@ -35,7 +35,7 @@ pub async fn update_conference(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.web_conferences SET started_at = $2, start_at = $3, end_at = $4, ended_at = $5, \
+        "UPDATE web_conferences SET started_at = $2, start_at = $3, end_at = $4, ended_at = $5, \
          conference_key = $6, settings = $7, updated_at = $8 WHERE id = $1",
     )
     .bind(conference_id)
@@ -53,12 +53,18 @@ pub async fn update_conference(
 
 /// `touch`: only `updated_at`.
 pub async fn touch_conference(pool: &PgPool, conference_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.web_conferences SET updated_at = $2 WHERE id = $1")
-        .bind(conference_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, conference_id).await?;
+    let __res = {
+    sqlx::query("UPDATE web_conferences SET updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(conference_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// The conference's `uuid` (`feed_code` uses it).

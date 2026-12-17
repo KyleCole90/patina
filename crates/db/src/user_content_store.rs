@@ -114,19 +114,21 @@ pub struct NewAssociation<'a> {
 /// clock, not the app's.
 pub async fn insert_associations(pool: &PgPool, rows: &[NewAssociation<'_>]) -> Result<(), sqlx::Error> {
     for r in rows {
+        let mut scope = crate::shards::WriteScope::for_parent(pool, r.ctx_id).await?;
         sqlx::query(
-            "INSERT INTO public.attachment_associations
+            "INSERT INTO attachment_associations
                (attachment_id, context_id, context_type, root_account_id, created_at, updated_at, user_id, context_concern)
              VALUES ($1, $2, $3, $4, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC', $5, $6)",
         )
-        .bind(r.attachment_id)
-        .bind(r.ctx_id)
+        .bind(scope.stored(r.attachment_id)?)
+        .bind(scope.stored(r.ctx_id)?)
         .bind(r.ctx_type)
-        .bind(r.root_account_id)
-        .bind(r.user_id)
+        .bind(scope.stored_opt(r.root_account_id)?)
+        .bind(scope.stored_opt(r.user_id)?)
         .bind(r.concern)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+        scope.tx.commit().await?;
     }
     Ok(())
 }
@@ -139,17 +141,19 @@ pub async fn delete_associations(
     concern: Option<&str>,
     attachment_ids: &[i64],
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, ctx_id).await?;
     sqlx::query(
-        "DELETE FROM public.attachment_associations
+        "DELETE FROM attachment_associations
          WHERE context_type = $1 AND context_id = $2 AND context_concern IS NOT DISTINCT FROM $3
            AND attachment_id = ANY($4)",
     )
     .bind(ctx_type)
-    .bind(ctx_id)
+    .bind(scope.stored(ctx_id)?)
     .bind(concern)
-    .bind(attachment_ids)
-    .execute(pool)
+    .bind(scope.stored_slice(attachment_ids)?)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 

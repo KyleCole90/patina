@@ -50,10 +50,11 @@ pub async fn assignment_list_position(pool: &PgPool, id: i64) -> Result<Option<i
 /// state): shift the rows between, then `update_attribute(:position)`.
 /// Returns false when the assignment is already there (no save).
 pub async fn assignment_insert_at(pool: &PgPool, id: i64, position: i32, now: NaiveDateTime) -> Result<bool, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     let (group, current): (Option<i64>, Option<i32>) =
-        sqlx::query_as("SELECT assignment_group_id, position FROM public.assignments WHERE id = $1")
-            .bind(id)
-            .fetch_one(pool)
+        sqlx::query_as("SELECT assignment_group_id, position FROM assignments WHERE id = $1")
+            .bind(scope.stored(id)?)
+            .fetch_one(&mut *scope.tx)
             .await?;
     let Some(group) = group else {
         return Ok(false);
@@ -61,44 +62,43 @@ pub async fn assignment_insert_at(pool: &PgPool, id: i64, position: i32, now: Na
     if current == Some(position) {
         return Ok(false);
     }
-    let mut tx = pool.begin().await?;
     match current {
         Some(cur) if position < cur => {
             sqlx::query(
-                "UPDATE public.assignments SET position = position + 1 \
+                "UPDATE assignments SET position = position + 1 \
                  WHERE assignment_group_id = $1 AND position BETWEEN $2 AND $3",
             )
             .bind(group)
             .bind(position)
             .bind(cur - 1)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
         }
         Some(cur) => {
             sqlx::query(
-                "UPDATE public.assignments SET position = position - 1 \
+                "UPDATE assignments SET position = position - 1 \
                  WHERE assignment_group_id = $1 AND position BETWEEN $2 AND $3",
             )
             .bind(group)
             .bind(cur + 1)
             .bind(position)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
         }
         None => {
-            sqlx::query("UPDATE public.assignments SET position = position + 1 WHERE assignment_group_id = $1 AND position >= $2")
+            sqlx::query("UPDATE assignments SET position = position + 1 WHERE assignment_group_id = $1 AND position >= $2")
                 .bind(group)
                 .bind(position)
-                .execute(&mut *tx)
+                .execute(&mut *scope.tx)
                 .await?;
         }
     }
-    sqlx::query("UPDATE public.assignments SET position = $2, updated_at = $3 WHERE id = $1")
-        .bind(id)
+    sqlx::query("UPDATE assignments SET position = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(position)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(true)
 }

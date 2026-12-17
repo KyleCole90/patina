@@ -74,23 +74,35 @@ pub async fn update_user_preferences(
     prefs_yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET preferences = $1, updated_at = $2 WHERE id = $3")
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
+    sqlx::query("UPDATE users SET preferences = $1, updated_at = $2 WHERE id = $3")
         .bind(prefs_yaml)
         .bind(now)
-        .bind(user_id)
-        .execute(pool)
+        .bind(scope.stored(user_id)?)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 // write-safety: `user.touch`; Rails' rerun touches it again
 pub async fn touch_user(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET updated_at = $1 WHERE id = $2")
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
+    sqlx::query("UPDATE users SET updated_at = $1 WHERE id = $2")
         .bind(now)
-        .bind(user_id)
-        .execute(pool)
+        .bind(scope.stored(user_id)?)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_user_avatar_state(
@@ -99,13 +111,19 @@ pub async fn update_user_avatar_state(
     avatar_state: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET avatar_state = $1, updated_at = $2 WHERE id = $3")
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
+    sqlx::query("UPDATE users SET avatar_state = $1, updated_at = $2 WHERE id = $3")
         .bind(avatar_state)
         .bind(now)
-        .bind(user_id)
-        .execute(pool)
+        .bind(scope.stored(user_id)?)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `User#avatar_state=` then `save` (users#update_avatar_image). "none" also
@@ -117,15 +135,17 @@ pub async fn save_user_avatar_state(
     state: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
     let sql = if state == "none" {
-        "UPDATE public.users SET avatar_state = $1, avatar_image_url = NULL,
+        "UPDATE users SET avatar_state = $1, avatar_image_url = NULL,
                 avatar_image_source = 'no_pic', avatar_image_updated_at = $2, updated_at = $2
          WHERE id = $3"
     } else {
-        "UPDATE public.users SET avatar_state = $1, updated_at = $2
+        "UPDATE users SET avatar_state = $1, updated_at = $2
          WHERE id = $3 AND avatar_state IS DISTINCT FROM $1"
     };
-    sqlx::query(sql).bind(state).bind(now).bind(user_id).execute(pool).await.map(drop)
+    sqlx::query(sql).bind(state).bind(now).bind(scope.stored(user_id)?).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await
 }
 
 /// `users.name`, for `User#infer_defaults`.
@@ -149,8 +169,10 @@ pub async fn apply_user_save_defaults(
     now: NaiveDateTime,
     feature_save: Option<(&str, &str)>,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.users SET
+        "UPDATE users SET
                 name = COALESCE($6, name),
                 features_used = COALESCE($7, features_used),
                 preferences = CASE WHEN $7::text IS NULL THEN preferences ELSE COALESCE(preferences, E'--- {}\\n') END,
@@ -168,16 +190,20 @@ pub async fn apply_user_save_defaults(
                     AND initial_enrollment_type NOT IN ('student','teacher','ta','observer'))
                 OR lti_id IS NULL OR uuid IS NULL)",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(sortable_name)
     .bind(lti_id)
     .bind(uuid)
     .bind(now)
     .bind(feature_save.map(|(name, _)| name))
     .bind(feature_save.map(|(_, list)| list))
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_user_basic_fields(
@@ -192,8 +218,10 @@ pub async fn update_user_basic_fields(
     preferences: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.users
+        "UPDATE users
          SET name = $1, short_name = $2, sortable_name = $3, time_zone = $4,
              locale = $5, pronouns = $6, preferences = $7, updated_at = $8
          WHERE id = $9",
@@ -206,10 +234,14 @@ pub async fn update_user_basic_fields(
     .bind(pronouns)
     .bind(preferences)
     .bind(now)
-    .bind(user_id)
-    .execute(pool)
+    .bind(scope.stored(user_id)?)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn terminate_user_sessions(
@@ -217,21 +249,27 @@ pub async fn terminate_user_sessions(
     user_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET last_logged_out = $1, updated_at = $1 WHERE id = $2")
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
+    sqlx::query("UPDATE users SET last_logged_out = $1, updated_at = $1 WHERE id = $2")
         .bind(now)
-        .bind(user_id)
-        .execute(pool)
+        .bind(scope.stored(user_id)?)
+        .execute(&mut *scope.tx)
         .await?;
     sqlx::query(
-        "UPDATE public.access_tokens
+        "UPDATE access_tokens
          SET updated_at = $1, permanent_expires_at = $1
          WHERE user_id = $2 AND workflow_state = 'active'",
     )
     .bind(now)
-    .bind(user_id)
-    .execute(pool)
+    .bind(scope.stored(user_id)?)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn get_pref_value(
@@ -256,18 +294,24 @@ pub async fn upsert_pref_value(
     key: &str,
     value_yaml: &str,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
     sqlx::query(
-        "INSERT INTO public.user_preference_values (user_id, key, sub_key, value)
+        "INSERT INTO user_preference_values (user_id, key, sub_key, value)
          VALUES ($1, $2, NULL, $3)
          ON CONFLICT (user_id, key) WHERE sub_key IS NULL
          DO UPDATE SET value = EXCLUDED.value",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(key)
     .bind(value_yaml)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn student_course_account_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
@@ -335,33 +379,35 @@ pub async fn upsert_user_profile(
     bio: Option<&str>,
     pronunciation: Option<&str>,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
     let existing: Option<i64> =
-        sqlx::query_scalar("SELECT id FROM public.user_profiles WHERE user_id = $1 LIMIT 1")
-            .bind(user_id)
-            .fetch_optional(pool)
+        sqlx::query_scalar("SELECT id FROM user_profiles WHERE user_id = $1 LIMIT 1")
+            .bind(scope.stored(user_id)?)
+            .fetch_optional(&mut *scope.tx)
             .await?;
     if let Some(pid) = existing {
         sqlx::query(
-            "UPDATE public.user_profiles SET title = $1, bio = $2, pronunciation = $3 WHERE id = $4",
+            "UPDATE user_profiles SET title = $1, bio = $2, pronunciation = $3 WHERE id = $4",
         )
         .bind(title)
         .bind(bio)
         .bind(pronunciation)
         .bind(pid)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
     } else {
         sqlx::query(
-            "INSERT INTO public.user_profiles (user_id, title, bio, pronunciation)
+            "INSERT INTO user_profiles (user_id, title, bio, pronunciation)
              VALUES ($1, $2, $3, $4)",
         )
-        .bind(user_id)
+        .bind(scope.stored(user_id)?)
         .bind(title)
         .bind(bio)
         .bind(pronunciation)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
     }
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -974,17 +1020,24 @@ pub async fn find_or_create_custom_data(
     namespace: &str,
     now: NaiveDateTime,
 ) -> Result<CustomDataRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let mut __res: CustomDataRow = {
     sqlx::query_as(
-        "INSERT INTO public.custom_data (user_id, namespace, data_json, created_at, updated_at)
+        "INSERT INTO custom_data (user_id, namespace, data_json, created_at, updated_at)
          VALUES ($1, $2, '{}'::jsonb, $3, $3)
          ON CONFLICT (user_id, namespace) DO UPDATE SET user_id = EXCLUDED.user_id
          RETURNING id, data_json::text AS data_json",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(namespace)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_custom_data(
@@ -993,21 +1046,33 @@ pub async fn update_custom_data(
     data_json: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.custom_data SET data_json = $1::jsonb, updated_at = $2 WHERE id = $3")
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("UPDATE custom_data SET data_json = $1::jsonb, updated_at = $2 WHERE id = $3")
         .bind(data_json)
         .bind(now)
-        .bind(id)
-        .execute(pool)
+        .bind(scope.stored(id)?)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn delete_custom_data(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM public.custom_data WHERE id = $1")
-        .bind(id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("DELETE FROM custom_data WHERE id = $1")
+        .bind(scope.stored(id)?)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 // ============================================================================
@@ -1417,42 +1482,44 @@ pub async fn create_or_restore_observation_link(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, observer_id).await?;
     let existing: Option<(i64, String)> = sqlx::query_as(
-        "SELECT id, workflow_state FROM public.user_observers
+        "SELECT id, workflow_state FROM user_observers
          WHERE user_id = $1 AND observer_id = $2 AND root_account_id = $3
          LIMIT 1",
     )
-    .bind(student_id)
-    .bind(observer_id)
-    .bind(root_account_id)
-    .fetch_optional(pool)
+    .bind(scope.stored(student_id)?)
+    .bind(scope.stored(observer_id)?)
+    .bind(scope.stored(root_account_id)?)
+    .fetch_optional(&mut *scope.tx)
     .await?;
 
     if let Some((id, ws)) = existing {
         if ws == "deleted" {
             sqlx::query(
-                "UPDATE public.user_observers
+                "UPDATE user_observers
                  SET workflow_state = 'active', sis_batch_id = NULL, updated_at = $1
                  WHERE id = $2",
             )
             .bind(now)
             .bind(id)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
         }
     } else {
         sqlx::query(
-            "INSERT INTO public.user_observers
+            "INSERT INTO user_observers
              (user_id, observer_id, root_account_id, workflow_state, created_at, updated_at)
              VALUES ($1, $2, $3, 'active', $4, $4)",
         )
-        .bind(student_id)
-        .bind(observer_id)
-        .bind(root_account_id)
+        .bind(scope.stored(student_id)?)
+        .bind(scope.stored(observer_id)?)
+        .bind(scope.stored(root_account_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
     }
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1463,35 +1530,38 @@ pub async fn soft_delete_observation_links(
     root_account_ids: Option<&[i64]>,
     now: NaiveDateTime,
 ) -> Result<u64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, observer_id).await?;
     let res = match root_account_ids {
         Some(ras) => {
             sqlx::query(
-                "UPDATE public.user_observers
+                "UPDATE user_observers
                  SET workflow_state = 'deleted', updated_at = $4
                  WHERE observer_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'
                    AND root_account_id = ANY($3)",
             )
-            .bind(observer_id)
-            .bind(student_id)
+            .bind(scope.stored(observer_id)?)
+            .bind(scope.stored(student_id)?)
             .bind(ras)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?
         }
         None => {
             sqlx::query(
-                "UPDATE public.user_observers
+                "UPDATE user_observers
                  SET workflow_state = 'deleted', updated_at = $3
                  WHERE observer_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'",
             )
-            .bind(observer_id)
-            .bind(student_id)
+            .bind(scope.stored(observer_id)?)
+            .bind(scope.stored(student_id)?)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?
         }
     };
-    Ok(res.rows_affected())
+    let __res = res.rows_affected();
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn account_has_self_registration(
@@ -1560,18 +1630,26 @@ pub async fn insert_pairing_code(
     expires_at: NaiveDateTime,
     now: NaiveDateTime,
 ) -> Result<PairingCodeRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let mut __res: PairingCodeRow = {
     sqlx::query_as(
-        "INSERT INTO public.observer_pairing_codes
+        "INSERT INTO observer_pairing_codes
          (user_id, code, expires_at, workflow_state, created_at, updated_at)
          VALUES ($1, $2, $3, 'active', $4, $4)
          RETURNING id, user_id, code, expires_at, workflow_state",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(code)
     .bind(expires_at)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn soft_delete_pairing_code(
@@ -1579,14 +1657,20 @@ pub async fn soft_delete_pairing_code(
     id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.observer_pairing_codes SET workflow_state = 'deleted', updated_at = $1 WHERE id = $2",
+        "UPDATE observer_pairing_codes SET workflow_state = 'deleted', updated_at = $1 WHERE id = $2",
     )
     .bind(now)
-    .bind(id)
-    .execute(pool)
+    .bind(scope.stored(id)?)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -1670,15 +1754,21 @@ pub async fn update_observer_alert_state(
     workflow_state: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.observer_alerts SET workflow_state = $1, updated_at = $2 WHERE id = $3",
+        "UPDATE observer_alerts SET workflow_state = $1, updated_at = $2 WHERE id = $3",
     )
     .bind(workflow_state)
     .bind(now)
-    .bind(id)
-    .execute(pool)
+    .bind(scope.stored(id)?)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn deleted_or_expired_account_notifications(
@@ -1868,19 +1958,28 @@ pub async fn insert_threshold(
     threshold: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<ObserverAlertThresholdRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, observer_id).await?;
+    let mut __res: ObserverAlertThresholdRow = {
     sqlx::query_as(
-        "INSERT INTO public.observer_alert_thresholds
+        "INSERT INTO observer_alert_thresholds
          (observer_id, user_id, alert_type, threshold, workflow_state, created_at, updated_at)
          VALUES ($1, $2, $3, $4, 'active', $5, $5)
          RETURNING id, user_id, observer_id, alert_type, threshold, workflow_state",
     )
-    .bind(observer_id)
-    .bind(student_id)
+    .bind(scope.stored(observer_id)?)
+    .bind(scope.stored(student_id)?)
     .bind(alert_type)
     .bind(threshold)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    __res.observer_id = scope.returned(__res.observer_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_threshold(
@@ -1890,8 +1989,10 @@ pub async fn update_threshold(
     workflow_state: &str,
     now: NaiveDateTime,
 ) -> Result<ObserverAlertThresholdRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: ObserverAlertThresholdRow = {
     sqlx::query_as(
-        "UPDATE public.observer_alert_thresholds
+        "UPDATE observer_alert_thresholds
          SET threshold = $1, workflow_state = $2, updated_at = $3
          WHERE id = $4
          RETURNING id, user_id, observer_id, alert_type, threshold, workflow_state",
@@ -1899,9 +2000,16 @@ pub async fn update_threshold(
     .bind(threshold)
     .bind(workflow_state)
     .bind(now)
-    .bind(id)
-    .fetch_one(pool)
+    .bind(scope.stored(id)?)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    __res.observer_id = scope.returned(__res.observer_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 // ============================================================================
@@ -1996,20 +2104,29 @@ pub async fn upsert_notification_policy(
     frequency: &str,
     now: NaiveDateTime,
 ) -> Result<NotificationPolicyRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, cc_id).await?;
+    let mut __res: NotificationPolicyRow = {
     sqlx::query_as(
-        "INSERT INTO public.notification_policies
+        "INSERT INTO notification_policies
          (communication_channel_id, notification_id, frequency, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $4)
          ON CONFLICT (communication_channel_id, notification_id)
          DO UPDATE SET frequency = EXCLUDED.frequency, updated_at = EXCLUDED.updated_at
          RETURNING id, notification_id, communication_channel_id, frequency",
     )
-    .bind(cc_id)
-    .bind(notification_id)
+    .bind(scope.stored(cc_id)?)
+    .bind(scope.stored(notification_id)?)
     .bind(frequency)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.notification_id = scope.returned_opt(__res.notification_id)?;
+    __res.communication_channel_id = scope.returned(__res.communication_channel_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn insert_notification_policy_if_missing(
@@ -2019,20 +2136,29 @@ pub async fn insert_notification_policy_if_missing(
     frequency: &str,
     now: NaiveDateTime,
 ) -> Result<NotificationPolicyRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, cc_id).await?;
+    let mut __res: NotificationPolicyRow = {
     sqlx::query_as(
-        "INSERT INTO public.notification_policies
+        "INSERT INTO notification_policies
          (communication_channel_id, notification_id, frequency, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $4)
          ON CONFLICT (communication_channel_id, notification_id)
          DO UPDATE SET communication_channel_id = EXCLUDED.communication_channel_id
          RETURNING id, notification_id, communication_channel_id, frequency",
     )
-    .bind(cc_id)
-    .bind(notification_id)
+    .bind(scope.stored(cc_id)?)
+    .bind(scope.stored(notification_id)?)
     .bind(frequency)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.notification_id = scope.returned_opt(__res.notification_id)?;
+    __res.communication_channel_id = scope.returned(__res.communication_channel_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn user_associated_accounts(
@@ -2293,14 +2419,20 @@ pub async fn user_live_pseudonyms(
 
 /// `pseudo.suspend!` / `unsuspend!`.
 pub async fn set_pseudonym_state(pool: &PgPool, id: i64, state: &str, token: Option<&str>, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.pseudonyms SET workflow_state = $1, updated_at = $2, perishable_token = COALESCE($4, perishable_token) WHERE id = $3")
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("UPDATE pseudonyms SET workflow_state = $1, updated_at = $2, perishable_token = COALESCE($4, perishable_token) WHERE id = $3")
         .bind(state)
         .bind(now)
-        .bind(id)
+        .bind(scope.stored(id)?)
         .bind(token)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// The avatar columns `User#avatar_image=` / `avatar_state=` assign.
@@ -2312,18 +2444,24 @@ pub async fn set_user_avatar(
     source: Option<&str>,
     updated_at: Option<NaiveDateTime>,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.users SET avatar_state = $1, avatar_image_url = $2, avatar_image_source = $3,
+        "UPDATE users SET avatar_state = $1, avatar_image_url = $2, avatar_image_source = $3,
                 avatar_image_updated_at = $4 WHERE id = $5",
     )
     .bind(state)
     .bind(url)
     .bind(source)
     .bind(updated_at)
-    .bind(user_id)
-    .execute(pool)
+    .bind(scope.stored(user_id)?)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `User#associated_root_accounts` ids.
@@ -2392,42 +2530,42 @@ pub async fn set_user_primary_email(
     confirmation_code: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
     let found: Option<(i64, Option<i32>)> = sqlx::query_as(
-        "SELECT id, position FROM public.communication_channels
+        "SELECT id, position FROM communication_channels
          WHERE user_id = $1 AND path_type = 'email' AND LOWER(path) = LOWER($2)
          ORDER BY position, id LIMIT 1",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(email)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *scope.tx)
     .await?;
     let (cc_id, position) = match found {
         Some(f) => f,
         None => {
             sqlx::query_as(
-                "INSERT INTO public.communication_channels
+                "INSERT INTO communication_channels
                    (path, path_type, user_id, workflow_state, position, confirmation_code,
                     root_account_ids, created_at, updated_at)
                  SELECT $2, 'email', $1, 'unconfirmed',
-                        COALESCE((SELECT MAX(position) FROM public.communication_channels WHERE user_id = $1), 0) + 1,
+                        COALESCE((SELECT MAX(position) FROM communication_channels WHERE user_id = $1), 0) + 1,
                         $3, u.root_account_ids, $4, $4
-                 FROM public.users u WHERE u.id = $1
+                 FROM users u WHERE u.id = $1
                  RETURNING id, position",
             )
-            .bind(user_id)
+            .bind(scope.stored(user_id)?)
             .bind(email)
             .bind(confirmation_code)
             .bind(now)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *scope.tx)
             .await?
         }
     };
     // `move_to_top` -> `insert_at(top_position)`
     let top: Option<i32> =
-        sqlx::query_scalar("SELECT MIN(position) FROM public.communication_channels WHERE user_id = $1")
-            .bind(user_id)
-            .fetch_one(&mut *tx)
+        sqlx::query_scalar("SELECT MIN(position) FROM communication_channels WHERE user_id = $1")
+            .bind(scope.stored(user_id)?)
+            .fetch_one(&mut *scope.tx)
             .await?;
     if let Some(top) = top {
         let shift = match position {
@@ -2437,24 +2575,24 @@ pub async fn set_user_primary_email(
         };
         if let Some((lo, hi)) = shift {
             sqlx::query(
-                "UPDATE public.communication_channels SET position = position + 1
+                "UPDATE communication_channels SET position = position + 1
                  WHERE user_id = $1 AND position BETWEEN $2 AND $3",
             )
-            .bind(user_id)
+            .bind(scope.stored(user_id)?)
             .bind(lo)
             .bind(hi)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
-            sqlx::query("UPDATE public.communication_channels SET position = $1, updated_at = $2 WHERE id = $3")
+            sqlx::query("UPDATE communication_channels SET position = $1, updated_at = $2 WHERE id = $3")
                 .bind(top)
                 .bind(now)
                 .bind(cc_id)
-                .execute(&mut *tx)
+                .execute(&mut *scope.tx)
                 .await?;
         }
     }
     sqlx::query(
-        "UPDATE public.communication_channels
+        "UPDATE communication_channels
          SET path = $1,
              workflow_state = CASE WHEN workflow_state = 'retired' THEN 'unconfirmed' ELSE workflow_state END,
              updated_at = CASE WHEN path IS DISTINCT FROM $1 OR workflow_state = 'retired' THEN $2 ELSE updated_at END
@@ -2463,9 +2601,9 @@ pub async fn set_user_primary_email(
     .bind(email)
     .bind(now)
     .bind(cc_id)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
-    tx.commit().await
+    scope.tx.commit().await
 }
 
 /// Communication channel count (`under_user_cc_limit`).
@@ -2866,25 +3004,27 @@ pub async fn invalidate_mobile_tokens(
     skip_admins: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.access_tokens
+        "UPDATE access_tokens
          SET updated_at = $1, permanent_expires_at = $1
          WHERE workflow_state <> 'deleted'
            AND (permanent_expires_at IS NULL OR permanent_expires_at > $1)
            AND developer_key_id IN (
-               SELECT id FROM public.developer_keys
+               SELECT id FROM developer_keys
                WHERE sns_arn IS NOT NULL AND workflow_state <> 'deleted'
            )
            AND user_id IN (
-               SELECT u.id FROM public.users u
-               INNER JOIN public.pseudonyms p ON p.user_id = u.id
+               SELECT u.id FROM users u
+               INNER JOIN pseudonyms p ON p.user_id = u.id
                WHERE u.workflow_state <> 'deleted'
                  AND p.account_id = $2
                  AND ($3::bigint IS NULL OR u.id = $3)
                  AND (
                      NOT $4
                      OR NOT EXISTS (
-                         SELECT 1 FROM public.account_users au
+                         SELECT 1 FROM account_users au
                          WHERE au.user_id = u.id
                            AND au.account_id = $2
                            AND au.workflow_state = 'active'
@@ -2893,12 +3033,16 @@ pub async fn invalidate_mobile_tokens(
            )",
     )
     .bind(now)
-    .bind(root_account_id)
-    .bind(target_user_id)
+    .bind(scope.stored(root_account_id)?)
+    .bind(scope.stored_opt(target_user_id)?)
     .bind(skip_admins)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn canvas_auth_provider_self_registration(
@@ -2974,17 +3118,23 @@ pub async fn accept_user_terms(
     user_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.users
+        "UPDATE users
          SET workflow_state = CASE WHEN workflow_state = 'creation_pending' THEN 'registered' ELSE workflow_state END,
              updated_at = $2
          WHERE id = $1",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn course_root_account_id(pool: &PgPool, course_id: i64) -> Result<Option<(i64, i64)>, sqlx::Error> {
@@ -3077,9 +3227,9 @@ pub async fn create_admin_user(
     pool: &PgPool,
     u: &NewAdminUser,
 ) -> Result<i64, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, u.root_account_id).await?;
     let user_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.users (
+        "INSERT INTO users (
             name, short_name, sortable_name, workflow_state, uuid, lti_context_id,
             preferences, root_account_ids, created_at, updated_at
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, ARRAY[$8::bigint], $9, $9)
@@ -3092,13 +3242,13 @@ pub async fn create_admin_user(
     .bind(&u.uuid)
     .bind(&u.lti_context_id)
     .bind(&u.preferences)
-    .bind(u.root_account_id)
+    .bind(scope.stored(u.root_account_id)?)
     .bind(u.now)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     let pseudonym_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.pseudonyms (
+        "INSERT INTO pseudonyms (
             user_id, account_id, workflow_state, unique_id, unique_id_normalized,
             sis_user_id, integration_id, crypted_password, password_salt,
             persistence_token, single_access_token, perishable_token,
@@ -3107,7 +3257,7 @@ pub async fn create_admin_user(
          RETURNING id",
     )
     .bind(user_id)
-    .bind(u.root_account_id)
+    .bind(scope.stored(u.root_account_id)?)
     .bind(&u.unique_id)
     .bind(&u.unique_id_normalized)
     .bind(&u.sis_user_id)
@@ -3118,12 +3268,12 @@ pub async fn create_admin_user(
     .bind(&u.single_access_token)
     .bind(&u.perishable_token)
     .bind(u.now)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     if let Some(ref addr) = u.cc_addr {
         let cc_id: i64 = sqlx::query_scalar(
-            "INSERT INTO public.communication_channels (
+            "INSERT INTO communication_channels (
                 path, path_type, position, user_id, pseudonym_id, workflow_state,
                 root_account_ids, created_at, updated_at
              ) VALUES ($1, $2, 1, $3, $4, 'active', ARRAY[$5::bigint], $6, $6)
@@ -3133,31 +3283,32 @@ pub async fn create_admin_user(
         .bind(&u.cc_type)
         .bind(user_id)
         .bind(pseudonym_id)
-        .bind(u.root_account_id)
+        .bind(scope.stored(u.root_account_id)?)
         .bind(u.now)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *scope.tx)
         .await?;
 
-        sqlx::query("UPDATE public.pseudonyms SET communication_channel_id = $2 WHERE id = $1")
+        sqlx::query("UPDATE pseudonyms SET communication_channel_id = $2 WHERE id = $1")
             .bind(pseudonym_id)
             .bind(cc_id)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
     }
 
     sqlx::query(
-        "INSERT INTO public.user_account_associations (
+        "INSERT INTO user_account_associations (
             user_id, account_id, root_account_id, depth, created_at, updated_at
          ) VALUES ($1, $2, $2, 0, $3, $3)",
     )
     .bind(user_id)
-    .bind(u.root_account_id)
+    .bind(scope.stored(u.root_account_id)?)
     .bind(u.now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
 
-    tx.commit().await?;
-    Ok(user_id)
+    let __res = scope.returned(user_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn user_has_splitable_merge_data(
@@ -3852,32 +4003,32 @@ pub async fn reactivate_sis_login(
     w: SisReactivation<'_>,
     now: NaiveDateTime,
 ) -> Result<usize, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, w.user_id).await?;
     sqlx::query_scalar::<_, i64>(
-        "UPDATE public.pseudonyms SET workflow_state = 'active', updated_at = $5,
+        "UPDATE pseudonyms SET workflow_state = 'active', updated_at = $5,
           stuck_sis_fields = array_to_string(ARRAY(
             SELECT DISTINCT field FROM unnest(string_to_array(stuck_sis_fields, ',') || ARRAY['workflow_state']) field
             WHERE field <> '' ORDER BY field), ',')
          WHERE id = $1 AND user_id = $2 AND account_id = $3 AND sis_user_id = $4
            AND workflow_state = 'deleted' RETURNING id",
     )
-    .bind(w.login_id).bind(w.user_id).bind(w.account_id).bind(w.sis).bind(now)
-    .fetch_one(&mut *tx).await?;
-    let gained = crate::courses_rows::sync_reactivated_associations(&mut tx, w.user_id, now).await?;
+    .bind(scope.stored(w.login_id)?).bind(scope.stored(w.user_id)?).bind(scope.stored(w.account_id)?).bind(w.sis).bind(now)
+    .fetch_one(&mut *scope.tx).await?;
+    let gained = crate::courses_rows::sync_reactivated_associations(&mut scope.tx, w.user_id, now).await?;
     if w.relink {
         let channel: Option<i64> = sqlx::query_scalar(
-            "UPDATE public.communication_channels SET pseudonym_id = $2, workflow_state = 'active', updated_at = $3
-             WHERE id = (SELECT id FROM public.communication_channels WHERE user_id = $1 AND path_type = 'email'
+            "UPDATE communication_channels SET pseudonym_id = $2, workflow_state = 'active', updated_at = $3
+             WHERE id = (SELECT id FROM communication_channels WHERE user_id = $1 AND path_type = 'email'
                          ORDER BY updated_at DESC LIMIT 1)
                AND (pseudonym_id IS DISTINCT FROM $2 OR workflow_state <> 'active') RETURNING id",
         )
-        .bind(w.user_id).bind(w.login_id).bind(now)
-        .fetch_optional(&mut *tx).await?;
+        .bind(scope.stored(w.user_id)?).bind(scope.stored(w.login_id)?).bind(now)
+        .fetch_optional(&mut *scope.tx).await?;
         if let Some(id) = channel {
-            crate::registration_rows::build_policies_for_channel(&mut tx, id, now).await?;
+            crate::registration_rows::build_policies_for_channel(&mut scope.tx, id, now).await?;
         }
     }
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(gained)
 }
 
@@ -4078,9 +4229,9 @@ pub async fn create_user_list_user(
     confirmation_code: &str,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, root_id).await?;
     let user_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.users (name, sortable_name, workflow_state, uuid, lti_id, stuck_sis_fields,
+        "INSERT INTO users (name, sortable_name, workflow_state, uuid, lti_id, stuck_sis_fields,
                                    root_account_ids, created_at, updated_at)
          VALUES ($1, $2, 'creation_pending', $3, $4, 'name,sortable_name', ARRAY[$5::bigint], $6, $6)
          RETURNING id",
@@ -4089,24 +4240,25 @@ pub async fn create_user_list_user(
     .bind(sortable_name)
     .bind(uuid)
     .bind(lti_id)
-    .bind(root_id)
+    .bind(scope.stored(root_id)?)
     .bind(now)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
     sqlx::query(
-        "INSERT INTO public.communication_channels (path, path_type, position, user_id, workflow_state,
+        "INSERT INTO communication_channels (path, path_type, position, user_id, workflow_state,
                                                     confirmation_code, root_account_ids, created_at, updated_at)
          VALUES ($1, 'email', 1, $2, 'unconfirmed', $3, ARRAY[$4::bigint], $5, $5)",
     )
     .bind(path)
     .bind(user_id)
     .bind(confirmation_code)
-    .bind(root_id)
+    .bind(scope.stored(root_id)?)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
-    tx.commit().await?;
-    Ok(user_id)
+    let __res = scope.returned(user_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 // ============================================================================
@@ -4252,21 +4404,21 @@ pub struct CreatedUser {
 /// root account association.
 pub async fn create_registered_user(pool: &PgPool, u: &NewUser<'_>) -> Result<CreatedUser, sqlx::Error> {
     let _ = u.self_enrollment_code;
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, u.root_id).await?;
     let (user_id, pseudonym_id) = if let Some((user, login)) = u.existing {
         // Recheck both rows under lock. An already completed registration
         // must never be reopened by a concurrent request.
         sqlx::query_scalar::<_, i64>(
-            "SELECT p.id FROM public.users u JOIN public.pseudonyms p ON p.user_id = u.id
+            "SELECT p.id FROM users u JOIN pseudonyms p ON p.user_id = u.id
              WHERE u.id = $1 AND p.id = $2 AND p.account_id = $3 AND p.workflow_state = 'active'
                AND (CASE WHEN $5 THEN p.sis_user_id = $6
                          ELSE p.unique_id_normalized = $4 AND u.workflow_state IN ('creation_pending','pending_approval') END)
              FOR UPDATE OF u, p",
         )
-        .bind(user).bind(login).bind(u.root_id).bind(u.unique_id_normalized).bind(u.reactivated).bind(u.sis_user_id)
-        .fetch_one(&mut *tx).await?;
+        .bind(user).bind(login).bind(scope.stored(u.root_id)?).bind(u.unique_id_normalized).bind(u.reactivated).bind(u.sis_user_id)
+        .fetch_one(&mut *scope.tx).await?;
         sqlx::query(
-            "UPDATE public.users SET name = $2, short_name = COALESCE($3, short_name), sortable_name = $4,
+            "UPDATE users SET name = $2, short_name = COALESCE($3, short_name), sortable_name = $4,
              workflow_state = $5, initial_enrollment_type = COALESCE($6, initial_enrollment_type),
              preferences = COALESCE($7, preferences), stuck_sis_fields = $8,
              root_account_ids = CASE WHEN $14 THEN root_account_ids ELSE ARRAY[$9::bigint] END,
@@ -4277,20 +4429,20 @@ pub async fn create_registered_user(pool: &PgPool, u: &NewUser<'_>) -> Result<Cr
              avatar_image_url = CASE WHEN $13 THEN NULL ELSE avatar_image_url END WHERE id = $1",
         )
         .bind(user).bind(u.name).bind(u.short_name).bind(u.sortable_name).bind(u.workflow_state)
-        .bind(u.initial_enrollment_type).bind(u.preferences).bind(u.stuck_sis_fields).bind(u.domain_id)
+        .bind(u.initial_enrollment_type).bind(u.preferences).bind(u.stuck_sis_fields).bind(scope.stored(u.domain_id)?)
         .bind(u.now).bind(u.show_user_services).bind(u.subscribe_to_emails).bind(u.clear_avatar).bind(u.reactivated)
-        .execute(&mut *tx).await?;
+        .execute(&mut *scope.tx).await?;
         if let Some(ip) = u.login {
             sqlx::query(
-                "UPDATE public.pseudonyms SET login_count = COALESCE(login_count,0) + 1, failed_login_count = 0,
+                "UPDATE pseudonyms SET login_count = COALESCE(login_count,0) + 1, failed_login_count = 0,
                  last_login_at = current_login_at, last_login_ip = current_login_ip, current_login_ip = $2,
                  last_request_at = $3, current_login_at = $3, updated_at = $3 WHERE id = $1",
-            ).bind(login).bind(ip).bind(u.now).execute(&mut *tx).await?;
+            ).bind(login).bind(ip).bind(u.now).execute(&mut *scope.tx).await?;
         }
         (user, login)
     } else {
         let user_id: i64 = sqlx::query_scalar(
-            "INSERT INTO public.users (name, short_name, sortable_name, workflow_state, initial_enrollment_type, preferences,
+            "INSERT INTO users (name, short_name, sortable_name, workflow_state, initial_enrollment_type, preferences,
                                        stuck_sis_fields, uuid, lti_id, root_account_ids, created_at, updated_at,
                                        show_user_services, subscribe_to_emails, avatar_image_source, avatar_state)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, ARRAY[$10::bigint], $11, $11,
@@ -4305,19 +4457,19 @@ pub async fn create_registered_user(pool: &PgPool, u: &NewUser<'_>) -> Result<Cr
         .bind(u.stuck_sis_fields)
         .bind(u.uuid)
         .bind(u.lti_id)
-        .bind(u.domain_id)
+        .bind(scope.stored(u.domain_id)?)
         .bind(u.now)
         .bind(u.show_user_services)
         .bind(u.subscribe_to_emails)
         .bind(u.clear_avatar)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *scope.tx)
         .await?;
         let (login_count, login_at, ip) = match u.login {
             Some(ip) => (1, Some(u.now), ip),
             None => (0, None, None),
         };
         let pseudonym_id: i64 = sqlx::query_scalar(
-            "INSERT INTO public.pseudonyms (user_id, account_id, workflow_state, unique_id, unique_id_normalized, sis_user_id,
+            "INSERT INTO pseudonyms (user_id, account_id, workflow_state, unique_id, unique_id_normalized, sis_user_id,
                                             crypted_password, password_salt, password_auto_generated, persistence_token,
                                             single_access_token, perishable_token, position, stuck_sis_fields, unique_ids,
                                             login_count, failed_login_count, last_request_at, current_login_at, current_login_ip,
@@ -4326,7 +4478,7 @@ pub async fn create_registered_user(pool: &PgPool, u: &NewUser<'_>) -> Result<Cr
                      $12, 0, $13, $13, $14, $15, $15, $16) RETURNING id",
         )
         .bind(user_id)
-        .bind(u.root_id)
+        .bind(scope.stored(u.root_id)?)
         .bind(u.unique_id)
         .bind(u.unique_id_normalized)
         .bind(u.sis_user_id)
@@ -4341,35 +4493,35 @@ pub async fn create_registered_user(pool: &PgPool, u: &NewUser<'_>) -> Result<Cr
         .bind(ip)
         .bind(u.now)
         .bind(u.integration_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *scope.tx)
         .await?;
         (user_id, pseudonym_id)
     };
     let existing_cc: Option<i64> = if u.existing.is_some() && u.cc_path.is_some() {
         sqlx::query_scalar(
-            "SELECT id FROM public.communication_channels WHERE user_id = $1 AND path_type = $2
+            "SELECT id FROM communication_channels WHERE user_id = $1 AND path_type = $2
              AND LOWER(path) = LOWER($3) ORDER BY id LIMIT 1",
-        ).bind(user_id).bind(u.cc_type).bind(u.cc_path).fetch_optional(&mut *tx).await?
+        ).bind(user_id).bind(u.cc_type).bind(u.cc_path).fetch_optional(&mut *scope.tx).await?
     } else { None };
     let cc_id = if let Some(id) = existing_cc {
         let changed = sqlx::query(
-            "UPDATE public.communication_channels SET workflow_state = $2, updated_at = $3,
-             root_account_ids = (SELECT root_account_ids FROM public.users WHERE id = communication_channels.user_id)
+            "UPDATE communication_channels SET workflow_state = $2, updated_at = $3,
+             root_account_ids = (SELECT root_account_ids FROM users WHERE id = communication_channels.user_id)
              WHERE id = $1 AND workflow_state <> 'confirmed' AND workflow_state <> $2",
         ).bind(id).bind(if u.cc_active { "active" } else { "unconfirmed" }).bind(u.now)
-        .execute(&mut *tx).await?;
+        .execute(&mut *scope.tx).await?;
         if u.cc_active && changed.rows_affected() != 0 {
-            crate::registration_rows::build_policies_for_channel(&mut tx, id, u.now).await?;
+            crate::registration_rows::build_policies_for_channel(&mut scope.tx, id, u.now).await?;
         }
         Some(id)
     } else {
         match u.cc_path {
             Some(path) => Some(
                 sqlx::query_scalar::<_, i64>(
-                    "INSERT INTO public.communication_channels (path, path_type, position, user_id, workflow_state,
+                    "INSERT INTO communication_channels (path, path_type, position, user_id, workflow_state,
                                                                 confirmation_code, bounce_count, confirmation_sent_count,
                                                                 root_account_ids, created_at, updated_at)
-                     VALUES ($1, $2, (SELECT COALESCE(MAX(position), 0) + 1 FROM public.communication_channels WHERE user_id = $3), $3, $4, $5, 0, 0, (SELECT root_account_ids FROM public.users WHERE id = $3), $6, $6) RETURNING id",
+                     VALUES ($1, $2, (SELECT COALESCE(MAX(position), 0) + 1 FROM communication_channels WHERE user_id = $3), $3, $4, $5, 0, 0, (SELECT root_account_ids FROM users WHERE id = $3), $6, $6) RETURNING id",
                 )
                 .bind(path)
                 .bind(u.cc_type)
@@ -4377,18 +4529,22 @@ pub async fn create_registered_user(pool: &PgPool, u: &NewUser<'_>) -> Result<Cr
                 .bind(if u.cc_active { "active" } else { "unconfirmed" })
                 .bind(u.confirmation_code)
                 .bind(u.now)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut *scope.tx)
                 .await?,
             ),
             None => None,
         }
     };
     if u.cc_active && existing_cc.is_none() && let Some(id) = cc_id {
-        crate::registration_rows::build_policies_for_channel(&mut tx, id, u.now).await?;
+        crate::registration_rows::build_policies_for_channel(&mut scope.tx, id, u.now).await?;
     }
-    let gained = crate::courses_rows::sync_user_account_associations(&mut tx, user_id, false, u.now).await?;
-    tx.commit().await?;
-    Ok(CreatedUser { user_id, pseudonym_id, cc_id, gained })
+    let gained = crate::courses_rows::sync_user_account_associations(&mut scope.tx, user_id, false, u.now).await?;
+    let mut __res = CreatedUser { user_id, pseudonym_id, cc_id, gained };
+    __res.user_id = scope.returned(__res.user_id)?;
+    __res.pseudonym_id = scope.returned(__res.pseudonym_id)?;
+    __res.cc_id = scope.returned_opt(__res.cc_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Save a new observation link and consume the pairing code. Linked
@@ -4401,24 +4557,24 @@ pub async fn link_observer(
     code_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, observer).await?;
     sqlx::query(
-        "INSERT INTO public.user_observers (user_id, observer_id, root_account_id, workflow_state, created_at, updated_at)
+        "INSERT INTO user_observers (user_id, observer_id, root_account_id, workflow_state, created_at, updated_at)
          VALUES ($1, $2, $3, 'active', $4, $4)",
     )
-    .bind(student)
-    .bind(observer)
-    .bind(root_id)
+    .bind(scope.stored(student)?)
+    .bind(scope.stored(observer)?)
+    .bind(scope.stored(root_id)?)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
-    sqlx::query("UPDATE public.observer_pairing_codes SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
-        .bind(code_id)
+    sqlx::query("UPDATE observer_pairing_codes SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(code_id)?)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1").bind(student).bind(now).execute(&mut *tx).await?;
-    tx.commit().await
+    sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1").bind(scope.stored(student)?).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -4494,19 +4650,21 @@ pub async fn set_user_time_zone_locale(
     locale: Option<&str>,
     provider_id: Option<i64>,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET time_zone = COALESCE($2, time_zone), locale = COALESCE($3, locale) WHERE id = $1")
-        .bind(user_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    sqlx::query("UPDATE users SET time_zone = COALESCE($2, time_zone), locale = COALESCE($3, locale) WHERE id = $1")
+        .bind(scope.stored(user_id)?)
         .bind(time_zone)
         .bind(locale)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
     if let Some(p) = provider_id {
-        sqlx::query("UPDATE public.pseudonyms SET authentication_provider_id = $2 WHERE user_id = $1")
-            .bind(user_id)
+        sqlx::query("UPDATE pseudonyms SET authentication_provider_id = $2 WHERE user_id = $1")
+            .bind(scope.stored(user_id)?)
             .bind(p)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
     }
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -4586,7 +4744,7 @@ async fn destroy_duplicate_channel(conn: &mut sqlx::PgConnection, id: i64, user_
     // Lock before deleting dependents. A concurrent activation cancels
     // the transaction rather than orphaning an active channel's policies.
     sqlx::query(
-        "SELECT id FROM public.communication_channels WHERE id = $1 AND user_id = $2
+        "SELECT id FROM communication_channels WHERE id = $1 AND user_id = $2
              AND workflow_state IN ('unconfirmed','retired') FOR UPDATE",
     )
     .bind(id)
@@ -4594,24 +4752,24 @@ async fn destroy_duplicate_channel(conn: &mut sqlx::PgConnection, id: i64, user_
     .fetch_one(&mut *conn)
     .await?;
     sqlx::query(
-        "DELETE FROM public.delayed_messages WHERE communication_channel_id = $1
-            OR notification_policy_id IN (SELECT id FROM public.notification_policies WHERE communication_channel_id = $1)
-            OR notification_policy_override_id IN (SELECT id FROM public.notification_policy_overrides WHERE communication_channel_id = $1)",
+        "DELETE FROM delayed_messages WHERE communication_channel_id = $1
+            OR notification_policy_id IN (SELECT id FROM notification_policies WHERE communication_channel_id = $1)
+            OR notification_policy_override_id IN (SELECT id FROM notification_policy_overrides WHERE communication_channel_id = $1)",
     )
     .bind(id)
     .execute(&mut *conn)
     .await?;
     for table in ["notification_policies", "notification_policy_overrides"] {
-        sqlx::query(&format!("DELETE FROM public.{table} WHERE communication_channel_id = $1"))
+        sqlx::query(&format!("DELETE FROM {table} WHERE communication_channel_id = $1"))
             .bind(id)
             .execute(&mut *conn)
             .await?;
     }
     sqlx::query(
         "WITH removed AS (
-             DELETE FROM public.communication_channels WHERE id = $1 AND user_id = $2
+             DELETE FROM communication_channels WHERE id = $1 AND user_id = $2
               AND workflow_state IN ('unconfirmed','retired') RETURNING position
-         ) UPDATE public.communication_channels SET position = position - 1
+         ) UPDATE communication_channels SET position = position - 1
             WHERE user_id = $2 AND position > (SELECT position FROM removed)",
     )
     .bind(id)
@@ -4632,8 +4790,8 @@ async fn merge_duplicate_channels(
 ) -> Result<(), sqlx::Error> {
     let rows: Vec<(i64, String, i64, String)> = sqlx::query_as(
         "SELECT c.id, c.workflow_state, other.id, other.workflow_state
-           FROM public.communication_channels c
-           JOIN public.communication_channels other ON other.user_id = $2
+           FROM communication_channels c
+           JOIN communication_channels other ON other.user_id = $2
                 AND other.path_type = c.path_type AND LOWER(other.path) = LOWER(c.path)
           WHERE c.user_id = $1 AND c.workflow_state <> 'retired'
           ORDER BY c.position, c.id, other.position, other.id FOR UPDATE OF c, other",
@@ -4653,10 +4811,10 @@ async fn merge_duplicate_channels(
             destroy_duplicate_channel(conn, other, target).await?;
         } else {
             sqlx::query(
-                "INSERT INTO public.notification_policies (notification_id, communication_channel_id, frequency, created_at, updated_at)
-                 SELECT notification_id, $2, frequency, $3, $3 FROM public.notification_policies
+                "INSERT INTO notification_policies (notification_id, communication_channel_id, frequency, created_at, updated_at)
+                 SELECT notification_id, $2, frequency, $3, $3 FROM notification_policies
                   WHERE communication_channel_id = $1 AND notification_id NOT IN (
-                      SELECT notification_id FROM public.notification_policies WHERE communication_channel_id = $2
+                      SELECT notification_id FROM notification_policies WHERE communication_channel_id = $2
                   ) ORDER BY id",
             )
             .bind(id)
@@ -4669,14 +4827,14 @@ async fn merge_duplicate_channels(
     }
     if !retire.is_empty() {
         sqlx::query(
-            "INSERT INTO public.user_merge_data_records (user_merge_data_id, context_id, previous_user_id, context_type, previous_workflow_state)
-             SELECT $1, id, user_id, 'CommunicationChannel', workflow_state FROM public.communication_channels WHERE id = ANY($2) ORDER BY id",
+            "INSERT INTO user_merge_data_records (user_merge_data_id, context_id, previous_user_id, context_type, previous_workflow_state)
+             SELECT $1, id, user_id, 'CommunicationChannel', workflow_state FROM communication_channels WHERE id = ANY($2) ORDER BY id",
         )
         .bind(md)
         .bind(&retire)
         .execute(&mut *conn)
         .await?;
-        sqlx::query("UPDATE public.communication_channels SET workflow_state = 'retired' WHERE id = ANY($1)")
+        sqlx::query("UPDATE communication_channels SET workflow_state = 'retired' WHERE id = ANY($1)")
             .bind(&retire)
             .execute(conn)
             .await?;
@@ -4766,8 +4924,8 @@ async fn add_records(
     extra: &str,
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(&format!(
-        "WITH moved AS (SELECT id, workflow_state FROM public.{table} WHERE user_id = $2 {extra} ORDER BY id)
-         INSERT INTO public.user_merge_data_records (user_merge_data_id, context_id, previous_user_id, context_type, previous_workflow_state)
+        "WITH moved AS (SELECT id, workflow_state FROM {table} WHERE user_id = $2 {extra} ORDER BY id)
+         INSERT INTO user_merge_data_records (user_merge_data_id, context_id, previous_user_id, context_type, previous_workflow_state)
          SELECT $1, id, $2, $3, workflow_state FROM moved ORDER BY id RETURNING context_id"
     ))
     .bind(merge_data_id)
@@ -4788,32 +4946,32 @@ async fn move_observees(
 ) -> Result<(), sqlx::Error> {
     for (owner, peer) in [("observer_id", "user_id"), ("user_id", "observer_id")] {
         let ids: Vec<i64> = sqlx::query_scalar(&format!(
-            "INSERT INTO public.user_merge_data_records
+            "INSERT INTO user_merge_data_records
                (user_merge_data_id, context_id, previous_user_id, context_type, previous_workflow_state)
-             SELECT $1, id, $2, 'UserObservationLink', workflow_state FROM public.user_observers
+             SELECT $1, id, $2, 'UserObservationLink', workflow_state FROM user_observers
              WHERE {owner} = $2 AND workflow_state <> 'deleted' ORDER BY id RETURNING context_id"
         )).bind(md).bind(from).fetch_all(&mut *conn).await?;
         if ids.is_empty() {
             continue;
         }
         sqlx::query(&format!(
-            "UPDATE public.user_observers SET workflow_state = 'active', updated_at = $3
+            "UPDATE user_observers SET workflow_state = 'active', updated_at = $3
              WHERE {owner} = $2 AND workflow_state = 'deleted'
-               AND {peer} IN (SELECT {peer} FROM public.user_observers WHERE id = ANY($1))"
+               AND {peer} IN (SELECT {peer} FROM user_observers WHERE id = ANY($1))"
         )).bind(&ids).bind(target).bind(now).execute(&mut *conn).await?;
         // Unlike the two update_all calls, destroy_all fires
         // UserObservationLink#remove_linked_enrollments and touches the observer.
         sqlx::query(&format!(
             "WITH removed AS (
-                 UPDATE public.user_observers SET workflow_state = 'deleted', updated_at = $3
+                 UPDATE user_observers SET workflow_state = 'deleted', updated_at = $3
                  WHERE id = ANY($1) AND ({peer} = $2 OR {peer} IN (
-                     SELECT {peer} FROM public.user_observers WHERE {owner} = $2 AND workflow_state <> 'deleted'))
+                     SELECT {peer} FROM user_observers WHERE {owner} = $2 AND workflow_state <> 'deleted'))
                  RETURNING observer_id
              )
-             UPDATE public.users SET updated_at = $3 WHERE id IN (SELECT observer_id FROM removed)"
+             UPDATE users SET updated_at = $3 WHERE id IN (SELECT observer_id FROM removed)"
         )).bind(&ids).bind(target).bind(now).execute(&mut *conn).await?;
         sqlx::query(&format!(
-            "UPDATE public.user_observers SET {owner} = $2, updated_at = $3
+            "UPDATE user_observers SET {owner} = $2, updated_at = $3
              WHERE id = ANY($1) AND workflow_state <> 'deleted'"
         )).bind(&ids).bind(target).bind(now).execute(&mut *conn).await?;
     }
@@ -4823,41 +4981,42 @@ async fn move_observees(
 /// The rows of `UserMerge#into` for two users the caller has checked.
 /// Returns how many root account associations the target gained.
 pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<(usize, Vec<i64>), sqlx::Error> {
-    let (from, target, now) = (w.from.id, w.target.id, w.now);
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, w.target.id).await?;
+    let (from, target, now) = (scope.stored(w.from.id)?, scope.stored(w.target.id)?, w.now);
+    let tx = &mut scope.tx;
     if let Some(confirmation) = w.confirmation {
         // Reading User#preferences initializes the serialized hash. The
         // confirmation and merge save both accounts, including empty hashes.
-        sqlx::query("UPDATE public.users SET preferences = $3 WHERE id IN ($1, $2) AND preferences IS NULL")
-            .bind(from).bind(target).bind("--- {}\n").execute(&mut *tx).await?;
+        sqlx::query("UPDATE users SET preferences = $3 WHERE id IN ($1, $2) AND preferences IS NULL")
+            .bind(from).bind(target).bind("--- {}\n").execute(&mut **tx).await?;
         crate::registration_rows::activate_channel(
-            &mut tx, confirmation.channel_id, from, confirmation.notifications_disabled, now,
+            tx, confirmation.channel_id, from, confirmation.notifications_disabled, now,
         ).await?;
         if let Some(acceptance) = &confirmation.acceptance {
-            acceptance.apply(&mut tx, now).await?;
+            acceptance.apply(tx, now).await?;
         }
     }
     let md: i64 = sqlx::query_scalar(
-        "INSERT INTO public.user_merge_data (user_id, from_user_id, workflow_state, created_at, updated_at)
+        "INSERT INTO user_merge_data (user_id, from_user_id, workflow_state, created_at, updated_at)
          VALUES ($1, $2, 'merging', $3, $3) RETURNING id",
     )
     .bind(target)
     .bind(from)
     .bind(now)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
     for (uid, ty, item) in &w.items {
-        sqlx::query("INSERT INTO public.user_merge_data_items (user_merge_data_id, user_id, item_type, item) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO user_merge_data_items (user_merge_data_id, user_id, item_type, item) VALUES ($1, $2, $3, $4)")
             .bind(md)
             .bind(uid)
             .bind(ty)
             .bind(item)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
     }
     if w.move_avatar {
         sqlx::query(
-            "UPDATE public.users SET avatar_image_source = $2, avatar_image_url = $3, avatar_image_updated_at = $4,
+            "UPDATE users SET avatar_image_source = $2, avatar_image_url = $3, avatar_image_updated_at = $4,
                     avatar_state = $5, updated_at = $6 WHERE id = $1",
         )
         .bind(target)
@@ -4866,99 +5025,99 @@ pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<(usize, 
         .bind(w.from.avatar_image_updated_at)
         .bind(&w.from.avatar_state)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
     if let Some((name, sortable)) = &w.inferred_name {
-        sqlx::query("UPDATE public.users SET name = $2, sortable_name = $3 WHERE id = $1")
-            .bind(target).bind(name).bind(sortable).execute(&mut *tx).await?;
+        sqlx::query("UPDATE users SET name = $2, sortable_name = $3 WHERE id = $1")
+            .bind(target).bind(name).bind(sortable).execute(&mut **tx).await?;
     }
     if let Some(p) = &w.target_preferences {
-        sqlx::query("UPDATE public.users SET preferences = $2, updated_at = $3 WHERE id = $1")
+        sqlx::query("UPDATE users SET preferences = $2, updated_at = $3 WHERE id = $1")
             .bind(target)
             .bind(p)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
     }
     if let Some((new_uuid, new_lti)) = &w.move_lti {
-        sqlx::query("UPDATE public.users SET lti_context_id = NULL, lti_id = $2, uuid = $3, updated_at = $4 WHERE id = $1")
+        sqlx::query("UPDATE users SET lti_context_id = NULL, lti_id = $2, uuid = $3, updated_at = $4 WHERE id = $1")
             .bind(from)
             .bind(new_lti)
             .bind(new_uuid)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        sqlx::query("UPDATE public.users SET lti_context_id = $2, lti_id = $3, uuid = $4, updated_at = $5 WHERE id = $1")
+        sqlx::query("UPDATE users SET lti_context_id = $2, lti_id = $3, uuid = $4, updated_at = $5 WHERE id = $1")
             .bind(target)
             .bind(&w.from.lti_context_id)
             .bind(&w.from.lti_id)
             .bind(&w.from.uuid)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
     }
     // move_existing_past_lti_ids only moves nonconflicting contexts.
     if w.move_lti.is_none() {
         sqlx::query(
-            "UPDATE public.user_past_lti_ids p SET user_id = $2
+            "UPDATE user_past_lti_ids p SET user_id = $2
              WHERE p.user_id = $1 AND (
-               NOT EXISTS (SELECT 1 FROM public.user_past_lti_ids WHERE user_id = $2)
-               OR (EXISTS (SELECT 1 FROM public.user_past_lti_ids t WHERE t.user_id = $2 AND t.context_type = p.context_type)
-                   AND NOT EXISTS (SELECT 1 FROM public.user_past_lti_ids t WHERE t.user_id = $2
+               NOT EXISTS (SELECT 1 FROM user_past_lti_ids WHERE user_id = $2)
+               OR (EXISTS (SELECT 1 FROM user_past_lti_ids t WHERE t.user_id = $2 AND t.context_type = p.context_type)
+                   AND NOT EXISTS (SELECT 1 FROM user_past_lti_ids t WHERE t.user_id = $2
                                    AND t.context_type = p.context_type AND t.context_id = p.context_id)))",
-        ).bind(from).bind(target).execute(&mut *tx).await?;
+        ).bind(from).bind(target).execute(&mut **tx).await?;
     }
     // `populate_past_lti_ids` when the LTI ids can't move
     if let (Some(plan), None) = (&w.enrollments, &w.move_lti) {
-        crate::users_merge_enrollments::write_past_lti_ids(&mut *tx, plan, target).await?;
+        crate::users_merge_enrollments::write_past_lti_ids(&mut **tx, plan, target).await?;
     }
     if w.move_lti.is_none() {
         for (table, column, context) in [("group_memberships", "group_id", "Group"), ("account_users", "account_id", "Account")] {
             sqlx::query(&format!(
-                "INSERT INTO public.user_past_lti_ids (user_id, context_id, context_type, user_uuid, user_lti_id, user_lti_context_id)
+                "INSERT INTO user_past_lti_ids (user_id, context_id, context_type, user_uuid, user_lti_id, user_lti_context_id)
                  SELECT DISTINCT ON (m.{column}) $2, m.{column}, $3, u.uuid, u.lti_id, u.lti_context_id
-                   FROM public.{table} m JOIN public.users u ON u.id = m.user_id
+                   FROM {table} m JOIN users u ON u.id = m.user_id
                   WHERE m.user_id = $1 AND NOT EXISTS (
-                    SELECT 1 FROM public.user_past_lti_ids l WHERE l.user_id IN ($1, $2)
+                    SELECT 1 FROM user_past_lti_ids l WHERE l.user_id IN ($1, $2)
                     AND l.context_type = $3 AND l.context_id = m.{column}) ORDER BY m.{column}",
-            )).bind(from).bind(target).bind(context).execute(&mut *tx).await?;
+            )).bind(from).bind(target).bind(context).execute(&mut **tx).await?;
         }
     }
     // On the same shard serialized preference keys and values don't need
     // translating. A missing sub_key matches another missing sub_key.
     sqlx::query(
-        "UPDATE public.user_preference_values t SET value = f.value FROM public.user_preference_values f
+        "UPDATE user_preference_values t SET value = f.value FROM user_preference_values f
          WHERE f.user_id = $1 AND t.user_id = $2 AND t.key = f.key AND t.sub_key IS NOT DISTINCT FROM f.sub_key",
-    ).bind(from).bind(target).execute(&mut *tx).await?;
+    ).bind(from).bind(target).execute(&mut **tx).await?;
     sqlx::query(
-        "INSERT INTO public.user_preference_values (user_id, key, sub_key, value)
-         SELECT $2, f.key, f.sub_key, f.value FROM public.user_preference_values f WHERE f.user_id = $1
-         AND NOT EXISTS (SELECT 1 FROM public.user_preference_values t WHERE t.user_id = $2
+        "INSERT INTO user_preference_values (user_id, key, sub_key, value)
+         SELECT $2, f.key, f.sub_key, f.value FROM user_preference_values f WHERE f.user_id = $1
+         AND NOT EXISTS (SELECT 1 FROM user_preference_values t WHERE t.user_id = $2
                          AND t.key = f.key AND t.sub_key IS NOT DISTINCT FROM f.sub_key) ORDER BY f.id",
-    ).bind(from).bind(target).execute(&mut *tx).await?;
+    ).bind(from).bind(target).execute(&mut **tx).await?;
     sqlx::query(
-        "INSERT INTO public.favorites (user_id, context_type, context_id, root_account_id, created_at, updated_at)
+        "INSERT INTO favorites (user_id, context_type, context_id, root_account_id, created_at, updated_at)
          SELECT $2, f.context_type, f.context_id, COALESCE(c.root_account_id, g.root_account_id), $3, $3
-         FROM public.favorites f
-         LEFT JOIN public.courses c ON f.context_type = 'Course' AND f.context_id = c.id
-         LEFT JOIN public.groups g ON f.context_type = 'Group' AND f.context_id = g.id
+         FROM favorites f
+         LEFT JOIN courses c ON f.context_type = 'Course' AND f.context_id = c.id
+         LEFT JOIN groups g ON f.context_type = 'Group' AND f.context_id = g.id
          WHERE f.user_id = $1 AND (c.id IS NOT NULL OR g.id IS NOT NULL)
-         AND NOT EXISTS (SELECT 1 FROM public.favorites t WHERE t.user_id = $2
+         AND NOT EXISTS (SELECT 1 FROM favorites t WHERE t.user_id = $2
                          AND t.context_type = f.context_type AND t.context_id = f.context_id) ORDER BY f.id",
-    ).bind(from).bind(target).bind(now).execute(&mut *tx).await?;
+    ).bind(from).bind(target).bind(now).execute(&mut **tx).await?;
     // channels: after the target's last position, with its root account ids
     let cc_max: i64 = sqlx::query_scalar(
-        "SELECT COALESCE((SELECT position FROM public.communication_channels WHERE user_id = $1 ORDER BY position DESC NULLS LAST, id DESC LIMIT 1) + 1, 0)::bigint",
+        "SELECT COALESCE((SELECT position FROM communication_channels WHERE user_id = $1 ORDER BY position DESC NULLS LAST, id DESC LIMIT 1) + 1, 0)::bigint",
     )
     .bind(target)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
-    merge_duplicate_channels(&mut tx, md, from, target, now).await?;
-    let ccs = add_records(&mut tx, md, "CommunicationChannel", "communication_channels", from, "AND workflow_state <> 'retired'").await?;
+    merge_duplicate_channels(tx, md, from, target, now).await?;
+    let ccs = add_records(tx, md, "CommunicationChannel", "communication_channels", from, "AND workflow_state <> 'retired'").await?;
     sqlx::query(
         // `root_account_ids='{?}'` sanitizes an empty list to `'{NULL}'`
-        "UPDATE public.communication_channels SET user_id = $2, position = position + $3,
+        "UPDATE communication_channels SET user_id = $2, position = position + $3,
                 root_account_ids = CASE WHEN cardinality($4::bigint[]) = 0 THEN ARRAY[NULL]::bigint[] ELSE $4 END, updated_at = $5
          WHERE id = ANY($1)",
     )
@@ -4967,43 +5126,43 @@ pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<(usize, 
     .bind(cc_max as i32)
     .bind(w.target.root_account_ids.clone().unwrap_or_default())
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     // Keep the more advanced progression for each conflicting module.
     sqlx::query(
-        "DELETE FROM public.context_module_progressions WHERE id IN (
-           SELECT (SELECT id FROM public.context_module_progressions p WHERE p.context_module_id = f.context_module_id
+        "DELETE FROM context_module_progressions WHERE id IN (
+           SELECT (SELECT id FROM context_module_progressions p WHERE p.context_module_id = f.context_module_id
                    AND p.user_id IN ($1,$2) ORDER BY CASE workflow_state WHEN 'completed' THEN 0 WHEN 'started' THEN 1
                        WHEN 'unlocked' THEN 2 WHEN 'locked' THEN 3 END DESC LIMIT 1)
-           FROM public.context_module_progressions f JOIN public.context_module_progressions t USING (context_module_id)
+           FROM context_module_progressions f JOIN context_module_progressions t USING (context_module_id)
            WHERE f.user_id = $1 AND t.user_id = $2)",
-    ).bind(from).bind(target).execute(&mut *tx).await?;
+    ).bind(from).bind(target).execute(&mut **tx).await?;
     if let Some(plan) = &w.enrollments {
-        crate::users_merge_enrollments::write_move(&mut *tx, md, plan, from, target, now).await?;
+        crate::users_merge_enrollments::write_move(&mut **tx, md, plan, from, target, now).await?;
     }
-    move_observees(&mut tx, md, from, target, now).await?;
+    move_observees(tx, md, from, target, now).await?;
     // logins: after the target's last position
-    let ps_max: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(position), 0)::bigint FROM public.pseudonyms WHERE user_id = $1")
+    let ps_max: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(position), 0)::bigint FROM pseudonyms WHERE user_id = $1")
         .bind(target)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
-    let ps = add_records(&mut tx, md, "Pseudonym", "pseudonyms", from, "").await?;
-    sqlx::query("UPDATE public.pseudonyms SET user_id = $2, position = position + $3, updated_at = NOW() WHERE id = ANY($1)")
+    let ps = add_records(tx, md, "Pseudonym", "pseudonyms", from, "").await?;
+    sqlx::query("UPDATE pseudonyms SET user_id = $2, position = position + $3, updated_at = NOW() WHERE id = ANY($1)")
         .bind(&ps)
         .bind(target)
         .bind(ps_max as i32)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     for &id in &w.override_students {
-        crate::enrollments_store::soft_delete_override_student(&mut tx, id, now).await?;
+        crate::enrollments_store::soft_delete_override_student(tx, id, now).await?;
     }
-    dependents::merge_submissions(&mut tx, md, from, target).await?;
-    let changed = move_participants(&mut tx, &w.participants, target, now).await?;
+    dependents::merge_submissions(tx, md, from, target).await?;
+    let changed = move_participants(tx, &w.participants, target, now).await?;
     sqlx::query(
-        "UPDATE public.discussion_topics SET updated_at = $2 WHERE id IN
-         (SELECT discussion_topic_id FROM public.discussion_entries WHERE user_id = $1)",
-    ).bind(from).bind(now).execute(&mut *tx).await?;
-    dependents::merge_owners(&mut tx, md, from, target, w.merger, w.request_id, now).await?;
+        "UPDATE discussion_topics SET updated_at = $2 WHERE id IN
+         (SELECT discussion_topic_id FROM discussion_entries WHERE user_id = $1)",
+    ).bind(from).bind(now).execute(&mut **tx).await?;
+    dependents::merge_owners(tx, md, from, target, w.merger, w.request_id, now).await?;
     for (table, column, touch) in [
         ("discussion_entries", "user_id", false), ("discussion_topics", "user_id", true),
         ("access_tokens", "user_id", true), ("calendar_events", "user_id", false),
@@ -5015,9 +5174,9 @@ pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<(usize, 
         ("web_conferences", "user_id", false), ("conversation_messages", "author_id", false),
     ] {
         // As in UserMerge, an ownership conflict rolls back just this model.
-        let mut batch = sqlx::Acquire::begin(&mut *tx).await?;
+        let mut batch = sqlx::Acquire::begin(&mut **tx).await?;
         let set_time = if touch { ", updated_at = $3" } else { "" };
-        let stmt = format!("UPDATE public.{table} SET {column} = $2{set_time} WHERE {column} = $1");
+        let stmt = format!("UPDATE {table} SET {column} = $2{set_time} WHERE {column} = $1");
         let mut q = sqlx::query(&stmt).bind(from).bind(target);
         if touch {
             q = q.bind(now);
@@ -5028,37 +5187,38 @@ pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<(usize, 
             Err(e) => return Err(e),
         }
     }
-    sqlx::query("UPDATE public.context_module_progressions SET user_id = $2, lock_version = COALESCE(lock_version, 0) + 1 WHERE user_id = $1")
-        .bind(from).bind(target).execute(&mut *tx).await?;
-    sqlx::query("UPDATE public.calendar_events SET context_id = $2, context_code = $3 WHERE context_type = 'User' AND context_id = $1")
-        .bind(from).bind(target).bind(format!("user_{target}")).execute(&mut *tx).await?;
-    let gained = crate::courses_rows::sync_user_account_associations(&mut tx, target, false, now).await?;
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1").bind(target).bind(now).execute(&mut *tx).await?;
+    sqlx::query("UPDATE context_module_progressions SET user_id = $2, lock_version = COALESCE(lock_version, 0) + 1 WHERE user_id = $1")
+        .bind(from).bind(target).execute(&mut **tx).await?;
+    sqlx::query("UPDATE calendar_events SET context_id = $2, context_code = $3 WHERE context_type = 'User' AND context_id = $1")
+        .bind(from).bind(target).bind(format!("user_{target}")).execute(&mut **tx).await?;
+    let gained = crate::courses_rows::sync_user_account_associations(tx, target, false, now).await?;
+    sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1").bind(target).bind(now).execute(&mut **tx).await?;
     // `from_user.update!(merged_into_user:)` and `from_user.destroy`
     sqlx::query(
-        "UPDATE public.users SET merged_into_user_id = $2, workflow_state = 'deleted', deleted_at = $3, updated_at = $3,
+        "UPDATE users SET merged_into_user_id = $2, workflow_state = 'deleted', deleted_at = $3, updated_at = $3,
             preferences = CASE WHEN $4 THEN COALESCE(preferences, E'--- {}\\n') ELSE preferences END WHERE id = $1",
     )
     .bind(from)
     .bind(target)
     .bind(now)
     .bind(w.move_lti.is_some())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    sqlx::query("UPDATE public.communication_channels SET workflow_state = 'retired', updated_at = $2 WHERE user_id = $1 AND workflow_state <> 'retired'")
+    sqlx::query("UPDATE communication_channels SET workflow_state = 'retired', updated_at = $2 WHERE user_id = $1 AND workflow_state <> 'retired'")
         .bind(from)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    crate::accounts_ext_rows::remove_user_links(&mut tx, from, now).await?;
-    crate::users_destroy_rows::delete_gradebook_filters(&mut tx, from).await?;
-    crate::courses_rows::sync_user_account_associations(&mut tx, from, false, now).await?;
-    sqlx::query("UPDATE public.user_merge_data SET workflow_state = 'active', updated_at = $2 WHERE id = $1")
+    crate::accounts_ext_rows::remove_user_links(tx, from, now).await?;
+    crate::users_destroy_rows::delete_gradebook_filters(tx, from).await?;
+    crate::courses_rows::sync_user_account_associations(tx, from, false, now).await?;
+    sqlx::query("UPDATE user_merge_data SET workflow_state = 'active', updated_at = $2 WHERE id = $1")
         .bind(md)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    tx.commit().await?;
+    let changed = scope.returned_slice(changed)?;
+    scope.tx.commit().await?;
     Ok((gained, changed))
 }
 
@@ -5109,11 +5269,17 @@ pub struct SplitWrite<'a> {
 /// The rows of `SplitUsers#split_users` for a merge of logins and channels.
 /// Returns how many root account associations the restored user gained.
 pub async fn perform_split(pool: &PgPool, w: &SplitWrite<'_>) -> Result<(usize, Vec<i64>), sqlx::Error> {
-    let (source, restored, now) = (w.source, w.restored, w.now);
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, w.source).await?;
+    let (source, restored, md, now) = (
+        scope.stored(w.source)?,
+        scope.stored(w.restored)?,
+        scope.stored(w.md)?,
+        w.now,
+    );
+    let tx = &mut scope.tx;
     if w.source_name.is_some() || w.source_preferences.is_some() {
         sqlx::query(
-            "UPDATE public.users SET name = COALESCE($2, name), preferences = CASE WHEN $3 THEN $4 ELSE preferences END, updated_at = $5
+            "UPDATE users SET name = COALESCE($2, name), preferences = CASE WHEN $3 THEN $4 ELSE preferences END, updated_at = $5
              WHERE id = $1",
         )
         .bind(source)
@@ -5121,158 +5287,159 @@ pub async fn perform_split(pool: &PgPool, w: &SplitWrite<'_>) -> Result<(usize, 
         .bind(w.source_preferences.is_some())
         .bind(w.source_preferences.clone().flatten())
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
     sqlx::query(
-        "UPDATE public.users SET name = $2, preferences = COALESCE($3, preferences), workflow_state = 'registered', updated_at = $4
+        "UPDATE users SET name = $2, preferences = COALESCE($3, preferences), workflow_state = 'registered', updated_at = $4
          WHERE id = $1",
     )
     .bind(restored)
     .bind(w.restored_name)
     .bind(w.restored_preferences)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     let ps: Vec<i64> = sqlx::query_scalar(
-        "SELECT context_id FROM public.user_merge_data_records WHERE user_merge_data_id = $1 AND context_type = 'Pseudonym' ORDER BY id",
+        "SELECT context_id FROM user_merge_data_records WHERE user_merge_data_id = $1 AND context_type = 'Pseudonym' ORDER BY id",
     )
-    .bind(w.md)
-    .fetch_all(&mut *tx)
+    .bind(md)
+    .fetch_all(&mut **tx)
     .await?;
-    sqlx::query("UPDATE public.pseudonyms SET user_id = $2, updated_at = $3 WHERE id = ANY($1)")
+    sqlx::query("UPDATE pseudonyms SET user_id = $2, updated_at = $3 WHERE id = ANY($1)")
         .bind(&ps)
         .bind(restored)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     sqlx::query(
-        "DELETE FROM public.user_past_lti_ids WHERE user_id = $1 AND user_lti_id =
-         (SELECT lti_id FROM public.users WHERE id = $2)",
-    ).bind(source).bind(restored).execute(&mut *tx).await?;
-    let changed = move_participants(&mut tx, &w.participants, restored, now).await?;
+        "DELETE FROM user_past_lti_ids WHERE user_id = $1 AND user_lti_id =
+         (SELECT lti_id FROM users WHERE id = $2)",
+    ).bind(source).bind(restored).execute(&mut **tx).await?;
+    let changed = move_participants(tx, &w.participants, restored, now).await?;
     for &(ty, table, column) in ID_ITEMS {
         if ty == "conversation_ids" { continue; }
         if let Some((_, ids)) = w.id_items.iter().find(|(item, _)| *item == ty) {
-            sqlx::query(&format!("UPDATE public.{table} SET {column} = $2 WHERE id = ANY($1)"))
-                .bind(ids).bind(restored).execute(&mut *tx).await?;
+            sqlx::query(&format!("UPDATE {table} SET {column} = $2 WHERE id = ANY($1)"))
+                .bind(ids).bind(restored).execute(&mut **tx).await?;
         }
     }
     if let Some((s_lti, s_uuid, r_lti, r_uuid, r_ctx)) = &w.lti {
         // `move_lti_ids_to(restored)`, then the source's own ids back
-        sqlx::query("UPDATE public.users SET lti_context_id = NULL, lti_id = NULL, uuid = $2 WHERE id = $1")
+        sqlx::query("UPDATE users SET lti_context_id = NULL, lti_id = NULL, uuid = $2 WHERE id = $1")
             .bind(source)
             .bind(format!("split-{source}"))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        sqlx::query("UPDATE public.users SET lti_context_id = $2, lti_id = $3, uuid = $4, updated_at = $5 WHERE id = $1")
+        sqlx::query("UPDATE users SET lti_context_id = $2, lti_id = $3, uuid = $4, updated_at = $5 WHERE id = $1")
             .bind(restored)
             .bind(r_ctx)
             .bind(r_lti)
             .bind(r_uuid)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        sqlx::query("UPDATE public.users SET lti_id = $2, uuid = $3, updated_at = $4 WHERE id = $1")
+        sqlx::query("UPDATE users SET lti_id = $2, uuid = $3, updated_at = $4 WHERE id = $1")
             .bind(source)
             .bind(s_lti)
             .bind(s_uuid)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
     }
     // `fix_communication_channels`
     for &id in &w.duplicate_channels {
-        destroy_duplicate_channel(&mut tx, id, restored).await?;
+        destroy_duplicate_channel(tx, id, restored).await?;
     }
     let cc_max: i64 = sqlx::query_scalar(
-        "SELECT COALESCE((SELECT position FROM public.communication_channels WHERE user_id = $1 ORDER BY position DESC NULLS LAST, id DESC LIMIT 1) + 1, 0)::bigint",
+        "SELECT COALESCE((SELECT position FROM communication_channels WHERE user_id = $1 ORDER BY position DESC NULLS LAST, id DESC LIMIT 1) + 1, 0)::bigint",
     )
     .bind(restored)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
-    let restored_roots: Vec<i64> = sqlx::query_scalar("SELECT COALESCE(root_account_ids, '{}') FROM public.users WHERE id = $1")
+    let restored_roots: Vec<i64> = sqlx::query_scalar("SELECT COALESCE(root_account_ids, '{}') FROM users WHERE id = $1")
         .bind(restored)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
     sqlx::query(
-        "UPDATE public.communication_channels SET user_id = $3, position = position + $4,
+        "UPDATE communication_channels SET user_id = $3, position = position + $4,
                 root_account_ids = CASE WHEN cardinality($5::bigint[]) = 0 THEN ARRAY[NULL]::bigint[] ELSE $5 END
-         WHERE user_id = $2 AND id IN (SELECT context_id FROM public.user_merge_data_records
+         WHERE user_id = $2 AND id IN (SELECT context_id FROM user_merge_data_records
                                        WHERE user_merge_data_id = $1 AND context_type = 'CommunicationChannel' AND previous_user_id = $3)",
     )
-    .bind(w.md)
+    .bind(md)
     .bind(source)
     .bind(restored)
     .bind(cc_max as i32)
     .bind(&restored_roots)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     sqlx::query(
-        "UPDATE public.communication_channels c SET workflow_state = r.previous_workflow_state
-         FROM public.user_merge_data_records r
+        "UPDATE communication_channels c SET workflow_state = r.previous_workflow_state
+         FROM user_merge_data_records r
          WHERE r.user_merge_data_id = $1 AND r.context_type = 'CommunicationChannel' AND r.context_id = c.id
            AND r.previous_workflow_state IS NOT NULL AND r.previous_workflow_state <> 'non existent'",
     )
-    .bind(w.md)
-    .execute(&mut *tx)
+    .bind(md)
+    .execute(&mut **tx)
     .await?;
     // SplitUsers#move_user_observers reactivates links between the
     // two accounts. Restoring either foreign key uses update_all.
     sqlx::query(
-        "UPDATE public.user_observers SET workflow_state = 'active', updated_at = $3
+        "UPDATE user_observers SET workflow_state = 'active', updated_at = $3
          WHERE user_id IN ($1, $2) AND observer_id IN ($1, $2) AND workflow_state <> 'active'",
-    ).bind(source).bind(restored).bind(now).execute(&mut *tx).await?;
+    ).bind(source).bind(restored).bind(now).execute(&mut **tx).await?;
     sqlx::query(
-        "UPDATE public.user_observers o SET
+        "UPDATE user_observers o SET
            user_id = CASE WHEN o.user_id = $2 THEN $3 ELSE o.user_id END,
            observer_id = CASE WHEN o.observer_id = $2 THEN $3 ELSE o.observer_id END
-         FROM public.user_merge_data_records r
+         FROM user_merge_data_records r
          WHERE r.user_merge_data_id = $1 AND r.context_type IN ('UserObservationLink','UserObserver')
            AND r.previous_user_id = $3 AND r.context_id = o.id
            AND NOT (o.user_id IN ($2,$3) AND o.observer_id IN ($2,$3))",
-    ).bind(w.md).bind(source).bind(restored).execute(&mut *tx).await?;
+    ).bind(md).bind(source).bind(restored).execute(&mut **tx).await?;
     sqlx::query(
-        "DELETE FROM public.user_observers o USING public.user_merge_data_records r
+        "DELETE FROM user_observers o USING user_merge_data_records r
          WHERE r.user_merge_data_id = $1 AND r.context_type = 'UserObservationLink'
            AND r.previous_workflow_state = 'non_existent' AND r.previous_user_id = $2
            AND r.context_id = o.id AND $2 IN (o.user_id, o.observer_id)",
-    ).bind(w.md).bind(source).execute(&mut *tx).await?;
-    dependents::restore(&mut tx, w.md, source, restored, now).await?;
-    crate::users_merge_enrollments::split(&mut tx, w.md, source, restored, &ps, now).await?;
+    ).bind(md).bind(source).execute(&mut **tx).await?;
+    dependents::restore(tx, md, source, restored, now).await?;
+    crate::users_merge_enrollments::split(tx, md, source, restored, &ps, now).await?;
     sqlx::query(
-        "UPDATE public.user_observers o SET workflow_state = r.previous_workflow_state, updated_at = $2
-         FROM public.user_merge_data_records r WHERE r.user_merge_data_id = $1 AND r.context_id = o.id
+        "UPDATE user_observers o SET workflow_state = r.previous_workflow_state, updated_at = $2
+         FROM user_merge_data_records r WHERE r.user_merge_data_id = $1 AND r.context_id = o.id
            AND r.context_type IN ('UserObservationLink', 'UserObserver') AND r.previous_workflow_state <> 'non_existent'
            AND o.workflow_state <> r.previous_workflow_state",
-    ).bind(w.md).bind(now).execute(&mut *tx).await?;
+    ).bind(md).bind(now).execute(&mut **tx).await?;
     for (workflow, state) in &w.enrollment_states {
         use crate::enrollments_store as es;
-        let old: (i64, i64, String) = sqlx::query_as("SELECT course_id, user_id, workflow_state FROM public.enrollments WHERE id = $1")
-            .bind(state.enrollment_id).fetch_one(&mut *tx).await?;
-        es::update_enrollment_workflow_state(&mut tx, state.enrollment_id, workflow, None, now).await?;
+        let old: (i64, i64, String) = sqlx::query_as("SELECT course_id, user_id, workflow_state FROM enrollments WHERE id = $1")
+            .bind(state.enrollment_id).fetch_one(&mut **tx).await?;
+        es::update_enrollment_workflow_state(tx, state.enrollment_id, workflow, None, now).await?;
         if old.2 == "deleted" && workflow != "deleted" {
-            es::restore_submissions_and_scores(&mut tx, old.0, old.1, state.enrollment_id).await?;
+            es::restore_submissions_and_scores(tx, old.0, old.1, state.enrollment_id).await?;
         }
         es::upsert_enrollment_state(
-            &mut tx, state.enrollment_id, state.root_account_id, &state.state,
+            tx, state.enrollment_id, state.root_account_id, &state.state,
             state.started_at, state.valid_until, state.restricted, now,
         ).await?;
     }
-    let gained = crate::courses_rows::sync_user_account_associations(&mut tx, restored, false, now).await?;
-    crate::courses_rows::sync_user_account_associations(&mut tx, source, false, now).await?;
-    sqlx::query("UPDATE public.user_merge_data SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
-        .bind(w.md)
+    let gained = crate::courses_rows::sync_user_account_associations(tx, restored, false, now).await?;
+    crate::courses_rows::sync_user_account_associations(tx, source, false, now).await?;
+    sqlx::query("UPDATE user_merge_data SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+        .bind(md)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id IN ($1, $3)")
+    sqlx::query("UPDATE users SET updated_at = $2 WHERE id IN ($1, $3)")
         .bind(restored)
         .bind(now)
         .bind(source)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    tx.commit().await?;
+    let changed = scope.returned_slice(changed)?;
+    scope.tx.commit().await?;
     Ok((gained, changed))
 }
 
@@ -5548,7 +5715,7 @@ pub async fn restore_observer_enrollment(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.enrollments
+        "UPDATE enrollments
          SET course_id = $2, course_section_id = $3, root_account_id = $4, workflow_state = $5,
              start_at = $6, end_at = $7, sis_batch_id = CASE WHEN sis_batch_id IS NOT NULL THEN $8 END,
              stuck_sis_fields = CASE WHEN start_at IS DISTINCT FROM $6 OR end_at IS DISTINCT FROM $7 THEN
@@ -5659,41 +5826,41 @@ pub struct ServiceRegistration<'a> {
 pub async fn register_service(
     pool: &PgPool, user: i64, s: ServiceRegistration<'_>, now: NaiveDateTime,
 ) -> Result<String, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user).await?;
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.user_services WHERE user_id=$1 AND service=$2 AND protocol=$3 ORDER BY id LIMIT 1",
-    ).bind(user).bind(s.service).bind(s.protocol).fetch_optional(&mut *tx).await?;
+        "SELECT id FROM user_services WHERE user_id=$1 AND service=$2 AND protocol=$3 ORDER BY id LIMIT 1",
+    ).bind(scope.stored(user)?).bind(s.service).bind(s.protocol).fetch_optional(&mut *scope.tx).await?;
     let (password, salt) = s.password.unzip();
     let id = match existing {
         Some(id) => {
             sqlx::query(
-                "UPDATE public.user_services SET service_domain=$2, service_user_id=$3, service_user_name=$4,
+                "UPDATE user_services SET service_domain=$2, service_user_id=$3, service_user_name=$4,
                    type=$5, token=$6, secret=$7, crypted_password=COALESCE($8,crypted_password),
                    password_salt=COALESCE($9,password_salt), refresh_at=COALESCE(refresh_at,$10), updated_at=$10
                  WHERE id=$1",
             ).bind(id).bind(s.domain).bind(s.external_id).bind(s.name).bind(s.kind)
-                .bind(s.token).bind(s.secret).bind(password).bind(salt).bind(now).execute(&mut *tx).await?;
+                .bind(s.token).bind(s.secret).bind(password).bind(salt).bind(now).execute(&mut *scope.tx).await?;
             id
         }
         None => sqlx::query_scalar(
-            "INSERT INTO public.user_services (user_id,service,protocol,service_domain,service_user_id,
+            "INSERT INTO user_services (user_id,service,protocol,service_domain,service_user_id,
                service_user_name,type,token,secret,crypted_password,password_salt,workflow_state,refresh_at,created_at,updated_at)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'active',$12,$12,$12) RETURNING id",
-        ).bind(user).bind(s.service).bind(s.protocol).bind(s.domain).bind(s.external_id).bind(s.name)
-            .bind(s.kind).bind(s.token).bind(s.secret).bind(password).bind(salt).bind(now).fetch_one(&mut *tx).await?,
+        ).bind(scope.stored(user)?).bind(s.service).bind(s.protocol).bind(s.domain).bind(s.external_id).bind(s.name)
+            .bind(s.kind).bind(s.token).bind(s.secret).bind(password).bind(salt).bind(now).fetch_one(&mut *scope.tx).await?,
     };
-    sqlx::query("DELETE FROM public.user_services WHERE user_id=$1 AND service=$2 AND id<>$3")
-        .bind(user).bind(s.service).bind(id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM user_services WHERE user_id=$1 AND service=$2 AND id<>$3")
+        .bind(scope.stored(user)?).bind(s.service).bind(id).execute(&mut *scope.tx).await?;
     let attrs = sqlx::query_scalar(
         r#"SELECT row_to_json(v)::text FROM (
              SELECT id,user_id,protocol,service,to_char(created_at,'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
                to_char(updated_at,'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at,service_user_url,service_user_id,
                service_user_name,service_domain,workflow_state,last_result_id,
                to_char(refresh_at,'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS refresh_at,visible
-             FROM public.user_services WHERE id=$1
+             FROM user_services WHERE id=$1
            ) v"#,
-    ).bind(id).fetch_one(&mut *tx).await?;
-    tx.commit().await?;
+    ).bind(id).fetch_one(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     touch_user(pool, user, now).await?;
     Ok(attrs)
 }
@@ -5726,13 +5893,19 @@ pub async fn delete_user_service_for_user(
     user_id: i64,
     service_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "DELETE FROM public.user_services WHERE id = $1 AND user_id = $2 RETURNING service",
+        "DELETE FROM user_services WHERE id = $1 AND user_id = $2 RETURNING service",
     )
-    .bind(service_id)
-    .bind(user_id)
-    .fetch_optional(pool)
+    .bind(scope.stored(service_id)?)
+    .bind(scope.stored(user_id)?)
+    .fetch_optional(&mut *scope.tx)
     .await
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -5883,16 +6056,22 @@ pub async fn career_experience_create(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?;
+    let __res = {
     sqlx::query(
-        "INSERT INTO public.canvas_career_user_experiences (user_id, root_account_id, workflow_state, created_at, updated_at)
+        "INSERT INTO canvas_career_user_experiences (user_id, root_account_id, workflow_state, created_at, updated_at)
          VALUES ($1, $2, 'active', $3, $3)",
     )
-    .bind(user_id)
-    .bind(root_account_id)
+    .bind(scope.stored(user_id)?)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `destroy` / `undestroy`: the soft-delete state and `updated_at`.
@@ -5902,13 +6081,19 @@ pub async fn career_experience_set_state(
     state: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.canvas_career_user_experiences SET workflow_state = $2, updated_at = $3 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("UPDATE canvas_career_user_experiences SET workflow_state = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(state)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `OAuthRequest.where(token:, service:).first` for `users#oauth_success`.

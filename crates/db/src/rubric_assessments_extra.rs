@@ -217,120 +217,121 @@ pub async fn destroy_rubric_assessment(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     use crate::assignment_versions as av;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, ra.id).await?;
 
     if !ar_ids.is_empty() {
         sqlx::query(
-            "DELETE FROM public.ignores
+            "DELETE FROM ignores
              WHERE asset_type = 'AssessmentRequest' AND asset_id = ANY($1)",
         )
-        .bind(ar_ids)
-        .execute(pool)
+        .bind(scope.stored_slice(ar_ids)?)
+        .execute(&mut *scope.tx)
         .await?;
         let si_ids: Vec<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.stream_items
+            "SELECT id FROM stream_items
              WHERE asset_type = 'AssessmentRequest' AND asset_id = ANY($1)",
         )
-        .bind(ar_ids)
-        .fetch_all(pool)
+        .bind(scope.stored_slice(ar_ids)?)
+        .fetch_all(&mut *scope.tx)
         .await?;
         if !si_ids.is_empty() {
             sqlx::query(
-                "DELETE FROM public.stream_item_instances WHERE stream_item_id = ANY($1)",
+                "DELETE FROM stream_item_instances WHERE stream_item_id = ANY($1)",
             )
             .bind(&si_ids)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
-            sqlx::query("DELETE FROM public.stream_items WHERE id = ANY($1)")
+            sqlx::query("DELETE FROM stream_items WHERE id = ANY($1)")
                 .bind(&si_ids)
-                .execute(pool)
+                .execute(&mut *scope.tx)
                 .await?;
         }
-        sqlx::query("DELETE FROM public.assessment_requests WHERE id = ANY($1)")
-            .bind(ar_ids)
-            .execute(pool)
+        sqlx::query("DELETE FROM assessment_requests WHERE id = ANY($1)")
+            .bind(scope.stored_slice(ar_ids)?)
+            .execute(&mut *scope.tx)
             .await?;
     }
 
     for &lor_id in lor_ids {
+        let local_lor = scope.stored(lor_id)?;
         sqlx::query(
-            "DELETE FROM public.learning_outcome_question_results
+            "DELETE FROM learning_outcome_question_results
              WHERE learning_outcome_result_id = $1",
         )
-        .bind(lor_id)
-        .execute(pool)
+        .bind(local_lor)
+        .execute(&mut *scope.tx)
         .await?;
         // `SoftDeletable#destroy` runs `before_destroy` (including `simply_versioned`'s
         // `has_many :versions, dependent: :destroy`) before `save!`, which then writes
         // a fresh version #1 capturing `workflow_state = 'deleted'`.
         sqlx::query(
-            "DELETE FROM public.versions
+            "DELETE FROM versions
              WHERE versionable_type = 'LearningOutcomeResult' AND versionable_id = $1",
         )
-        .bind(lor_id)
-        .execute(pool)
+        .bind(local_lor)
+        .execute(&mut *scope.tx)
         .await?;
         sqlx::query(
-            "UPDATE public.learning_outcome_results
+            "UPDATE learning_outcome_results
              SET workflow_state = 'deleted', updated_at = $2
              WHERE id = $1",
         )
-        .bind(lor_id)
+        .bind(local_lor)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
-        let attrs = av::load_table_attrs(pool, "learning_outcome_results", lor_id)
+        let attrs = av::load_row_attrs(&mut scope.tx, "learning_outcome_results", local_lor)
             .await
             .map_err(|e| match e {
                 av::VersionError::Db(db) => db,
                 av::VersionError::Unsupported(s) => sqlx::Error::Protocol(s.into()),
             })?;
         let yaml = attrs.version_yaml(&["workflow_state", "updated_at"]);
-        let mut tx = pool.begin().await?;
-        av::insert_typed_version(&mut tx, "LearningOutcomeResult", lor_id, &yaml, i32::MAX, now)
+        av::insert_typed_version(&mut scope.tx, "LearningOutcomeResult", local_lor, &yaml, i32::MAX, now)
             .await?;
-        tx.commit().await?;
     }
 
     sqlx::query(
-        "DELETE FROM public.versions
+        "DELETE FROM versions
          WHERE versionable_type = 'RubricAssessment' AND versionable_id = $1",
     )
-    .bind(ra.id)
-    .execute(pool)
+    .bind(scope.stored(ra.id)?)
+    .execute(&mut *scope.tx)
     .await?;
 
-    sqlx::query("DELETE FROM public.rubric_assessments WHERE id = $1")
-        .bind(ra.id)
-        .execute(pool)
+    sqlx::query("DELETE FROM rubric_assessments WHERE id = $1")
+        .bind(scope.stored(ra.id)?)
+        .execute(&mut *scope.tx)
         .await?;
 
     match ra.artifact_type.as_str() {
         "Submission" => {
-            sqlx::query("UPDATE public.submissions SET updated_at = $2 WHERE id = $1")
-                .bind(ra.artifact_id)
+            sqlx::query("UPDATE submissions SET updated_at = $2 WHERE id = $1")
+                .bind(scope.stored(ra.artifact_id)?)
                 .bind(now)
-                .execute(pool)
+                .execute(&mut *scope.tx)
                 .await?;
         }
         "Assignment" => {
-            sqlx::query("UPDATE public.assignments SET updated_at = $2 WHERE id = $1")
-                .bind(ra.artifact_id)
+            sqlx::query("UPDATE assignments SET updated_at = $2 WHERE id = $1")
+                .bind(scope.stored(ra.artifact_id)?)
                 .bind(now)
-                .execute(pool)
+                .execute(&mut *scope.tx)
                 .await?;
         }
         "ModeratedGrading::ProvisionalGrade" => {
             sqlx::query(
-                "UPDATE public.moderated_grading_provisional_grades SET updated_at = $2 WHERE id = $1",
+                "UPDATE moderated_grading_provisional_grades SET updated_at = $2 WHERE id = $1",
             )
-            .bind(ra.artifact_id)
+            .bind(scope.stored(ra.artifact_id)?)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
         }
         _ => {}
     }
 
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -359,19 +360,33 @@ pub async fn update_assessment_request_reminder(
     uuid_val: &str,
     now: NaiveDateTime,
 ) -> Result<AssessmentRequestFull, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, req_id).await?;
+    let mut __res = {
     sqlx::query_as::<_, AssessmentRequestFull>(
-        "UPDATE public.assessment_requests
+        "UPDATE assessment_requests
          SET updated_at = $2, uuid = COALESCE(uuid, $3)
          WHERE id = $1
          RETURNING id, rubric_assessment_id, user_id, asset_id, asset_type, assessor_asset_id,
                    assessor_asset_type, workflow_state, created_at, updated_at, uuid,
                    rubric_association_id, assessor_id, peer_review_sub_assignment_id",
     )
-    .bind(req_id)
+    .bind(scope.stored(req_id)?)
     .bind(now)
     .bind(uuid_val)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.rubric_assessment_id = scope.returned_opt(__res.rubric_assessment_id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    __res.asset_id = scope.returned(__res.asset_id)?;
+    __res.assessor_asset_id = scope.returned(__res.assessor_asset_id)?;
+    __res.rubric_association_id = scope.returned_opt(__res.rubric_association_id)?;
+    __res.assessor_id = scope.returned(__res.assessor_id)?;
+    __res.peer_review_sub_assignment_id = scope.returned_opt(__res.peer_review_sub_assignment_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn delete_completed_ar_ignores(
@@ -379,15 +394,21 @@ pub async fn delete_completed_ar_ignores(
     req_id: i64,
     assessor_id: i64,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, req_id).await?;
+    let __res = {
     sqlx::query(
-        "DELETE FROM public.ignores
+        "DELETE FROM ignores
          WHERE asset_type = 'AssessmentRequest' AND asset_id = $1 AND user_id = $2",
     )
-    .bind(req_id)
-    .bind(assessor_id)
-    .execute(pool)
+    .bind(scope.stored(req_id)?)
+    .bind(scope.stored(assessor_id)?)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `StreamItem.generate_all(ar, [assessor_id])` on update: updates the existing
@@ -400,18 +421,19 @@ pub async fn upsert_assessment_request_stream_item(
     data_yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id.unwrap_or(request_id)).await?;
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.stream_items
+        "SELECT id FROM stream_items
          WHERE asset_type = 'AssessmentRequest' AND asset_id = $1
          ORDER BY id ASC LIMIT 1",
     )
-    .bind(request_id)
-    .fetch_optional(pool)
+    .bind(scope.stored(request_id)?)
+    .fetch_optional(&mut *scope.tx)
     .await?;
     let ctx_type = course_id.map(|_| "Course");
     let item_id = if let Some(id) = existing {
         sqlx::query(
-            "UPDATE public.stream_items
+            "UPDATE stream_items
              SET data = $2, updated_at = $3, context_type = $4, context_id = $5
              WHERE id = $1",
         )
@@ -419,47 +441,47 @@ pub async fn upsert_assessment_request_stream_item(
         .bind(data_yaml)
         .bind(now)
         .bind(ctx_type)
-        .bind(course_id)
-        .execute(pool)
+        .bind(scope.stored_opt(course_id)?)
+        .execute(&mut *scope.tx)
         .await?;
         id
     } else {
         sqlx::query_scalar(
-            "INSERT INTO public.stream_items (data, created_at, updated_at, context_type, context_id, asset_type, asset_id)
+            "INSERT INTO stream_items (data, created_at, updated_at, context_type, context_id, asset_type, asset_id)
              VALUES ($1, $2, $2, $3, $4, 'AssessmentRequest', $5) RETURNING id",
         )
         .bind(data_yaml)
         .bind(now)
         .bind(ctx_type)
-        .bind(course_id)
-        .bind(request_id)
-        .fetch_one(pool)
+        .bind(scope.stored_opt(course_id)?)
+        .bind(scope.stored(request_id)?)
+        .fetch_one(&mut *scope.tx)
         .await?
     };
     // StreamItem.generate replaces the recipient's instance on every send.
-    let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM public.stream_item_instances WHERE stream_item_id = $1 AND user_id = $2")
+    sqlx::query("DELETE FROM stream_item_instances WHERE stream_item_id = $1 AND user_id = $2")
         .bind(item_id)
-        .bind(assessor_id)
-        .execute(&mut *tx)
+        .bind(scope.stored(assessor_id)?)
+        .execute(&mut *scope.tx)
         .await?;
     sqlx::query(
-        "INSERT INTO public.stream_item_instances (stream_item_id, user_id, hidden, workflow_state, context_type, context_id)
+        "INSERT INTO stream_item_instances (stream_item_id, user_id, hidden, workflow_state, context_type, context_id)
          VALUES ($1, $2, FALSE, NULL, $3, $4)",
     )
     .bind(item_id)
-    .bind(assessor_id)
+    .bind(scope.stored(assessor_id)?)
     .bind(ctx_type)
-    .bind(course_id)
-    .execute(&mut *tx)
+    .bind(scope.stored_opt(course_id)?)
+    .execute(&mut *scope.tx)
     .await?;
-    tx.commit().await?;
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
-        .bind(assessor_id)
+    scope.tx.commit().await?;
+    let mut user_scope = crate::shards::WriteScope::for_parent(pool, assessor_id).await?;
+    sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
+        .bind(user_scope.stored(assessor_id)?)
         .bind(now)
-        .execute(pool)
-        .await
-        .map(drop)
+        .execute(&mut *user_scope.tx)
+        .await?;
+    user_scope.tx.commit().await
 }
 
 #[derive(Clone, Debug, FromRow)]

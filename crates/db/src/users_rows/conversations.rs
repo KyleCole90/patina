@@ -37,18 +37,18 @@ async fn consolidate_participants(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let (user, state, conversation): (i64, String, i64) =
-        sqlx::query_as("SELECT user_id, workflow_state, conversation_id FROM public.conversation_participants WHERE id = $1")
+        sqlx::query_as("SELECT user_id, workflow_state, conversation_id FROM conversation_participants WHERE id = $1")
             .bind(old)
             .fetch_one(&mut *conn)
             .await?;
     let (target, previous): (i64, String) =
-        sqlx::query_as("SELECT user_id, workflow_state FROM public.conversation_participants WHERE id = $1 FOR UPDATE")
+        sqlx::query_as("SELECT user_id, workflow_state FROM conversation_participants WHERE id = $1 FOR UPDATE")
             .bind(existing)
             .fetch_one(&mut *conn)
             .await?;
     if (state == "unread" || previous == "archived") && state != previous {
         sqlx::query(
-            "UPDATE public.conversation_participants SET workflow_state = $2,
+            "UPDATE conversation_participants SET workflow_state = $2,
             updated_at = CASE WHEN $3 THEN updated_at ELSE $4 END WHERE id = $1",
         )
         .bind(existing)
@@ -63,7 +63,7 @@ async fn consolidate_participants(
     }
     if moving_thread {
         sqlx::query(
-            "UPDATE public.conversation_message_participants SET conversation_participant_id = $2
+            "UPDATE conversation_message_participants SET conversation_participant_id = $2
                      WHERE conversation_participant_id = $1",
         )
         .bind(old)
@@ -72,7 +72,7 @@ async fn consolidate_participants(
         .await?;
     } else {
         sqlx::query(
-            "DELETE FROM public.conversation_message_participants p USING public.conversation_messages m
+            "DELETE FROM conversation_message_participants p USING conversation_messages m
                      WHERE p.conversation_message_id = m.id AND m.conversation_id = $1 AND p.user_id = $2",
         )
         .bind(conversation)
@@ -83,7 +83,7 @@ async fn consolidate_participants(
     if state == "unread" {
         crate::inbox_store::bump_unread_count_on(&mut *conn, user, -1, now).await?;
     }
-    sqlx::query("DELETE FROM public.conversation_participants WHERE id = $1")
+    sqlx::query("DELETE FROM conversation_participants WHERE id = $1")
         .bind(old)
         .execute(conn)
         .await?;
@@ -92,8 +92,8 @@ async fn consolidate_participants(
 
 async fn merge_threads(conn: &mut sqlx::PgConnection, source: i64, target: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     let pairs: Vec<(i64, Option<i64>)> = sqlx::query_as(
-        "SELECT a.id, b.id FROM public.conversation_participants a
-         LEFT JOIN public.conversation_participants b ON b.conversation_id = $2 AND b.user_id = a.user_id
+        "SELECT a.id, b.id FROM conversation_participants a
+         LEFT JOIN conversation_participants b ON b.conversation_id = $2 AND b.user_id = a.user_id
          WHERE a.conversation_id = $1",
     )
     .bind(source)
@@ -104,14 +104,14 @@ async fn merge_threads(conn: &mut sqlx::PgConnection, source: i64, target: i64, 
         if let Some(existing) = existing {
             consolidate_participants(conn, old, existing, true, now).await?;
         } else {
-            sqlx::query("UPDATE public.conversation_participants SET conversation_id = $2 WHERE id = $1")
+            sqlx::query("UPDATE conversation_participants SET conversation_id = $2 WHERE id = $1")
                 .bind(old)
                 .bind(target)
                 .execute(&mut *conn)
                 .await?;
         }
     }
-    sqlx::query("UPDATE public.conversation_messages SET conversation_id = $2 WHERE conversation_id = $1")
+    sqlx::query("UPDATE conversation_messages SET conversation_id = $2 WHERE conversation_id = $1")
         .bind(source)
         .bind(target)
         .execute(&mut *conn)
@@ -124,14 +124,14 @@ async fn merge_threads(conn: &mut sqlx::PgConnection, source: i64, target: i64, 
              MAX(m.created_at) FILTER (WHERE NOT m.generated) AS latest,
              MAX(m.created_at) FILTER (WHERE NOT m.generated AND m.author_id = p.user_id) AS authored,
              BOOL_OR(m.has_attachments) AS attachments, BOOL_OR(m.has_media_objects) AS media
-           FROM public.conversation_participants p
-           LEFT JOIN public.conversation_message_participants l ON l.user_id = p.user_id
+           FROM conversation_participants p
+           LEFT JOIN conversation_message_participants l ON l.user_id = p.user_id
               AND l.workflow_state IS DISTINCT FROM 'deleted'
-           LEFT JOIN public.conversation_messages m ON m.id = l.conversation_message_id AND m.conversation_id = $1
+           LEFT JOIN conversation_messages m ON m.id = l.conversation_message_id AND m.conversation_id = $1
            WHERE p.conversation_id = $1 GROUP BY p.id
          ), data AS (SELECT s.*, p.last_message_at IS NOT NULL AND n > 0 AS visible
-                     FROM summary s JOIN public.conversation_participants p USING (id))
-         UPDATE public.conversation_participants p SET updated_at = $2,
+                     FROM summary s JOIN conversation_participants p USING (id))
+         UPDATE conversation_participants p SET updated_at = $2,
            message_count = CASE WHEN visible THEN n ELSE 0 END,
            last_message_at = CASE WHEN visible THEN latest END,
            visible_last_authored_at = CASE WHEN visible THEN authored END,
@@ -148,7 +148,7 @@ async fn merge_threads(conn: &mut sqlx::PgConnection, source: i64, target: i64, 
     for user in cleared.into_iter().filter(|&id| id != 0) {
         crate::inbox_store::bump_unread_count_on(&mut *conn, user, -1, now).await?;
     }
-    sqlx::query("DELETE FROM public.conversations WHERE id = $1")
+    sqlx::query("DELETE FROM conversations WHERE id = $1")
         .bind(source)
         .execute(conn)
         .await?;
@@ -165,8 +165,8 @@ pub(super) async fn move_participants(
     for m in moves {
         let row: Option<(i64, i64, String, Option<String>, Option<i64>)> = sqlx::query_as(
             "SELECT p.user_id, p.conversation_id, p.workflow_state, c.private_hash,
-                    (SELECT id FROM public.conversation_participants WHERE user_id = $2 AND conversation_id = c.id LIMIT 1)
-             FROM public.conversation_participants p JOIN public.conversations c ON c.id = p.conversation_id
+                    (SELECT id FROM conversation_participants WHERE user_id = $2 AND conversation_id = c.id LIMIT 1)
+             FROM conversation_participants p JOIN conversations c ON c.id = p.conversation_id
              WHERE p.id = $1 FOR UPDATE OF p, c",
         )
         .bind(m.id)
@@ -179,7 +179,7 @@ pub(super) async fn move_participants(
         if old == target {
             continue;
         }
-        sqlx::query("UPDATE public.conversation_messages SET author_id = $1 WHERE conversation_id = $2 AND author_id = $3")
+        sqlx::query("UPDATE conversation_messages SET author_id = $1 WHERE conversation_id = $2 AND author_id = $3")
             .bind(target)
             .bind(conversation)
             .bind(old)
@@ -194,8 +194,8 @@ pub(super) async fn move_participants(
             }
         } else {
             sqlx::query(
-                "UPDATE public.conversation_message_participants p SET user_id = $1
-                FROM public.conversation_messages m WHERE p.conversation_message_id = m.id
+                "UPDATE conversation_message_participants p SET user_id = $1
+                FROM conversation_messages m WHERE p.conversation_message_id = m.id
                 AND m.conversation_id = $2 AND p.user_id = $3",
             )
             .bind(target)
@@ -203,7 +203,7 @@ pub(super) async fn move_participants(
             .bind(old)
             .execute(&mut *conn)
             .await?;
-            sqlx::query("UPDATE public.conversation_participants SET user_id = $1, updated_at = $2 WHERE id = $3")
+            sqlx::query("UPDATE conversation_participants SET user_id = $1, updated_at = $2 WHERE id = $3")
                 .bind(target)
                 .bind(now)
                 .bind(m.id)
@@ -215,7 +215,7 @@ pub(super) async fn move_participants(
             }
         }
         if let Some(old_hash) = hash.filter(|h| !h.is_empty()) {
-            let users = sqlx::query_scalar("SELECT user_id FROM public.conversation_participants WHERE conversation_id = $1")
+            let users = sqlx::query_scalar("SELECT user_id FROM conversation_participants WHERE conversation_id = $1")
                 .bind(conversation)
                 .fetch_all(&mut *conn)
                 .await?;
@@ -223,7 +223,7 @@ pub(super) async fn move_participants(
             if hash == old_hash {
                 continue;
             }
-            let other = sqlx::query_scalar("SELECT conversation_id FROM public.conversation_participants WHERE private_hash = $1 LIMIT 1")
+            let other = sqlx::query_scalar("SELECT conversation_id FROM conversation_participants WHERE private_hash = $1 LIMIT 1")
                 .bind(&hash)
                 .fetch_optional(&mut *conn)
                 .await?;
@@ -231,13 +231,13 @@ pub(super) async fn move_participants(
                 merge_threads(conn, conversation, other, now).await?;
                 changed.retain(|&id| id != conversation);
             } else {
-                sqlx::query("UPDATE public.conversations SET private_hash = $1, updated_at = $2 WHERE id = $3")
+                sqlx::query("UPDATE conversations SET private_hash = $1, updated_at = $2 WHERE id = $3")
                     .bind(&hash)
                     .bind(now)
                     .bind(conversation)
                     .execute(&mut *conn)
                     .await?;
-                sqlx::query("UPDATE public.conversation_participants SET private_hash = $1 WHERE conversation_id = $2")
+                sqlx::query("UPDATE conversation_participants SET private_hash = $1 WHERE conversation_id = $2")
                     .bind(&hash)
                     .bind(conversation)
                     .execute(&mut *conn)

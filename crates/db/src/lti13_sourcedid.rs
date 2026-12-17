@@ -55,10 +55,12 @@ pub async fn load(pool: &PgPool, course_id: i64, assignment_id: i64, user_id: i6
 
 /// `assignment.update_attribute(:turnitin_enabled, false)`'s row write.
 pub async fn disable_turnitin(pool: &PgPool, assignment_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.assignments SET turnitin_enabled = false, updated_at = $2 WHERE id = $1")
-        .bind(assignment_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
+    sqlx::query("UPDATE assignments SET turnitin_enabled = false, updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(assignment_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }

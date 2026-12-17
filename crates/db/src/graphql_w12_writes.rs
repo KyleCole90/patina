@@ -1240,24 +1240,28 @@ pub async fn removed_assignment_grading(
     pool: &PgPool, id: i64, points: Option<f64>, grading: Option<&str>,
     important: Option<bool>, sis: Option<bool>, suppress: Option<bool>,
 ) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query(
-        "UPDATE public.assignments SET points_possible = COALESCE($2, points_possible),
+        "UPDATE assignments SET points_possible = COALESCE($2, points_possible),
          grading_type = COALESCE($3, grading_type), important_dates = COALESCE($4, important_dates),
          post_to_sis = COALESCE($5, post_to_sis), suppress_assignment = COALESCE($6, suppress_assignment)
          WHERE id = $1 AND workflow_state = 'deleted'",
     )
-    .bind(id).bind(points).bind(grading).bind(important).bind(sis).bind(suppress)
-    .execute(pool).await?;
+    .bind(scope.stored(id)?).bind(points).bind(grading).bind(important).bind(sis).bind(suppress)
+    .execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
 /// Rails' deleted asset callback drops the parent item after regenerating
 /// the recipients. The instance cleanup is separate from that callback.
 pub async fn discard_deleted_topic_stream(pool: &PgPool, topic_id: i64) -> Result<(), Error> {
-    sqlx::query("DELETE FROM public.stream_items WHERE asset_type = 'DiscussionTopic' AND asset_id = $1")
-        .bind(topic_id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, topic_id).await?;
+    sqlx::query("DELETE FROM stream_items WHERE asset_type = 'DiscussionTopic' AND asset_id = $1")
+        .bind(scope.stored(topic_id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 

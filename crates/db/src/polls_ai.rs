@@ -889,13 +889,20 @@ pub async fn latest_ai_conversations_for_students(
 pub async fn create_ai_conversation(
     pool: &PgPool, exp: &AiExperienceRow, user_id: i64, remote_id: &str, now: NaiveDateTime,
 ) -> Result<i64, Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.ai_conversations
+        "INSERT INTO ai_conversations
           (ai_experience_id, user_id, course_id, root_account_id, account_id, llm_conversation_id,
            workflow_state, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $7) RETURNING id",
-    ).bind(exp.id).bind(user_id).bind(exp.course_id).bind(exp.root_account_id).bind(exp.account_id)
-        .bind(remote_id).bind(now).fetch_one(pool).await
+    ).bind(scope.stored(exp.id)?).bind(scope.stored(user_id)?).bind(scope.stored(exp.course_id)?).bind(scope.stored(exp.root_account_id)?).bind(scope.stored(exp.account_id)?)
+        .bind(remote_id).bind(now).fetch_one(&mut *scope.tx).await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 #[derive(Default)]

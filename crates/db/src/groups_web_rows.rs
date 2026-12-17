@@ -11,17 +11,24 @@ pub async fn insert_group_importer(
     course_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id.unwrap_or(0)).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.group_and_membership_importers
+        "INSERT INTO group_and_membership_importers
             (group_category_id, course_id, workflow_state, created_at, updated_at)
          VALUES ($1, $2, 'active', $3, $3)
          RETURNING id",
     )
-    .bind(group_category_id)
-    .bind(course_id)
+    .bind(scope.stored_opt(group_category_id)?)
+    .bind(scope.stored_opt(course_id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Sets `completion` on a newly inserted `progresses` row.
@@ -30,7 +37,7 @@ pub async fn set_progress_completion(
     id: i64,
     completion: f64,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.progresses SET completion = $2 WHERE id = $1")
+    sqlx::query("UPDATE progresses SET completion = $2 WHERE id = $1")
         .bind(id)
         .bind(completion)
         .execute(conn)
@@ -45,16 +52,18 @@ pub async fn set_group_importer_attachment(
     attachment_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query(
-        "UPDATE public.group_and_membership_importers
+        "UPDATE group_and_membership_importers
          SET attachment_id = $2, updated_at = $3
          WHERE id = $1",
     )
-    .bind(id)
-    .bind(attachment_id)
+    .bind(scope.stored(id)?)
+    .bind(scope.stored(attachment_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 

@@ -2429,15 +2429,17 @@ pub async fn insert_viewed_submission_comment(
     submission_comment_id: i64,
     viewed_at: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
     sqlx::query(
-        "INSERT INTO public.viewed_submission_comments (user_id, submission_comment_id, viewed_at)
+        "INSERT INTO viewed_submission_comments (user_id, submission_comment_id, viewed_at)
          VALUES ($1, $2, $3)",
     )
-    .bind(user_id)
-    .bind(submission_comment_id)
+    .bind(scope.stored(user_id)?)
+    .bind(scope.stored(submission_comment_id)?)
     .bind(viewed_at)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 

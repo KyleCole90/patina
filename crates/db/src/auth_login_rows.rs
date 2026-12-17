@@ -115,20 +115,20 @@ pub async fn email_channel(pool: &PgPool, user_id: i64) -> Result<Option<Channel
 
 /// `retired` to `unconfirmed` (`cc.workflow_state = "unconfirmed"; cc.save!`).
 pub async fn unretire_channel(pool: &PgPool, cc_id: i64, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
     sqlx::query(
-        "UPDATE public.communication_channels SET workflow_state = 'unconfirmed', updated_at = $2,
-             root_account_ids = (SELECT root_account_ids FROM public.users WHERE id = $3)
+        "UPDATE communication_channels SET workflow_state = 'unconfirmed', updated_at = $2,
+             root_account_ids = (SELECT root_account_ids FROM users WHERE id = $3)
          WHERE id = $1",
     )
-    .bind(cc_id)
+    .bind(scope.stored(cc_id)?)
     .bind(now)
-    .bind(user_id)
-    .execute(&mut *tx)
+    .bind(scope.stored(user_id)?)
+    .execute(&mut *scope.tx)
     .await?;
     // `clear_user_email_cache` touches the user
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1").bind(user_id).bind(now).execute(&mut *tx).await?;
-    tx.commit().await
+    sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1").bind(scope.stored(user_id)?).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await
 }
 
 /// `user.authenticate_one_time_password(code)`: marks an unused backup
@@ -142,12 +142,12 @@ pub async fn use_one_time_password(pool: &PgPool, user_id: i64, code: &str, now:
     .fetch_optional(pool)
     .await?;
     let Some(id) = id else { return Ok(false) };
-    let r = sqlx::query("UPDATE public.one_time_passwords SET used = TRUE, updated_at = $3 WHERE user_id = $1 AND NOT used AND id = $2")
-        .bind(user_id)
+    let r = { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query("UPDATE one_time_passwords SET used = TRUE, updated_at = $3 WHERE user_id = $1 AND NOT used AND id = $2")
+        .bind(scope.stored(user_id)?)
         .bind(id)
         .bind(now)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     Ok(r.rows_affected() == 1)
 }
 
@@ -161,25 +161,25 @@ pub async fn configure_otp(
     notifications_disabled: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM public.one_time_passwords WHERE user_id = $1").bind(user_id).execute(&mut *tx).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    sqlx::query("DELETE FROM one_time_passwords WHERE user_id = $1").bind(scope.stored(user_id)?).execute(&mut *scope.tx).await?;
     if let Some((cc_id, true)) = channel {
-        crate::registration_rows::activate_channel(&mut tx, cc_id, user_id, notifications_disabled, now).await?;
+        crate::registration_rows::activate_channel(&mut scope.tx, cc_id, user_id, notifications_disabled, now).await?;
     }
     sqlx::query(
-        "UPDATE public.users
+        "UPDATE users
          SET otp_secret_key_enc = $2, otp_secret_key_salt = $3, otp_communication_channel_id = $4,
              preferences = COALESCE(preferences, E'--- {}\\n'), updated_at = $5
          WHERE id = $1",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(secret.0)
     .bind(secret.1)
     .bind(channel.map(|c| c.0))
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
-    tx.commit().await
+    scope.tx.commit().await
 }
 
 /// `account.pseudonyms.for_auth_configuration(unique_id, aac)`: active, by
@@ -223,9 +223,15 @@ pub async fn find_provider_login(
 /// `sms.create!(path:)` leaves `build_pseudonym_on_confirm` nil, where
 /// `auth_rows::insert_comm_channel` writes a boolean.
 pub async fn clear_build_pseudonym_on_confirm(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.communication_channels SET build_pseudonym_on_confirm = NULL WHERE id = $1")
-        .bind(id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("UPDATE communication_channels SET build_pseudonym_on_confirm = NULL WHERE id = $1")
+        .bind(scope.stored(id)?)
+        .execute(&mut *scope.tx)
         .await
         .map(|_| ())
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }

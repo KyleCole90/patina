@@ -185,7 +185,7 @@ pub async fn update_account_settings(
     settings_yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.accounts SET settings = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE accounts SET settings = $2, updated_at = $3 WHERE id = $1")
         .bind(account_id)
         .bind(settings_yaml)
         .bind(now)
@@ -432,14 +432,14 @@ pub async fn save_tool_duration(
     if let Some(id) = existing {
         if !replace {
             return sqlx::query(
-                "UPDATE public.estimated_durations SET duration = make_interval(secs => $2), updated_at = $3
+                "UPDATE estimated_durations SET duration = make_interval(secs => $2), updated_at = $3
                  WHERE id = $1 AND duration IS DISTINCT FROM make_interval(secs => $2)",
             ).bind(id).bind(seconds).bind(now).execute(conn).await.map(drop);
         }
         crate::pages_store::delete_wiki_page_estimated_duration(conn, id).await?;
     }
     sqlx::query(
-        "INSERT INTO public.estimated_durations (duration, external_tool_id, root_account_id, created_at, updated_at)
+        "INSERT INTO estimated_durations (duration, external_tool_id, root_account_id, created_at, updated_at)
          VALUES (make_interval(secs => $1), $2, $3, $4, $4)",
     ).bind(seconds).bind(tool_id).bind(root_id).bind(now).execute(conn).await.map(drop)
 }
@@ -506,7 +506,7 @@ pub async fn insert_external_tool(
     t: &NewExternalTool<'_>,
 ) -> Result<ExternalToolRow, sqlx::Error> {
     sqlx::query_as(&format!(
-        "INSERT INTO public.context_external_tools
+        "INSERT INTO context_external_tools
          (context_type, context_id, root_account_id, name, description, url, domain,
           consumer_key, shared_secret, workflow_state, settings, not_selectable,
           app_center_id, allow_membership_service_access, is_rce_favorite,
@@ -544,7 +544,7 @@ pub async fn update_external_tool(
     t: &NewExternalTool<'_>,
 ) -> Result<ExternalToolRow, sqlx::Error> {
     sqlx::query_as(&format!(
-        "UPDATE public.context_external_tools
+        "UPDATE context_external_tools
          SET name = $2, description = $3, url = $4, domain = $5,
              consumer_key = $6, shared_secret = $7, workflow_state = $8,
              settings = $9, not_selectable = $10, app_center_id = $11,
@@ -581,7 +581,7 @@ pub async fn sync_tool_placements(
     placements: &[String],
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "DELETE FROM public.context_external_tool_placements
+        "DELETE FROM context_external_tool_placements
          WHERE context_external_tool_id = $1 AND NOT (placement_type = ANY($2))",
     )
     .bind(tool_id)
@@ -591,7 +591,7 @@ pub async fn sync_tool_placements(
 
     for p in placements {
         sqlx::query(
-            "INSERT INTO public.context_external_tool_placements (context_external_tool_id, placement_type)
+            "INSERT INTO context_external_tool_placements (context_external_tool_id, placement_type)
              VALUES ($1, $2)
              ON CONFLICT (placement_type, context_external_tool_id) DO NOTHING",
         )
@@ -889,12 +889,14 @@ pub async fn update_tool_proxy_workflow_state(
     subscription: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.lti_tool_proxies SET workflow_state = $2, updated_at = CASE WHEN workflow_state IS DISTINCT FROM $2 THEN $3 ELSE updated_at END, subscription_id = $4 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE lti_tool_proxies SET workflow_state = $2, updated_at = CASE WHEN workflow_state IS DISTINCT FROM $2 THEN $3 ELSE updated_at END, subscription_id = $4 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(workflow_state)
         .bind(now).bind(subscription)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -905,12 +907,14 @@ pub async fn clear_tool_proxy_update_payload(
     subscription: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.lti_tool_proxies SET update_payload = NULL, updated_at = $2, subscription_id = $3 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE lti_tool_proxies SET update_payload = NULL, updated_at = $2, subscription_id = $3 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(now)
         .bind(subscription)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1278,7 +1282,7 @@ pub async fn insert_originality_report(
     r: &UpsertOriginalityReport<'_>,
 ) -> Result<OriginalityReportRow, sqlx::Error> {
     sqlx::query_as(&format!(
-        "INSERT INTO public.originality_reports
+        "INSERT INTO originality_reports
          (attachment_id, originality_score, originality_report_attachment_id,
           originality_report_url, submission_id, workflow_state, error_message,
           submission_time, root_account_id, created_at, updated_at)
@@ -1305,7 +1309,7 @@ pub async fn update_originality_report(
     r: &UpsertOriginalityReport<'_>,
 ) -> Result<OriginalityReportRow, sqlx::Error> {
     sqlx::query_as(&format!(
-        "UPDATE public.originality_reports
+        "UPDATE originality_reports
          SET originality_score = $2, originality_report_attachment_id = $3,
              originality_report_url = $4, workflow_state = $5, error_message = $6,
              updated_at = $7
@@ -1329,7 +1333,7 @@ pub async fn touch_originality_report(
     now: NaiveDateTime,
 ) -> Result<OriginalityReportRow, sqlx::Error> {
     sqlx::query_as(&format!(
-        "UPDATE public.originality_reports SET updated_at = $2 WHERE id = $1 RETURNING {OR_COLUMNS}"
+        "UPDATE originality_reports SET updated_at = $2 WHERE id = $1 RETURNING {OR_COLUMNS}"
     ))
     .bind(id)
     .bind(now)
@@ -1350,7 +1354,7 @@ pub async fn upsert_lti_link_for_report(
 ) -> Result<LtiLinkRow, sqlx::Error> {
     if let Some(id) = existing_id {
         sqlx::query_as(
-            "UPDATE public.lti_links
+            "UPDATE lti_links
              SET vendor_code = $2, product_code = $3, resource_type_code = $4,
                  resource_url = $5, updated_at = $6
              WHERE id = $1
@@ -1367,7 +1371,7 @@ pub async fn upsert_lti_link_for_report(
         .await
     } else {
         sqlx::query_as(
-            "INSERT INTO public.lti_links
+            "INSERT INTO lti_links
              (resource_link_id, vendor_code, product_code, resource_type_code,
               linkable_id, linkable_type, resource_url, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, 'OriginalityReport', $6, $7, $7)
@@ -1391,7 +1395,7 @@ pub async fn delete_lti_link_for_report(
     report_id: i64,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "DELETE FROM public.lti_links WHERE linkable_type = 'OriginalityReport' AND linkable_id = $1",
+        "DELETE FROM lti_links WHERE linkable_type = 'OriginalityReport' AND linkable_id = $1",
     )
     .bind(report_id)
     .execute(pool)
@@ -1462,7 +1466,7 @@ pub async fn delete_older_reports(
     let ids: Vec<i64> = match attachment_id {
         Some(aid) => {
             sqlx::query_scalar(
-                "SELECT id FROM public.originality_reports
+                "SELECT id FROM originality_reports
                  WHERE submission_id = $1 AND attachment_id = $2 AND updated_at < $3",
             )
             .bind(submission_id)
@@ -1473,7 +1477,7 @@ pub async fn delete_older_reports(
         }
         None => {
             sqlx::query_scalar(
-                "SELECT id FROM public.originality_reports
+                "SELECT id FROM originality_reports
                  WHERE submission_id = $1 AND attachment_id IS NULL AND updated_at < $2",
             )
             .bind(submission_id)
@@ -1484,12 +1488,12 @@ pub async fn delete_older_reports(
     };
     if !ids.is_empty() {
         sqlx::query(
-            "DELETE FROM public.lti_links WHERE linkable_type = 'OriginalityReport' AND linkable_id = ANY($1)",
+            "DELETE FROM lti_links WHERE linkable_type = 'OriginalityReport' AND linkable_id = ANY($1)",
         )
         .bind(&ids)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM public.originality_reports WHERE id = ANY($1)")
+        sqlx::query("DELETE FROM originality_reports WHERE id = ANY($1)")
             .bind(&ids)
             .execute(&mut *tx)
             .await?;
@@ -1578,12 +1582,14 @@ pub async fn set_user_lti_context_id(
     lti_context_id: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET lti_context_id = $2, updated_at = $3 WHERE id = $1 AND lti_context_id IS NULL")
-        .bind(user_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    sqlx::query("UPDATE users SET lti_context_id = $2, updated_at = $3 WHERE id = $1 AND lti_context_id IS NULL")
+        .bind(scope.stored(user_id)?)
         .bind(lti_context_id)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1593,12 +1599,14 @@ pub async fn set_course_lti_context_id(
     lti_context_id: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.courses SET lti_context_id = $2, updated_at = $3 WHERE id = $1 AND lti_context_id IS NULL")
-        .bind(course_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    sqlx::query("UPDATE courses SET lti_context_id = $2, updated_at = $3 WHERE id = $1 AND lti_context_id IS NULL")
+        .bind(scope.stored(course_id)?)
         .bind(lti_context_id)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1608,12 +1616,14 @@ pub async fn set_account_lti_context_id(
     lti_context_id: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.accounts SET lti_context_id = $2, updated_at = $3 WHERE id = $1 AND lti_context_id IS NULL")
-        .bind(account_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?;
+    sqlx::query("UPDATE accounts SET lti_context_id = $2, updated_at = $3 WHERE id = $1 AND lti_context_id IS NULL")
+        .bind(scope.stored(account_id)?)
         .bind(lti_context_id)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1709,16 +1719,18 @@ pub async fn increment_enrollment_activity_time(
     user_id: i64,
     seconds: i64,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
     sqlx::query(
-        "UPDATE public.enrollments
+        "UPDATE enrollments
          SET total_activity_time = COALESCE(total_activity_time, 0) + $3
          WHERE course_id = $1 AND user_id = $2",
     )
-    .bind(course_id)
-    .bind(user_id)
+    .bind(scope.stored(course_id)?)
+    .bind(scope.stored(user_id)?)
     .bind(seconds as i32)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1804,8 +1816,8 @@ pub async fn log_asset_access_with_context(
         .await?;
 
         if let Some((id,)) = existing {
-            sqlx::query(
-                "UPDATE public.asset_user_accesses
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+                "UPDATE asset_user_accesses
                  SET view_score = COALESCE(view_score, 0) + 1, updated_at = $2, last_access = $2,
                      action_level = COALESCE(action_level, 'view'),
                      membership_type = COALESCE(membership_type, $3), display_name = $4
@@ -1815,20 +1827,20 @@ pub async fn log_asset_access_with_context(
             .bind(now)
             .bind(membership_type.as_deref())
             .bind(display_name)
-            .execute(pool)
-            .await?;
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
             crate::asset_access::record(id, false);
         } else {
-            sqlx::query_scalar::<_, i64>(
-                "INSERT INTO public.asset_user_accesses
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query_scalar::<_, i64>(
+                "INSERT INTO asset_user_accesses
                  (user_id, context_type, context_id, root_account_id, asset_code,
                   asset_group_code, asset_category, view_score, participate_score,
                   last_access, created_at, updated_at, action_level, membership_type, display_name)
                  VALUES ($1, $10, $2, $3, $4, $5, $6, 1, NULL, $7, $7, $7, 'view', $8, $9) RETURNING id",
             )
-            .bind(user_id)
-            .bind(course_id)
-            .bind(root_account_id)
+            .bind(scope.stored(user_id)?)
+            .bind(scope.stored(course_id)?)
+            .bind(scope.stored(root_account_id)?)
             .bind(asset_code)
             .bind(asset_group_code)
             .bind(asset_category)
@@ -1836,8 +1848,8 @@ pub async fn log_asset_access_with_context(
             .bind(membership_type.as_deref())
             .bind(display_name)
             .bind(context_type)
-            .fetch_one(pool)
-            .await
+            .fetch_one(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; Ok::<_, sqlx::Error>(__r) }
             .map(|id| crate::asset_access::record(id, false))?;
         }
         Ok(())
@@ -1855,21 +1867,23 @@ pub async fn insert_page_view(
     interaction_seconds: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
     sqlx::query(
-        "INSERT INTO public.page_views
+        "INSERT INTO page_views
          (request_id, user_id, context_type, context_id, account_id, url,
           interaction_seconds, created_at, updated_at)
          VALUES ($1, $2, 'Course', $3, $4, $5, $6, $7, $7)",
     )
     .bind(request_id)
-    .bind(user_id)
-    .bind(course_id)
-    .bind(account_id)
+    .bind(scope.stored(user_id)?)
+    .bind(scope.stored(course_id)?)
+    .bind(scope.stored(account_id)?)
     .bind(url)
     .bind(interaction_seconds.map(|s| s as f64))
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1880,16 +1894,18 @@ pub async fn insert_error_report(
     subject: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut tx = crate::shards::begin_write(pool).await?;
     sqlx::query(
-        "INSERT INTO public.error_reports (category, message, subject, created_at, updated_at)
+        "INSERT INTO error_reports (category, message, subject, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $4)",
     )
     .bind(category)
     .bind(message)
     .bind(subject)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1906,10 +1922,12 @@ pub async fn disable_assignment_turnitin(
     pool: &PgPool,
     assignment_id: i64,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.assignments SET turnitin_enabled = false WHERE id = $1")
-        .bind(assignment_id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
+    sqlx::query("UPDATE assignments SET turnitin_enabled = false WHERE id = $1")
+        .bind(scope.stored(assignment_id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2174,16 +2192,18 @@ pub async fn update_tool_setting_custom(
     custom: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query(
-        "UPDATE public.lti_tool_settings
+        "UPDATE lti_tool_settings
          SET custom = $2, updated_at = $3
          WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(custom)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2628,23 +2648,29 @@ pub async fn insert_context_link(
     custom: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<String, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.lti_resource_links
+        "INSERT INTO lti_resource_links
            (created_at, updated_at, context_external_tool_id, workflow_state, root_account_id,
             context_id, context_type, custom, lookup_uuid, resource_link_uuid, url, title)
          VALUES ($1, $1, $2, 'active', $3, $4, $5, $6::jsonb, gen_random_uuid(), gen_random_uuid(), $7, $8)
          RETURNING lookup_uuid::text",
     )
     .bind(now)
-    .bind(tool_id)
-    .bind(root_account_id)
-    .bind(context_id)
+    .bind(scope.stored(tool_id)?)
+    .bind(scope.stored(root_account_id)?)
+    .bind(scope.stored(context_id)?)
     .bind(context_type)
     .bind(custom)
     .bind(url)
     .bind(title)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `Lti::QuizzesNextHelper.unavailable_for_students?` enrollment check (returns true if launch IS allowed).
@@ -2800,16 +2826,18 @@ pub async fn module_tag_migration(pool: &PgPool, tag: i64) -> Result<Option<Modu
 pub async fn migrate_module_tag(
     pool: &PgPool, tag: i64, link: i64, tool: i64, tool_name: &str, url: Option<&str>, now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, link).await?;
     sqlx::query(
-        "UPDATE public.content_tags SET associated_asset_type = 'Lti::ResourceLink', associated_asset_id = $2,
+        "UPDATE content_tags SET associated_asset_type = 'Lti::ResourceLink', associated_asset_id = $2,
                 content_type = 'ContextExternalTool', content_id = $3, url = $4, title = COALESCE(title, $5),
                 comments = CASE WHEN comments IS NULL OR comments = 'Comments' THEN '' ELSE comments END,
                 updated_at = $6
          WHERE id = $1",
     )
-    .bind(tag).bind(link).bind(tool).bind(url).bind(tool_name).bind(now)
-    .execute(pool)
+    .bind(scope.stored(tag)?).bind(scope.stored(link)?).bind(scope.stored(tool)?).bind(url).bind(tool_name).bind(now)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2844,19 +2872,19 @@ pub async fn destroy_tool_dependents(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "WITH handlers AS (
-           UPDATE public.lti_notice_handlers SET workflow_state = 'deleted', updated_at = $2
+           UPDATE lti_notice_handlers SET workflow_state = 'deleted', updated_at = $2
            WHERE context_external_tool_id = $1 AND workflow_state <> 'deleted'
          ), processors AS (
-           UPDATE public.lti_asset_processors SET workflow_state = 'deleted', updated_at = $2
+           UPDATE lti_asset_processors SET workflow_state = 'deleted', updated_at = $2
            WHERE context_external_tool_id = $1 AND workflow_state <> 'deleted' RETURNING id
          ), reports AS (
-           UPDATE public.lti_asset_reports SET workflow_state = 'deleted', updated_at = $2
+           UPDATE lti_asset_reports SET workflow_state = 'deleted', updated_at = $2
            WHERE lti_asset_processor_id IN (SELECT id FROM processors) AND workflow_state <> 'deleted'
          ), acceptances AS (
-           UPDATE public.lti_asset_processor_eula_acceptances SET workflow_state = 'deleted', updated_at = $2
+           UPDATE lti_asset_processor_eula_acceptances SET workflow_state = 'deleted', updated_at = $2
            WHERE context_external_tool_id = $1 AND workflow_state <> 'deleted'
          )
-         DELETE FROM public.estimated_durations WHERE external_tool_id = $1",
+         DELETE FROM estimated_durations WHERE external_tool_id = $1",
     )
     .bind(tool_id)
     .bind(now)

@@ -100,19 +100,19 @@ pub async fn create_policy(
     frequency: &str,
     now: NaiveDateTime,
 ) -> Result<Option<Policy>, sqlx::Error> {
-    let row: Option<Policy> = sqlx::query_as(
-        "INSERT INTO public.notification_policies
+    let row: Option<Policy> = { let mut scope = crate::shards::WriteScope::for_parent(pool, cc_id).await?; let __r = sqlx::query_as(
+        "INSERT INTO notification_policies
          (notification_id, communication_channel_id, frequency, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $4)
          ON CONFLICT DO NOTHING
          RETURNING id, notification_id, communication_channel_id, frequency",
     )
-    .bind(notification_id)
-    .bind(cc_id)
+    .bind(scope.stored(notification_id)?)
+    .bind(scope.stored(cc_id)?)
     .bind(frequency)
     .bind(now)
-    .fetch_optional(pool)
-    .await?;
+    .fetch_optional(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
     match row {
         Some(r) => Ok(Some(r)),
         None => policy_for(pool, cc_id, notification_id).await,
@@ -125,13 +125,19 @@ pub async fn update_policy_frequency(
     frequency: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.notification_policies SET frequency = $1, updated_at = $2 WHERE id = $3")
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("UPDATE notification_policies SET frequency = $1, updated_at = $2 WHERE id = $3")
         .bind(frequency)
         .bind(now)
-        .bind(id)
-        .execute(pool)
+        .bind(scope.stored(id)?)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `channel.notification_policy_overrides.where(context_id:, context_type: "Account")`.
@@ -190,13 +196,19 @@ pub async fn update_user_preferences(
     yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET preferences = $1, updated_at = $2 WHERE id = $3")
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
+    sqlx::query("UPDATE users SET preferences = $1, updated_at = $2 WHERE id = $3")
         .bind(yaml)
         .bind(now)
-        .bind(user_id)
-        .execute(pool)
+        .bind(scope.stored(user_id)?)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// A policy or override on one of the user's channels names a notification

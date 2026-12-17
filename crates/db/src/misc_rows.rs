@@ -64,17 +64,25 @@ pub async fn create_bookmark(
     url: Option<&str>,
     json: Option<&str>,
 ) -> Result<Bookmark, Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let mut __res: Bookmark = {
     sqlx::query_as(&format!(
-        "INSERT INTO public.bookmarks_bookmarks (user_id, name, url, position, json) \
-         VALUES ($1, $2, $3, (SELECT COALESCE(MAX(position), 0) + 1 FROM public.bookmarks_bookmarks WHERE user_id = $1), $4) \
+        "INSERT INTO bookmarks_bookmarks (user_id, name, url, position, json) \
+         VALUES ($1, $2, $3, (SELECT COALESCE(MAX(position), 0) + 1 FROM bookmarks_bookmarks WHERE user_id = $1), $4) \
          RETURNING {BOOKMARK_COLS}"
     ))
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(name)
     .bind(url)
     .bind(json)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `@bookmark.update(valid_params)`: `None` keeps the column, `Some(None)`
@@ -87,22 +95,22 @@ pub async fn update_bookmark(
     json: Option<Option<&str>>,
 ) -> Result<Bookmark, Error> {
     if name.is_some() || url.is_some() || json.is_some() {
-        sqlx::query(
-            "UPDATE public.bookmarks_bookmarks SET \
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, row.id).await?; let __r = sqlx::query(
+            "UPDATE bookmarks_bookmarks SET \
              name = CASE WHEN $2 THEN $3 ELSE name END, \
              url = CASE WHEN $4 THEN $5 ELSE url END, \
              json = CASE WHEN $6 THEN $7 ELSE json END \
              WHERE id = $1",
         )
-        .bind(row.id)
+        .bind(scope.stored(row.id)?)
         .bind(name.is_some())
         .bind(name.flatten())
         .bind(url.is_some())
         .bind(url.flatten())
         .bind(json.is_some())
         .bind(json.flatten())
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     }
     reload(pool, row.id).await
 }
@@ -117,17 +125,17 @@ pub async fn bookmark_insert_at(pool: &PgPool, row: &Bookmark, p: i32) -> Result
 
 /// `@bookmark.destroy`: acts_as_list closes the gap first.
 pub async fn destroy_bookmark(pool: &PgPool, row: &Bookmark) -> Result<(), Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE public.bookmarks_bookmarks SET position = (position - 1) WHERE user_id = $1 AND position > $2")
-        .bind(row.user_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, row.id).await?;
+    sqlx::query("UPDATE bookmarks_bookmarks SET position = (position - 1) WHERE user_id = $1 AND position > $2")
+        .bind(scope.stored(row.user_id)?)
         .bind(row.position)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
-    sqlx::query("DELETE FROM public.bookmarks_bookmarks WHERE id = $1")
-        .bind(row.id)
-        .execute(&mut *tx)
+    sqlx::query("DELETE FROM bookmarks_bookmarks WHERE id = $1")
+        .bind(scope.stored(row.id)?)
+        .execute(&mut *scope.tx)
         .await?;
-    tx.commit().await
+    scope.tx.commit().await
 }
 
 /// acts_as_list `insert_at(p)` within the user's bookmarks, from the
@@ -136,27 +144,27 @@ async fn insert_at(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, row: &Bookmar
     let shift = match row.position {
         Some(cur) if cur == p => return Ok(()),
         Some(cur) if p < cur => sqlx::query(
-            "UPDATE public.bookmarks_bookmarks SET position = (position + 1) \
+            "UPDATE bookmarks_bookmarks SET position = (position + 1) \
              WHERE user_id = $1 AND position BETWEEN $2 AND $3",
         )
         .bind(row.user_id)
         .bind(p)
         .bind(cur - 1),
         Some(cur) => sqlx::query(
-            "UPDATE public.bookmarks_bookmarks SET position = (position - 1) \
+            "UPDATE bookmarks_bookmarks SET position = (position - 1) \
              WHERE user_id = $1 AND position BETWEEN $2 AND $3",
         )
         .bind(row.user_id)
         .bind(cur + 1)
         .bind(p),
         None => sqlx::query(
-            "UPDATE public.bookmarks_bookmarks SET position = (position + 1) WHERE user_id = $1 AND position >= $2",
+            "UPDATE bookmarks_bookmarks SET position = (position + 1) WHERE user_id = $1 AND position >= $2",
         )
         .bind(row.user_id)
         .bind(p),
     };
     shift.execute(&mut **tx).await?;
-    sqlx::query("UPDATE public.bookmarks_bookmarks SET position = $2 WHERE id = $1")
+    sqlx::query("UPDATE bookmarks_bookmarks SET position = $2 WHERE id = $1")
         .bind(row.id)
         .bind(p)
         .execute(&mut **tx)
@@ -268,8 +276,10 @@ pub async fn insert_error_report(
     r: &UpdateErrorReport<'_>,
     now: chrono::NaiveDateTime,
 ) -> Result<i64, Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, r.id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.error_reports \
+        "INSERT INTO error_reports \
            (subject, comments, email, url, message, category, backtrace, user_agent, \
             request_method, http_env, data, request_context_id, user_id, account_id, \
             during_tests, created_at, updated_at) \
@@ -287,11 +297,16 @@ pub async fn insert_error_report(
     .bind(r.http_env)
     .bind(r.data)
     .bind(r.request_context_id)
-    .bind(r.user_id)
-    .bind(r.account_id)
+    .bind(scope.stored_opt(r.user_id)?)
+    .bind(scope.stored(r.account_id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Updates an existing `error_reports` row.
@@ -300,15 +315,16 @@ pub async fn update_error_report(
     r: &UpdateErrorReport<'_>,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, r.id).await?;
     sqlx::query(
-        "UPDATE public.error_reports \
+        "UPDATE error_reports \
          SET subject = $2, comments = $3, email = $4, url = $5, message = $6, \
              category = $7, backtrace = $8, user_agent = $9, http_env = $10, \
              data = $11, request_context_id = $12, user_id = $13, account_id = $14, \
              updated_at = $15 \
          WHERE id = $1",
     )
-    .bind(r.id)
+    .bind(scope.stored(r.id)?)
     .bind(r.subject)
     .bind(r.comments)
     .bind(r.email)
@@ -320,11 +336,12 @@ pub async fn update_error_report(
     .bind(r.http_env)
     .bind(r.data)
     .bind(r.request_context_id)
-    .bind(r.user_id)
-    .bind(r.account_id)
+    .bind(scope.stored_opt(r.user_id)?)
+    .bind(scope.stored(r.account_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -360,12 +377,14 @@ pub async fn update_account_settings(
     settings_yaml: &str,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Error> {
-    sqlx::query("UPDATE public.accounts SET settings = $2, updated_at = $3 WHERE id = $1")
-        .bind(account_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?;
+    sqlx::query("UPDATE accounts SET settings = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(account_id)?)
         .bind(settings_yaml)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 

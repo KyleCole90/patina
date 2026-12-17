@@ -115,7 +115,7 @@ impl ConfirmMessage {
             Some(id) => {
                 // Pseudonym#send_confirmation! and #send_registration_notification!
                 // save the login, including an existing pending registration.
-                sqlx::query("UPDATE public.pseudonyms SET updated_at = $2 WHERE id = $1 AND updated_at IS DISTINCT FROM $2")
+                sqlx::query("UPDATE pseudonyms SET updated_at = $2 WHERE id = $1 AND updated_at IS DISTINCT FROM $2")
                     .bind(id).bind(now).execute(&mut *conn).await?;
                 ("Pseudonym", id)
             },
@@ -162,7 +162,7 @@ pub(crate) async fn send_in(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.communication_channels SET confirmation_sent_count = $2, root_account_ids = $3, updated_at = $4, confirmation_code = $5, \
+        "UPDATE communication_channels SET confirmation_sent_count = $2, root_account_ids = $3, updated_at = $4, confirmation_code = $5, \
                 build_pseudonym_on_confirm = CASE WHEN $6 THEN FALSE ELSE build_pseudonym_on_confirm END \
          WHERE id = $1",
     )

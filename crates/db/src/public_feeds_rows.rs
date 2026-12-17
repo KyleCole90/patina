@@ -99,8 +99,8 @@ pub async fn upsert_plugin_setting(
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     if let Some(id) = existing_id {
-        sqlx::query(
-            "UPDATE public.plugin_settings
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, existing_id.unwrap_or(0)).await?; let __r = sqlx::query(
+            "UPDATE plugin_settings
              SET settings = $2, disabled = $3, updated_at = $4
              WHERE id = $1",
         )
@@ -108,12 +108,12 @@ pub async fn upsert_plugin_setting(
         .bind(settings)
         .bind(disabled)
         .bind(now)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
         Ok(id)
     } else {
-        sqlx::query_scalar(
-            "INSERT INTO public.plugin_settings (name, settings, disabled, created_at, updated_at)
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, existing_id.unwrap_or(0)).await?; let __r = sqlx::query_scalar(
+            "INSERT INTO plugin_settings (name, settings, disabled, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $4)
              RETURNING id",
         )
@@ -121,8 +121,8 @@ pub async fn upsert_plugin_setting(
         .bind(settings)
         .bind(disabled)
         .bind(now)
-        .fetch_one(pool)
-        .await
+        .fetch_one(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; Ok(__r) }
     }
 }
 
@@ -162,62 +162,64 @@ pub struct NewMediaObject<'a> {
 /// the user's root folder and `Folder.media_folder` when missing, the hidden
 /// pending attachment, and the object. Returns `(media_object_id, attachment_id)`.
 pub async fn create_user_media_object(pool: &PgPool, m: &NewMediaObject<'_>) -> Result<(i64, i64), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, m.user_id).await?;
+    let local_user_id = scope.stored(m.user_id)?;
+    let local_root_account_id = scope.stored(m.root_account_id)?;
     let root: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.folders WHERE context_type = 'User' AND context_id = $1 AND parent_folder_id IS NULL
+        "SELECT id FROM folders WHERE context_type = 'User' AND context_id = $1 AND parent_folder_id IS NULL
            AND workflow_state <> 'deleted' ORDER BY id LIMIT 1",
     )
-    .bind(m.user_id)
-    .fetch_optional(&mut *tx)
+    .bind(local_user_id)
+    .fetch_optional(&mut *scope.tx)
     .await?;
     let root = match root {
         Some(id) => id,
         None => {
             sqlx::query_scalar(
-                "INSERT INTO public.folders (name, full_name, context_type, context_id, workflow_state, root_account_id, created_at, updated_at)
+                "INSERT INTO folders (name, full_name, context_type, context_id, workflow_state, root_account_id, created_at, updated_at)
                  VALUES ('my files', 'my files', 'User', $1, 'visible', $2, $3, $3) RETURNING id",
             )
-            .bind(m.user_id)
-            .bind(m.root_account_id)
+            .bind(local_user_id)
+            .bind(local_root_account_id)
             .bind(m.now)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *scope.tx)
             .await?
         }
     };
     let media: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.folders WHERE context_type = 'User' AND context_id = $1 AND unique_type = 'media'
+        "SELECT id FROM folders WHERE context_type = 'User' AND context_id = $1 AND unique_type = 'media'
            AND workflow_state <> 'deleted' ORDER BY id LIMIT 1",
     )
-    .bind(m.user_id)
-    .fetch_optional(&mut *tx)
+    .bind(local_user_id)
+    .fetch_optional(&mut *scope.tx)
     .await?;
     let media = match media {
         Some(id) => id,
         None => {
             sqlx::query_scalar(
-                "INSERT INTO public.folders (name, full_name, context_type, context_id, parent_folder_id, workflow_state,
+                "INSERT INTO folders (name, full_name, context_type, context_id, parent_folder_id, workflow_state,
                                              position, unique_type, root_account_id, created_at, updated_at)
                  VALUES ('Uploaded Media', 'my files/Uploaded Media', 'User', $1, $2, 'hidden',
-                         (SELECT COALESCE(MAX(position), 0) + 1 FROM public.folders WHERE parent_folder_id = $2),
+                         (SELECT COALESCE(MAX(position), 0) + 1 FROM folders WHERE parent_folder_id = $2),
                          'media', $3, $4, $4) RETURNING id",
             )
-            .bind(m.user_id)
+            .bind(local_user_id)
             .bind(root)
-            .bind(m.root_account_id)
+            .bind(local_root_account_id)
             .bind(m.now)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *scope.tx)
             .await?
         }
     };
     let attachment_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.attachments (context_type, context_id, folder_id, content_type, filename, uuid, display_name,
+        "INSERT INTO attachments (context_type, context_id, folder_id, content_type, filename, uuid, display_name,
                                          workflow_state, locked, file_state, position, namespace, media_entry_id,
                                          modified_at, root_account_id, category, visibility_level,
                                          only_visible_to_overrides, created_at, updated_at)
          VALUES ('User', $1, $2, $3, $4, $5, $4, 'pending_upload', false, 'hidden', 1, $6, $7, $8, $9, 'uncategorized',
                  'inherit', false, $8, $8) RETURNING id",
     )
-    .bind(m.user_id)
+    .bind(local_user_id)
     .bind(media)
     .bind(m.media_type)
     .bind(m.title)
@@ -225,26 +227,28 @@ pub async fn create_user_media_object(pool: &PgPool, m: &NewMediaObject<'_>) -> 
     .bind(format!("account_{}", m.root_account_id))
     .bind(m.media_id)
     .bind(m.now)
-    .bind(m.root_account_id)
-    .fetch_one(&mut *tx)
+    .bind(local_root_account_id)
+    .fetch_one(&mut *scope.tx)
     .await?;
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.media_objects (user_id, context_id, context_type, workflow_state, title, media_id, media_type,
+        "INSERT INTO media_objects (user_id, context_id, context_type, workflow_state, title, media_id, media_type,
                                            root_account_id, created_at, updated_at, attachment_id, viewer_restrictions)
          VALUES ($1, $1, 'User', 'active', $2, $3, $4, $5, $6, $6, $7, $8::jsonb) RETURNING id",
     )
-    .bind(m.user_id)
+    .bind(local_user_id)
     .bind(m.title)
     .bind(m.media_id)
     .bind(m.media_type)
-    .bind(m.root_account_id)
+    .bind(local_root_account_id)
     .bind(m.now)
     .bind(attachment_id)
     .bind(m.viewer_restrictions)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
-    tx.commit().await?;
-    Ok((id, attachment_id))
+    let ret_id = scope.returned(id)?;
+    let ret_att_id = scope.returned(attachment_id)?;
+    scope.tx.commit().await?;
+    Ok((ret_id, ret_att_id))
 }
 
 #[derive(Debug, Clone, FromRow)]

@@ -169,12 +169,14 @@ pub async fn migration_state(pool: &PgPool, assignment_id: i64) -> Result<(bool,
 }
 
 pub async fn set_lti_1_1_id(pool: &PgPool, link_id: i64, value: &str, now: chrono::NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.lti_resource_links SET lti_1_1_id = $2, updated_at = $3 WHERE id = $1")
-        .bind(link_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, link_id).await?;
+    sqlx::query("UPDATE lti_resource_links SET lti_1_1_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(link_id)?)
         .bind(value)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 

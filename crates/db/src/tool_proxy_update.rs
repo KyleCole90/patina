@@ -96,8 +96,10 @@ pub async fn save_pending_update(
     subscription: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.lti_tool_proxies SET update_payload = $1, updated_at = CASE WHEN update_payload IS DISTINCT FROM $1 THEN $2 ELSE updated_at END, subscription_id=$4 WHERE id=$3")
-        .bind(pending).bind(now).bind(id).bind(subscription).execute(pool).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE lti_tool_proxies SET update_payload = $1, updated_at = CASE WHEN update_payload IS DISTINCT FROM $1 THEN $2 ELSE updated_at END, subscription_id=$4 WHERE id=$3")
+        .bind(pending).bind(now).bind(scope.stored(id)?).bind(subscription).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -113,7 +115,7 @@ impl ToolProxyUpdateTx {
     }
 
     pub async fn set_subscription(&mut self, id: i64, subscription: Option<&str>) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE public.lti_tool_proxies SET subscription_id=$2 WHERE id=$1")
+        sqlx::query("UPDATE lti_tool_proxies SET subscription_id=$2 WHERE id=$1")
             .bind(id)
             .bind(subscription)
             .execute(&mut *self.0)
@@ -138,7 +140,7 @@ impl ToolProxyUpdateTx {
         let tx = &mut self.0;
         let f = &u.family;
         let family_id: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.lti_product_families
+            "SELECT id FROM lti_product_families
              WHERE vendor_code = $1 AND product_code = $2 AND developer_key_id IS NOT DISTINCT FROM $3 ORDER BY id LIMIT 1",
         )
         .bind(&f.vendor_code)
@@ -158,7 +160,7 @@ impl ToolProxyUpdateTx {
                     return Ok(Err(missing));
                 }
                 sqlx::query_scalar(
-                    "INSERT INTO public.lti_product_families (vendor_code, product_code, vendor_name,
+                    "INSERT INTO lti_product_families (vendor_code, product_code, vendor_name,
                         vendor_description, website, vendor_email, root_account_id, created_at, updated_at, developer_key_id)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8,$9) RETURNING id",
                 )
@@ -188,7 +190,7 @@ impl ToolProxyUpdateTx {
         let proxy_id: i64 = match &p.installation {
             Installation::New { guid, registration_url } => {
                 sqlx::query_scalar(
-                    "INSERT INTO public.lti_tool_proxies (guid, registration_url, product_family_id,
+                    "INSERT INTO lti_tool_proxies (guid, registration_url, product_family_id,
                     shared_secret, product_version, lti_version, name, description, raw_data,
                     context_id,context_type,workflow_state,created_at,updated_at)
                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'disabled',$12,$12) RETURNING id",
@@ -210,7 +212,7 @@ impl ToolProxyUpdateTx {
             }
             Installation::Existing(id) => {
                 sqlx::query(
-                    "UPDATE public.lti_tool_proxies SET registration_url = NULL, product_family_id = $2,
+                    "UPDATE lti_tool_proxies SET registration_url = NULL, product_family_id = $2,
                 shared_secret = $3, product_version = $4, lti_version = $5, name = $6, description = $7,
                 raw_data = $8, update_payload = NULL, updated_at = $9, context_id=$10, context_type=$11
              WHERE id = $1",
@@ -235,7 +237,7 @@ impl ToolProxyUpdateTx {
         // `process_resources`
         let codes: Vec<String> = u.resources.iter().map(|r| r.code.clone()).collect();
         let stale: Vec<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.lti_resource_handlers WHERE tool_proxy_id = $1 AND NOT (resource_type_code = ANY($2))",
+            "SELECT id FROM lti_resource_handlers WHERE tool_proxy_id = $1 AND NOT (resource_type_code = ANY($2))",
         )
         .bind(proxy_id)
         .bind(&codes)
@@ -243,21 +245,21 @@ impl ToolProxyUpdateTx {
         .await?;
         for rh in stale {
             sqlx::query(
-                "DELETE FROM public.lti_resource_placements WHERE message_handler_id IN
-                    (SELECT id FROM public.lti_message_handlers WHERE resource_handler_id = $1)",
+                "DELETE FROM lti_resource_placements WHERE message_handler_id IN
+                    (SELECT id FROM lti_message_handlers WHERE resource_handler_id = $1)",
             )
             .bind(rh)
             .execute(&mut **tx)
             .await?;
-            sqlx::query("DELETE FROM public.lti_message_handlers WHERE resource_handler_id = $1")
+            sqlx::query("DELETE FROM lti_message_handlers WHERE resource_handler_id = $1")
                 .bind(rh)
                 .execute(&mut **tx)
                 .await?;
-            sqlx::query("DELETE FROM public.lti_resource_handlers WHERE id = $1").bind(rh).execute(&mut **tx).await?;
+            sqlx::query("DELETE FROM lti_resource_handlers WHERE id = $1").bind(rh).execute(&mut **tx).await?;
         }
         for r in &u.resources {
             let found: Option<i64> = sqlx::query_scalar(
-                "SELECT id FROM public.lti_resource_handlers WHERE tool_proxy_id = $1 AND resource_type_code = $2 ORDER BY id LIMIT 1",
+                "SELECT id FROM lti_resource_handlers WHERE tool_proxy_id = $1 AND resource_type_code = $2 ORDER BY id LIMIT 1",
             )
             .bind(proxy_id)
             .bind(&r.code)
@@ -271,7 +273,7 @@ impl ToolProxyUpdateTx {
                         return Ok(Err(missing));
                     }
                     sqlx::query_scalar(
-                        "INSERT INTO public.lti_resource_handlers (resource_type_code, name, description, icon_info,
+                        "INSERT INTO lti_resource_handlers (resource_type_code, name, description, icon_info,
                             tool_proxy_id, created_at, updated_at)
                          VALUES ($1, $2, $3, $4, $5, $6, $6) RETURNING id",
                     )
@@ -287,21 +289,21 @@ impl ToolProxyUpdateTx {
             };
             let types: Vec<String> = r.messages.iter().map(|m| m.message_type.clone()).collect();
             sqlx::query(
-                "DELETE FROM public.lti_resource_placements WHERE message_handler_id IN
-                    (SELECT id FROM public.lti_message_handlers WHERE resource_handler_id = $1 AND NOT (message_type = ANY($2)))",
+                "DELETE FROM lti_resource_placements WHERE message_handler_id IN
+                    (SELECT id FROM lti_message_handlers WHERE resource_handler_id = $1 AND NOT (message_type = ANY($2)))",
             )
             .bind(rh)
             .bind(&types)
             .execute(&mut **tx)
             .await?;
-            sqlx::query("DELETE FROM public.lti_message_handlers WHERE resource_handler_id = $1 AND NOT (message_type = ANY($2))")
+            sqlx::query("DELETE FROM lti_message_handlers WHERE resource_handler_id = $1 AND NOT (message_type = ANY($2))")
                 .bind(rh)
                 .bind(&types)
                 .execute(&mut **tx)
                 .await?;
             for m in &r.messages {
                 let found: Option<i64> = sqlx::query_scalar(
-                    "SELECT id FROM public.lti_message_handlers WHERE resource_handler_id = $1 AND message_type = $2 ORDER BY id LIMIT 1",
+                    "SELECT id FROM lti_message_handlers WHERE resource_handler_id = $1 AND message_type = $2 ORDER BY id LIMIT 1",
                 )
                 .bind(rh)
                 .bind(&m.message_type)
@@ -315,7 +317,7 @@ impl ToolProxyUpdateTx {
                             return Ok(Err(missing));
                         }
                         sqlx::query_scalar(
-                            "INSERT INTO public.lti_message_handlers (message_type, launch_path, capabilities, parameters,
+                            "INSERT INTO lti_message_handlers (message_type, launch_path, capabilities, parameters,
                                 resource_handler_id, tool_proxy_id, created_at, updated_at)
                              VALUES ($1, $2, $3, $4, $5, $6, $7, $7) RETURNING id",
                         )
@@ -330,16 +332,16 @@ impl ToolProxyUpdateTx {
                         .await?
                     }
                 };
-                sqlx::query("DELETE FROM public.lti_resource_placements WHERE message_handler_id = $1 AND NOT (placement = ANY($2))")
+                sqlx::query("DELETE FROM lti_resource_placements WHERE message_handler_id = $1 AND NOT (placement = ANY($2))")
                     .bind(mh)
                     .bind(&m.placements.keep)
                     .execute(&mut **tx)
                     .await?;
                 for placement in &m.placements.create {
                     sqlx::query(
-                        "INSERT INTO public.lti_resource_placements (placement, message_handler_id, created_at, updated_at)
+                        "INSERT INTO lti_resource_placements (placement, message_handler_id, created_at, updated_at)
                          SELECT $1, $2, $3, $3 WHERE NOT EXISTS
-                            (SELECT 1 FROM public.lti_resource_placements WHERE message_handler_id = $2 AND placement = $1)",
+                            (SELECT 1 FROM lti_resource_placements WHERE message_handler_id = $2 AND placement = $1)",
                     )
                     .bind(placement)
                     .bind(mh)
@@ -352,8 +354,8 @@ impl ToolProxyUpdateTx {
 
         // `create_proxy_binding`
         sqlx::query(
-            "INSERT INTO public.lti_tool_proxy_bindings (context_id, context_type, tool_proxy_id, created_at, updated_at, enabled)
-             SELECT $1, $2, $3, $4, $4, true WHERE NOT EXISTS (SELECT 1 FROM public.lti_tool_proxy_bindings
+            "INSERT INTO lti_tool_proxy_bindings (context_id, context_type, tool_proxy_id, created_at, updated_at, enabled)
+             SELECT $1, $2, $3, $4, $4, true WHERE NOT EXISTS (SELECT 1 FROM lti_tool_proxy_bindings
                 WHERE context_id = $1 AND context_type = $2 AND tool_proxy_id = $3)",
         )
         .bind(u.context_id)
@@ -375,7 +377,7 @@ impl ToolProxyUpdateTx {
 
     /// `first_or_create!` then `update(custom:)` for a proxy with no setting.
     pub async fn create_tool_setting(&mut self, tool_proxy_id: i64, custom: &str, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-        sqlx::query("INSERT INTO public.lti_tool_settings (tool_proxy_id, custom, created_at, updated_at) VALUES ($1, $2, $3, $3)")
+        sqlx::query("INSERT INTO lti_tool_settings (tool_proxy_id, custom, created_at, updated_at) VALUES ($1, $2, $3, $3)")
             .bind(tool_proxy_id)
             .bind(custom)
             .bind(now)
@@ -385,7 +387,7 @@ impl ToolProxyUpdateTx {
     }
 
     pub async fn update_tool_setting_custom(&mut self, id: i64, custom: &str, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE public.lti_tool_settings SET custom = $2, updated_at = $3 WHERE id = $1")
+        sqlx::query("UPDATE lti_tool_settings SET custom = $2, updated_at = $3 WHERE id = $1")
             .bind(id)
             .bind(custom)
             .bind(now)

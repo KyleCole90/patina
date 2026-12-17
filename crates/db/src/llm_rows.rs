@@ -98,38 +98,51 @@ pub struct NewSummary<'a> {
 }
 
 pub async fn insert_summary(pool: &PgPool, s: &NewSummary<'_>) -> Result<i64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, s.root_account_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.discussion_topic_summaries \
+        "INSERT INTO discussion_topic_summaries \
          (root_account_id, discussion_topic_id, llm_config_version, dynamic_content_hash, \
           user_id, user_input, summary, input_tokens, output_tokens, generation_time, \
           parent_id, locale, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13) \
          RETURNING id",
     )
-    .bind(s.root_account_id)
-    .bind(s.discussion_topic_id)
+    .bind(scope.stored(s.root_account_id)?)
+    .bind(scope.stored(s.discussion_topic_id)?)
     .bind(s.llm_config_version)
     .bind(s.dynamic_content_hash)
-    .bind(s.user_id)
+    .bind(scope.stored(s.user_id)?)
     .bind(s.user_input)
     .bind(s.summary)
     .bind(s.input_tokens)
     .bind(s.output_tokens)
     .bind(s.generation_time)
-    .bind(s.parent_id)
+    .bind(scope.stored_opt(s.parent_id)?)
     .bind(s.locale)
     .bind(s.now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn enable_topic_summary(pool: &PgPool, topic_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.discussion_topics SET summary_enabled = true, updated_at = $2 WHERE id = $1")
-        .bind(topic_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, topic_id).await?;
+    let __res = {
+    sqlx::query("UPDATE discussion_topics SET summary_enabled = true, updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(topic_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `ErrorReport.log_exception` for `Canvas::Errors.capture_exception(type, e)`:
@@ -142,8 +155,10 @@ pub async fn insert_captured_error_report(
     data: &str,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    let mut tx = crate::shards::begin_write(pool).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.error_reports (backtrace, message, created_at, updated_at, email, data, category) \
+        "INSERT INTO error_reports (backtrace, message, created_at, updated_at, email, data, category) \
          VALUES ('', $1, $2, $2, $3, $4, $5) RETURNING id",
     )
     .bind(message)
@@ -151,8 +166,12 @@ pub async fn insert_captured_error_report(
     .bind(email)
     .bind(data)
     .bind(category)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
+
+    }?;
+    tx.commit().await?;
+    Ok(__res)
 }
 
 #[derive(Debug, FromRow)]

@@ -963,23 +963,23 @@ pub async fn find_or_create_submission_full(
     let anon_id = generate_anonymous_id(&anon_set);
     let lti_id = generate_uuid_v4();
 
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.submissions
+    let id: i64 = { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __raw = sqlx::query_scalar(
+        "INSERT INTO submissions
             (assignment_id, user_id, course_id, root_account_id, workflow_state,
              anonymous_id, lti_id, created_at, updated_at)
          VALUES ($1, $2, $3, $4, 'unsubmitted', $5, $6, $7, $7)
          ON CONFLICT (assignment_id, user_id) DO UPDATE SET updated_at = submissions.updated_at
          RETURNING id",
     )
-    .bind(assignment_id)
-    .bind(user_id)
-    .bind(course_id)
-    .bind(root_account_id)
+    .bind(scope.stored(assignment_id)?)
+    .bind(scope.stored(user_id)?)
+    .bind(scope.stored(course_id)?)
+    .bind(scope.stored(root_account_id)?)
     .bind(&anon_id)
     .bind(&lti_id)
     .bind(now)
-    .fetch_one(pool)
-    .await?;
+    .fetch_one(&mut *scope.tx)
+    .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; __r };
     Ok(load_submission_by_id(pool, id)
         .await?
         .expect("just inserted submission"))
@@ -1318,36 +1318,38 @@ async fn update_line_item_result(
     sub: &SubmissionFullRow,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let has_result: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.lti_results WHERE submission_id = $1)")
-        .bind(sub.id)
-        .fetch_one(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
+    let has_result: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM lti_results WHERE submission_id = $1)")
+        .bind(scope.stored(sub.id)?)
+        .fetch_one(&mut *scope.tx)
         .await?;
     if !has_result {
         // `assignment.line_items.first&.results&.create!`; `set_root_account`
         sqlx::query(
-            "INSERT INTO public.lti_results (lti_line_item_id, user_id, submission_id, root_account_id, created_at, updated_at)
+            "INSERT INTO lti_results (lti_line_item_id, user_id, submission_id, root_account_id, created_at, updated_at)
              SELECT li.id, $2, $3, COALESCE($4, li.root_account_id), $5, $5
-             FROM public.lti_line_items li WHERE li.assignment_id = $1 ORDER BY li.id LIMIT 1",
+             FROM lti_line_items li WHERE li.assignment_id = $1 ORDER BY li.id LIMIT 1",
         )
-        .bind(assignment_id)
-        .bind(sub.user_id)
-        .bind(sub.id)
-        .bind(sub.root_account_id)
+        .bind(scope.stored(assignment_id)?)
+        .bind(scope.stored(sub.user_id)?)
+        .bind(scope.stored(sub.id)?)
+        .bind(scope.stored_opt(sub.root_account_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
     }
     sqlx::query(
-        "UPDATE public.lti_results SET result_score = $2,
+        "UPDATE lti_results SET result_score = $2,
            result_maximum = COALESCE(result_maximum,
-             (SELECT a.points_possible FROM public.assignments a, public.submissions s
+             (SELECT a.points_possible FROM assignments a, public.submissions s
               WHERE a.id = s.assignment_id AND s.id = $1), 0)
          WHERE submission_id = $1",
     )
-    .bind(sub.id)
+    .bind(scope.stored(sub.id)?)
     .bind(sub.score)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1527,38 +1529,41 @@ async fn insert_submission_version_and_index(
     yaml_body: String,
     now: NaiveDateTime,
 ) -> Result<i32, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, sub.id).await?;
     let (ver_id, ver_num): (i64, i32) = sqlx::query_as(
         &format!(
-        "INSERT INTO public.{table} (versionable_id, versionable_type, number, yaml, created_at)
+        "INSERT INTO {table} (versionable_id, versionable_type, number, yaml, created_at)
          VALUES ($1, 'Submission',
-                 COALESCE((SELECT MAX(number) FROM public.versions
+                 COALESCE((SELECT MAX(number) FROM versions
                            WHERE versionable_id = $1 AND versionable_type = 'Submission'), 0) + 1,
                  $2, $3)
          RETURNING id, number",
         table = crate::assignment_versions::versions_table(sub.id),
     ),
     )
-    .bind(sub.id)
+    .bind(scope.stored(sub.id)?)
     .bind(&yaml_body)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     sqlx::query(
-        "INSERT INTO public.submission_versions
+        "INSERT INTO submission_versions
             (context_id, context_type, user_id, assignment_id, version_id, root_account_id, created_at, updated_at)
          VALUES ($1, 'Course', $2, $3, $4, $5, $6, $6)",
     )
-    .bind(sub.course_id)
-    .bind(sub.user_id)
-    .bind(sub.assignment_id)
+    .bind(scope.stored(sub.course_id)?)
+    .bind(scope.stored(sub.user_id)?)
+    .bind(scope.stored(sub.assignment_id)?)
     .bind(ver_id)
-    .bind(sub.root_account_id)
+    .bind(scope.stored_opt(sub.root_account_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
 
-    Ok(ver_num)
+    let __res = ver_num;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `versions.current.yaml = ...; save` (no `on_update` callback, so no index row).
@@ -1568,15 +1573,17 @@ async fn update_current_submission_version(
     yaml_body: String,
     number: i32,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, sub.id).await?;
     sqlx::query(
-        "UPDATE public.versions SET yaml = $3
+        "UPDATE versions SET yaml = $3
          WHERE versionable_type = 'Submission' AND versionable_id = $1 AND number = $2",
     )
-    .bind(sub.id)
+    .bind(scope.stored(sub.id)?)
     .bind(number)
     .bind(yaml_body)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1659,7 +1666,7 @@ async fn write_grade_change_audit(
     let created_at = now.with_nanosecond(0).unwrap_or(now);
 
     sqlx::query(&format!(
-        "INSERT INTO public.{table} (
+        "INSERT INTO {table} (
              uuid, account_id, root_account_id, assignment_id, context_id, context_type,
              event_type, excused_after, excused_before, grade_after, grade_before,
              graded_anonymously, grader_id, points_possible_after, points_possible_before,
@@ -1733,21 +1740,23 @@ async fn insert_anonymous_or_moderation_event(
     if parts.is_empty() {
         return Ok(());
     }
-    let payload = format!("{{{}}}", parts.join(","));
+
+    let mut scope = crate::shards::WriteScope::for_parent(pool, asg.id).await?;    let payload = format!("{{{}}}", parts.join(","));
     let autograded = sub.grader_id.is_some_and(|g| g < 0);
     let user_id = if autograded { None } else { sub.grader_id };
     sqlx::query(
-        "INSERT INTO public.anonymous_or_moderation_events
+        "INSERT INTO anonymous_or_moderation_events
             (assignment_id, user_id, submission_id, event_type, payload, created_at, updated_at)
          VALUES ($1, $2, $3, 'submission_updated', $4::jsonb, $5, $5)",
     )
-    .bind(asg.id)
+    .bind(scope.stored(asg.id)?)
     .bind(user_id)
-    .bind(sub.id)
+    .bind(scope.stored(sub.id)?)
     .bind(&payload)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1793,19 +1802,20 @@ async fn delete_ignores_after_save(
     pool: &PgPool,
     sub: &SubmissionFullRow,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, sub.id).await?;
     if sub.submission_type.is_some() || sub.excused_bool() {
         sqlx::query(
-            "DELETE FROM public.ignores
+            "DELETE FROM ignores
              WHERE asset_type = 'Assignment' AND asset_id = $1 AND user_id = $2 AND purpose = 'submitting'",
         )
-        .bind(sub.assignment_id)
-        .bind(sub.user_id)
-        .execute(pool)
+        .bind(scope.stored(sub.assignment_id)?)
+        .bind(scope.stored(sub.user_id)?)
+        .execute(&mut *scope.tx)
         .await?;
 
         let any_needs_grading: bool = sqlx::query_scalar(
             "SELECT EXISTS(
-                SELECT 1 FROM public.submissions
+                SELECT 1 FROM submissions
                 WHERE assignment_id = $1
                   AND submission_type IS NOT NULL
                   AND (excused = FALSE OR excused IS NULL)
@@ -1814,20 +1824,21 @@ async fn delete_ignores_after_save(
                            AND (score IS NULL OR grade_matches_current_submission = FALSE)))
              )",
         )
-        .bind(sub.assignment_id)
-        .fetch_one(pool)
+        .bind(scope.stored(sub.assignment_id)?)
+        .fetch_one(&mut *scope.tx)
         .await?;
         if !any_needs_grading {
             sqlx::query(
-                "DELETE FROM public.ignores
+                "DELETE FROM ignores
                  WHERE asset_type = 'Assignment' AND asset_id = $1
                    AND purpose = 'grading' AND permanent = FALSE",
             )
-            .bind(sub.assignment_id)
-            .execute(pool)
+            .bind(scope.stored(sub.assignment_id)?)
+            .execute(&mut *scope.tx)
             .await?;
         }
     }
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2026,8 +2037,8 @@ pub async fn aggregate_checkpoint_submissions(
         }
     };
 
-    sqlx::query(
-        "UPDATE public.submissions SET
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, student_id).await?; let __r = sqlx::query(
+        "UPDATE submissions SET
             excused = $2,
             grade = $3,
             graded_at = $4::text::timestamp,
@@ -2063,8 +2074,8 @@ pub async fn aggregate_checkpoint_submissions(
     .bind(agg_submitted_at.map(WideTime::pg_literal))
     .bind(agg_updated_at.unwrap_or(now))
     .bind(&agg_wf)
-    .execute(pool)
-    .await?;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
 
     Ok(())
 }
@@ -2472,8 +2483,8 @@ async fn save_submission_with_callbacks(
 
     if any_changed {
         sub.updated_at = Some(now);
-        sqlx::query(
-            "UPDATE public.submissions SET
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, course.id).await?; let __r = sqlx::query(
+            "UPDATE submissions SET
                 body = $2,
                 url = $3,
                 grade = $4,
@@ -2517,7 +2528,7 @@ async fn save_submission_with_callbacks(
                 student_entered_score = CASE WHEN $42 THEN $43 ELSE student_entered_score END
              WHERE id = $1",
         )
-        .bind(sub.id)
+        .bind(scope.stored(sub.id)?)
         .bind(&sub.body)
         .bind(&sub.url)
         .bind(&sub.grade)
@@ -2526,12 +2537,12 @@ async fn save_submission_with_callbacks(
         .bind(&sub.submission_type)
         .bind(&sub.workflow_state)
         .bind(now)
-        .bind(sub.group_id)
+        .bind(scope.stored_opt(sub.group_id)?)
         .bind(sub.grade_matches_current_submission)
         .bind(sub.published_score)
         .bind(&sub.published_grade)
         .bind(sub.graded_at.map(WideTime::pg_literal))
-        .bind(sub.grader_id)
+        .bind(scope.stored_opt(sub.grader_id)?)
         .bind(sub.attempt)
         .bind(sub.excused)
         .bind(sub.graded_anonymously)
@@ -2539,29 +2550,29 @@ async fn save_submission_with_callbacks(
         .bind(sub.points_deducted)
         .bind(sub.seconds_late_override)
         .bind(sub.posted_at.map(WideTime::pg_literal))
-        .bind(sub.course_id)
-        .bind(sub.root_account_id)
+        .bind(scope.stored(sub.course_id)?)
+        .bind(scope.stored_opt(sub.root_account_id)?)
         .bind(sub.redo_request)
-        .bind(sub.custom_grade_status_id)
+        .bind(scope.stored_opt(sub.custom_grade_status_id)?)
         .bind(&sub.sticker)
         .bind(sub.body_word_count)
         .bind(&sub.lti_id)
-        .bind(sub.attachment_id)
+        .bind(scope.stored_opt(sub.attachment_id)?)
         .bind(&sub.attachment_ids)
         .bind(sub.processed)
         .bind(&sub.media_comment_id)
         .bind(&sub.media_comment_type)
-        .bind(sub.media_object_id)
+        .bind(scope.stored_opt(sub.media_object_id)?)
         .bind(&sub.turnitin_data)
         .bind(&sub.lti_user_id)
-        .bind(sub.proxy_submitter_id)
-        .bind(sub.real_submitter_id)
+        .bind(scope.stored_opt(sub.proxy_submitter_id)?)
+        .bind(scope.stored_opt(sub.real_submitter_id)?)
         .bind(&sub.resource_link_lookup_uuid)
-        .bind(sub.quiz_submission_id)
+        .bind(scope.stored_opt(sub.quiz_submission_id)?)
         .bind(sub.student_entered_score != before.student_entered_score)
         .bind(sub.student_entered_score)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     }
     if !any_changed {
         sub.updated_at = before.updated_at;
@@ -2604,11 +2615,11 @@ async fn save_submission_with_callbacks(
     if opts.completes_quiz {
         sub.workflow_state = "graded".to_string();
         sub.graded_at = Some(now.into());
-        sqlx::query("UPDATE public.submissions SET workflow_state = 'graded', graded_at = $2 WHERE id = $1")
-            .bind(sub.id)
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, course.id).await?; let __r = sqlx::query("UPDATE submissions SET workflow_state = 'graded', graded_at = $2 WHERE id = $1")
+            .bind(scope.stored(sub.id)?)
             .bind(now)
-            .execute(pool)
-            .await?;
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
         let nested = &[
             "updated_at",
             "workflow_state",
@@ -2800,10 +2811,10 @@ async fn save_submission_with_callbacks(
 
     // 14. after_save :delete_submission_drafts!, if: :saved_change_to_attempt?
     if !opts.suspend_delete_submission_drafts && sub.attempt != before.attempt {
-        sqlx::query("DELETE FROM public.submission_drafts WHERE submission_id = $1")
-            .bind(sub.id)
-            .execute(pool)
-            .await?;
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, course.id).await?; let __r = sqlx::query("DELETE FROM submission_drafts WHERE submission_id = $1")
+            .bind(scope.stored(sub.id)?)
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
     }
 
     // simply_versioned
@@ -3515,10 +3526,10 @@ async fn grade_student_full(
         };
 
         // `submission&.lti_result&.mark_reviewed!`
-        sqlx::query("UPDATE public.lti_results SET grading_progress = 'FullyGraded' WHERE submission_id = $1")
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?; let __r = sqlx::query("UPDATE lti_results SET grading_progress = 'FullyGraded' WHERE submission_id = $1")
             .bind(before.id)
-            .execute(pool)
-            .await?;
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
 
         // `return if submission.user != original_student && submission.excused?`
         if uid != original_student_id && before.excused_bool() {
@@ -4599,13 +4610,13 @@ async fn post_submissions_with(
         .collect();
 
     if !skip_updating_timestamp {
-        sqlx::query(
-            "UPDATE public.submissions SET posted_at = $2, updated_at = $2 WHERE id = ANY($1)",
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query(
+            "UPDATE submissions SET posted_at = $2, updated_at = $2 WHERE id = ANY($1)",
         )
         .bind(&sub_ids)
         .bind(now)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
         for event in notifications {
             if prev_unposted_ids.contains(&event.submission_id) {
                 crate::module_events::push(crate::module_events::ModuleEvent::GradeNotification(Box::new(event)));
@@ -4625,13 +4636,13 @@ async fn post_submissions_with(
     .fetch_all(pool)
     .await?;
     if !stream_item_ids.is_empty() {
-        sqlx::query(
-            "UPDATE public.stream_item_instances SET hidden = FALSE
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query(
+            "UPDATE stream_item_instances SET hidden = FALSE
              WHERE hidden = TRUE AND stream_item_id = ANY($1)",
         )
         .bind(&stream_item_ids)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     }
 
     // Unhide hidden submission_comments and refresh submission_comments_count
@@ -4643,18 +4654,18 @@ async fn post_submissions_with(
     .fetch_all(pool)
     .await?;
     if !hidden_comment_sub_ids.is_empty() {
-        sqlx::query(
-            "UPDATE public.submission_comments SET hidden = FALSE, updated_at = $2
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query(
+            "UPDATE submission_comments SET hidden = FALSE, updated_at = $2
              WHERE hidden = TRUE AND submission_id = ANY($1)",
         )
         .bind(&hidden_comment_sub_ids)
         .bind(now)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
 
-        sqlx::query(
-            "UPDATE public.submissions SET submission_comments_count = (
-                SELECT COUNT(*) FROM public.submission_comments sc
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query(
+            "UPDATE submissions SET submission_comments_count = (
+                SELECT COUNT(*) FROM submission_comments sc
                 WHERE sc.submission_id = submissions.id
                   AND sc.hidden = FALSE
                   AND sc.draft IS NOT TRUE
@@ -4662,8 +4673,8 @@ async fn post_submissions_with(
              ) WHERE id = ANY($1)",
         )
         .bind(&hidden_comment_sub_ids)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     }
 
     recompute_posted_scores(pool, assignment_id, course_id, &user_ids, recompute, now).await?;
@@ -4677,15 +4688,15 @@ async fn post_submissions_with(
     }
 
     if !skip_content_participation_refresh && !prev_unposted_ids.is_empty() {
-        sqlx::query(
-            "UPDATE public.content_participations SET workflow_state = 'unread', updated_at = $2
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query(
+            "UPDATE content_participations SET workflow_state = 'unread', updated_at = $2
              WHERE content_type = 'Submission' AND content_id = ANY($1)
                AND content_item = 'grade' AND workflow_state = 'read'",
         )
         .bind(&prev_unposted_ids)
         .bind(now)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
 
         refresh_submission_counts(pool, course_id, &user_ids, now).await?;
     }
@@ -4706,15 +4717,15 @@ pub async fn hide_submissions(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     if !skip_timestamp {
-        sqlx::query(
-            "UPDATE public.submissions SET posted_at = NULL, posted_comments_at = NULL, updated_at = $2
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query(
+            "UPDATE submissions SET posted_at = NULL, posted_comments_at = NULL, updated_at = $2
              WHERE id = ANY($1) AND assignment_id = $3 AND workflow_state <> 'deleted'",
         )
-        .bind(ids)
+        .bind(scope.stored_slice(ids)?)
         .bind(now)
-        .bind(assignment_id)
-        .execute(pool)
-        .await?;
+        .bind(scope.stored(assignment_id)?)
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     }
     if !skip_refresh {
         refresh_submission_counts(pool, course_id, users, now).await?;
@@ -4728,18 +4739,18 @@ pub async fn refresh_submission_counts(
 ) -> Result<(), sqlx::Error> {
     for uid in user_ids {
         let unread = sdb::compute_unread_submission_count(pool, course_id, *uid).await?;
-        sqlx::query(
-            "UPDATE public.content_participation_counts
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query(
+            "UPDATE content_participation_counts
              SET unread_count = $3, updated_at = $4
              WHERE context_type = 'Course' AND context_id = $1
                AND user_id = $2 AND content_type = 'Submission'",
         )
-        .bind(course_id)
+        .bind(scope.stored(course_id)?)
         .bind(uid)
         .bind(unread.max(0))
         .bind(now)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     }
     Ok(())
 }
@@ -4777,44 +4788,47 @@ async fn recompute_posted_scores(
 async fn update_muted_status(
     pool: &PgPool, assignment_id: i64, course_id: i64, now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    let local_assignment = scope.stored(assignment_id)?;
     // `update_muted_status!`
     let has_unposted: bool = sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.submissions
+            SELECT 1 FROM submissions
             WHERE assignment_id = $1 AND workflow_state <> 'deleted' AND posted_at IS NULL
          )",
     )
-    .bind(assignment_id)
-    .fetch_one(pool)
+    .bind(local_assignment)
+    .fetch_one(&mut *scope.tx)
     .await?;
     let muted_changed = sqlx::query(
-        "UPDATE public.assignments SET muted = $2, updated_at = $3
+        "UPDATE assignments SET muted = $2, updated_at = $3
          WHERE id = $1 AND COALESCE(muted, FALSE) IS DISTINCT FROM $2",
     )
-    .bind(assignment_id)
+    .bind(local_assignment)
     .bind(has_unposted)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?
     .rows_affected()
         > 0;
     if muted_changed {
         // `update!(muted:)`: simply_versioned and `touch_assignment_group`
-        let attrs = crate::assignment_versions::load_attrs(pool, assignment_id).await.map_err(|e| match e {
+        let attrs = crate::assignment_versions::load_row_attrs(&mut scope.tx, "assignments", local_assignment).await.map_err(|e| match e {
             crate::assignment_versions::VersionError::Db(e) => e,
             crate::assignment_versions::VersionError::Unsupported(r) => sqlx::Error::Protocol(r.into()),
         })?;
-        let mut tx = pool.begin().await?;
-        crate::assignment_versions::insert_version(&mut tx, assignment_id, &attrs.version_yaml(MUTED_SAVE_LEADING), now).await?;
-        tx.commit().await?;
+        crate::assignment_versions::insert_version(&mut scope.tx, local_assignment, &attrs.version_yaml(MUTED_SAVE_LEADING), now).await?;
         sqlx::query(
-            "UPDATE public.assignment_groups SET updated_at = $2
-             WHERE id = (SELECT assignment_group_id FROM public.assignments WHERE id = $1)",
+            "UPDATE assignment_groups SET updated_at = $2
+             WHERE id = (SELECT assignment_group_id FROM assignments WHERE id = $1)",
         )
-        .bind(assignment_id)
+        .bind(local_assignment)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    }
+    scope.tx.commit().await?;
+    if muted_changed {
         // `touch_context` (after the save's transaction commits)
         crate::assignments_store::touch_course(pool, course_id, now).await?;
     }
@@ -4838,13 +4852,13 @@ pub async fn post_submission_for_comment(
     // sees only committed rows: the statistics of the scores before this request
     crate::score_statistics::update(pool, course_id, now).await?;
     // `update!(posted_at:)`: its `before_save :set_lti_id` fills a missing lti_id
-    sqlx::query(
-        "UPDATE public.submissions SET posted_at = $2, updated_at = $2, lti_id = COALESCE(lti_id, gen_random_uuid()::text) WHERE id = $1",
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query(
+        "UPDATE submissions SET posted_at = $2, updated_at = $2, lti_id = COALESCE(lti_id, gen_random_uuid()::text) WHERE id = $1",
     )
-    .bind(submission_id)
+    .bind(scope.stored(submission_id)?)
     .bind(now)
-    .execute(pool)
-    .await?;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
     // the save's `on_update_send_to_streams` and `touch_user`, before
     // `handle_posted_at_changed` posts it
     if let Some(sub) = load_submission_by_id(pool, submission_id).await? {
@@ -4876,11 +4890,13 @@ pub async fn set_submission_comment_group_id(
     comment_id: i64,
     group_comment_id: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.submission_comments SET group_comment_id = $2 WHERE id = $1")
-        .bind(comment_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, comment_id).await?;
+    sqlx::query("UPDATE submission_comments SET group_comment_id = $2 WHERE id = $1")
+        .bind(scope.stored(comment_id)?)
         .bind(group_comment_id)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -5207,8 +5223,8 @@ pub async fn get_or_create_submissions_folder(
     } else {
         let pos = crate::files_store::next_folder_position(pool, root.id).await?;
         let full_name = format!("{root_full}/Submissions");
-        sqlx::query_scalar(
-            "INSERT INTO public.folders
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __raw = sqlx::query_scalar(
+            "INSERT INTO folders
                 (name, full_name, context_type, context_id, parent_folder_id,
                  submission_context_code, root_account_id, workflow_state, position, created_at, updated_at)
              VALUES ('Submissions', $1, $2, $3, $4, 'root', $5, 'visible', $6, $7, $7)
@@ -5216,13 +5232,13 @@ pub async fn get_or_create_submissions_folder(
         )
         .bind(&full_name)
         .bind(context_type)
-        .bind(context_id)
+        .bind(scope.stored(context_id)?)
         .bind(root.id)
-        .bind(root_account_id)
+        .bind(scope.stored(root_account_id)?)
         .bind(pos)
         .bind(now)
-        .fetch_one(pool)
-        .await?
+        .fetch_one(&mut *scope.tx)
+        .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; __r }
     };
 
     if context_type != "User" {
@@ -5253,8 +5269,8 @@ pub async fn get_or_create_submissions_folder(
         course_name.to_string()
     };
     let full_name = format!("{root_full}/Submissions/{name}");
-    sqlx::query_scalar(
-        "INSERT INTO public.folders
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query_scalar(
+        "INSERT INTO folders
             (name, full_name, context_type, context_id, parent_folder_id,
              submission_context_code, root_account_id, workflow_state, position, created_at, updated_at)
          VALUES ($1, $2, 'User', $3, $4, $5, $6, 'visible', $7, $8, $8)
@@ -5262,14 +5278,14 @@ pub async fn get_or_create_submissions_folder(
     )
     .bind(&name)
     .bind(&full_name)
-    .bind(context_id)
+    .bind(scope.stored(context_id)?)
     .bind(subs_root_id)
     .bind(&code)
-    .bind(root_account_id)
+    .bind(scope.stored(root_account_id)?)
     .bind(pos)
     .bind(now)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; Ok(__r) }
 }
 
 /// Port of `Lti::V1p1::Asset.opaque_identifier_for(student)` for a `User`.
@@ -5296,14 +5312,20 @@ pub async fn opaque_user_lti_id(
         shard * 10_000_000_000_000 + user_id
     };
     let candidate = canvas_core::token::hashed(&format!("user_{global_id}"), encryption_key);
-    let updated = sqlx::query(
-        "UPDATE public.users SET lti_context_id = $2, updated_at = $3
-         WHERE id = $1 AND lti_context_id IS NULL",
-    )
-    .bind(user_id)
-    .bind(&candidate)
-    .bind(now)
-    .execute(pool)
+    let updated: Result<_, sqlx::Error> = async {
+        let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+        let __r = sqlx::query(
+            "UPDATE users SET lti_context_id = $2, updated_at = $3
+             WHERE id = $1 AND lti_context_id IS NULL",
+        )
+        .bind(scope.stored(user_id)?)
+        .bind(&candidate)
+        .bind(now)
+        .execute(&mut *scope.tx)
+        .await?;
+        scope.tx.commit().await?;
+        Ok(__r)
+    }
     .await;
     match updated {
         Ok(_) => {
@@ -5317,15 +5339,15 @@ pub async fn opaque_user_lti_id(
         }
         Err(_) => {
             let fallback = generate_uuid_v4();
-            let _ = sqlx::query(
-                "UPDATE public.users SET lti_context_id = $2, updated_at = $3
+            let _ = { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+                "UPDATE users SET lti_context_id = $2, updated_at = $3
                  WHERE id = $1 AND lti_context_id IS NULL",
             )
-            .bind(user_id)
+            .bind(scope.stored(user_id)?)
             .bind(&fallback)
             .bind(now)
-            .execute(pool)
-            .await;
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
             Ok(fallback)
         }
     }
@@ -5569,11 +5591,11 @@ pub async fn submit_homework(
 
         if sub.cached_due_date.is_none() && opts.effective_due_date.is_some() && is_primary {
             // Seed cached_due_date if newly created without SubmissionLifecycleManager
-            sqlx::query("UPDATE public.submissions SET cached_due_date = $2 WHERE id = $1 AND cached_due_date IS NULL")
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?; let __r = sqlx::query("UPDATE submissions SET cached_due_date = $2 WHERE id = $1 AND cached_due_date IS NULL")
                 .bind(sub.id)
                 .bind(opts.effective_due_date)
-                .execute(pool)
-                .await?;
+                .execute(&mut *scope.tx)
+                .await?; scope.tx.commit().await?; __r };
             sub.cached_due_date = opts.effective_due_date;
         }
 
@@ -5724,8 +5746,8 @@ pub async fn submit_homework(
             .fetch_one(pool)
             .await?;
             if !exists {
-                sqlx::query(
-                    "INSERT INTO public.attachment_associations
+                { let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?; let __r = sqlx::query(
+                    "INSERT INTO attachment_associations
                         (context_type, context_id, attachment_id, user_id, context_concern,
                          root_account_id, created_at, updated_at)
                      VALUES ('Submission', $1, $2, NULL, NULL, $3, $4, $4)",
@@ -5734,8 +5756,8 @@ pub async fn submit_homework(
                 .bind(aid)
                 .bind(sub.root_account_id)
                 .bind(now)
-                .execute(pool)
-                .await?;
+                .execute(&mut *scope.tx)
+                .await?; scope.tx.commit().await?; __r };
             }
         }
 
@@ -5754,8 +5776,8 @@ pub async fn submit_homework(
                 let ctx_id = match draft_ctx_id {
                     Some(id) => id,
                     None => {
-                        sqlx::query_scalar(
-                            "INSERT INTO public.canvadocs_annotation_contexts
+                        { let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?; let __raw = sqlx::query_scalar(
+                            "INSERT INTO canvadocs_annotation_contexts
                                 (attachment_id, submission_id, root_account_id, launch_id,
                                  submission_attempt, created_at, updated_at)
                              VALUES ($1, $2, $3, $4, NULL, $5, $5)
@@ -5766,20 +5788,20 @@ pub async fn submit_homework(
                         .bind(asg.root_account_id)
                         .bind(generate_uuid_v4())
                         .bind(now)
-                        .fetch_one(pool)
-                        .await?
+                        .fetch_one(&mut *scope.tx)
+                        .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; __r }
                     }
                 };
-                sqlx::query(
-                    "UPDATE public.canvadocs_annotation_contexts
+                { let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?; let __r = sqlx::query(
+                    "UPDATE canvadocs_annotation_contexts
                      SET submission_attempt = $2, updated_at = $3
                      WHERE id = $1",
                 )
                 .bind(ctx_id)
                 .bind(sub.attempt)
                 .bind(now)
-                .execute(pool)
-                .await?;
+                .execute(&mut *scope.tx)
+                .await?; scope.tx.commit().await?; __r };
             }
         }
 
@@ -5798,13 +5820,13 @@ pub async fn submit_homework(
             .filter(|s| s.id != primary.id)
             .map(|s| s.id)
             .collect();
-        sqlx::query(
-            "DELETE FROM public.attachment_associations
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?; let __r = sqlx::query(
+            "DELETE FROM attachment_associations
              WHERE context_type = 'Submission' AND context_id = ANY($1) AND context_concern IS NULL",
         )
         .bind(&other_ids)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
 
         let source_assocs: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
             "SELECT attachment_id, user_id FROM public.attachment_associations
@@ -5815,8 +5837,8 @@ pub async fn submit_homework(
         .await?;
         for (att_id, uid) in source_assocs {
             for s in all_subs.iter().filter(|s| s.id != primary.id) {
-                sqlx::query(
-                    "INSERT INTO public.attachment_associations
+                { let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?; let __r = sqlx::query(
+                    "INSERT INTO attachment_associations
                         (context_type, context_id, attachment_id, user_id, context_concern,
                          root_account_id, created_at, updated_at)
                      VALUES ('Submission', $1, $2, $3, NULL, $4, $5, $5)",
@@ -5826,8 +5848,8 @@ pub async fn submit_homework(
                 .bind(uid)
                 .bind(s.root_account_id)
                 .bind(now)
-                .execute(pool)
-                .await?;
+                .execute(&mut *scope.tx)
+                .await?; scope.tx.commit().await?; __r };
             }
         }
     }
@@ -5901,11 +5923,11 @@ pub async fn submit_homework(
     }
 
     // `touch_context`
-    sqlx::query("UPDATE public.courses SET updated_at = $2 WHERE id = $1")
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?; let __r = sqlx::query("UPDATE courses SET updated_at = $2 WHERE id = $1")
         .bind(course.id)
         .bind(now)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
 
     let primary_late = primary.late(now, None);
     let primary_cached_due_date = primary.cached_due_date;
@@ -5932,21 +5954,23 @@ pub async fn update_submission_comment_extras(
     media_comment_type: Option<&str>,
     provisional_grade_id: Option<i64>,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, comment_id).await?;
     sqlx::query(
-        "UPDATE public.submission_comments
+        "UPDATE submission_comments
          SET attachment_ids = COALESCE($2, attachment_ids),
              media_comment_id = COALESCE($3, media_comment_id),
              media_comment_type = COALESCE($4, media_comment_type),
              provisional_grade_id = COALESCE($5, provisional_grade_id)
          WHERE id = $1",
     )
-    .bind(comment_id)
+    .bind(scope.stored(comment_id)?)
     .bind(attachment_ids)
     .bind(media_comment_id)
     .bind(media_comment_type)
-    .bind(provisional_grade_id)
-    .execute(pool)
+    .bind(scope.stored_opt(provisional_grade_id)?)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -6119,11 +6143,12 @@ pub async fn save_quiz_final_score(
     cleaned: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, sub_id).await?;
     let completing = qs.workflow_state == "pending_review";
     let completed = qs.is_completed();
     let qs_id = qs.id;
     sqlx::query(
-        "UPDATE public.quiz_submissions
+        "UPDATE quiz_submissions
          SET score = CASE WHEN $7 THEN $2 ELSE score END,
              fudge_points = CASE WHEN $7 THEN $3 ELSE fudge_points END,
              manually_scored = CASE WHEN $7 THEN $4 ELSE manually_scored END, kept_score = $2,
@@ -6141,27 +6166,28 @@ pub async fn save_quiz_final_score(
     .bind(now)
     .bind(completed)
     .bind(cleaned)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
     // `delete_ignores` (completed)
     if let Some(uid) = qs.user_id.filter(|_| completed) {
         sqlx::query(
-            "DELETE FROM public.ignores
+            "DELETE FROM ignores
              WHERE asset_type = 'Quizzes::Quiz' AND asset_id = $1 AND user_id = $2 AND purpose = 'submitting'",
         )
-        .bind(qs.quiz_id)
+        .bind(scope.stored(qs.quiz_id)?)
         .bind(uid)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
     }
     // `grade_submission!` when just completed
     if completing && !already_graded {
-        sqlx::query("UPDATE public.submissions SET workflow_state = 'graded', updated_at = $2 WHERE id = $1")
-            .bind(sub_id)
+        sqlx::query("UPDATE submissions SET workflow_state = 'graded', updated_at = $2 WHERE id = $1")
+            .bind(scope.stored(sub_id)?)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
     }
+    scope.tx.commit().await?;
     Ok(())
 }
 

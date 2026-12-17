@@ -65,7 +65,7 @@ pub async fn insert_config(
     now: NaiveDateTime,
 ) -> Result<(), DbError> {
     sqlx::query(
-        "INSERT INTO public.brand_configs (md5, variables, share, created_at, js_overrides, css_overrides, \
+        "INSERT INTO brand_configs (md5, variables, share, created_at, js_overrides, css_overrides, \
          mobile_js_overrides, mobile_css_overrides, parent_md5) VALUES ($1, $2, false, $3, $4, $5, $6, $7, $8)",
     )
     .bind(md5)
@@ -83,14 +83,16 @@ pub async fn insert_config(
 
 /// `BrandConfig.destroy_if_unused(md5)`.
 pub async fn destroy_if_unused(pool: &PgPool, md5: &str) -> Result<(), DbError> {
+    let mut tx = crate::shards::begin_write(pool).await?;
     sqlx::query(
-        "DELETE FROM public.brand_configs b WHERE md5 = $1 \
-         AND NOT EXISTS (SELECT 1 FROM public.accounts WHERE brand_config_md5 = b.md5) \
-         AND NOT EXISTS (SELECT 1 FROM public.shared_brand_configs WHERE brand_config_md5 = b.md5)",
+        "DELETE FROM brand_configs b WHERE md5 = $1 \
+         AND NOT EXISTS (SELECT 1 FROM accounts WHERE brand_config_md5 = b.md5) \
+         AND NOT EXISTS (SELECT 1 FROM shared_brand_configs WHERE brand_config_md5 = b.md5)",
     )
     .bind(md5)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -105,7 +107,7 @@ pub async fn create_progress(
     now: NaiveDateTime,
 ) -> Result<i64, DbError> {
     Ok(sqlx::query_scalar(
-        "INSERT INTO public.progresses (context_id, context_type, user_id, tag, completion, workflow_state, \
+        "INSERT INTO progresses (context_id, context_type, user_id, tag, completion, workflow_state, \
          message, created_at, updated_at) VALUES ($1, $2, $3, $4, 0, 'queued', $5, $6, $6) RETURNING id",
     )
     .bind(context_id)

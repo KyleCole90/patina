@@ -551,9 +551,9 @@ pub async fn insert_typed_version(
     let assignment_id = id;
     let number: i32 = sqlx::query_scalar(
         &format!(
-        "INSERT INTO public.{table} (versionable_id, versionable_type, number, yaml, created_at) \
+        "INSERT INTO {table} (versionable_id, versionable_type, number, yaml, created_at) \
          VALUES ($1, $4, \
-                 COALESCE((SELECT MAX(number) FROM public.versions \
+                 COALESCE((SELECT MAX(number) FROM versions \
                            WHERE versionable_type = $4 AND versionable_id = $1), 0) + 1, $2, $3) \
          RETURNING number",
         table = crate::assignment_versions::versions_table(assignment_id),
@@ -565,7 +565,7 @@ pub async fn insert_typed_version(
     .bind(versionable_type)
     .fetch_one(&mut **tx)
     .await?;
-    sqlx::query("DELETE FROM public.versions WHERE versionable_type = $3 AND versionable_id = $1 AND number <= $2")
+    sqlx::query("DELETE FROM versions WHERE versionable_type = $3 AND versionable_id = $1 AND number <= $2")
         .bind(assignment_id)
         .bind(number - keep)
         .bind(versionable_type)

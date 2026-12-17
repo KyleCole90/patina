@@ -47,20 +47,29 @@ pub async fn insert(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<BlackoutDateRow, Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
+    let mut __res: BlackoutDateRow = {
     sqlx::query_as(&format!(
-        "INSERT INTO public.blackout_dates \
+        "INSERT INTO blackout_dates \
            (context_type, context_id, start_date, end_date, event_title, created_at, updated_at, root_account_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $6, $7) RETURNING {COLS}"
     ))
     .bind(context_type)
-    .bind(context_id)
+    .bind(scope.stored(context_id)?)
     .bind(start_date)
     .bind(end_date)
     .bind(event_title)
     .bind(now)
-    .bind(root_account_id)
-    .fetch_one(pool)
+    .bind(scope.stored(root_account_id)?)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.context_id = scope.returned(__res.context_id)?;
+    __res.root_account_id = scope.returned(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update(
@@ -71,23 +80,34 @@ pub async fn update(
     event_title: &str,
     now: NaiveDateTime,
 ) -> Result<BlackoutDateRow, Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: BlackoutDateRow = {
     sqlx::query_as(&format!(
-        "UPDATE public.blackout_dates SET start_date = $2, end_date = $3, event_title = $4, updated_at = $5 \
+        "UPDATE blackout_dates SET start_date = $2, end_date = $3, event_title = $4, updated_at = $5 \
          WHERE id = $1 RETURNING {COLS}"
     ))
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(start_date)
     .bind(end_date)
     .bind(event_title)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.context_id = scope.returned(__res.context_id)?;
+    __res.root_account_id = scope.returned(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn delete(pool: &PgPool, id: i64) -> Result<(), Error> {
-    sqlx::query("DELETE FROM public.blackout_dates WHERE id = $1")
-        .bind(id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("DELETE FROM blackout_dates WHERE id = $1")
+        .bind(scope.stored(id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }

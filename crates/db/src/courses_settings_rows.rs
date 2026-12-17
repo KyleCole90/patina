@@ -431,7 +431,7 @@ pub async fn set_course_abstract_course_id(
     course_id: i64,
     abstract_course_id: i64,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.courses SET abstract_course_id = $1 WHERE id = $2")
+    sqlx::query("UPDATE courses SET abstract_course_id = $1 WHERE id = $2")
         .bind(abstract_course_id)
         .bind(course_id)
         .execute(&mut **tx)
@@ -516,11 +516,11 @@ pub async fn create_test_student_for_course(
     enr_uuids: &[String],
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
     let new_fake_id: i64 = sqlx::query_scalar(
         // `User.new(name:)` outside `process_as_sis` sticks the changed
         // sticky fields; the pseudonym's save adds its root account
-        "INSERT INTO public.users (
+        "INSERT INTO users (
             name, sortable_name, workflow_state, uuid, lti_context_id,
             preferences, root_account_ids, stuck_sis_fields, created_at, updated_at
          ) VALUES ('Test Student', 'Student, Test', 'registered', $1, $2,
@@ -530,32 +530,32 @@ pub async fn create_test_student_for_course(
     .bind(u_uuid)
     .bind(lti_id)
     .bind(now)
-    .bind(root_account_id)
-    .fetch_one(&mut *tx)
+    .bind(scope.stored(root_account_id)?)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     let unique_id = canvas_core::token::hashed(&format!("Test Student_{new_fake_id}"), enc_key);
     sqlx::query(
-        "INSERT INTO public.pseudonyms (
+        "INSERT INTO pseudonyms (
             user_id, account_id, workflow_state, unique_id, unique_id_normalized,
             crypted_password, password_salt, persistence_token, single_access_token,
             perishable_token, position, password_auto_generated, stuck_sis_fields, created_at, updated_at
          ) VALUES ($1, $2, 'active', $3, $3, '', '', $4, $5, $6, 1, true, 'unique_id,workflow_state', $7, $7)",
     )
     .bind(new_fake_id)
-    .bind(root_account_id)
+    .bind(scope.stored(root_account_id)?)
     .bind(&unique_id)
     .bind(p_tok)
     .bind(s_tok)
     .bind(per_tok)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
 
     let mut secs = section_ids.to_vec();
     if secs.is_empty() {
         let sec_id = crate::courses_rows::find_or_create_default_section(
-            &mut tx,
+            &mut scope.tx,
             course_id,
             root_account_id,
             course_name,
@@ -565,9 +565,10 @@ pub async fn create_test_student_for_course(
         secs.push(sec_id);
     }
     let uuids: Vec<&str> = (0..secs.len()).map(|i| enr_uuids.get(i).map(String::as_str).unwrap_or(u_uuid)).collect();
-    insert_test_student_enrollments(&mut tx, new_fake_id, course_id, root_account_id, sv_role_id, &secs, &uuids, now).await?;
-    tx.commit().await?;
-    Ok(new_fake_id)
+    insert_test_student_enrollments(&mut scope.tx, new_fake_id, course_id, root_account_id, sv_role_id, &secs, &uuids, now).await?;
+    let __res = scope.returned(new_fake_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `Course#enroll_user(fake, "StudentViewEnrollment", section:)` creating
@@ -586,7 +587,7 @@ pub async fn insert_test_student_enrollments(
     let mut ids = Vec::with_capacity(section_ids.len());
     for (sec_id, e_uuid) in section_ids.iter().zip(uuids) {
         let enr_id: i64 = sqlx::query_scalar(
-            "INSERT INTO public.enrollments (
+            "INSERT INTO enrollments (
                 user_id, course_id, course_section_id, type, workflow_state,
                 role_id, root_account_id, uuid, limit_privileges_to_course_section,
                 created_at, updated_at
@@ -605,7 +606,7 @@ pub async fn insert_test_student_enrollments(
         crate::enrollments_store::upsert_enrollment_state(&mut **tx, enr_id, root_account_id, "active", None, None, false, now)
             .await?;
         // the enrollment's `after_save :recalculate_enrollment_state` saves it once more
-        sqlx::query("UPDATE public.enrollment_states SET lock_version = 1 WHERE enrollment_id = $1 AND lock_version = 0")
+        sqlx::query("UPDATE enrollment_states SET lock_version = 1 WHERE enrollment_id = $1 AND lock_version = 0")
             .bind(enr_id)
             .execute(&mut **tx)
             .await?;

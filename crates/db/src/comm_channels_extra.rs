@@ -13,8 +13,10 @@ pub async fn reset_comm_channel_bounce_count(
     id: i64,
     now: NaiveDateTime,
 ) -> Result<AuthCommChannelRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: AuthCommChannelRow = {
     sqlx::query_as(
-        "UPDATE public.communication_channels
+        "UPDATE communication_channels
          SET bounce_count = 0, updated_at = $2
          WHERE id = $1
          RETURNING id, path, path_type, position, user_id, pseudonym_id, bounce_count,
@@ -24,10 +26,17 @@ pub async fn reset_comm_channel_bounce_count(
                    last_transient_bounce_details, confirmation_code_expires_at,
                    confirmation_sent_count, root_account_ids, confirmation_redirect",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    __res.pseudonym_id = scope.returned_opt(__res.pseudonym_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// First unretired push communication channel for `user_id`.
@@ -84,7 +93,7 @@ pub async fn soft_delete_notification_endpoint(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.notification_endpoints
+        "UPDATE notification_endpoints
          SET workflow_state = 'deleted', updated_at = $2
          WHERE id = $1",
     )
@@ -216,8 +225,9 @@ pub async fn count_bulk_channels(pool: &PgPool, f: &BulkFilter<'_>) -> Result<i6
 
 /// `matching_channels.update_all(workflow_state: "active")` for `BulkActions::Confirm#perform!`.
 pub async fn bulk_confirm_channels(pool: &PgPool, f: &BulkFilter<'_>) -> Result<u64, sqlx::Error> {
+    let mut tx = crate::shards::begin_write(pool).await?;
     let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
-        "UPDATE public.communication_channels SET workflow_state = 'active' WHERE id IN (SELECT cc.id FROM public.communication_channels cc",
+        "UPDATE communication_channels SET workflow_state = 'active' WHERE id IN (SELECT cc.id FROM communication_channels cc",
     );
     push_bulk_where(&mut qb, f);
     match (f.kind, f.desc) {
@@ -229,6 +239,7 @@ pub async fn bulk_confirm_channels(pool: &PgPool, f: &BulkFilter<'_>) -> Result<
     qb.push(" LIMIT ");
     qb.push_bind(f.limit);
     qb.push(")");
-    let res = qb.build().execute(pool).await?;
+    let res = qb.build().execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(res.rows_affected())
 }

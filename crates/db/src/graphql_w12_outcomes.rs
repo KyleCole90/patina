@@ -463,21 +463,21 @@ pub async fn update_rubric_data(
     points_possible: f64,
     now: NaiveDateTime,
 ) -> Result<(), crate::assignment_versions::VersionError> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE public.rubrics SET data = $2, points_possible = $3, updated_at = $4 WHERE id = $1")
-        .bind(rubric_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, rubric_id).await?;
+    sqlx::query("UPDATE rubrics SET data = $2, points_possible = $3, updated_at = $4 WHERE id = $1")
+        .bind(scope.stored(rubric_id)?)
         .bind(data)
         .bind(points_possible)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
     crate::outcomes_rubrics_writes::version_rubric(
-        &mut tx,
+        &mut scope.tx,
         rubric_id,
         &["data", "points_possible", "workflow_state", "context_code"],
         now,
     )
     .await?;
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(())
 }

@@ -286,8 +286,10 @@ pub struct StandardWrite {
 
 /// `INSERT` as `GradingStandard#save` on a new record does it.
 pub async fn insert_standard(pool: &PgPool, w: &StandardWrite, now: NaiveDateTime) -> Result<i64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, w.context_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.grading_standards
+        "INSERT INTO grading_standards
            (title, data, context_id, context_type, created_at, updated_at, user_id, usage_count,
             context_code, workflow_state, version, root_account_id, points_based, scaling_factor)
          VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8, $9, $10, $11, $12, $13::numeric(5,2))
@@ -295,44 +297,55 @@ pub async fn insert_standard(pool: &PgPool, w: &StandardWrite, now: NaiveDateTim
     )
     .bind(&w.title)
     .bind(&w.data)
-    .bind(w.context_id)
+    .bind(scope.stored(w.context_id)?)
     .bind(w.context_type)
     .bind(now)
-    .bind(w.user_id)
+    .bind(scope.stored_opt(w.user_id)?)
     .bind(w.usage_count as i32)
     .bind(&w.context_code)
     .bind(&w.workflow_state)
     .bind(w.version)
-    .bind(w.root_account_id)
+    .bind(scope.stored_opt(w.root_account_id)?)
     .bind(w.points_based)
     .bind(w.scaling_factor)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `UPDATE` of every column a grading standard save can change.
 pub async fn update_standard(pool: &PgPool, id: i64, w: &StandardWrite, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.grading_standards
+        "UPDATE grading_standards
          SET title = $2, data = $3, updated_at = $4, user_id = $5, usage_count = $6,
              context_code = $7, workflow_state = $8, version = $9, points_based = $10,
              scaling_factor = $11::numeric(5,2)
          WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(&w.title)
     .bind(&w.data)
     .bind(now)
-    .bind(w.user_id)
+    .bind(scope.stored_opt(w.user_id)?)
     .bind(w.usage_count as i32)
     .bind(&w.context_code)
     .bind(&w.workflow_state)
     .bind(w.version)
     .bind(w.points_based)
     .bind(w.scaling_factor)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -449,11 +462,17 @@ pub async fn name_of(pool: &PgPool, table: &str, id: i64) -> Result<Option<Optio
 
 /// `has_many :accounts, dependent: :nullify`, as `GradingStandard#destroy` runs it.
 pub async fn nullify_account_defaults(pool: &PgPool, standard: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.accounts SET grading_standard_id = NULL WHERE grading_standard_id = $1")
-        .bind(standard)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, standard).await?;
+    let __res = {
+    sqlx::query("UPDATE accounts SET grading_standard_id = NULL WHERE grading_standard_id = $1")
+        .bind(scope.stored(standard)?)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `course.grading_period_groups.any? { workflow_state == 'active' }`
@@ -582,7 +601,7 @@ pub async fn insert_group(
     now: NaiveDateTime,
 ) -> Result<Group, sqlx::Error> {
     sqlx::query_as(&format!(
-        "INSERT INTO public.grading_period_groups
+        "INSERT INTO grading_period_groups
            (account_id, root_account_id, title, weighted, display_totals_for_all_grading_periods,
             workflow_state, created_at, updated_at)
          VALUES ($1, $1, $2, $3, $4, 'active', $5, $5)
@@ -612,8 +631,8 @@ pub async fn course_first_active_group(pool: &PgPool, course_id: i64) -> Result<
 /// the course's root account (`set_root_account_id`).
 pub async fn insert_course_group(conn: &mut sqlx::PgConnection, course_id: i64, now: NaiveDateTime) -> Result<Group, sqlx::Error> {
     sqlx::query_as(&format!(
-        "INSERT INTO public.grading_period_groups (course_id, workflow_state, created_at, updated_at, root_account_id)
-         SELECT $1, 'active', $2, $2, courses.root_account_id FROM public.courses WHERE courses.id = $1
+        "INSERT INTO grading_period_groups (course_id, workflow_state, created_at, updated_at, root_account_id)
+         SELECT $1, 'active', $2, $2, courses.root_account_id FROM courses WHERE courses.id = $1
          RETURNING {GROUP_COLS}"
     ))
     .bind(course_id)
@@ -632,7 +651,7 @@ pub async fn update_group(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.grading_period_groups
+        "UPDATE grading_period_groups
          SET title = $2, weighted = $3, display_totals_for_all_grading_periods = $4, updated_at = $5
          WHERE id = $1
            AND (title, weighted, display_totals_for_all_grading_periods) IS DISTINCT FROM ($2, $3, $4)",
@@ -656,7 +675,7 @@ pub async fn set_group_terms(
 ) -> Result<(), sqlx::Error> {
     if !removed.is_empty() {
         sqlx::query(
-            "UPDATE public.enrollment_terms
+            "UPDATE enrollment_terms
              SET grading_period_group_id = NULL, updated_at = $2
              WHERE id = ANY($1) AND grading_period_group_id = $3",
         )
@@ -668,7 +687,7 @@ pub async fn set_group_terms(
     }
     if !added.is_empty() {
         sqlx::query(
-            "UPDATE public.enrollment_terms
+            "UPDATE enrollment_terms
              SET grading_period_group_id = $1, updated_at = $2
              WHERE id = ANY($3)",
         )
@@ -683,14 +702,14 @@ pub async fn set_group_terms(
 
 pub async fn soft_delete_group(conn: &mut sqlx::PgConnection, group_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.grading_period_groups SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
+        "UPDATE grading_period_groups SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
     )
     .bind(group_id)
     .bind(now)
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "UPDATE public.grading_periods
+        "UPDATE grading_periods
          SET workflow_state = 'deleted', updated_at = $2
          WHERE grading_period_group_id = $1 AND workflow_state = 'active'",
     )
@@ -699,7 +718,7 @@ pub async fn soft_delete_group(conn: &mut sqlx::PgConnection, group_id: i64, now
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "UPDATE public.enrollment_terms
+        "UPDATE enrollment_terms
          SET grading_period_group_id = NULL, updated_at = $2
          WHERE grading_period_group_id = $1",
     )
@@ -722,7 +741,7 @@ pub async fn insert_period(
     now: NaiveDateTime,
 ) -> Result<Period, sqlx::Error> {
     sqlx::query_as(&format!(
-        "INSERT INTO public.grading_periods
+        "INSERT INTO grading_periods
            (grading_period_group_id, root_account_id, title, start_date, end_date, close_date,
             weight, workflow_state, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8, $8)
@@ -751,7 +770,7 @@ pub async fn update_period(
     now: NaiveDateTime,
 ) -> Result<Period, sqlx::Error> {
     sqlx::query_as(&format!(
-        "UPDATE public.grading_periods
+        "UPDATE grading_periods
          SET title = $2, start_date = $3, end_date = $4, close_date = $5, weight = $6, updated_at = $7
          WHERE id = $1
          RETURNING {PERIOD_COLS}"
@@ -769,7 +788,7 @@ pub async fn update_period(
 
 pub async fn soft_delete_period(conn: &mut sqlx::PgConnection, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.grading_periods SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
+        "UPDATE grading_periods SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
     )
     .bind(id)
     .bind(now)
@@ -863,7 +882,7 @@ pub async fn soft_delete_period_scores(
     period_id: i64,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.scores SET workflow_state = 'deleted'
+        "UPDATE scores SET workflow_state = 'deleted'
          WHERE grading_period_id = $1 AND workflow_state = 'active'",
     )
     .bind(period_id)
@@ -880,7 +899,7 @@ pub async fn soft_delete_group_only(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.grading_period_groups SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
+        "UPDATE grading_period_groups SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
     )
     .bind(group_id)
     .bind(now)

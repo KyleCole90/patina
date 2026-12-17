@@ -59,12 +59,14 @@ pub async fn update_account_settings(
     settings_yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.accounts SET settings = $2, updated_at = $3 WHERE id = $1")
-        .bind(account_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?;
+    sqlx::query("UPDATE accounts SET settings = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(account_id)?)
         .bind(settings_yaml)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -103,7 +105,7 @@ pub async fn ensure_user_account_association_on(
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
     let inserted = sqlx::query(
-        "INSERT INTO public.user_account_associations (user_id, account_id, root_account_id, depth, created_at, updated_at)
+        "INSERT INTO user_account_associations (user_id, account_id, root_account_id, depth, created_at, updated_at)
          VALUES ($1, $2, $2, 0, $3, $3)
          ON CONFLICT (user_id, account_id) DO NOTHING",
     )
@@ -115,7 +117,7 @@ pub async fn ensure_user_account_association_on(
     .rows_affected()
         > 0;
     if !inserted {
-        sqlx::query("UPDATE public.user_account_associations SET depth = 0 WHERE user_id = $1 AND account_id = $2 AND depth > 0")
+        sqlx::query("UPDATE user_account_associations SET depth = 0 WHERE user_id = $1 AND account_id = $2 AND depth > 0")
             .bind(user_id)
             .bind(root_account_id)
             .execute(&mut *conn)
@@ -264,11 +266,13 @@ pub async fn user_is_fake_student(pool: &PgPool, user_id: i64) -> Result<bool, s
 
 // write-safety: `user.touch`; Rails' rerun touches it again
 pub async fn touch_user(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
-        .bind(user_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(user_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -282,19 +286,21 @@ pub async fn register_user_and_set_tz(
     if new_workflow_state.is_none() && new_time_zone.is_none() {
         return Ok(());
     }
-    sqlx::query(
-        "UPDATE public.users
+
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;    sqlx::query(
+        "UPDATE users
          SET workflow_state = COALESCE($2, workflow_state),
              time_zone = COALESCE($3, time_zone),
              updated_at = $4
          WHERE id = $1",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(new_workflow_state)
     .bind(new_time_zone)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -303,11 +309,13 @@ pub async fn update_user_last_logged_out(
     user_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET last_logged_out = $2 WHERE id = $1")
-        .bind(user_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    sqlx::query("UPDATE users SET last_logged_out = $2 WHERE id = $1")
+        .bind(scope.stored(user_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -472,12 +480,18 @@ pub async fn list_user_generated_tokens_page(
 
 /// `access_token.activate!`: `pending` to `active`.
 pub async fn activate_access_token(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.access_tokens SET workflow_state = 'active', updated_at = $2 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("UPDATE access_tokens SET workflow_state = 'active', updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn find_access_token_by_id_for_user(
@@ -572,18 +586,18 @@ pub async fn insert_access_token(
     pool: &PgPool,
     new: &NewAccessToken<'_>,
 ) -> Result<AuthAccessTokenRow, sqlx::Error> {
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.access_tokens
+    let id: i64 = { let mut scope = crate::shards::WriteScope::for_parent(pool, new.user_id).await?; let __raw = sqlx::query_scalar(
+        "INSERT INTO access_tokens
            (developer_key_id, user_id, real_user_id, root_account_id, workflow_state,
             purpose, crypted_token, token_hint, crypted_refresh_token, scopes,
             remember_access, expires_at, permanent_expires_at, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)
          RETURNING id",
     )
-    .bind(new.developer_key_id)
-    .bind(new.user_id)
-    .bind(new.real_user_id)
-    .bind(new.root_account_id)
+    .bind(scope.stored(new.developer_key_id)?)
+    .bind(scope.stored(new.user_id)?)
+    .bind(scope.stored_opt(new.real_user_id)?)
+    .bind(scope.stored(new.root_account_id)?)
     .bind(new.workflow_state)
     .bind(new.purpose)
     .bind(new.crypted_token)
@@ -594,8 +608,8 @@ pub async fn insert_access_token(
     .bind(new.expires_at)
     .bind(new.permanent_expires_at)
     .bind(new.now)
-    .fetch_one(pool)
-    .await?;
+    .fetch_one(&mut *scope.tx)
+    .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; __r };
 
     // AccessToken#queue_developer_key_token_count_increment skips keys
     // on Shard.default, which is the pool used here.
@@ -619,8 +633,8 @@ pub async fn update_access_token(
     crypted_refresh_token: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<AuthAccessTokenRow, sqlx::Error> {
-    sqlx::query(
-        "UPDATE public.access_tokens
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?; let __r = sqlx::query(
+        "UPDATE access_tokens
          SET purpose = $2,
              permanent_expires_at = $3,
              expires_at = $4,
@@ -632,7 +646,7 @@ pub async fn update_access_token(
              updated_at = $10
          WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(purpose)
     .bind(permanent_expires_at)
     .bind(expires_at)
@@ -642,8 +656,8 @@ pub async fn update_access_token(
     .bind(token_hint)
     .bind(crypted_refresh_token)
     .bind(now)
-    .execute(pool)
-    .await?;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
 
     find_access_token_by_id_for_user(pool, user_id, id)
         .await?
@@ -656,21 +670,21 @@ pub async fn soft_delete_access_token(
     user_id: i64,
     now: NaiveDateTime,
 ) -> Result<AuthAccessTokenRow, sqlx::Error> {
-    sqlx::query(
-        "UPDATE public.access_tokens SET workflow_state = 'deleted', updated_at = $2
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?; let __r = sqlx::query(
+        "UPDATE access_tokens SET workflow_state = 'deleted', updated_at = $2
          WHERE id = $1 AND workflow_state <> 'deleted'",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(now)
-    .execute(pool)
-    .await?;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
     // Retire any active notification endpoints attached to this token
-    let _ = sqlx::query(
-        "DELETE FROM public.notification_endpoints WHERE access_token_id = $1 AND workflow_state = 'active'",
+    let _ = { let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?; let __r = sqlx::query(
+        "DELETE FROM notification_endpoints WHERE access_token_id = $1 AND workflow_state = 'active'",
     )
-    .bind(id)
-    .execute(pool)
-    .await;
+    .bind(scope.stored(id)?)
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
 
     find_access_token_by_id_for_user(pool, user_id, id)
         .await?
@@ -683,15 +697,17 @@ pub async fn soft_delete_tokens_for_dev_key(
     developer_key_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
     sqlx::query(
-        "UPDATE public.access_tokens SET workflow_state = 'deleted', updated_at = $3
+        "UPDATE access_tokens SET workflow_state = 'deleted', updated_at = $3
          WHERE user_id = $1 AND developer_key_id = $2 AND workflow_state <> 'deleted'",
     )
-    .bind(user_id)
-    .bind(developer_key_id)
+    .bind(scope.stored(user_id)?)
+    .bind(scope.stored(developer_key_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -982,14 +998,14 @@ pub async fn insert_pseudonym_on(
     new: &NewPseudonym<'_>,
 ) -> Result<i64, sqlx::Error> {
     let next_pos: i32 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(position), 0) + 1 FROM public.pseudonyms WHERE user_id = $1",
+        "SELECT COALESCE(MAX(position), 0) + 1 FROM pseudonyms WHERE user_id = $1",
     )
     .bind(new.user_id)
     .fetch_one(&mut *conn)
     .await?;
 
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.pseudonyms
+        "INSERT INTO pseudonyms
            (user_id, account_id, workflow_state, unique_id, unique_id_normalized,
             crypted_password, password_salt, persistence_token, single_access_token,
             perishable_token, login_count, failed_login_count, reset_password_token,
@@ -1037,8 +1053,8 @@ pub async fn update_pseudonym(
     now: NaiveDateTime,
 ) -> Result<AuthPseudonymRow, sqlx::Error> {
     if let Some((crypted, salt, persistence, auto_gen)) = new_password {
-        sqlx::query(
-            "UPDATE public.pseudonyms
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?; let __r = sqlx::query(
+            "UPDATE pseudonyms
              SET unique_id = $2,
                  unique_id_normalized = $3,
                  workflow_state = $4,
@@ -1053,24 +1069,24 @@ pub async fn update_pseudonym(
                  updated_at = $13
              WHERE id = $1",
         )
-        .bind(id)
+        .bind(scope.stored(id)?)
         .bind(unique_id)
         .bind(unique_id_normalized)
         .bind(workflow_state)
         .bind(sis_user_id)
         .bind(integration_id)
-        .bind(authentication_provider_id)
+        .bind(scope.stored_opt(authentication_provider_id)?)
         .bind(declared_user_type)
         .bind(crypted)
         .bind(salt)
         .bind(persistence)
         .bind(auto_gen)
         .bind(now)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     } else {
-        sqlx::query(
-            "UPDATE public.pseudonyms
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?; let __r = sqlx::query(
+            "UPDATE pseudonyms
              SET unique_id = $2,
                  unique_id_normalized = $3,
                  workflow_state = $4,
@@ -1081,17 +1097,17 @@ pub async fn update_pseudonym(
                  updated_at = $9
              WHERE id = $1",
         )
-        .bind(id)
+        .bind(scope.stored(id)?)
         .bind(unique_id)
         .bind(unique_id_normalized)
         .bind(workflow_state)
         .bind(sis_user_id)
         .bind(integration_id)
-        .bind(authentication_provider_id)
+        .bind(scope.stored_opt(authentication_provider_id)?)
         .bind(declared_user_type)
         .bind(now)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     }
 
     find_pseudonym_by_id(pool, id)
@@ -1105,23 +1121,23 @@ pub async fn soft_delete_pseudonym(
     now: NaiveDateTime,
 ) -> Result<AuthPseudonymRow, sqlx::Error> {
     // `before_destroy :retire_channels`
-    let _ = sqlx::query(
-        "UPDATE public.communication_channels SET workflow_state = 'retired', updated_at = $2
+    let _ = { let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?; let __r = sqlx::query(
+        "UPDATE communication_channels SET workflow_state = 'retired', updated_at = $2
          WHERE pseudonym_id = $1 AND workflow_state <> 'retired'",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(now)
-    .execute(pool)
-    .await;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
 
-    sqlx::query(
-        "UPDATE public.pseudonyms SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?; let __r = sqlx::query(
+        "UPDATE pseudonyms SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2
          WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(now)
-    .execute(pool)
-    .await?;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
 
     find_pseudonym_by_id(pool, id)
         .await?
@@ -1136,10 +1152,11 @@ pub async fn record_pseudonym_successful_login(
     rehashed_password: Option<(&str, &str)>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, p.id).await?;
     let last_login_at = p.current_login_at;
     let last_login_ip = p.current_login_ip.as_deref();
     sqlx::query(
-        "UPDATE public.pseudonyms
+        "UPDATE pseudonyms
          SET login_count = login_count + 1,
              failed_login_count = 0,
              last_request_at = $2,
@@ -1153,7 +1170,7 @@ pub async fn record_pseudonym_successful_login(
              updated_at = $2
          WHERE id = $1",
     )
-    .bind(p.id)
+    .bind(scope.stored(p.id)?)
     .bind(now)
     .bind(last_login_at)
     .bind(last_login_ip)
@@ -1161,8 +1178,9 @@ pub async fn record_pseudonym_successful_login(
     .bind(new_persistence_token)
     .bind(rehashed_password.map(|(c, _)| c))
     .bind(rehashed_password.map(|(_, s)| s))
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1171,15 +1189,17 @@ pub async fn increment_pseudonym_failed_login(
     id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query(
-        "UPDATE public.pseudonyms
+        "UPDATE pseudonyms
          SET failed_login_count = failed_login_count + 1, updated_at = $2
          WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1188,13 +1208,15 @@ pub async fn suspend_pseudonym(
     id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query(
-        "UPDATE public.pseudonyms SET workflow_state = 'suspended', updated_at = $2 WHERE id = $1",
+        "UPDATE pseudonyms SET workflow_state = 'suspended', updated_at = $2 WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1210,26 +1232,27 @@ pub async fn insert_authentication_audit(
     created_at: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let table = crate::auditors::partition("auditor_authentication_records", created_at);
-    let mut conn = pool.acquire().await?;
-    let target = if crate::auditors::partition_exists(&mut conn, &table).await? {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?;
+    let target = if crate::auditors::partition_exists(&mut scope.tx, &table).await? {
         table
     } else {
         "auditor_authentication_records".to_string()
     };
     sqlx::query(&format!(
-        "INSERT INTO public.{target}
+        "INSERT INTO {target}
            (uuid, account_id, event_type, pseudonym_id, request_id, user_id, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7)"
     ))
     .bind(uuid)
-    .bind(account_id)
+    .bind(scope.stored(account_id)?)
     .bind(event_type)
-    .bind(pseudonym_id)
+    .bind(scope.stored(pseudonym_id)?)
     .bind(request_id)
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(created_at)
-    .execute(&mut *conn)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1439,38 +1462,42 @@ pub async fn insert_comm_channel(
     root_account_ids: &[i64],
     now: NaiveDateTime,
 ) -> Result<AuthCommChannelRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
     let next_pos: i32 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(position), 0) + 1 FROM public.communication_channels WHERE user_id = $1",
+        "SELECT COALESCE(MAX(position), 0) + 1 FROM communication_channels WHERE user_id = $1",
     )
-    .bind(user_id)
-    .fetch_one(pool)
+    .bind(scope.stored(user_id)?)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
-    let mut tx = pool.begin().await?;
     let cc: AuthCommChannelRow = sqlx::query_as(&format!(
-        "INSERT INTO public.communication_channels
+        "INSERT INTO communication_channels
            (user_id, path, path_type, position, bounce_count, workflow_state,
             confirmation_code, build_pseudonym_on_confirm, confirmation_sent_count,
             root_account_ids, created_at, updated_at)
          VALUES ($1, $2, $3, $4, 0, $5, $6, $7, 0, $8, $9, $9)
          RETURNING {CC_COLS}"
     ))
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(path)
     .bind(path_type)
     .bind(next_pos)
     .bind(workflow_state)
     .bind(confirmation_code)
     .bind(build_pseudonym_on_confirm)
-    .bind(root_account_ids)
+    .bind(scope.stored_slice(root_account_ids)?)
     .bind(now)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
     if workflow_state == "active" {
-        crate::registration_rows::build_policies_for_channel(&mut tx, cc.id, now).await?;
+        crate::registration_rows::build_policies_for_channel(&mut scope.tx, cc.id, now).await?;
     }
-    tx.commit().await?;
-    Ok(cc)
+    let mut __res = cc;
+    __res.id = scope.returned(__res.id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    __res.pseudonym_id = scope.returned_opt(__res.pseudonym_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1484,9 +1511,9 @@ pub async fn update_comm_channel_reactivate(
     root_account_ids: &[i64],
     now: NaiveDateTime,
 ) -> Result<AuthCommChannelRow, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     let cc: AuthCommChannelRow = sqlx::query_as(&format!(
-        "UPDATE public.communication_channels
+        "UPDATE communication_channels
          SET path = $2,
              workflow_state = $3,
              confirmation_code = COALESCE($4, confirmation_code),
@@ -1496,20 +1523,24 @@ pub async fn update_comm_channel_reactivate(
          WHERE id = $1
          RETURNING {CC_COLS}"
     ))
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(path)
     .bind(workflow_state)
     .bind(confirmation_code)
     .bind(build_pseudonym_on_confirm)
-    .bind(root_account_ids)
+    .bind(scope.stored_slice(root_account_ids)?)
     .bind(now)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
     if workflow_state == "active" {
-        crate::registration_rows::build_policies_for_channel(&mut tx, cc.id, now).await?;
+        crate::registration_rows::build_policies_for_channel(&mut scope.tx, cc.id, now).await?;
     }
-    tx.commit().await?;
-    Ok(cc)
+    let mut __res = cc;
+    __res.id = scope.returned(__res.id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    __res.pseudonym_id = scope.returned_opt(__res.pseudonym_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn retire_comm_channel(
@@ -1517,16 +1548,25 @@ pub async fn retire_comm_channel(
     id: i64,
     now: NaiveDateTime,
 ) -> Result<AuthCommChannelRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: AuthCommChannelRow = {
     sqlx::query_as(&format!(
-        "UPDATE public.communication_channels
+        "UPDATE communication_channels
          SET workflow_state = 'retired', updated_at = $2
          WHERE id = $1
          RETURNING {CC_COLS}"
     ))
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    __res.pseudonym_id = scope.returned_opt(__res.pseudonym_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn increment_cc_confirmation_sent_count(
@@ -1534,15 +1574,17 @@ pub async fn increment_cc_confirmation_sent_count(
     id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query(
-        "UPDATE public.communication_channels
+        "UPDATE communication_channels
          SET confirmation_sent_count = confirmation_sent_count + 1, updated_at = $2
          WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1553,19 +1595,21 @@ pub async fn update_cc_forgot_password_code(
     expires_at: NaiveDateTime,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query(
-        "UPDATE public.communication_channels
+        "UPDATE communication_channels
          SET confirmation_code = $2,
              confirmation_code_expires_at = $3,
              updated_at = $4
          WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(confirmation_code)
     .bind(expires_at)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1760,14 +1804,16 @@ pub async fn deselect_parent_registration(
     account_id: i64,
     exclude_id: Option<i64>,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?;
     sqlx::query(
-        "UPDATE public.authentication_providers SET parent_registration = FALSE
+        "UPDATE authentication_providers SET parent_registration = FALSE
          WHERE account_id = $1 AND ($2::bigint IS NULL OR id <> $2)",
     )
-    .bind(account_id)
-    .bind(exclude_id)
-    .execute(pool)
+    .bind(scope.stored(account_id)?)
+    .bind(scope.stored_opt(exclude_id)?)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1777,39 +1823,43 @@ pub async fn soft_delete_auth_provider(
     id: i64,
     now: NaiveDateTime,
 ) -> Result<AuthProviderRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     // Decrement positions above the removed item
     let old_pos: Option<i32> = sqlx::query_scalar(
-        "SELECT position FROM public.authentication_providers WHERE id = $1",
+        "SELECT position FROM authentication_providers WHERE id = $1",
     )
-    .bind(id)
-    .fetch_optional(pool)
+    .bind(scope.stored(id)?)
+    .fetch_optional(&mut *scope.tx)
     .await?
     .flatten();
 
     let row: AuthProviderRow = sqlx::query_as(&format!(
-        "UPDATE public.authentication_providers
+        "UPDATE authentication_providers
          SET workflow_state = 'deleted', position = NULL, updated_at = $2
          WHERE id = $1
          RETURNING {AP_COLS}"
     ))
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     if let Some(pos) = old_pos {
         let _ = sqlx::query(
-            "UPDATE public.authentication_providers
+            "UPDATE authentication_providers
              SET position = position - 1
              WHERE account_id = $1 AND workflow_state <> 'deleted' AND position > $2",
         )
-        .bind(account_id)
+        .bind(scope.stored(account_id)?)
         .bind(pos)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await;
     }
 
-    Ok(row)
+    let mut __res = row;
+    __res.id = scope.returned(__res.id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn move_auth_provider_to_position(
@@ -1835,14 +1885,14 @@ pub async fn move_auth_provider_to_position(
     for (i, p) in active.iter().enumerate() {
         let new_pos = (i + 1) as i32;
         if p.position != Some(new_pos) {
-            sqlx::query(
-                "UPDATE public.authentication_providers SET position = $2, updated_at = $3 WHERE id = $1",
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?; let __r = sqlx::query(
+                "UPDATE authentication_providers SET position = $2, updated_at = $3 WHERE id = $1",
             )
             .bind(p.id)
             .bind(new_pos)
             .bind(now)
-            .execute(pool)
-            .await?;
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
         }
     }
     find_auth_provider_by_id_any(pool, id)
@@ -1855,16 +1905,18 @@ pub async fn insert_auth_provider(
     p: &AuthProviderRow,
     now: NaiveDateTime,
 ) -> Result<AuthProviderRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, p.id).await?;
+    let mut __res: AuthProviderRow = {
     let next_pos: i32 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(position), 0) + 1 FROM public.authentication_providers
+        "SELECT COALESCE(MAX(position), 0) + 1 FROM authentication_providers
          WHERE account_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(p.account_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     sqlx::query_as(&format!(
-        "INSERT INTO public.authentication_providers
+        "INSERT INTO authentication_providers
            (account_id, auth_type, workflow_state, position, auth_port, auth_host, auth_base,
             auth_username, auth_crypted_password, auth_password_salt, auth_over_tls, log_in_url,
             log_out_url, identifier_format, certificate_fingerprint, entity_id, auth_filter,
@@ -1901,8 +1953,13 @@ pub async fn insert_auth_provider(
     .bind(&p.internal_ca)
     .bind(p.verify_tls_cert_opt_in)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_auth_provider(
@@ -1910,8 +1967,10 @@ pub async fn update_auth_provider(
     p: &AuthProviderRow,
     now: NaiveDateTime,
 ) -> Result<AuthProviderRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, p.id).await?;
+    let mut __res: AuthProviderRow = {
     sqlx::query_as(&format!(
-        "UPDATE public.authentication_providers
+        "UPDATE authentication_providers
          SET auth_port = $2, auth_host = $3, auth_base = $4, auth_username = $5,
              auth_crypted_password = $6, auth_password_salt = $7, auth_over_tls = $8,
              log_in_url = $9, log_out_url = $10, identifier_format = $11,
@@ -1923,7 +1982,7 @@ pub async fn update_auth_provider(
          WHERE id = $1
          RETURNING {AP_COLS}"
     ))
-    .bind(p.id)
+    .bind(scope.stored(p.id)?)
     .bind(p.auth_port)
     .bind(&p.auth_host)
     .bind(&p.auth_base)
@@ -1947,8 +2006,13 @@ pub async fn update_auth_provider(
     .bind(&p.internal_ca)
     .bind(p.verify_tls_cert_opt_in)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn soft_delete_pseudonyms_for_auth_provider(
@@ -1956,15 +2020,17 @@ pub async fn soft_delete_pseudonyms_for_auth_provider(
     auth_provider_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, auth_provider_id).await?;
     sqlx::query(
-        "UPDATE public.pseudonyms
+        "UPDATE pseudonyms
          SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2
          WHERE authentication_provider_id = $1 AND workflow_state <> 'deleted'",
     )
-    .bind(auth_provider_id)
+    .bind(scope.stored(auth_provider_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2009,16 +2075,16 @@ pub async fn ensure_terms_of_service(
     passive: bool,
     now: NaiveDateTime,
 ) -> Result<(String, bool), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO public.terms_of_services (terms_type, passive, account_id, workflow_state, created_at, updated_at)
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?; let __r = sqlx::query(
+        "INSERT INTO terms_of_services (terms_type, passive, account_id, workflow_state, created_at, updated_at)
          VALUES ('default', $2, $1, 'active', $3, $3)
          ON CONFLICT (account_id) DO NOTHING",
     )
-    .bind(account_id)
+    .bind(scope.stored(account_id)?)
     .bind(passive)
     .bind(now)
-    .execute(pool)
-    .await?;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
     sqlx::query_as("SELECT terms_type, passive FROM public.terms_of_services WHERE account_id = $1")
         .bind(account_id)
         .fetch_one(pool)
@@ -2127,11 +2193,14 @@ pub async fn list_one_time_passwords(
 }
 
 pub async fn delete_one_time_passwords(pool: &PgPool, user_id: i64) -> Result<u64, sqlx::Error> {
-    let r = sqlx::query("DELETE FROM public.one_time_passwords WHERE user_id = $1")
-        .bind(user_id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let r = sqlx::query("DELETE FROM one_time_passwords WHERE user_id = $1")
+        .bind(scope.stored(user_id)?)
+        .execute(&mut *scope.tx)
         .await?;
-    Ok(r.rows_affected())
+    let __res = r.rows_affected();
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn insert_one_time_password(
@@ -2140,16 +2209,24 @@ pub async fn insert_one_time_password(
     code: &str,
     now: NaiveDateTime,
 ) -> Result<OneTimePasswordRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let mut __res: OneTimePasswordRow = {
     sqlx::query_as(
-        "INSERT INTO public.one_time_passwords (user_id, code, used, created_at, updated_at)
+        "INSERT INTO one_time_passwords (user_id, code, used, created_at, updated_at)
          VALUES ($1, $2, false, $3, $3)
          RETURNING id, user_id, code, used",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(code)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `user.otp_secret_key = nil; user.otp_communication_channel = nil; user.save!`
@@ -2158,8 +2235,9 @@ pub async fn clear_user_mfa(
     user_id: i64,
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
     let r = sqlx::query(
-        "UPDATE public.users
+        "UPDATE users
          SET otp_secret_key_enc = NULL, otp_secret_key_salt = NULL,
              otp_communication_channel_id = NULL,
              preferences = COALESCE(preferences, E'--- {}\n'),
@@ -2167,11 +2245,13 @@ pub async fn clear_user_mfa(
          WHERE id = $1
            AND (otp_secret_key_enc IS NOT NULL OR otp_secret_key_salt IS NOT NULL OR otp_communication_channel_id IS NOT NULL)",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
-    Ok(r.rows_affected() > 0)
+    let __res = r.rows_affected() > 0;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn find_comm_channel_by_confirmation_code(
@@ -2230,12 +2310,14 @@ pub async fn find_active_auth_provider_by_entity_and_issuer(
 /// `AuthenticationProvider#save!` after `settings` changed in memory (a
 /// login's forced JWKS download).
 pub async fn update_auth_provider_settings(pool: &PgPool, id: i64, settings: &str, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.authentication_providers SET settings = $2::jsonb, updated_at = $3 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE authentication_providers SET settings = $2::jsonb, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(settings)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 

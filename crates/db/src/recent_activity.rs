@@ -207,11 +207,11 @@ pub async fn record(
 
     match action {
         UpdateAction::LastOnly => {
-            sqlx::query(
-                "UPDATE public.enrollments
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, enrollment.id).await?; let __r = sqlx::query(
+                "UPDATE enrollments
                  SET last_activity_at = $1
                  WHERE id IN (
-                   SELECT id FROM public.enrollments
+                   SELECT id FROM enrollments
                    WHERE course_id = $2
                      AND user_id = $3
                      AND (last_activity_at IS NULL OR last_activity_at < $4)
@@ -220,11 +220,11 @@ pub async fn record(
                  )",
             )
             .bind(as_of)
-            .bind(enrollment.course_id)
-            .bind(enrollment.user_id)
+            .bind(scope.stored(enrollment.course_id)?)
+            .bind(scope.stored(enrollment.user_id)?)
             .bind(cutoff)
-            .execute(pool)
-            .await?;
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
         }
         UpdateAction::IncrementTotal { elapsed_secs } => {
             let max_total: i64 = sqlx::query_scalar(
@@ -240,11 +240,11 @@ pub async fn record(
                 .saturating_add(elapsed_secs)
                 .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
 
-            sqlx::query(
-                "UPDATE public.enrollments
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, enrollment.id).await?; let __r = sqlx::query(
+                "UPDATE enrollments
                  SET last_activity_at = $1, total_activity_time = $2
                  WHERE id IN (
-                   SELECT id FROM public.enrollments
+                   SELECT id FROM enrollments
                    WHERE course_id = $3
                      AND user_id = $4
                      AND (last_activity_at IS NULL OR last_activity_at < $5)
@@ -254,11 +254,11 @@ pub async fn record(
             )
             .bind(as_of)
             .bind(new_total)
-            .bind(enrollment.course_id)
-            .bind(enrollment.user_id)
+            .bind(scope.stored(enrollment.course_id)?)
+            .bind(scope.stored(enrollment.user_id)?)
             .bind(cutoff)
-            .execute(pool)
-            .await?;
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
         }
     }
     Ok(true)

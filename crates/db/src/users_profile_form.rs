@@ -28,8 +28,10 @@ pub async fn update_user(
     stuck_sis_fields: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.users
+        "UPDATE users
          SET name = $2, short_name = $3, sortable_name = $4, time_zone = $5, locale = $6,
              pronouns = $7, subscribe_to_emails = $8, stuck_sis_fields = $9, updated_at = $10,
              preferences = $11, show_user_services = $12,
@@ -38,7 +40,7 @@ pub async fn update_user(
              avatar_state = CASE WHEN $13 THEN 'approved' ELSE avatar_state END
          WHERE id = $1",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(name)
     .bind(short_name)
     .bind(sortable_name)
@@ -51,9 +53,13 @@ pub async fn update_user(
     .bind(preferences)
     .bind(show_user_services)
     .bind(clear_avatar)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `@user.communication_channels.email.active.where(id:).first`.
@@ -78,29 +84,29 @@ pub async fn move_channel_to_top(
     position: i32,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let top: Option<i32> = sqlx::query_scalar("SELECT MIN(position) FROM public.communication_channels WHERE user_id = $1")
-        .bind(user_id)
-        .fetch_one(&mut *tx)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let top: Option<i32> = sqlx::query_scalar("SELECT MIN(position) FROM communication_channels WHERE user_id = $1")
+        .bind(scope.stored(user_id)?)
+        .fetch_one(&mut *scope.tx)
         .await?;
     if let Some(top) = top.filter(|t| *t < position) {
         sqlx::query(
-            "UPDATE public.communication_channels SET position = position + 1
+            "UPDATE communication_channels SET position = position + 1
              WHERE user_id = $1 AND position BETWEEN $2 AND $3",
         )
-        .bind(user_id)
+        .bind(scope.stored(user_id)?)
         .bind(top)
         .bind(position - 1)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
-        sqlx::query("UPDATE public.communication_channels SET position = $1, updated_at = $2 WHERE id = $3")
+        sqlx::query("UPDATE communication_channels SET position = $1, updated_at = $2 WHERE id = $3")
             .bind(top)
             .bind(now)
-            .bind(cc_id)
-            .execute(&mut *tx)
+            .bind(scope.stored(cc_id)?)
+            .execute(&mut *scope.tx)
             .await?;
     }
-    tx.commit().await
+    scope.tx.commit().await
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -148,9 +154,11 @@ pub async fn active_provider_ids(pool: &PgPool, account_id: i64, auth_type: &str
 /// Pseudonym#infer_auth_provider saves a newly inferred provider on
 /// successful verification before validating the proposed login changes.
 pub async fn set_inferred_provider(pool: &PgPool, id: i64, provider: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.pseudonyms SET authentication_provider_id = $2, updated_at = $3
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE pseudonyms SET authentication_provider_id = $2, updated_at = $3
                  WHERE id = $1 AND authentication_provider_id IS NULL")
-        .bind(id).bind(provider).bind(now).execute(pool).await.map(drop)
+        .bind(scope.stored(id)?).bind(scope.stored(provider)?).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await
 }
 
 /// Authlogic's `password=` (new hash and salt, reset persistence token).
@@ -164,25 +172,31 @@ pub async fn set_pseudonym_password(
     login: Option<(&str, &str)>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.pseudonyms
+        "UPDATE pseudonyms
          SET crypted_password = $2, password_salt = $3, persistence_token = $4,
              password_auto_generated = false, updated_at = $5,
              authentication_provider_id = COALESCE(authentication_provider_id, $6),
              unique_id = COALESCE($7, unique_id), unique_id_normalized = COALESCE($8, unique_id_normalized)
          WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(crypted)
     .bind(salt)
     .bind(persistence_token)
     .bind(now)
-    .bind(inferred_provider)
+    .bind(scope.stored_opt(inferred_provider)?)
     .bind(login.map(|l| l.0))
     .bind(login.map(|l| l.1))
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `user.communication_channel`: the first unretired channel.

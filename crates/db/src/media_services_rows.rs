@@ -113,18 +113,20 @@ pub async fn insert_draft_annotation_context(
     launch_id: &str,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?;
     sqlx::query(
-        "INSERT INTO public.canvadocs_annotation_contexts
+        "INSERT INTO canvadocs_annotation_contexts
            (attachment_id, submission_id, root_account_id, launch_id, submission_attempt, created_at, updated_at)
          VALUES ($1, $2, $3, $4, NULL, $5, $5)",
     )
-    .bind(attachment_id)
-    .bind(submission_id)
-    .bind(root_account_id)
+    .bind(scope.stored(attachment_id)?)
+    .bind(scope.stored(submission_id)?)
+    .bind(scope.stored(root_account_id)?)
     .bind(launch_id)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -148,11 +150,13 @@ pub async fn quiz_assignment_submission(
 
 /// `self.submission = ...` on a quiz submission that has none yet.
 pub async fn link_quiz_submission(pool: &PgPool, quiz_submission_id: i64, submission_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.quiz_submissions SET submission_id = $1 WHERE id = $2 AND submission_id IS NULL")
-        .bind(submission_id)
-        .bind(quiz_submission_id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, submission_id).await?;
+    sqlx::query("UPDATE quiz_submissions SET submission_id = $1 WHERE id = $2 AND submission_id IS NULL")
+        .bind(scope.stored(submission_id)?)
+        .bind(scope.stored(quiz_submission_id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 

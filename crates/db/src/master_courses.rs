@@ -962,42 +962,42 @@ pub async fn mark_downstream_raw(
     if entries.is_empty() {
         return Ok(false);
     }
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, content_id).await?;
     let row: Option<(i64, Option<String>)> = sqlx::query_as(
         "SELECT id, downstream_changes
-         FROM public.master_courses_child_content_tags
+         FROM master_courses_child_content_tags
          WHERE content_type = $1 AND content_id = $2
          ORDER BY id ASC
          LIMIT 1
          FOR UPDATE",
     )
     .bind(content_type)
-    .bind(content_id)
-    .fetch_optional(&mut *tx)
+    .bind(scope.stored(content_id)?)
+    .fetch_optional(&mut *scope.tx)
     .await?;
 
     let Some((tag_id, raw_dc)) = row else {
-        tx.commit().await?;
+        scope.tx.commit().await?;
         return Ok(false);
     };
     let existing = parse_downstream_changes(raw_dc.as_deref());
     let owned: Vec<String> = entries.iter().map(|s| (*s).to_string()).collect();
     let Some(updated) = merge_raw_downstream_entries(&existing, &owned) else {
-        tx.commit().await?;
+        scope.tx.commit().await?;
         return Ok(false);
     };
     let encoded = encode_downstream_changes(&updated);
     sqlx::query(
-        "UPDATE public.master_courses_child_content_tags
+        "UPDATE master_courses_child_content_tags
          SET downstream_changes = $2, updated_at = $3
          WHERE id = $1",
     )
     .bind(tag_id)
     .bind(&encoded)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(true)
 }
 
@@ -1064,41 +1064,41 @@ pub async fn mark_downstream_changes(
     deleted: bool,
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, content_id).await?;
     let row: Option<(i64, Option<String>)> = sqlx::query_as(
         "SELECT id, downstream_changes
-         FROM public.master_courses_child_content_tags
+         FROM master_courses_child_content_tags
          WHERE content_type = $1 AND content_id = $2
          ORDER BY id ASC
          LIMIT 1
          FOR UPDATE",
     )
     .bind(content_type)
-    .bind(content_id)
-    .fetch_optional(&mut *tx)
+    .bind(scope.stored(content_id)?)
+    .fetch_optional(&mut *scope.tx)
     .await?;
 
     let Some((tag_id, raw_dc)) = row else {
-        tx.commit().await?;
+        scope.tx.commit().await?;
         return Ok(false);
     };
     let existing = parse_downstream_changes(raw_dc.as_deref());
     let Some(updated) = merge_downstream_changes(&existing, model, changed_cols, deleted) else {
-        tx.commit().await?;
+        scope.tx.commit().await?;
         return Ok(false);
     };
     let encoded = encode_downstream_changes(&updated);
     sqlx::query(
-        "UPDATE public.master_courses_child_content_tags
+        "UPDATE master_courses_child_content_tags
          SET downstream_changes = $2, updated_at = $3
          WHERE id = $1",
     )
     .bind(tag_id)
     .bind(&encoded)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(true)
 }
 
@@ -1112,22 +1112,22 @@ pub async fn mark_collection_downstream_changes(
     is_create_or_destroy: bool,
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, owner_content_id).await?;
     let row: Option<(i64, Option<String>)> = sqlx::query_as(
         "SELECT id, downstream_changes
-         FROM public.master_courses_child_content_tags
+         FROM master_courses_child_content_tags
          WHERE content_type = $1 AND content_id = $2
          ORDER BY id ASC
          LIMIT 1
          FOR UPDATE",
     )
     .bind(owner_content_type)
-    .bind(owner_content_id)
-    .fetch_optional(&mut *tx)
+    .bind(scope.stored(owner_content_id)?)
+    .fetch_optional(&mut *scope.tx)
     .await?;
 
     let Some((tag_id, raw_dc)) = row else {
-        tx.commit().await?;
+        scope.tx.commit().await?;
         return Ok(false);
     };
     let existing = parse_downstream_changes(raw_dc.as_deref());
@@ -1137,21 +1137,21 @@ pub async fn mark_collection_downstream_changes(
         changed_cols,
         is_create_or_destroy,
     ) else {
-        tx.commit().await?;
+        scope.tx.commit().await?;
         return Ok(false);
     };
     let encoded = encode_downstream_changes(&updated);
     sqlx::query(
-        "UPDATE public.master_courses_child_content_tags
+        "UPDATE master_courses_child_content_tags
          SET downstream_changes = $2, updated_at = $3
          WHERE id = $1",
     )
     .bind(tag_id)
     .bind(&encoded)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(true)
 }
 
@@ -1179,16 +1179,16 @@ pub async fn sync_default_restrictions(
                     .map(|(_, r)| r)
                     .unwrap_or(&empty);
                 let new_yaml = new_r.to_yaml_string();
-                let res = sqlx::query(
-                    "UPDATE public.master_courses_master_content_tags
+                let res = { let mut scope = crate::shards::WriteScope::for_parent(pool, template_id).await?; let __r = sqlx::query(
+                    "UPDATE master_courses_master_content_tags
                      SET restrictions = $3
                      WHERE master_template_id = $1 AND use_default_restrictions = true AND content_type = $2",
                 )
-                .bind(template_id)
+                .bind(scope.stored(template_id)?)
                 .bind(ct)
                 .bind(&new_yaml)
-                .execute(pool)
-                .await?;
+                .execute(&mut *scope.tx)
+                .await?; scope.tx.commit().await?; __r };
                 if res.rows_affected() == 0 {
                     continue;
                 }
@@ -1204,15 +1204,15 @@ pub async fn sync_default_restrictions(
         }
     } else if default_changed {
         let new_yaml = new_default.to_yaml_string();
-        let res = sqlx::query(
-            "UPDATE public.master_courses_master_content_tags
+        let res = { let mut scope = crate::shards::WriteScope::for_parent(pool, template_id).await?; let __r = sqlx::query(
+            "UPDATE master_courses_master_content_tags
              SET restrictions = $2
              WHERE master_template_id = $1 AND use_default_restrictions = true",
         )
-        .bind(template_id)
+        .bind(scope.stored(template_id)?)
         .bind(&new_yaml)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
         if res.rows_affected() > 0 && new_default.tightens_over(old_default) {
             touch_all_content_for_tags(pool, template_id, None, now).await?;
         }
@@ -1227,16 +1227,17 @@ pub async fn touch_all_content_for_tags(
     only_content_type: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, template_id).await?;
     let types: Vec<String> = match only_content_type {
         Some(ct) => vec![ct.to_string()],
         None => {
             sqlx::query_scalar(
                 "SELECT DISTINCT content_type
-                 FROM public.master_courses_master_content_tags
+                 FROM master_courses_master_content_tags
                  WHERE master_template_id = $1 AND use_default_restrictions = true",
             )
-            .bind(template_id)
-            .fetch_all(pool)
+            .bind(scope.stored(template_id)?)
+            .fetch_all(&mut *scope.tx)
             .await?
         }
     };
@@ -1260,20 +1261,21 @@ pub async fn touch_all_content_for_tags(
             _ => continue,
         };
         let sql = format!(
-            "UPDATE public.{table}
+            "UPDATE {table}
              SET updated_at = $3
              WHERE id IN (
-               SELECT content_id FROM public.master_courses_master_content_tags
+               SELECT content_id FROM master_courses_master_content_tags
                WHERE master_template_id = $1 AND use_default_restrictions = true AND content_type = $2
              )"
         );
         sqlx::query(&sql)
-            .bind(template_id)
+            .bind(scope.stored(template_id)?)
             .bind(&ct)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
     }
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1319,14 +1321,14 @@ pub async fn clear_syllabus_master_template_id(
     } else {
         Some(yaml::encode(&yaml::Value::Hash(entries)))
     };
-    sqlx::query(
-        "UPDATE public.courses SET settings = $2, updated_at = $3 WHERE id = $1",
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query(
+        "UPDATE courses SET settings = $2, updated_at = $3 WHERE id = $1",
     )
-    .bind(course_id)
+    .bind(scope.stored(course_id)?)
     .bind(encoded)
     .bind(now)
-    .execute(pool)
-    .await?;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
     Ok(true)
 }
 
@@ -1351,22 +1353,22 @@ pub async fn destroy_subscriptions_for_template(
 
     let mig_like = format!("{MIGRATION_ID_PREFIX}{shard_label}_{template_id}_%");
     for (sub_id, child_course_id) in subs {
-        sqlx::query(
-            "UPDATE public.master_courses_child_subscriptions
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, template_id).await?; let __r = sqlx::query(
+            "UPDATE master_courses_child_subscriptions
              SET workflow_state = 'deleted', updated_at = $2
              WHERE id = $1",
         )
         .bind(sub_id)
         .bind(now)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
 
         // `unlink_syllabus!`: removes `:syllabus_master_template_id` from `courses.settings` YAML
         clear_syllabus_master_template_id(pool, child_course_id, now).await?;
 
         let deact = format!("deletedsub_{sub_id}_");
-        let tags_updated = sqlx::query(
-            "UPDATE public.master_courses_child_content_tags
+        let tags_updated = { let mut scope = crate::shards::WriteScope::for_parent(pool, template_id).await?; let __r = sqlx::query(
+            "UPDATE master_courses_child_content_tags
              SET migration_id = $2 || migration_id
              WHERE child_subscription_id = $1
                AND migration_id IS NOT NULL
@@ -1375,38 +1377,41 @@ pub async fn destroy_subscriptions_for_template(
         .bind(sub_id)
         .bind(&deact)
         .bind(&mig_like)
-        .execute(pool)
-        .await?
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r }
         .rows_affected();
 
         if tags_updated > 0 {
+            let mut scope = crate::shards::WriteScope::for_parent(pool, child_course_id).await?;
+            let local_course_id = scope.stored(child_course_id)?;
             for sql in [
-                "UPDATE public.assignments SET migration_id = $2 || migration_id
+                "UPDATE assignments SET migration_id = $2 || migration_id
                  WHERE context_type = 'Course' AND context_id = $1
                    AND migration_id IS NOT NULL AND migration_id LIKE $3",
-                "UPDATE public.attachments SET migration_id = $2 || migration_id
+                "UPDATE attachments SET migration_id = $2 || migration_id
                  WHERE context_type = 'Course' AND context_id = $1
                    AND migration_id IS NOT NULL AND migration_id LIKE $3",
-                "UPDATE public.context_external_tools SET migration_id = $2 || migration_id
+                "UPDATE context_external_tools SET migration_id = $2 || migration_id
                  WHERE context_type = 'Course' AND context_id = $1
                    AND migration_id IS NOT NULL AND migration_id LIKE $3",
-                "UPDATE public.discussion_topics SET migration_id = $2 || migration_id
+                "UPDATE discussion_topics SET migration_id = $2 || migration_id
                  WHERE context_type = 'Course' AND context_id = $1
                    AND migration_id IS NOT NULL AND migration_id LIKE $3",
-                "UPDATE public.quizzes SET migration_id = $2 || migration_id
+                "UPDATE quizzes SET migration_id = $2 || migration_id
                  WHERE context_type = 'Course' AND context_id = $1
                    AND migration_id IS NOT NULL AND migration_id LIKE $3",
-                "UPDATE public.wiki_pages SET migration_id = $2 || migration_id
-                 WHERE wiki_id = (SELECT wiki_id FROM public.courses WHERE id = $1)
+                "UPDATE wiki_pages SET migration_id = $2 || migration_id
+                 WHERE wiki_id = (SELECT wiki_id FROM courses WHERE id = $1)
                    AND migration_id IS NOT NULL AND migration_id LIKE $3",
             ] {
                 sqlx::query(sql)
-                    .bind(child_course_id)
+                    .bind(local_course_id)
                     .bind(&deact)
                     .bind(&mig_like)
-                    .execute(pool)
+                    .execute(&mut *scope.tx)
                     .await?;
             }
+            scope.tx.commit().await?;
         }
     }
     Ok(())

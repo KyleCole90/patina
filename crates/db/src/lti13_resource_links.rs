@@ -45,20 +45,22 @@ pub async fn update_link(
     title: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query(
-        "UPDATE public.lti_resource_links SET
+        "UPDATE lti_resource_links SET
            custom = CASE WHEN $2 THEN $3::jsonb ELSE custom END,
            url = COALESCE($4, url), title = COALESCE($5, title), updated_at = $6
          WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(custom.is_some())
     .bind(custom)
     .bind(url)
     .bind(title)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -84,17 +86,19 @@ pub async fn assignment_line_item(pool: &PgPool, assignment_id: i64) -> Result<O
 }
 
 pub async fn update_line_item(pool: &PgPool, li: &LineItem, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, li.id).await?;
     sqlx::query(
-        "UPDATE public.lti_line_items SET label = $2, score_maximum = $3, start_date_time = $4,
+        "UPDATE lti_line_items SET label = $2, score_maximum = $3, start_date_time = $4,
            end_date_time = $5, updated_at = $6 WHERE id = $1",
     )
-    .bind(li.id)
+    .bind(scope.stored(li.id)?)
     .bind(&li.label)
     .bind(li.score_maximum)
     .bind(li.start_date_time)
     .bind(li.end_date_time)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }

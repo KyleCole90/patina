@@ -53,16 +53,16 @@ pub async fn log_file_access(
             let next = old + 1.0;
             if only_view && next - old == 1.0 && use_log(&pool).await? {
                 let day = now.weekday().num_days_from_sunday();
-                sqlx::query(&format!(
-                    "INSERT INTO public.aua_logs_{day} (asset_user_access_id, created_at) VALUES ($1, $2)"
+                { let mut scope = crate::shards::WriteScope::for_parent(&pool, user_id).await?; let __r = sqlx::query(&format!(
+                    "INSERT INTO aua_logs_{day} (asset_user_access_id, created_at) VALUES ($1, $2)"
                 ))
                 .bind(id)
                 .bind(now)
-                .execute(&pool)
-                .await?;
+                .execute(&mut *scope.tx)
+                .await?; scope.tx.commit().await?; __r };
             } else {
-                sqlx::query(
-                    "UPDATE public.asset_user_accesses SET view_score = $2, last_access = $3, updated_at = $3,
+                { let mut scope = crate::shards::WriteScope::for_parent(&pool, user_id).await?; let __r = sqlx::query(
+                    "UPDATE asset_user_accesses SET view_score = $2, last_access = $3, updated_at = $3,
                          action_level = CASE WHEN action_level = 'participate' THEN action_level ELSE 'view' END,
                          membership_type = COALESCE(membership_type, $4), display_name = $5,
                          root_account_id = COALESCE(root_account_id, $6), asset_category = COALESCE(asset_category, 'files'),
@@ -74,27 +74,27 @@ pub async fn log_file_access(
                 .bind(&membership)
                 .bind(&display_name)
                 .bind(root)
-                .execute(&pool)
-                .await?;
+                .execute(&mut *scope.tx)
+                .await?; scope.tx.commit().await?; __r };
             }
             id
         } else {
-            sqlx::query_scalar::<_, i64>(
-                "INSERT INTO public.asset_user_accesses
+            { let mut scope = crate::shards::WriteScope::for_parent(&pool, user_id).await?; let __raw = sqlx::query_scalar::<_, i64>(
+                "INSERT INTO asset_user_accesses
                     (asset_code, asset_group_code, user_id, context_id, context_type, last_access, created_at, updated_at,
                      asset_category, view_score, action_level, display_name, membership_type, root_account_id)
                  VALUES ($1, 'files', $2, $3, $4, $5, $5, $5, 'files', 1.0, 'view', $6, $7, $8) RETURNING id",
             )
             .bind(&code)
-            .bind(user_id)
+            .bind(scope.stored(user_id)?)
             .bind(context_id)
             .bind(&kind)
             .bind(now)
             .bind(display_name)
             .bind(membership)
             .bind(root)
-            .fetch_one(&pool)
-            .await?
+            .fetch_one(&mut *scope.tx)
+            .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; __r }
         };
         crate::asset_access::record(id, false);
         Ok(())

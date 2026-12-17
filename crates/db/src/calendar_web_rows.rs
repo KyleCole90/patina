@@ -62,8 +62,8 @@ pub async fn log_asset_access_participate(
         .await?;
 
         if let Some((id, view_score, part_score)) = existing {
-            sqlx::query(
-                "UPDATE public.asset_user_accesses
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+                "UPDATE asset_user_accesses
                  SET view_score = $2, participate_score = $3, action_level = 'participate',
                      last_access = $4, updated_at = $4,
                      membership_type = COALESCE($5, membership_type),
@@ -76,12 +76,12 @@ pub async fn log_asset_access_participate(
             .bind(now)
             .bind(membership_type)
             .bind(display_name)
-            .execute(pool)
-            .await?;
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
             crate::asset_access::record(id, true);
         } else {
-            let id: i64 = sqlx::query_scalar(
-                "INSERT INTO public.asset_user_accesses (
+            let id: i64 = { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __raw = sqlx::query_scalar(
+                "INSERT INTO asset_user_accesses (
                     asset_code, asset_group_code, user_id, context_id, context_type,
                     last_access, created_at, updated_at, asset_category, view_score,
                     participate_score, action_level, membership_type, display_name, root_account_id
@@ -93,16 +93,16 @@ pub async fn log_asset_access_participate(
             )
             .bind(asset_code)
             .bind(asset_group_code)
-            .bind(user_id)
-            .bind(context_id)
+            .bind(scope.stored(user_id)?)
+            .bind(scope.stored(context_id)?)
             .bind(context_type)
             .bind(now)
             .bind(asset_category)
             .bind(membership_type)
             .bind(display_name)
-            .bind(root_account_id)
-            .fetch_one(pool)
-            .await?;
+            .bind(scope.stored(root_account_id)?)
+            .fetch_one(&mut *scope.tx)
+            .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; __r };
             crate::asset_access::record(id, true);
         }
         Ok(())
@@ -154,8 +154,8 @@ pub async fn log_asset_access_view(
         .await?;
 
         if let Some(id) = existing {
-            sqlx::query(
-                "UPDATE public.asset_user_accesses
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+                "UPDATE asset_user_accesses
                  SET last_access = $2,
                      updated_at = $2,
                      view_score = COALESCE(view_score, 0) + 1.0,
@@ -167,11 +167,11 @@ pub async fn log_asset_access_view(
             .bind(now)
             .bind(membership_type)
             .bind(display_name)
-            .execute(pool)
-            .await?;
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
         } else {
-            sqlx::query(
-                "INSERT INTO public.asset_user_accesses (
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+                "INSERT INTO asset_user_accesses (
                     asset_code, asset_group_code, user_id, context_id, context_type,
                     last_access, created_at, updated_at, asset_category, view_score,
                     participate_score, action_level, membership_type, display_name, root_account_id
@@ -183,16 +183,16 @@ pub async fn log_asset_access_view(
             )
             .bind(asset_code)
             .bind(asset_group_code)
-            .bind(user_id)
-            .bind(context_id)
+            .bind(scope.stored(user_id)?)
+            .bind(scope.stored(context_id)?)
             .bind(context_type)
             .bind(now)
             .bind(asset_category)
             .bind(membership_type)
             .bind(display_name)
-            .bind(root_account_id)
-            .execute(pool)
-            .await?;
+            .bind(scope.stored(root_account_id)?)
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
         }
         Ok(())
     })

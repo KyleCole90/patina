@@ -231,16 +231,19 @@ pub async fn outdate_current_progressions(
     module_id: i64,
     user_ids: &[i64],
 ) -> Result<u64, sqlx::Error> {
-    Ok(sqlx::query(
-        "UPDATE public.context_module_progressions
+    let mut scope = crate::shards::WriteScope::for_parent(pool, module_id).await?;
+    let __res: u64 = sqlx::query(
+        "UPDATE context_module_progressions
          SET current = FALSE, lock_version = COALESCE(lock_version, 0) + 1
          WHERE context_module_id = $1 AND current = TRUE AND user_id = ANY($2)",
     )
-    .bind(module_id)
-    .bind(user_ids)
-    .execute(pool)
+    .bind(scope.stored(module_id)?)
+    .bind(scope.stored_slice(user_ids)?)
+    .execute(&mut *scope.tx)
     .await?
-    .rows_affected())
+    .rows_affected();
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `(id, user_id)` of the module's progressions with `current` NULL or false, by id
@@ -276,10 +279,12 @@ pub async fn concluded_user_ids(pool: &sqlx::PgPool, course_id: i64, user_ids: &
 /// `progression.update_column(:current, true)`.
 // write-safety: Rails' rerun finds the progression current
 pub async fn mark_progression_current(pool: &sqlx::PgPool, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.context_module_progressions SET current = TRUE WHERE id = $1 AND current IS NOT TRUE")
-        .bind(id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE context_module_progressions SET current = TRUE WHERE id = $1 AND current IS NOT TRUE")
+        .bind(scope.stored(id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 

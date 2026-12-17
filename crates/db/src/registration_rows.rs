@@ -176,10 +176,10 @@ impl RegistrationEmail {
         let mut cc = self.channel.clone();
         if cc.id == 0 {
             cc.id = sqlx::query_scalar(
-                "INSERT INTO public.communication_channels (path, path_type, position, user_id, workflow_state,
+                "INSERT INTO communication_channels (path, path_type, position, user_id, workflow_state,
                                                             confirmation_code, bounce_count, confirmation_sent_count,
                                                             root_account_ids, created_at, updated_at)
-                 VALUES ($1, $5, (SELECT COALESCE(MAX(position), 0) + 1 FROM public.communication_channels WHERE user_id = $2),
+                 VALUES ($1, $5, (SELECT COALESCE(MAX(position), 0) + 1 FROM communication_channels WHERE user_id = $2),
                          $2, 'unconfirmed', $3, 0, 0, '{}', $4, $4) RETURNING id",
             )
             .bind(&cc.path)
@@ -190,7 +190,7 @@ impl RegistrationEmail {
             .fetch_one(&mut *conn)
             .await?;
         } else if cc.workflow_state == "retired" {
-            sqlx::query("UPDATE public.communication_channels SET workflow_state = 'unconfirmed' WHERE id = $1")
+            sqlx::query("UPDATE communication_channels SET workflow_state = 'unconfirmed' WHERE id = $1")
                 .bind(cc.id).execute(&mut *conn).await?;
         }
         if cc.workflow_state != "active" {
@@ -208,18 +208,18 @@ pub async fn finish_confirmation(
     extra: Option<&RegistrationEmail>,
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, register.unwrap_or(0)).await?;
     let mut changed = false;
     if let Some(id) = register {
-        sqlx::query("UPDATE public.users SET workflow_state = 'registered', updated_at = $2 WHERE id = $1")
-            .bind(id).bind(now).execute(&mut *tx).await?;
-        changed = crate::courses_rows::rebuild_account_associations(&mut tx, &[id], Some(now))
+        sqlx::query("UPDATE users SET workflow_state = 'registered', updated_at = $2 WHERE id = $1")
+            .bind(id).bind(now).execute(&mut *scope.tx).await?;
+        changed = crate::courses_rows::rebuild_account_associations(&mut scope.tx, &[id], Some(now))
             .await?.is_some_and(|ids| ids.contains(&id));
     }
     if let Some(email) = extra {
-        email.save(&mut tx, now).await?;
+        email.save(&mut scope.tx, now).await?;
     }
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(changed)
 }
 
@@ -266,7 +266,7 @@ pub async fn register_in(tx: &mut sqlx::PgConnection, r: &Registration<'_>) -> R
         None => r.cc_id,
     };
     sqlx::query(
-        "UPDATE public.users SET time_zone = CASE WHEN $6 THEN $2 ELSE time_zone END,
+        "UPDATE users SET time_zone = CASE WHEN $6 THEN $2 ELSE time_zone END,
                                  subscribe_to_emails = CASE WHEN $7 THEN $3 ELSE subscribe_to_emails END,
                                  preferences = COALESCE($4, preferences, E'--- {}\n'),
                                  workflow_state = 'registered', updated_at = $5
@@ -283,7 +283,7 @@ pub async fn register_in(tx: &mut sqlx::PgConnection, r: &Registration<'_>) -> R
     .await?;
     let pseudonym_id = if let Some(id) = r.existing_login {
         sqlx::query(
-            "UPDATE public.pseudonyms SET crypted_password = $2, password_salt = $3, password_auto_generated = false,
+            "UPDATE pseudonyms SET crypted_password = $2, password_salt = $3, password_auto_generated = false,
                     persistence_token = $4, login_count = COALESCE(login_count, 0) + 2, failed_login_count = 0,
                     last_request_at = $5, current_login_at = $5, last_login_at = $5, current_login_ip = $6,
                     last_login_ip = $6, communication_channel_id = $7, updated_at = $5
@@ -302,7 +302,7 @@ pub async fn register_in(tx: &mut sqlx::PgConnection, r: &Registration<'_>) -> R
         id
     } else {
         sqlx::query_scalar(
-        "INSERT INTO public.pseudonyms (user_id, account_id, workflow_state, unique_id, unique_id_normalized,
+        "INSERT INTO pseudonyms (user_id, account_id, workflow_state, unique_id, unique_id_normalized,
                                         crypted_password, password_salt, password_auto_generated, persistence_token,
                                         single_access_token, perishable_token, position, stuck_sis_fields, unique_ids,
                                         login_count, failed_login_count, last_request_at, current_login_at, last_login_at,
@@ -326,14 +326,14 @@ pub async fn register_in(tx: &mut sqlx::PgConnection, r: &Registration<'_>) -> R
     .await?
     };
     crate::courses_rows::rebuild_account_associations(tx, &[r.user_id], Some(r.now)).await?;
-    sqlx::query("UPDATE public.communication_channels SET workflow_state = 'active', updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE communication_channels SET workflow_state = 'active', updated_at = $2 WHERE id = $1")
         .bind(r.cc_id)
         .bind(r.now)
         .execute(&mut *tx)
         .await?;
     build_channel_policies(tx, r.cc_id, r.notifications_disabled, r.now).await?;
     sqlx::query(
-        "INSERT INTO public.session_persistence_tokens (token_salt, crypted_token, pseudonym_id, created_at, updated_at)
+        "INSERT INTO session_persistence_tokens (token_salt, crypted_token, pseudonym_id, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $4)",
     )
     .bind(r.spt_salt)
@@ -368,21 +368,21 @@ pub(crate) async fn build_login(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let row: Option<(i64, String)> = sqlx::query_as(
-        "UPDATE public.communication_channels SET build_pseudonym_on_confirm = false
+        "UPDATE communication_channels SET build_pseudonym_on_confirm = false
          WHERE id = $1 AND build_pseudonym_on_confirm RETURNING user_id, path"
     ).bind(cc_id).fetch_optional(&mut **tx).await?;
     let Some((user, path)) = row else { return Ok(()) };
     sqlx::query(
-        "INSERT INTO public.pseudonyms
+        "INSERT INTO pseudonyms
             (user_id, account_id, workflow_state, unique_id, unique_id_normalized, crypted_password, password_salt,
              persistence_token, single_access_token, perishable_token, position, stuck_sis_fields, unique_ids,
              login_count, failed_login_count, last_request_at, current_login_at, current_login_ip, created_at, updated_at)
          SELECT $1, $2, 'active', $3, LOWER($3), p.crypted_password, p.password_salt,
-                $4, $5, $6, (SELECT COALESCE(MAX(position),0)+1 FROM public.pseudonyms WHERE user_id=$1),
+                $4, $5, $6, (SELECT COALESCE(MAX(position),0)+1 FROM pseudonyms WHERE user_id=$1),
                 'unique_id,workflow_state', '{}', 1, 0, $7, $7, $8, $7, $7
-         FROM public.pseudonyms p
+         FROM pseudonyms p
          WHERE p.user_id = $1 AND p.account_id = $2 AND p.workflow_state = 'active'
-           AND NOT EXISTS (SELECT 1 FROM public.pseudonyms WHERE account_id=$2 AND workflow_state='active'
+           AND NOT EXISTS (SELECT 1 FROM pseudonyms WHERE account_id=$2 AND workflow_state='active'
                             AND unique_id_normalized=LOWER($3))
          ORDER BY p.id LIMIT 1"
     ).bind(user).bind(login.account_id).bind(path).bind(&login.persistence).bind(&login.single_access)
@@ -419,8 +419,8 @@ pub(crate) async fn activate_channel(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.communication_channels SET workflow_state = 'active', updated_at = $2,
-             root_account_ids = (SELECT root_account_ids FROM public.users WHERE id = $3)
+        "UPDATE communication_channels SET workflow_state = 'active', updated_at = $2,
+             root_account_ids = (SELECT root_account_ids FROM users WHERE id = $3)
          WHERE id = $1",
     )
     .bind(cc_id)
@@ -429,7 +429,7 @@ pub(crate) async fn activate_channel(
     .execute(&mut **tx)
     .await?;
     build_channel_policies(tx, cc_id, notifications_disabled, now).await?;
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
         .bind(user_id)
         .bind(now)
         .execute(&mut **tx)
@@ -455,7 +455,7 @@ pub(crate) async fn build_channel_policies(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let has_policies: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.notification_policies WHERE communication_channel_id = $1)")
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM notification_policies WHERE communication_channel_id = $1)")
             .bind(cc_id)
             .fetch_one(&mut *tx)
             .await?;
@@ -463,10 +463,10 @@ pub(crate) async fn build_channel_policies(
         return Ok(());
     }
     let notifications: Vec<(i64, Option<String>)> =
-        sqlx::query_as("SELECT id, category FROM public.notifications").fetch_all(&mut *tx).await?;
+        sqlx::query_as("SELECT id, category FROM notifications").fetch_all(&mut *tx).await?;
     for (id, category) in notifications {
         sqlx::query(
-            "INSERT INTO public.notification_policies (notification_id, communication_channel_id, frequency, created_at, updated_at)
+            "INSERT INTO notification_policies (notification_id, communication_channel_id, frequency, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $4) ON CONFLICT DO NOTHING",
         )
         .bind(id)
@@ -488,13 +488,13 @@ pub async fn transfer_invitation(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let e = &plan.enrollment;
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, original).await?;
     sqlx::query_scalar::<_, i64>(
-        "UPDATE public.enrollments SET user_id = $1 WHERE id = $2 AND user_id = $3 AND workflow_state = 'invited' RETURNING id",
-    ).bind(e.user_id).bind(e.id).bind(original).fetch_one(&mut *tx).await?;
-    plan.apply(&mut tx, now).await?;
-    crate::enrollments_store::touch_user(&mut tx, original, now).await?;
+        "UPDATE enrollments SET user_id = $1 WHERE id = $2 AND user_id = $3 AND workflow_state = 'invited' RETURNING id",
+    ).bind(e.user_id).bind(e.id).bind(scope.stored(original)?).fetch_one(&mut *scope.tx).await?;
+    plan.apply(&mut scope.tx, now).await?;
+    crate::enrollments_store::touch_user(&mut scope.tx, original, now).await?;
     // accept saves a workflow change on an existing enrollment. Neither
     // user is re-associated until a later account association refresh.
-    tx.commit().await
+    scope.tx.commit().await
 }

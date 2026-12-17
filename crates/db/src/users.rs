@@ -164,13 +164,15 @@ pub async fn assign_missing_uuid(pool: &PgPool, id: i64, cols: &SaveRow, now: Na
 /// `User#save` setting `assign` (with `$2` bound to `value`) and the
 /// `before_save` columns.
 async fn save_column(pool: &PgPool, id: i64, assign: &str, value: &str, cols: &SaveRow, now: NaiveDateTime, only_missing_uuid: bool) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
     sqlx::query(&format!(
-        "UPDATE public.users SET {assign}, updated_at = $3, name = $4, short_name = $5, sortable_name = $6,
+        "UPDATE users SET {assign}, updated_at = $3, name = $4, short_name = $5, sortable_name = $6,
                 lti_id = $7, uuid = $8, reminder_time_for_due_dates = $9, reminder_time_for_grading = $10,
                 initial_enrollment_type = $11, stuck_sis_fields = $12
          WHERE id = $1 AND (NOT $13 OR uuid IS NULL)"
     ))
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(value)
     .bind(now)
     .bind(&cols.name)
@@ -183,9 +185,13 @@ async fn save_column(pool: &PgPool, id: i64, assign: &str, value: &str, cols: &S
     .bind(&cols.initial_enrollment_type)
     .bind(&cols.stuck_sis_fields)
     .bind(only_missing_uuid)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Extra avatar columns read only when the root account's `avatars` service is on.

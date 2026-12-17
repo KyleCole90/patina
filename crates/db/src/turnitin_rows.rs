@@ -114,25 +114,26 @@ pub async fn save(
     has_submission_or_excused: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
     if let Some(data) = turnitin_data {
-        sqlx::query("UPDATE public.submissions SET turnitin_data = $2, updated_at = $3 WHERE id = $1")
-            .bind(submission_id)
+        sqlx::query("UPDATE submissions SET turnitin_data = $2, updated_at = $3 WHERE id = $1")
+            .bind(scope.stored(submission_id)?)
             .bind(data)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
     }
     if has_submission_or_excused {
         sqlx::query(
-            "DELETE FROM public.ignores WHERE asset_type = 'Assignment' AND asset_id = $1 AND user_id = $2 AND purpose = 'submitting'",
+            "DELETE FROM ignores WHERE asset_type = 'Assignment' AND asset_id = $1 AND user_id = $2 AND purpose = 'submitting'",
         )
-        .bind(assignment_id)
-        .bind(user_id)
-        .execute(pool)
+        .bind(scope.stored(assignment_id)?)
+        .bind(scope.stored(user_id)?)
+        .execute(&mut *scope.tx)
         .await?;
         let any_needs_grading: bool = sqlx::query_scalar(
             "SELECT EXISTS(
-                SELECT 1 FROM public.submissions
+                SELECT 1 FROM submissions
                 WHERE assignment_id = $1
                   AND submission_type IS NOT NULL
                   AND (excused = FALSE OR excused IS NULL)
@@ -141,21 +142,22 @@ pub async fn save(
                            AND (score IS NULL OR grade_matches_current_submission = FALSE)))
              )",
         )
-        .bind(assignment_id)
-        .fetch_one(pool)
+        .bind(scope.stored(assignment_id)?)
+        .fetch_one(&mut *scope.tx)
         .await?;
         if !any_needs_grading {
             sqlx::query(
-                "DELETE FROM public.ignores
+                "DELETE FROM ignores
                  WHERE asset_type = 'Assignment' AND asset_id = $1
                    AND purpose = 'grading' AND permanent = FALSE",
             )
-            .bind(assignment_id)
-            .execute(pool)
+            .bind(scope.stored(assignment_id)?)
+            .execute(&mut *scope.tx)
             .await?;
         }
     }
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1").bind(user_id).bind(now).execute(pool).await?;
+    sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1").bind(scope.stored(user_id)?).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -347,8 +349,10 @@ pub async fn repair_assignment(pool: &PgPool, id: i64) -> Result<Option<Turnitin
 
 /// TurnitinID#generate_turnitin_id! persists the shard-stable ID on first use.
 pub async fn ensure_course_tii_id(pool: &PgPool, id: i64, global: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.courses SET turnitin_id = $2, updated_at = $3 WHERE id = $1 AND turnitin_id IS NULL")
-        .bind(id).bind(global).bind(now).execute(pool).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE courses SET turnitin_id = $2, updated_at = $3 WHERE id = $1 AND turnitin_id IS NULL")
+        .bind(scope.stored(id)?).bind(global).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -356,17 +360,17 @@ pub async fn ensure_course_tii_id(pool: &PgPool, id: i64, global: i64, now: Naiv
 pub async fn save_repair(
     pool: &PgPool, id: i64, tii_id: Option<i64>, settings: Option<&str>, now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     let (course, group): (i64, Option<i64>) = sqlx::query_as(
-        "UPDATE public.assignments SET turnitin_id = COALESCE(turnitin_id,$2),
+        "UPDATE assignments SET turnitin_id = COALESCE(turnitin_id,$2),
          turnitin_settings = COALESCE($3,turnitin_settings), updated_at = $4
          WHERE id = $1 RETURNING context_id, assignment_group_id",
-    ).bind(id).bind(tii_id).bind(settings).bind(now).fetch_one(&mut *tx).await?;
-    sqlx::query("UPDATE public.assignment_groups SET updated_at = $2 WHERE id = $1")
-        .bind(group).bind(now).execute(&mut *tx).await?;
-    sqlx::query("UPDATE public.courses SET updated_at = $2 WHERE id = $1")
-        .bind(course).bind(now).execute(&mut *tx).await?;
-    tx.commit().await
+    ).bind(scope.stored(id)?).bind(scope.stored_opt(tii_id)?).bind(settings).bind(now).fetch_one(&mut *scope.tx).await?;
+    sqlx::query("UPDATE assignment_groups SET updated_at = $2 WHERE id = $1")
+        .bind(group).bind(now).execute(&mut *scope.tx).await?;
+    sqlx::query("UPDATE courses SET updated_at = $2 WHERE id = $1")
+        .bind(course).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await
 }
 
 /// Replacing the original file on a persisted attachment preserves its
@@ -382,14 +386,20 @@ pub async fn replace_original_file(
     md5: &str,
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "UPDATE public.attachments SET user_id = COALESCE(user_id, $2),
+        "UPDATE attachments SET user_id = COALESCE(user_id, $2),
          filename = $3, display_name = $4, content_type = $5,
          size = $6, md5 = $7, updated_at = $8 WHERE id = $1
          RETURNING encoding IS NULL AND content_type LIKE '%text%'
              AND context_type IS DISTINCT FROM 'SisBatch'",
     )
-    .bind(id).bind(user_id).bind(filename).bind(display_name)
+    .bind(scope.stored(id)?).bind(scope.stored(user_id)?).bind(filename).bind(display_name)
     .bind(content_type).bind(size).bind(md5).bind(now)
-    .fetch_one(pool).await
+    .fetch_one(&mut *scope.tx).await
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }

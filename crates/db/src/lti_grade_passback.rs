@@ -117,30 +117,31 @@ pub async fn insert_tool_comment(
     add_comment: bool,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, submission_id).await?;
     if add_comment {
-        sqlx::query("UPDATE public.submissions SET updated_at = $2 WHERE id = $1")
-            .bind(submission_id).bind(now).execute(&mut *tx).await?;
+        sqlx::query("UPDATE submissions SET updated_at = $2 WHERE id = $1")
+            .bind(scope.stored(submission_id)?).bind(now).execute(&mut *scope.tx).await?;
     }
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.submission_comments (
+        "INSERT INTO submission_comments (
            submission_id, context_id, context_type, root_account_id, author_id, author_name,
            comment, hidden, draft, created_at, updated_at, anonymous, cached_attachments, workflow_state, attempt, attachment_ids
          ) VALUES ($1, $2, 'Course', $3, NULL, 'Someone', $4, false, false, $5, $5, $6, E'--- []\\n', 'active', $7, $8)
          RETURNING id",
     )
-    .bind(submission_id)
-    .bind(facts.course_id)
-    .bind(facts.root_account_id)
+    .bind(scope.stored(submission_id)?)
+    .bind(scope.stored(facts.course_id)?)
+    .bind(scope.stored(facts.root_account_id)?)
     .bind(comment)
     .bind(now)
     .bind(facts.anonymous)
     .bind(if add_comment { facts.attempt } else { None })
     .bind(add_comment.then_some(""))
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
-    tx.commit().await?;
-    Ok(id)
+    let __res = scope.returned(id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `Submission#read_state` right after a participation write: unread if any

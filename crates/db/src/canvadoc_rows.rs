@@ -71,54 +71,73 @@ pub async fn document(pool: &PgPool, attachment: i64) -> Result<Option<Document>
 }
 
 pub async fn create_document(pool: &PgPool, attachment: i64, now: chrono::NaiveDateTime) -> Result<Document, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, attachment).await?;
+    let mut __res: Document = {
     sqlx::query_as(
-        "INSERT INTO public.canvadocs (attachment_id, created_at, updated_at)
+        "INSERT INTO canvadocs (attachment_id, created_at, updated_at)
          VALUES ($1, $2, $2) RETURNING id, document_id, process_state",
-    ).bind(attachment).bind(now).fetch_one(pool).await
+    ).bind(scope.stored(attachment)?).bind(now).fetch_one(&mut *scope.tx).await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn save_document(
     pool: &PgPool, id: i64, remote: &str, status: Option<&str>, now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.canvadocs SET document_id=$2, process_state=$3, updated_at=$4 WHERE id=$1")
-        .bind(id).bind(remote).bind(status).bind(now).execute(pool).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE canvadocs SET document_id=$2, process_state=$3, updated_at=$4 WHERE id=$1")
+        .bind(scope.stored(id)?).bind(remote).bind(status).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
 pub async fn processing(pool: &PgPool, attachment: i64, now: chrono::NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.attachments SET workflow_state='processing', updated_at=$2 WHERE id=$1")
-        .bind(attachment).bind(now).execute(pool).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, attachment).await?;
+    sqlx::query("UPDATE attachments SET workflow_state='processing', updated_at=$2 WHERE id=$1")
+        .bind(scope.stored(attachment)?).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
 pub async fn viewed(pool: &PgPool, attachment: i64, now: chrono::NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.attachments SET viewed_at=$2, updated_at=$2 WHERE id=$1")
-        .bind(attachment).bind(now).execute(pool).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, attachment).await?;
+    sqlx::query("UPDATE attachments SET viewed_at=$2, updated_at=$2 WHERE id=$1")
+        .bind(scope.stored(attachment)?).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
 pub async fn link_submission(
     pool: &PgPool, doc: i64, submission: i64,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, submission).await?;
     sqlx::query(
-        "INSERT INTO public.canvadocs_submissions (canvadoc_id, submission_id)
+        "INSERT INTO canvadocs_submissions (canvadoc_id, submission_id)
          SELECT $1, $2 WHERE NOT EXISTS (
-             SELECT 1 FROM public.canvadocs_submissions WHERE canvadoc_id=$1 AND submission_id=$2
+             SELECT 1 FROM canvadocs_submissions WHERE canvadoc_id=$1 AND submission_id=$2
          )",
-    ).bind(doc).bind(submission).execute(pool).await?;
+    ).bind(scope.stored(doc)?).bind(scope.stored(submission)?).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
 pub async fn annotation_upload(
     pool: &PgPool, id: i64, remote: &str, status: Option<&str>, annotations: bool, now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.canvadocs SET document_id=$2, process_state=$3, has_annotations=$4, updated_at=$5 WHERE id=$1")
-        .bind(id).bind(remote).bind(status).bind(annotations.then_some(true)).bind(now).execute(pool).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE canvadocs SET document_id=$2, process_state=$3, has_annotations=$4, updated_at=$5 WHERE id=$1")
+        .bind(scope.stored(id)?).bind(remote).bind(status).bind(annotations.then_some(true)).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
 pub async fn upload_failed(pool: &PgPool, id: i64, now: chrono::NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.attachments SET workflow_state='errored', updated_at=$2 WHERE id=$1")
-        .bind(id).bind(now).execute(pool).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE attachments SET workflow_state='errored', updated_at=$2 WHERE id=$1")
+        .bind(scope.stored(id)?).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(())
 }

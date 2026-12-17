@@ -91,25 +91,25 @@ pub async fn recompute(pool: &PgPool, run: &MembershipSlm<'_>, iso8601: Iso8601<
                 .fetch_all(pool)
                 .await?;
         for sid in students.iter().filter(|s| !existing.contains(s)) {
-            sqlx::query(
-                "INSERT INTO public.moderated_grading_selections (assignment_id, student_id, created_at, updated_at) \
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, run.course_id).await?; let __r = sqlx::query(
+                "INSERT INTO moderated_grading_selections (assignment_id, student_id, created_at, updated_at) \
                  VALUES ($1, $2, $3, $3)",
             )
             .bind(aid)
             .bind(sid)
             .bind(now)
-            .execute(pool)
-            .await?;
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
         }
         // `extra_moderated_ids &= student_context`
         let extra: Vec<i64> =
             existing.into_iter().filter(|s| !students.contains(s) && run.user_ids.contains(s)).collect();
         if !extra.is_empty() {
-            sqlx::query("DELETE FROM public.moderated_grading_selections WHERE assignment_id = $1 AND student_id = ANY($2)")
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, run.course_id).await?; let __r = sqlx::query("DELETE FROM moderated_grading_selections WHERE assignment_id = $1 AND student_id = ANY($2)")
                 .bind(aid)
                 .bind(&extra)
-                .execute(pool)
-                .await?;
+                .execute(&mut *scope.tx)
+                .await?; scope.tx.commit().await?; __r };
         }
     }
 
@@ -139,8 +139,8 @@ pub async fn recompute(pool: &PgPool, run: &MembershipSlm<'_>, iso8601: Iso8601<
             // ISO 8601 strings need no JSON escaping
             let js = |t: Option<NaiveDateTime>| t.map_or_else(|| "null".to_string(), |t| format!("\"{}\"", iso8601(t)));
             let payload = format!("{{\"due_at\":[{},{}]}}", js(old_due), js(new_due));
-            sqlx::query(
-                "INSERT INTO public.anonymous_or_moderation_events \
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, run.course_id).await?; let __r = sqlx::query(
+                "INSERT INTO anonymous_or_moderation_events \
                  (assignment_id, submission_id, user_id, event_type, payload, created_at, updated_at) \
                  VALUES ($1, $2, $3, 'submission_updated', $4::jsonb, $5, $5)",
             )
@@ -149,8 +149,8 @@ pub async fn recompute(pool: &PgPool, run: &MembershipSlm<'_>, iso8601: Iso8601<
             .bind(user)
             .bind(payload)
             .bind(now)
-            .execute(pool)
-            .await?;
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
         }
     }
 

@@ -190,19 +190,23 @@ pub async fn ims_workflow_state(pool: &PgPool, id: i64) -> Result<Option<String>
 }
 
 pub async fn soft_delete_tool_config(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.lti_tool_configurations SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE lti_tool_configurations SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
 pub async fn soft_delete_ims_registration(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.lti_ims_registrations SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE lti_ims_registrations SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }

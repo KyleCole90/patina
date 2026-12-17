@@ -41,7 +41,7 @@ pub async fn destroy_scope(pool: &PgPool, user_id: i64) -> Result<DestroyScope, 
 
 /// `update_account_associations` once no login, enrollment or admin row is left.
 pub async fn delete_all_user_associations(conn: &mut PgConnection, user_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM public.user_account_associations WHERE user_id = $1")
+    sqlx::query("DELETE FROM user_account_associations WHERE user_id = $1")
         .bind(user_id)
         .execute(conn)
         .await
@@ -50,7 +50,7 @@ pub async fn delete_all_user_associations(conn: &mut PgConnection, user_id: i64)
 
 /// `workflow_state = "deleted"; deleted_at = Time.now.utc; save`.
 pub async fn mark_user_deleted(conn: &mut PgConnection, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE users SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 WHERE id = $1")
         .bind(user_id)
         .bind(now)
         .execute(conn)
@@ -60,7 +60,7 @@ pub async fn mark_user_deleted(conn: &mut PgConnection, user_id: i64, now: Naive
 
 /// `gradebook_filters.in_batches.destroy_all`.
 pub async fn delete_gradebook_filters(conn: &mut PgConnection, user_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM public.gradebook_filters WHERE user_id = $1")
+    sqlx::query("DELETE FROM gradebook_filters WHERE user_id = $1")
         .bind(user_id)
         .execute(conn)
         .await
@@ -78,29 +78,29 @@ pub async fn soft_delete_account_user_unattributed(
     audit_uuid: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE public.account_users SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE account_users SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
-        .bind(user_id)
+    sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(user_id)?)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
     sqlx::query(
-        "INSERT INTO public.auditor_account_user_records
+        "INSERT INTO auditor_account_user_records
              (performing_user_id, root_account_id, account_user_id, action, hostname, uuid, event_type, created_at)
          VALUES (NULL, $1, $2, 'deleted', 'canvas-rust', $3, 'account_user', $4)",
     )
-    .bind(root_account_id)
-    .bind(id)
+    .bind(scope.stored(root_account_id)?)
+    .bind(scope.stored(id)?)
     .bind(audit_uuid)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
-    tx.commit().await
+    scope.tx.commit().await
 }
 
 pub async fn active_enrollments(pool: &PgPool, user: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
@@ -118,7 +118,7 @@ pub async fn active_memberships(pool: &PgPool, user: i64) -> Result<Vec<(i64, i6
 pub async fn schedule_partial_sync(
     conn: &mut PgConnection, group: i64, e: &crate::enrollments_store::EnrollmentRow,
 ) -> Result<bool, sqlx::Error> {
-    let count = sqlx::query("UPDATE public.microsoft_sync_groups SET workflow_state = 'scheduled'
+    let count = sqlx::query("UPDATE microsoft_sync_groups SET workflow_state = 'scheduled'
         WHERE id = $1 AND workflow_state <> 'deleted'")
         .bind(group).execute(&mut *conn).await?.rows_affected();
     if count == 0 {
@@ -128,7 +128,7 @@ pub async fn schedule_partial_sync(
         "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment" => "owner",
         _ => "member",
     };
-    sqlx::query("INSERT INTO public.microsoft_sync_partial_sync_changes
+    sqlx::query("INSERT INTO microsoft_sync_partial_sync_changes
         (user_id, course_id, enrollment_type, root_account_id, created_at, updated_at)
         VALUES ($1, $2, $3, $4, NOW(), NOW())
         ON CONFLICT (user_id, course_id, enrollment_type) DO UPDATE SET updated_at = NOW()")

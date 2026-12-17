@@ -674,7 +674,7 @@ pub async fn create_eportfolio_zip_attachment(
 ) -> Result<crate::submissions_rows::SubmissionZipAttachmentRow, Error> {
     let cols = crate::submissions_rows::ZIP_ATT_COLS;
     let sql = format!(
-        "INSERT INTO public.attachments ( \
+        "INSERT INTO attachments ( \
              context_id, context_type, content_type, display_name, uuid, \
              created_at, updated_at, modified_at, workflow_state, file_state, \
              user_id, namespace, root_account_id, category, \
@@ -686,21 +686,26 @@ pub async fn create_eportfolio_zip_attachment(
              'inherit', FALSE \
          ) RETURNING {cols}"
     );
-    let row = sqlx::query_as(&sql)
-        .bind(eportfolio_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, eportfolio_id).await?;
+    let local_root = scope.stored(root_account_id)?;
+    let mut row: crate::submissions_rows::SubmissionZipAttachmentRow = sqlx::query_as(&sql)
+        .bind(scope.stored(eportfolio_id)?)
         .bind(uuid)
         .bind(now)
-        .bind(user_id)
-        .bind(format!("account_{root_account_id}"))
-        .bind(root_account_id)
-        .fetch_one(pool)
+        .bind(scope.stored(user_id)?)
+        .bind(format!("account_{local_root}"))
+        .bind(local_root)
+        .fetch_one(&mut *scope.tx)
         .await?;
     // `Attachment#touch_context_if_appropriate`
-    sqlx::query("UPDATE public.eportfolios SET updated_at = $2 WHERE id = $1")
-        .bind(eportfolio_id)
+    sqlx::query("UPDATE eportfolios SET updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(eportfolio_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    row.id = scope.returned(row.id)?;
+    row.folder_id = scope.returned_opt(row.folder_id)?;
+    scope.tx.commit().await?;
     Ok(row)
 }
 

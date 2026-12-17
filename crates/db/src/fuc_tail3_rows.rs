@@ -13,22 +13,34 @@ pub async fn touch_context(pool: &PgPool, context_type: &str, context_id: i64, n
         "User" => "users",
         _ => return Ok(()),
     };
-    sqlx::query(&format!("UPDATE public.{table} SET updated_at = $2 WHERE id = $1"))
-        .bind(context_id)
+
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
+    let __res = {    sqlx::query(&format!("UPDATE {table} SET updated_at = $2 WHERE id = $1"))
+        .bind(scope.stored(context_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `StickySisFields#set_sis_stickiness`'s column (sorted, comma-joined).
 pub async fn set_user_stuck_sis_fields(pool: &PgPool, user_id: i64, stuck: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET stuck_sis_fields = $2 WHERE id = $1")
-        .bind(user_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
+    sqlx::query("UPDATE users SET stuck_sis_fields = $2 WHERE id = $1")
+        .bind(scope.stored(user_id)?)
         .bind(stuck)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `acts_as_list scope: :parent_folder`'s `update_order(ids)` on a folder's
@@ -93,9 +105,9 @@ pub async fn delete_submission_and_group_rows(
 ) -> Result<(), sqlx::Error> {
     for course_id in courses {
         sqlx::query(
-            "UPDATE public.submissions SET workflow_state = 'deleted', updated_at = $3
+            "UPDATE submissions SET workflow_state = 'deleted', updated_at = $3
              WHERE user_id = $1 AND workflow_state <> 'deleted' AND assignment_id IN (
-               SELECT id FROM public.assignments WHERE context_type = 'Course' AND context_id = $2 AND workflow_state <> 'deleted')",
+               SELECT id FROM assignments WHERE context_type = 'Course' AND context_id = $2 AND workflow_state <> 'deleted')",
         )
         .bind(user_id)
         .bind(course_id)
@@ -104,9 +116,9 @@ pub async fn delete_submission_and_group_rows(
         .await?;
     }
     let groups: Vec<i64> = sqlx::query_scalar(
-        "UPDATE public.group_memberships SET workflow_state = 'deleted', updated_at = $2
+        "UPDATE group_memberships SET workflow_state = 'deleted', updated_at = $2
          WHERE user_id = $1 AND workflow_state <> 'deleted'
-           AND ($3::bigint IS NULL OR group_id IN (SELECT id FROM public.groups WHERE root_account_id = $3))
+           AND ($3::bigint IS NULL OR group_id IN (SELECT id FROM groups WHERE root_account_id = $3))
          RETURNING group_id",
     )
     .bind(user_id)
@@ -115,7 +127,7 @@ pub async fn delete_submission_and_group_rows(
     .fetch_all(&mut *conn)
     .await?;
     if !groups.is_empty() {
-        sqlx::query("UPDATE public.groups SET updated_at = $2 WHERE id = ANY($1)")
+        sqlx::query("UPDATE groups SET updated_at = $2 WHERE id = ANY($1)")
             .bind(&groups)
             .bind(now)
             .execute(&mut *conn)
@@ -150,21 +162,21 @@ pub async fn replace_user_profile_links(
     let Some(pid) = profile_id else {
         return Ok(());
     };
-    sqlx::query("DELETE FROM public.user_profile_links WHERE user_profile_id = $1")
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query("DELETE FROM user_profile_links WHERE user_profile_id = $1")
         .bind(pid)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     for (url, title) in links {
-        sqlx::query(
-            "INSERT INTO public.user_profile_links (user_profile_id, url, title, created_at, updated_at)
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+            "INSERT INTO user_profile_links (user_profile_id, url, title, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $4)",
         )
         .bind(pid)
         .bind(url)
         .bind(title)
         .bind(now)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     }
     Ok(())
 }
@@ -179,15 +191,21 @@ pub async fn update_user_services_visibility(
     if services.is_empty() {
         return Ok(());
     }
-    sqlx::query(
-        "UPDATE public.user_services SET visible = $3 WHERE user_id = $1 AND service = ANY($2)",
+
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {    sqlx::query(
+        "UPDATE user_services SET visible = $3 WHERE user_id = $1 AND service = ANY($2)",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(services)
     .bind(visible)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `User#can_change_pronunciation?(account)`: active enrollment types & active account user on `root_account_id`.
@@ -230,26 +248,32 @@ pub async fn save_user_profile_fields(
     stuck_sis_fields: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.users SET short_name = $2, pronouns = $3, preferences = COALESCE(preferences, E'--- {}\\n'),
+        "UPDATE users SET short_name = $2, pronouns = $3, preferences = COALESCE(preferences, E'--- {}\\n'),
            stuck_sis_fields = COALESCE($4, stuck_sis_fields), updated_at = $5
          WHERE id = $1",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(short_name)
     .bind(pronouns)
     .bind(stuck_sis_fields)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `StickySisFields` on a new course: every sticky column the insert set
 /// (`are_sis_sticky` in `Course`), sorted.
 pub async fn set_new_course_stuck_fields(conn: &mut sqlx::PgConnection, course_id: i64) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.courses SET stuck_sis_fields = concat_ws(',',
+        "UPDATE courses SET stuck_sis_fields = concat_ws(',',
            CASE WHEN account_id IS NOT NULL THEN 'account_id' END,
            CASE WHEN conclude_at IS NOT NULL THEN 'conclude_at' END,
            CASE WHEN course_code IS NOT NULL THEN 'course_code' END,
@@ -271,8 +295,8 @@ pub async fn set_new_course_stuck_fields(conn: &mut sqlx::PgConnection, course_i
 /// course out of `created` (`update_enrolled_users`).
 pub async fn bump_course_enrollment_state_locks(conn: &mut sqlx::PgConnection, course_id: i64) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.enrollment_states SET lock_version = lock_version + 1
-         WHERE enrollment_id IN (SELECT id FROM public.enrollments WHERE course_id = $1)",
+        "UPDATE enrollment_states SET lock_version = lock_version + 1
+         WHERE enrollment_id IN (SELECT id FROM enrollments WHERE course_id = $1)",
     )
     .bind(course_id)
     .execute(conn)

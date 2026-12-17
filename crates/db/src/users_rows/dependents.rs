@@ -12,7 +12,7 @@ async fn versions(conn: &mut PgConnection, model: &str, ids: &[i64], from: i64, 
         types.push("QuizSubmission");
     }
     let rows: Vec<(i64, String)> =
-        sqlx::query_as("SELECT id, yaml FROM public.versions WHERE versionable_type = ANY($1) AND versionable_id = ANY($2)")
+        sqlx::query_as("SELECT id, yaml FROM versions WHERE versionable_type = ANY($1) AND versionable_id = ANY($2)")
             .bind(types)
             .bind(ids)
             .fetch_all(&mut *conn)
@@ -26,13 +26,13 @@ async fn versions(conn: &mut PgConnection, model: &str, ids: &[i64], from: i64, 
                 }
             }
         }
-        sqlx::query("UPDATE public.versions SET yaml = $2 WHERE id = $1")
+        sqlx::query("UPDATE versions SET yaml = $2 WHERE id = $1")
             .bind(id)
             .bind(yaml::encode(&attrs))
             .execute(&mut *conn)
             .await?;
         if model == "Submission" {
-            sqlx::query("UPDATE public.submission_versions SET user_id = $3 WHERE version_id = $1 AND user_id = $2")
+            sqlx::query("UPDATE submission_versions SET user_id = $3 WHERE version_id = $1 AND user_id = $2")
                 .bind(id)
                 .bind(from)
                 .bind(target)
@@ -62,9 +62,9 @@ impl Work {
     async fn record(self, conn: &mut PgConnection, md: i64, ids: &[i64]) -> Result<(), Error> {
         let (table, model, _) = self.names();
         sqlx::query(&format!(
-            "INSERT INTO public.user_merge_data_records
+            "INSERT INTO user_merge_data_records
              (user_merge_data_id, context_id, previous_user_id, context_type, previous_workflow_state)
-             SELECT $1, id, user_id, $2, workflow_state FROM public.{table} WHERE id = ANY($3) ORDER BY id",
+             SELECT $1, id, user_id, $2, workflow_state FROM {table} WHERE id = ANY($3) ORDER BY id",
         ))
         .bind(md)
         .bind(model)
@@ -82,7 +82,7 @@ impl Work {
         // The unique index is immediate even when the foreign key is deferred.
         for (ids, user) in [(back, -from), (forward, target), (back, from)] {
             if !ids.is_empty() {
-                sqlx::query(&format!("UPDATE public.{table} SET user_id = $1 WHERE id = ANY($2)"))
+                sqlx::query(&format!("UPDATE {table} SET user_id = $1 WHERE id = ANY($2)"))
                     .bind(user)
                     .bind(ids)
                     .execute(&mut *conn)
@@ -167,12 +167,12 @@ pub(super) async fn merge_owners(
     super::add_records(conn, md, "AccountUser", "account_users", from, "").await?;
     sqlx::query(
         "WITH conflicts AS (
-           SELECT b.id, b.workflow_state FROM public.account_users a JOIN public.account_users b USING (account_id, role_id)
+           SELECT b.id, b.workflow_state FROM account_users a JOIN account_users b USING (account_id, role_id)
            WHERE a.user_id = $1 AND b.user_id = $2 AND a.workflow_state = 'active' AND b.workflow_state <> 'active'),
-         saved AS (INSERT INTO public.user_merge_data_records
+         saved AS (INSERT INTO user_merge_data_records
            (user_merge_data_id, context_id, previous_user_id, context_type, previous_workflow_state)
            SELECT $3, id, $2, 'AccountUser', workflow_state FROM conflicts RETURNING context_id)
-         UPDATE public.account_users SET workflow_state = 'active', updated_at = $4 WHERE id IN (SELECT context_id FROM saved)",
+         UPDATE account_users SET workflow_state = 'active', updated_at = $4 WHERE id IN (SELECT context_id FROM saved)",
     )
     .bind(from)
     .bind(target)
@@ -202,8 +202,8 @@ pub(super) async fn merge_owners(
             "AND a.workflow_state = 'active'"
         };
         sqlx::query(&format!(
-            "UPDATE public.{table} a SET user_id = $2, updated_at = $3 WHERE a.user_id = $1 {condition}
-             AND NOT EXISTS (SELECT 1 FROM public.{table} b WHERE b.user_id = $2 AND {key})"
+            "UPDATE {table} a SET user_id = $2, updated_at = $3 WHERE a.user_id = $1 {condition}
+             AND NOT EXISTS (SELECT 1 FROM {table} b WHERE b.user_id = $2 AND {key})"
         ))
         .bind(from)
         .bind(target)
@@ -212,7 +212,7 @@ pub(super) async fn merge_owners(
         .await?;
         if table == "account_users" {
             let has_conflict: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.account_users WHERE user_id = $1 AND workflow_state <> 'deleted')")
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_users WHERE user_id = $1 AND workflow_state <> 'deleted')")
                     .bind(from)
                     .fetch_one(&mut *conn)
                     .await?;
@@ -231,9 +231,9 @@ pub(super) async fn merge_owners(
             )
             .await?;
             sqlx::query(&format!(
-                "WITH removed AS (UPDATE public.account_users SET workflow_state = 'deleted', updated_at = $2
+                "WITH removed AS (UPDATE account_users SET workflow_state = 'deleted', updated_at = $2
                   WHERE user_id = $1 AND workflow_state <> 'deleted' RETURNING id, root_account_id)
-                 INSERT INTO public.{table}
+                 INSERT INTO {table}
                   (performing_user_id, root_account_id, account_user_id, action, hostname, uuid, event_type, created_at, request_id)
                  SELECT $3, root_account_id, id, 'deleted', $4, gen_random_uuid()::text, 'account_user', $2, $5 FROM removed",
             ))
@@ -246,7 +246,7 @@ pub(super) async fn merge_owners(
             .await?;
         } else {
             sqlx::query(
-                "UPDATE public.institutional_tag_associations SET workflow_state = 'deleted', updated_at = $2
+                "UPDATE institutional_tag_associations SET workflow_state = 'deleted', updated_at = $2
                          WHERE user_id = $1 AND workflow_state = 'active'",
             )
             .bind(from)
@@ -256,16 +256,16 @@ pub(super) async fn merge_owners(
         }
     }
     sqlx::query(
-        "INSERT INTO public.user_merge_data_records
+        "INSERT INTO user_merge_data_records
         (user_merge_data_id, context_id, previous_user_id, context_type, previous_workflow_state)
-        SELECT $1, id, $2, 'Attachment', file_state FROM public.attachments WHERE user_id = $2 ORDER BY id",
+        SELECT $1, id, $2, 'Attachment', file_state FROM attachments WHERE user_id = $2 ORDER BY id",
     )
     .bind(md)
     .bind(from)
     .execute(&mut *conn)
     .await?;
     for (table, model) in [("rubric_assessments", "RubricAssessment"), ("wiki_pages", "WikiPage")] {
-        let ids = sqlx::query_scalar(&format!("UPDATE public.{table} SET user_id = $2 WHERE user_id = $1 RETURNING id"))
+        let ids = sqlx::query_scalar(&format!("UPDATE {table} SET user_id = $2 WHERE user_id = $1 RETURNING id"))
             .bind(from)
             .bind(target)
             .fetch_all(&mut *conn)
@@ -278,7 +278,7 @@ pub(super) async fn merge_owners(
 pub(super) async fn restore(conn: &mut PgConnection, md: i64, source: i64, restored: i64, now: NaiveDateTime) -> Result<(), Error> {
     for work in [Work::Submission, Work::Quiz] {
         let (ids, mut other): (Vec<i64>, Vec<i64>) = sqlx::query_as(
-            "WITH saved AS (SELECT * FROM public.user_merge_data_records WHERE user_merge_data_id = $1 AND context_type = $2)
+            "WITH saved AS (SELECT * FROM user_merge_data_records WHERE user_merge_data_id = $1 AND context_type = $2)
              SELECT ARRAY(SELECT context_id FROM saved WHERE previous_user_id = $3),
                     ARRAY(SELECT context_id FROM saved WHERE previous_user_id = $4)",
         )
@@ -290,11 +290,11 @@ pub(super) async fn restore(conn: &mut PgConnection, md: i64, source: i64, resto
         .await?;
         if matches!(work, Work::Submission) && (!ids.is_empty() || !other.is_empty()) {
             other = sqlx::query_scalar(
-                "SELECT b.id FROM public.submissions b WHERE b.id = ANY($1) AND NOT (
+                "SELECT b.id FROM submissions b WHERE b.id = ANY($1) AND NOT (
                     b.user_id = $2 AND b.workflow_state IN ('deleted','unsubmitted') AND EXISTS (
-                      SELECT 1 FROM public.submissions s WHERE s.user_id = $3 AND s.assignment_id = b.assignment_id AND s.id <> ALL($4)))
-                 UNION SELECT b.id FROM public.submissions b WHERE b.user_id = $2 AND b.workflow_state IN ('deleted','unsubmitted')
-                    AND b.assignment_id IN (SELECT assignment_id FROM public.submissions WHERE id = ANY($4))",
+                      SELECT 1 FROM submissions s WHERE s.user_id = $3 AND s.assignment_id = b.assignment_id AND s.id <> ALL($4)))
+                 UNION SELECT b.id FROM submissions b WHERE b.user_id = $2 AND b.workflow_state IN ('deleted','unsubmitted')
+                    AND b.assignment_id IN (SELECT assignment_id FROM submissions WHERE id = ANY($4))",
             )
             .bind(&other)
             .bind(restored)
@@ -306,10 +306,10 @@ pub(super) async fn restore(conn: &mut PgConnection, md: i64, source: i64, resto
         work.swap(conn, source, restored, &ids, &other).await?;
     }
     sqlx::query(
-        "UPDATE public.institutional_tag_associations a SET user_id = $3, workflow_state = 'active', updated_at = $4
-        FROM public.user_merge_data_records r WHERE r.user_merge_data_id = $1 AND r.context_type = 'InstitutionalTagAssociation'
+        "UPDATE institutional_tag_associations a SET user_id = $3, workflow_state = 'active', updated_at = $4
+        FROM user_merge_data_records r WHERE r.user_merge_data_id = $1 AND r.context_type = 'InstitutionalTagAssociation'
         AND r.context_id = a.id AND (a.user_id = $3 OR (a.user_id = $2 AND NOT EXISTS (
-          SELECT 1 FROM public.institutional_tag_associations b WHERE b.user_id = $3 AND b.workflow_state = 'active'
+          SELECT 1 FROM institutional_tag_associations b WHERE b.user_id = $3 AND b.workflow_state = 'active'
             AND b.institutional_tag_id = a.institutional_tag_id)))",
     )
     .bind(md)
@@ -319,11 +319,11 @@ pub(super) async fn restore(conn: &mut PgConnection, md: i64, source: i64, resto
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "UPDATE public.attachments a SET context_id = $3, user_id = $3, updated_at = $4,
-        folder_id = COALESCE((SELECT b.id FROM public.folders f JOIN public.folders b ON b.full_name = f.full_name
+        "UPDATE attachments a SET context_id = $3, user_id = $3, updated_at = $4,
+        folder_id = COALESCE((SELECT b.id FROM folders f JOIN folders b ON b.full_name = f.full_name
           AND b.context_type = 'User' AND b.context_id = $3 AND b.workflow_state <> 'deleted'
           WHERE f.id = a.folder_id LIMIT 1), a.folder_id)
-        FROM public.user_merge_data_records r WHERE r.user_merge_data_id = $1 AND r.context_type = 'Attachment'
+        FROM user_merge_data_records r WHERE r.user_merge_data_id = $1 AND r.context_type = 'Attachment'
           AND r.context_id = a.id AND a.context_type = 'User' AND a.context_id = $2",
     )
     .bind(md)
@@ -340,8 +340,8 @@ pub(super) async fn restore(conn: &mut PgConnection, md: i64, source: i64, resto
         ("assignment_override_students", "AssignmentOverrideStudent", "workflow_state"),
     ] {
         sqlx::query(&format!(
-            "UPDATE public.{table} a SET {state} = r.previous_workflow_state, updated_at = $3
-            FROM public.user_merge_data_records r WHERE r.user_merge_data_id = $1 AND r.context_type = $2
+            "UPDATE {table} a SET {state} = r.previous_workflow_state, updated_at = $3
+            FROM user_merge_data_records r WHERE r.user_merge_data_id = $1 AND r.context_type = $2
             AND r.context_id = a.id AND a.{state} IS DISTINCT FROM r.previous_workflow_state"
         ))
         .bind(md)
@@ -355,7 +355,7 @@ pub(super) async fn restore(conn: &mut PgConnection, md: i64, source: i64, resto
 
 pub(crate) async fn move_course_work(conn: &mut PgConnection, source: i64, restored: i64, courses: &[i64]) -> Result<(), Error> {
     let (ids, back): (Vec<i64>, Vec<i64>) = sqlx::query_as(
-        "WITH moves AS (SELECT a.id, b.id AS other FROM public.submissions a LEFT JOIN public.submissions b
+        "WITH moves AS (SELECT a.id, b.id AS other FROM submissions a LEFT JOIN submissions b
          ON b.assignment_id = a.assignment_id AND b.user_id = $2 WHERE a.user_id = $1 AND a.course_id = ANY($3)
          AND a.workflow_state <> 'deleted' AND (b.id IS NULL OR b.workflow_state IN ('deleted','unsubmitted')))
          SELECT ARRAY(SELECT id FROM moves), ARRAY(SELECT other FROM moves WHERE other IS NOT NULL)",
@@ -367,9 +367,9 @@ pub(crate) async fn move_course_work(conn: &mut PgConnection, source: i64, resto
     .await?;
     Work::Submission.swap(conn, source, restored, &ids, &back).await?;
     sqlx::query(
-        "UPDATE public.quiz_submissions a SET user_id = $2 WHERE a.user_id = $1
-        AND a.quiz_id IN (SELECT id FROM public.quizzes WHERE context_id = ANY($3))
-        AND NOT EXISTS (SELECT 1 FROM public.quiz_submissions b WHERE b.user_id = $2 AND b.quiz_id = a.quiz_id)",
+        "UPDATE quiz_submissions a SET user_id = $2 WHERE a.user_id = $1
+        AND a.quiz_id IN (SELECT id FROM quizzes WHERE context_id = ANY($3))
+        AND NOT EXISTS (SELECT 1 FROM quiz_submissions b WHERE b.user_id = $2 AND b.quiz_id = a.quiz_id)",
     )
     .bind(source)
     .bind(restored)

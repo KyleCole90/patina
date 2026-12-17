@@ -23,14 +23,21 @@ pub async fn insert_endpoint(
     arn: Option<&str>,
     now: chrono::NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, access_token_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.notification_endpoints (access_token_id, token, arn, workflow_state, created_at, updated_at)
+        "INSERT INTO notification_endpoints (access_token_id, token, arn, workflow_state, created_at, updated_at)
          VALUES ($1, $2, $3, 'active', $4, $4) RETURNING id",
     )
-    .bind(access_token_id)
+    .bind(scope.stored(access_token_id)?)
     .bind(token)
     .bind(arn)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }

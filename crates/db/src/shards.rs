@@ -445,6 +445,11 @@ impl WriteScope {
         Ok(Self { tx, login, active: shard_id })
     }
 
+    pub async fn for_any(pool: &PgPool, ids: &[i64]) -> Result<Self, sqlx::Error> {
+        let parent = ids.iter().copied().find(|&id| GlobalId(id).shard() != 0).unwrap_or(0);
+        Self::for_parent(pool, parent).await
+    }
+
     pub fn active_shard(&self) -> i64 {
         self.active
     }
@@ -457,8 +462,24 @@ impl WriteScope {
         relative_to(id, self.login, self.active)
     }
 
+    pub fn stored_opt(&self, id: Option<i64>) -> Result<Option<i64>, sqlx::Error> {
+        id.map(|v| self.stored(v)).transpose()
+    }
+
+    pub fn stored_slice(&self, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+        ids.iter().map(|&v| self.stored(v)).collect()
+    }
+
     pub fn returned(&self, id: i64) -> Result<i64, sqlx::Error> {
         relative_to(id, self.active, self.login)
+    }
+
+    pub fn returned_opt(&self, id: Option<i64>) -> Result<Option<i64>, sqlx::Error> {
+        id.map(|v| self.returned(v)).transpose()
+    }
+
+    pub fn returned_slice(&self, ids: Vec<i64>) -> Result<Vec<i64>, sqlx::Error> {
+        ids.into_iter().map(|v| self.returned(v)).collect()
     }
 }
 

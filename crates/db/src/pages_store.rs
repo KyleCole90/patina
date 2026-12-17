@@ -221,18 +221,18 @@ pub async fn ensure_wiki_with_code(
     now: NaiveDateTime,
     enrollment_code: Option<&str>,
 ) -> Result<WikiRow, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
     let existing_wid: Option<i64> = match context_type {
         "Course" => {
-            sqlx::query_scalar("SELECT wiki_id FROM public.courses WHERE id = $1 FOR UPDATE")
-                .bind(context_id)
-                .fetch_one(&mut *tx)
+            sqlx::query_scalar("SELECT wiki_id FROM courses WHERE id = $1 FOR UPDATE")
+                .bind(scope.stored(context_id)?)
+                .fetch_one(&mut *scope.tx)
                 .await?
         }
         "Group" => {
-            sqlx::query_scalar("SELECT wiki_id FROM public.groups WHERE id = $1 FOR UPDATE")
-                .bind(context_id)
-                .fetch_one(&mut *tx)
+            sqlx::query_scalar("SELECT wiki_id FROM groups WHERE id = $1 FOR UPDATE")
+                .bind(scope.stored(context_id)?)
+                .fetch_one(&mut *scope.tx)
                 .await?
         }
         _ => None,
@@ -240,56 +240,59 @@ pub async fn ensure_wiki_with_code(
     if let Some(wid) = existing_wid {
         let wiki: WikiRow = sqlx::query_as(
             "SELECT id, title, front_page_url, has_no_front_page, root_account_id, created_at, updated_at
-             FROM public.wikis WHERE id = $1",
+             FROM wikis WHERE id = $1",
         )
         .bind(wid)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *scope.tx)
         .await?;
-        tx.commit().await?;
+        scope.tx.commit().await?;
         return Ok(wiki);
     }
     // CanvasTextHelper.truncate_text(context.name, max_length: 200, ellipsis: "")
     let truncated: String = context_name.chars().take(200).collect();
     let title = format!("{truncated} Wiki");
     let wiki: WikiRow = sqlx::query_as(
-        "INSERT INTO public.wikis (title, has_no_front_page, root_account_id, created_at, updated_at)
+        "INSERT INTO wikis (title, has_no_front_page, root_account_id, created_at, updated_at)
          VALUES ($1, true, $2, $3, $3)
          RETURNING id, title, front_page_url, has_no_front_page, root_account_id, created_at, updated_at",
     )
     .bind(&title)
-    .bind(root_account_id)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
     match context_type {
         "Course" => {
             // Wiki.wiki_for_context saves the course, including validate_license.
             sqlx::query(
-                "UPDATE public.courses SET wiki_id = $1, updated_at = $2,
+                "UPDATE courses SET wiki_id = $1, updated_at = $2,
                     license = CASE WHEN license <> ALL($4::text[]) THEN 'private' ELSE license END,
                     self_enrollment_code = COALESCE(self_enrollment_code, $5)
                  WHERE id = $3",
             )
                 .bind(wiki.id)
                 .bind(now)
-                .bind(context_id)
+                .bind(scope.stored(context_id)?)
                 .bind(crate::courses_rows::VALID_LICENSES)
                 .bind(enrollment_code)
-                .execute(&mut *tx)
+                .execute(&mut *scope.tx)
                 .await?;
         }
         "Group" => {
-            sqlx::query("UPDATE public.groups SET wiki_id = $1, updated_at = $2 WHERE id = $3")
+            sqlx::query("UPDATE groups SET wiki_id = $1, updated_at = $2 WHERE id = $3")
                 .bind(wiki.id)
                 .bind(now)
-                .bind(context_id)
-                .execute(&mut *tx)
+                .bind(scope.stored(context_id)?)
+                .execute(&mut *scope.tx)
                 .await?;
         }
         _ => {}
     }
-    tx.commit().await?;
-    Ok(wiki)
+    let mut __res = wiki;
+    __res.id = scope.returned(__res.id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn find_page_by_id(
@@ -1032,7 +1035,7 @@ pub async fn update_wiki_page_title_only(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.wiki_pages SET title = $2, updated_at = $3, revised_at = $3 WHERE id = $1",
+        "UPDATE wiki_pages SET title = $2, updated_at = $3, revised_at = $3 WHERE id = $1",
     )
     .bind(page_id)
     .bind(title)
@@ -1167,7 +1170,7 @@ pub async fn wiki_page_estimated_duration(
 /// `result.assignment = assignment.duplicate(...)` on a duplicated page.
 pub async fn set_wiki_page_assignment(conn: &mut PgConnection, page_id: i64, assignment_id: i64) -> Result<(), sqlx::Error> {
     // The duplicate's assignment was unsaved when default_submission_values ran.
-    sqlx::query("UPDATE public.wiki_pages SET assignment_id = $2 WHERE id = $1")
+    sqlx::query("UPDATE wiki_pages SET assignment_id = $2 WHERE id = $1")
         .bind(page_id)
         .bind(assignment_id)
         .execute(conn)
@@ -1187,7 +1190,7 @@ pub async fn wiki_page_estimated_duration_id(conn: &mut PgConnection, wiki_page_
 /// becomes `PT<minutes>M`, touching it only when that changes.
 pub async fn update_wiki_page_estimated_duration(conn: &mut PgConnection, id: i64, seconds: Option<f64>, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.estimated_durations SET duration = make_interval(secs => $2), updated_at = $3 \
+        "UPDATE estimated_durations SET duration = make_interval(secs => $2), updated_at = $3 \
          WHERE id = $1 AND duration IS DISTINCT FROM make_interval(secs => $2)",
     )
     .bind(id)
@@ -1200,7 +1203,7 @@ pub async fn update_wiki_page_estimated_duration(conn: &mut PgConnection, id: i6
 
 /// Nested `estimated_duration_attributes: { id:, _destroy: true }`.
 pub async fn delete_wiki_page_estimated_duration(conn: &mut PgConnection, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM public.estimated_durations WHERE id = $1").bind(id).execute(conn).await?;
+    sqlx::query("DELETE FROM estimated_durations WHERE id = $1").bind(id).execute(conn).await?;
     Ok(())
 }
 
@@ -1213,7 +1216,7 @@ pub async fn insert_wiki_page_estimated_duration(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO public.estimated_durations (duration, wiki_page_id, root_account_id, created_at, updated_at) \
+        "INSERT INTO estimated_durations (duration, wiki_page_id, root_account_id, created_at, updated_at) \
          VALUES (make_interval(secs => $2), $1, $3, $4, $4)",
     )
     .bind(wiki_page_id)
@@ -1230,7 +1233,7 @@ pub async fn insert_wiki_page(
     p: &NewWikiPage<'_>,
 ) -> Result<WikiPageRow, sqlx::Error> {
     let sql = format!(
-        "INSERT INTO public.wiki_pages (
+        "INSERT INTO wiki_pages (
             wiki_id, title, body, workflow_state, user_id, created_at, updated_at,
             url, protected_editing, editing_roles, revised_at, todo_date,
             context_id, context_type, root_account_id, publish_at, only_visible_to_overrides
@@ -1278,7 +1281,7 @@ pub async fn update_wiki_page(
     p: &UpdateWikiPage<'_>,
 ) -> Result<WikiPageRow, sqlx::Error> {
     let sql = format!(
-        "UPDATE public.wiki_pages SET
+        "UPDATE wiki_pages SET
             title = $2, url = $3, body = $4, workflow_state = $5,
             user_id = $6, editing_roles = $7, revised_at = $8,
             todo_date = $9, publish_at = $10, updated_at = $11
@@ -1311,7 +1314,7 @@ pub async fn create_lookup(
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.wiki_page_lookups WHERE wiki_page_id = $1 AND slug = $2 LIMIT 1",
+        "SELECT id FROM wiki_page_lookups WHERE wiki_page_id = $1 AND slug = $2 LIMIT 1",
     )
     .bind(page_id)
     .bind(slug)
@@ -1321,7 +1324,7 @@ pub async fn create_lookup(
         Some(id) => id,
         None => {
             sqlx::query_scalar(
-                "INSERT INTO public.wiki_page_lookups
+                "INSERT INTO wiki_page_lookups
                     (slug, wiki_page_id, root_account_id, context_id, context_type, created_at, updated_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $6)
                  RETURNING id",
@@ -1336,7 +1339,7 @@ pub async fn create_lookup(
             .await?
         }
     };
-    sqlx::query("UPDATE public.wiki_pages SET current_lookup_id = $1 WHERE id = $2")
+    sqlx::query("UPDATE wiki_pages SET current_lookup_id = $1 WHERE id = $2")
         .bind(lookup_id)
         .bind(page_id)
         .execute(&mut *conn)
@@ -1345,11 +1348,11 @@ pub async fn create_lookup(
 }
 
 pub async fn delete_lookups(conn: &mut PgConnection, page_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.wiki_pages SET current_lookup_id = NULL WHERE id = $1")
+    sqlx::query("UPDATE wiki_pages SET current_lookup_id = NULL WHERE id = $1")
         .bind(page_id)
         .execute(&mut *conn)
         .await?;
-    sqlx::query("DELETE FROM public.wiki_page_lookups WHERE wiki_page_id = $1")
+    sqlx::query("DELETE FROM wiki_page_lookups WHERE wiki_page_id = $1")
         .bind(page_id)
         .execute(&mut *conn)
         .await?;
@@ -1364,14 +1367,14 @@ pub async fn set_wiki_front_page(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.wikis SET has_no_front_page = false, front_page_url = $2, updated_at = $3 WHERE id = $1",
+        "UPDATE wikis SET has_no_front_page = false, front_page_url = $2, updated_at = $3 WHERE id = $1",
     )
     .bind(wiki_id)
     .bind(url)
     .bind(now)
     .execute(&mut *conn)
     .await?;
-    sqlx::query("UPDATE public.wiki_pages SET updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE wiki_pages SET updated_at = $2 WHERE id = $1")
         .bind(page_id)
         .bind(now)
         .execute(&mut *conn)
@@ -1388,7 +1391,7 @@ pub async fn unset_wiki_front_page(
 ) -> Result<(), sqlx::Error> {
     if context_type == "Course" {
         sqlx::query(
-            "UPDATE public.courses SET default_view = NULL, updated_at = $2
+            "UPDATE courses SET default_view = NULL, updated_at = $2
              WHERE id = $1 AND default_view = 'wiki'",
         )
         .bind(context_id)
@@ -1397,7 +1400,7 @@ pub async fn unset_wiki_front_page(
         .await?;
     }
     sqlx::query(
-        "UPDATE public.wikis SET front_page_url = NULL, has_no_front_page = true, updated_at = $2 WHERE id = $1",
+        "UPDATE wikis SET front_page_url = NULL, has_no_front_page = true, updated_at = $2 WHERE id = $1",
     )
     .bind(wiki_id)
     .bind(now)
@@ -1413,21 +1416,21 @@ pub async fn touch_wiki_and_context(
     context_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.wikis SET updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE wikis SET updated_at = $2 WHERE id = $1")
         .bind(wiki_id)
         .bind(now)
         .execute(&mut *conn)
         .await?;
     match context_type {
         "Course" => {
-            sqlx::query("UPDATE public.courses SET updated_at = $2 WHERE id = $1")
+            sqlx::query("UPDATE courses SET updated_at = $2 WHERE id = $1")
                 .bind(context_id)
                 .bind(now)
                 .execute(&mut *conn)
                 .await?;
         }
         "Group" => {
-            sqlx::query("UPDATE public.groups SET updated_at = $2 WHERE id = $1")
+            sqlx::query("UPDATE groups SET updated_at = $2 WHERE id = $1")
                 .bind(context_id)
                 .bind(now)
                 .execute(&mut *conn)
@@ -1444,9 +1447,9 @@ pub async fn touch_context_modules_for_page(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.context_modules SET updated_at = $2
+        "UPDATE context_modules SET updated_at = $2
          WHERE id IN (
-           SELECT context_module_id FROM public.content_tags
+           SELECT context_module_id FROM content_tags
            WHERE content_type = 'WikiPage' AND content_id = $1
              AND tag_type = 'context_module' AND workflow_state <> 'deleted'
          )",
@@ -1468,14 +1471,14 @@ pub async fn upsert_block_editor(
     now: NaiveDateTime,
 ) -> Result<BlockEditorRow, sqlx::Error> {
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.block_editors WHERE context_type = 'WikiPage' AND context_id = $1 LIMIT 1",
+        "SELECT id FROM block_editors WHERE context_type = 'WikiPage' AND context_id = $1 LIMIT 1",
     )
     .bind(page_id)
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(id) = existing {
         sqlx::query_as(
-            "UPDATE public.block_editors
+            "UPDATE block_editors
              SET time = $2, blocks = $3::jsonb, editor_version = $4, updated_at = $5
              WHERE id = $1
              RETURNING id, root_account_id, context_type, context_id, time, blocks::text AS blocks,
@@ -1490,7 +1493,7 @@ pub async fn upsert_block_editor(
         .await
     } else {
         sqlx::query_as(
-            "INSERT INTO public.block_editors
+            "INSERT INTO block_editors
                 (root_account_id, context_type, context_id, time, blocks, editor_version, created_at, updated_at)
              VALUES ($1, 'WikiPage', $2, $3, $4::jsonb, $5, $6, $6)
              RETURNING id, root_account_id, context_type, context_id, time, blocks::text AS blocks,
@@ -1579,7 +1582,7 @@ pub async fn insert_version(
     now: NaiveDateTime,
 ) -> Result<VersionRow, sqlx::Error> {
     let max_num: Option<i32> = sqlx::query_scalar(
-        "SELECT MAX(number) FROM public.versions
+        "SELECT MAX(number) FROM versions
          WHERE versionable_type = 'WikiPage' AND versionable_id = $1",
     )
     .bind(page_id)
@@ -1588,7 +1591,7 @@ pub async fn insert_version(
     let next = max_num.unwrap_or(0) + 1;
     sqlx::query_as(
         &format!(
-        "INSERT INTO public.{table} (versionable_id, versionable_type, number, yaml, created_at)
+        "INSERT INTO {table} (versionable_id, versionable_type, number, yaml, created_at)
          VALUES ($1, 'WikiPage', $2, $3, $4)
          RETURNING id, versionable_id, versionable_type, number, yaml, created_at",
         table = crate::assignment_versions::versions_table(page_id),
@@ -1657,14 +1660,14 @@ pub async fn upsert_queued_page_a11y_scan(
         "unpublished"
     };
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.accessibility_resource_scans WHERE wiki_page_id = $1 LIMIT 1",
+        "SELECT id FROM accessibility_resource_scans WHERE wiki_page_id = $1 LIMIT 1",
     )
     .bind(page.id)
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(id) = existing {
         sqlx::query_as(
-            "UPDATE public.accessibility_resource_scans SET
+            "UPDATE accessibility_resource_scans SET
                 course_id = $2, workflow_state = 'queued', resource_name = $3,
                 resource_workflow_state = $4, resource_updated_at = $5,
                 issue_count = 0, error_message = NULL, updated_at = $6
@@ -1682,7 +1685,7 @@ pub async fn upsert_queued_page_a11y_scan(
         .await
     } else {
         sqlx::query_as(
-            "INSERT INTO public.accessibility_resource_scans
+            "INSERT INTO accessibility_resource_scans
                 (course_id, root_account_id, wiki_page_id, workflow_state, resource_name,
                  resource_workflow_state, resource_updated_at, issue_count, is_syllabus,
                  created_at, updated_at)
@@ -1715,14 +1718,14 @@ pub async fn upsert_page_a11y_scan(
         "unpublished"
     };
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.accessibility_resource_scans WHERE wiki_page_id = $1 LIMIT 1",
+        "SELECT id FROM accessibility_resource_scans WHERE wiki_page_id = $1 LIMIT 1",
     )
     .bind(page.id)
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(id) = existing {
         sqlx::query_as(
-            "UPDATE public.accessibility_resource_scans SET
+            "UPDATE accessibility_resource_scans SET
                 course_id = $2, workflow_state = 'in_progress', resource_name = $3,
                 resource_workflow_state = $4, resource_updated_at = $5,
                 issue_count = 0, error_message = NULL, updated_at = $6
@@ -1740,7 +1743,7 @@ pub async fn upsert_page_a11y_scan(
         .await
     } else {
         sqlx::query_as(
-            "INSERT INTO public.accessibility_resource_scans
+            "INSERT INTO accessibility_resource_scans
                 (course_id, root_account_id, wiki_page_id, workflow_state, resource_name,
                  resource_workflow_state, resource_updated_at, issue_count, is_syllabus,
                  created_at, updated_at)
@@ -1766,7 +1769,7 @@ pub async fn delete_rescannable_issues(
 ) -> Result<(), sqlx::Error> {
     // AccessibilityIssue.rescannable = where(workflow_state: %w[active resolved])
     sqlx::query(
-        "DELETE FROM public.accessibility_issues
+        "DELETE FROM accessibility_issues
          WHERE accessibility_resource_scan_id = $1
            AND workflow_state IN ('active', 'resolved')",
     )
@@ -1801,7 +1804,7 @@ pub async fn insert_page_a11y_issue(
     now: NaiveDateTime,
 ) -> Result<A11yIssueRow, sqlx::Error> {
     sqlx::query_as(
-        "INSERT INTO public.accessibility_issues
+        "INSERT INTO accessibility_issues
             (accessibility_resource_scan_id, course_id, root_account_id, wiki_page_id,
              rule_type, node_path, metadata, workflow_state, is_syllabus, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'active', false, $8, $8)
@@ -1828,7 +1831,7 @@ pub async fn finish_page_a11y_scan(
     now: NaiveDateTime,
 ) -> Result<A11yScanRow, sqlx::Error> {
     sqlx::query_as(
-        "UPDATE public.accessibility_resource_scans SET
+        "UPDATE accessibility_resource_scans SET
             workflow_state = $2, issue_count = $3, error_message = $4,
             closed_at = NULL, updated_at = $5
          WHERE id = $1
@@ -1882,7 +1885,7 @@ pub async fn delete_versions_for_page(
     wiki_page_id: i64,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "DELETE FROM public.versions WHERE versionable_type = 'WikiPage' AND versionable_id = $1",
+        "DELETE FROM versions WHERE versionable_type = 'WikiPage' AND versionable_id = $1",
     )
     .bind(wiki_page_id)
     .execute(conn)
@@ -1914,17 +1917,26 @@ pub async fn insert_page_comment(
     message: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<PageCommentRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, entry_id).await?;
+    let mut __res: PageCommentRow = {
     sqlx::query_as(
-        "INSERT INTO public.page_comments (message, page_id, page_type, user_id, created_at, updated_at)
+        "INSERT INTO page_comments (message, page_id, page_type, user_id, created_at, updated_at)
          VALUES ($1, $2, 'EportfolioEntry', $3, $4, $4)
          RETURNING id, message, page_id, page_type, user_id, created_at, updated_at",
     )
     .bind(message)
-    .bind(entry_id)
-    .bind(user_id)
+    .bind(scope.stored(entry_id)?)
+    .bind(scope.stored_opt(user_id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.page_id = scope.returned_opt(__res.page_id)?;
+    __res.user_id = scope.returned_opt(__res.user_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn find_page_comment(
@@ -1944,10 +1956,12 @@ pub async fn find_page_comment(
 }
 
 pub async fn delete_page_comment(pool: &PgPool, comment_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM public.page_comments WHERE id = $1")
-        .bind(comment_id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, comment_id).await?;
+    sqlx::query("DELETE FROM page_comments WHERE id = $1")
+        .bind(scope.stored(comment_id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2104,17 +2118,23 @@ pub async fn create_block_template(
     attrs: &str,
     now: NaiveDateTime,
 ) -> Result<String, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.block_editor_templates AS t
+        "INSERT INTO block_editor_templates AS t
             (id, root_account_id, context_type, context_id, name, description, node_tree,
              editor_version, template_type, thumbnail, workflow_state, created_at, updated_at)
-         SELECT COALESCE(p.id, nextval('public.block_editor_templates_id_seq')), $2, 'Course', $1,
+         SELECT COALESCE(p.id, nextval('block_editor_templates_id_seq')), $2, 'Course', $1,
                 p.name, p.description, p.node_tree, p.editor_version, p.template_type, p.thumbnail,
                 p.workflow_state, $4, $4
-           FROM jsonb_populate_record(NULL::public.block_editor_templates, $3::jsonb) p
+           FROM jsonb_populate_record(NULL::block_editor_templates, $3::jsonb) p
          RETURNING row_to_json(t)::text",
     )
-    .bind(course).bind(root).bind(attrs).bind(now).fetch_one(pool).await
+    .bind(scope.stored(course)?).bind(scope.stored(root)?).bind(attrs).bind(now).fetch_one(&mut *scope.tx).await
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_block_template(
@@ -2124,15 +2144,21 @@ pub async fn update_block_template(
     attrs: &str,
     now: NaiveDateTime,
 ) -> Result<String, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "UPDATE public.block_editor_templates AS t
+        "UPDATE block_editor_templates AS t
             SET (name, description, node_tree, editor_version, template_type, thumbnail, workflow_state, updated_at) =
                 (SELECT p.name, p.description, p.node_tree, p.editor_version, p.template_type, p.thumbnail,
                         p.workflow_state, $4 FROM jsonb_populate_record(t, $3::jsonb) p)
           WHERE context_type = 'Course' AND context_id = $1 AND id = $2
           RETURNING row_to_json(t)::text",
     )
-    .bind(course).bind(id).bind(attrs).bind(now).fetch_one(pool).await
+    .bind(scope.stored(course)?).bind(scope.stored(id)?).bind(attrs).bind(now).fetch_one(&mut *scope.tx).await
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Active Record inspect lists the context attributes in table order.

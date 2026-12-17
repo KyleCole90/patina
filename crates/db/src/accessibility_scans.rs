@@ -216,22 +216,22 @@ pub async fn scan_by_id(pool: &PgPool, id: i64) -> Result<Option<Scan>, sqlx::Er
 /// `AccessibilityResourceScan#bulk_close_issues!`: every active issue closed
 /// by `user_id` (`update_all`), then the scan closed with no issues left.
 pub async fn bulk_close_issues(pool: &PgPool, scan_id: i64, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, scan_id).await?;
     sqlx::query(
-        "UPDATE public.accessibility_issues SET workflow_state = 'closed', updated_by_id = $2, updated_at = $3 \
+        "UPDATE accessibility_issues SET workflow_state = 'closed', updated_by_id = $2, updated_at = $3 \
          WHERE accessibility_resource_scan_id = $1 AND workflow_state = 'active'",
     )
-    .bind(scan_id)
-    .bind(user_id)
+    .bind(scope.stored(scan_id)?)
+    .bind(scope.stored(user_id)?)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
-    sqlx::query("UPDATE public.accessibility_resource_scans SET closed_at = $2, issue_count = 0, updated_at = $2 WHERE id = $1")
-        .bind(scan_id)
+    sqlx::query("UPDATE accessibility_resource_scans SET closed_at = $2, issue_count = 0, updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(scan_id)?)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
-    tx.commit().await
+    scope.tx.commit().await
 }
 
 #[derive(Clone, Debug, FromRow, PartialEq)]
@@ -470,20 +470,20 @@ pub async fn update_wiki_page_body(
     body: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.wiki_pages SET body = $1, revised_at = $2, updated_at = $2 WHERE id = $3")
+    sqlx::query("UPDATE wiki_pages SET body = $1, revised_at = $2, updated_at = $2 WHERE id = $3")
         .bind(body)
         .bind(now)
         .bind(id)
         .execute(&mut **tx)
         .await?;
     if let Some(wid) = wiki_id {
-        sqlx::query("UPDATE public.wikis SET updated_at = $1 WHERE id = $2")
+        sqlx::query("UPDATE wikis SET updated_at = $1 WHERE id = $2")
             .bind(now)
             .bind(wid)
             .execute(&mut **tx)
             .await?;
     }
-    sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+    sqlx::query("UPDATE courses SET updated_at = $1 WHERE id = $2")
         .bind(now)
         .bind(course_id)
         .execute(&mut **tx)
@@ -498,13 +498,13 @@ pub async fn update_assignment_description(
     description: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.assignments SET description = $1, updated_at = $2 WHERE id = $3")
+    sqlx::query("UPDATE assignments SET description = $1, updated_at = $2 WHERE id = $3")
         .bind(description)
         .bind(now)
         .bind(id)
         .execute(&mut **tx)
         .await?;
-    sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+    sqlx::query("UPDATE courses SET updated_at = $1 WHERE id = $2")
         .bind(now)
         .bind(course_id)
         .execute(&mut **tx)
@@ -519,13 +519,13 @@ pub async fn update_discussion_topic_message(
     message: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.discussion_topics SET message = $1, edited_at = $2, updated_at = $2 WHERE id = $3")
+    sqlx::query("UPDATE discussion_topics SET message = $1, edited_at = $2, updated_at = $2 WHERE id = $3")
         .bind(message)
         .bind(now)
         .bind(id)
         .execute(&mut **tx)
         .await?;
-    sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+    sqlx::query("UPDATE courses SET updated_at = $1 WHERE id = $2")
         .bind(now)
         .bind(course_id)
         .execute(&mut **tx)
@@ -542,11 +542,11 @@ pub async fn sync_graded_topic(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let group_id = sqlx::query_scalar::<_, Option<i64>>(
-        "UPDATE public.assignments SET description = $1, updated_at = $2
+        "UPDATE assignments SET description = $1, updated_at = $2
          WHERE id = $3 AND description IS DISTINCT FROM $1 RETURNING assignment_group_id",
     ).bind(html).bind(now).bind(assignment_id).fetch_optional(&mut **tx).await?;
     if let Some(group) = group_id {
-        sqlx::query("UPDATE public.assignment_groups SET updated_at = $1 WHERE id = $2")
+        sqlx::query("UPDATE assignment_groups SET updated_at = $1 WHERE id = $2")
             .bind(now).bind(group).execute(&mut **tx).await?;
         crate::assignment_versions::insert_version(tx, assignment_id, yaml, now).await?;
     }
@@ -562,7 +562,7 @@ pub async fn update_issue_and_scan_count(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.accessibility_issues
+        "UPDATE accessibility_issues
          SET workflow_state = $1, updated_by_id = $2, updated_at = $3
          WHERE id = $4",
     )
@@ -573,9 +573,9 @@ pub async fn update_issue_and_scan_count(
     .execute(&mut **tx)
     .await?;
     sqlx::query(
-        "UPDATE public.accessibility_resource_scans
+        "UPDATE accessibility_resource_scans
          SET issue_count = (
-             SELECT COUNT(*)::int FROM public.accessibility_issues
+             SELECT COUNT(*)::int FROM accessibility_issues
              WHERE accessibility_resource_scan_id = $1 AND workflow_state = 'active'
          ),
          updated_at = $2
@@ -770,7 +770,7 @@ pub async fn reopen_scan_to_queued(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.accessibility_resource_scans
+        "UPDATE accessibility_resource_scans
          SET closed_at = NULL, workflow_state = 'queued',
              resource_name = $2, resource_workflow_state = $3,
              resource_updated_at = $4, issue_count = 0, error_message = NULL,

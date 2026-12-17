@@ -127,27 +127,27 @@ pub async fn generate_for_recipients(
                 || old_ct.as_deref() != Some("Course")
                 || old_cid != Some(course_id)
             {
-                sqlx::query("UPDATE public.stream_items SET data = $2, context_type = 'Course', context_id = $3, updated_at = $4 WHERE id = $1")
+                { let mut scope = crate::shards::WriteScope::for_any(pool, recipients).await?; let __r = sqlx::query("UPDATE stream_items SET data = $2, context_type = 'Course', context_id = $3, updated_at = $4 WHERE id = $1")
                     .bind(id)
                     .bind(&data)
                     .bind(course_id)
                     .bind(now)
-                    .execute(pool)
-                    .await?;
+                    .execute(&mut *scope.tx)
+                    .await?; scope.tx.commit().await?; __r };
             }
             id
         }
         None => {
-            sqlx::query_scalar(
-                "INSERT INTO public.stream_items (data, created_at, updated_at, context_type, context_id, asset_type, asset_id)
+            { let mut scope = crate::shards::WriteScope::for_any(pool, recipients).await?; let __raw = sqlx::query_scalar(
+                "INSERT INTO stream_items (data, created_at, updated_at, context_type, context_id, asset_type, asset_id)
                  VALUES ($1, $2, $2, 'Course', $3, 'Submission', $4) RETURNING id",
             )
             .bind(&data)
             .bind(now)
             .bind(course_id)
-            .bind(sub.id)
-            .fetch_one(pool)
-            .await?
+            .bind(scope.stored(sub.id)?)
+            .fetch_one(&mut *scope.tx)
+            .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; __r }
         }
     };
 
@@ -156,11 +156,11 @@ pub async fn generate_for_recipients(
     } else {
         None
     };
-    sqlx::query("DELETE FROM public.stream_item_instances WHERE stream_item_id = $1 AND user_id = ANY($2)")
+    { let mut scope = crate::shards::WriteScope::for_any(pool, recipients).await?; let __r = sqlx::query("DELETE FROM stream_item_instances WHERE stream_item_id = $1 AND user_id = ANY($2)")
         .bind(item_id)
-        .bind(recipients)
-        .execute(pool)
-        .await?;
+        .bind(scope.stored_slice(recipients)?)
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     for &uid in recipients {
         let hidden = if uid == sub.user_id {
             sub.posted_at.is_none() || suppress_assignment
@@ -172,8 +172,8 @@ pub async fn generate_for_recipients(
         } else {
             instructor_state
         };
-        sqlx::query(
-            "INSERT INTO public.stream_item_instances (stream_item_id, user_id, hidden, workflow_state, context_type, context_id)
+        { let mut scope = crate::shards::WriteScope::for_any(pool, recipients).await?; let __r = sqlx::query(
+            "INSERT INTO stream_item_instances (stream_item_id, user_id, hidden, workflow_state, context_type, context_id)
              VALUES ($1, $2, $3, $4, 'Course', $5)",
         )
         .bind(item_id)
@@ -181,18 +181,18 @@ pub async fn generate_for_recipients(
         .bind(hidden)
         .bind(state)
         .bind(course_id)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     }
     // `touch_all_skip_locked`
-    sqlx::query(
-        "UPDATE public.users SET updated_at = $2 WHERE id IN (
-           SELECT id FROM public.users WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)",
+    { let mut scope = crate::shards::WriteScope::for_any(pool, recipients).await?; let __r = sqlx::query(
+        "UPDATE users SET updated_at = $2 WHERE id IN (
+           SELECT id FROM users WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)",
     )
-    .bind(recipients)
+    .bind(scope.stored_slice(recipients)?)
     .bind(now)
-    .execute(pool)
-    .await
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; Ok(__r) }
     .map(drop)
 }
 
@@ -266,18 +266,18 @@ pub async fn stream_data(pool: &PgPool, sub: &SubmissionFullRow, leading: &[&str
 /// read_state(user), user.id)` after `ContentParticipation.participate`.
 pub(crate) async fn update_stream_read_state(pool: &PgPool, sub: &SubmissionFullRow) -> Result<(), sqlx::Error> {
     let state = read_state(pool, sub).await?;
-    sqlx::query(
-        "UPDATE public.stream_item_instances SET workflow_state = $3
-         WHERE id = (SELECT sii.id FROM public.stream_item_instances sii
-                     JOIN public.stream_items si ON si.id = sii.stream_item_id
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, sub.id).await?; let __r = sqlx::query(
+        "UPDATE stream_item_instances SET workflow_state = $3
+         WHERE id = (SELECT sii.id FROM stream_item_instances sii
+                     JOIN stream_items si ON si.id = sii.stream_item_id
                      WHERE si.asset_type = 'Submission' AND si.asset_id = $1 AND sii.user_id = $2 LIMIT 1)
            AND workflow_state IS DISTINCT FROM $3",
     )
-    .bind(sub.id)
-    .bind(sub.user_id)
+    .bind(scope.stored(sub.id)?)
+    .bind(scope.stored(sub.user_id)?)
     .bind(state)
-    .execute(pool)
-    .await?;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
     Ok(())
 }
 
@@ -335,12 +335,18 @@ fn ruby_time(t: NaiveDateTime) -> yaml::Time {
 /// `touch_user`.
 // write-safety: `user.touch`; Rails' rerun touches it again
 pub async fn touch_user(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
-        .bind(user_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
+    sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(user_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// What a save changed, for the job callbacks.
@@ -529,8 +535,9 @@ async fn insert_job(
     } else {
         ""
     };
+    let mut tx = crate::shards::job_transaction(pool).await?;
     sqlx::query(&format!(
-        "INSERT INTO public.delayed_jobs
+        "INSERT INTO delayed_jobs
            (priority, handler, queue, run_at, created_at, updated_at, tag, max_attempts, strand, singleton, max_concurrent)
          VALUES ($1, $2, 'canvas_queue', $3, $4, $4, $5, 1, $6, $7, 1){conflict}"
     ))
@@ -541,9 +548,9 @@ async fn insert_job(
     .bind(tag)
     .bind(strand)
     .bind(singleton)
-    .execute(pool)
-    .await
-    .map(drop)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 #[cfg(test)]

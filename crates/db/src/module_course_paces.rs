@@ -76,25 +76,38 @@ pub async fn insert_pace_item(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.course_pace_module_items
+        "INSERT INTO course_pace_module_items
            (course_pace_id, duration, module_item_id, root_account_id, created_at, updated_at)
          VALUES ($1, 0, $2, $3, $4, $4) RETURNING id",
     )
-    .bind(pace_id)
-    .bind(tag_id)
-    .bind(root_account_id)
+    .bind(scope.stored(pace_id)?)
+    .bind(scope.stored(tag_id)?)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn delete_pace_item(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM public.course_pace_module_items WHERE id = $1")
-        .bind(id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("DELETE FROM course_pace_module_items WHERE id = $1")
+        .bind(scope.stored(id)?)
+        .execute(&mut *scope.tx)
         .await
         .map(|_| ())
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `ContentTag.where(context_module_id:).where.not(workflow_state: "deleted")`,

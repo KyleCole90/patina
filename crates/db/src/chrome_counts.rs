@@ -124,8 +124,10 @@ pub async fn insert_error_report(
     r: &NewErrorReport<'_>,
     now: chrono::NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, r.account_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.error_reports
+        "INSERT INTO error_reports
            (subject, comments, email, url, message, category, backtrace, user_agent,
             request_method, http_env, data, request_context_id, user_id, account_id,
             during_tests, created_at, updated_at)
@@ -144,12 +146,17 @@ pub async fn insert_error_report(
     .bind(r.http_env)
     .bind(r.data)
     .bind(r.request_context_id)
-    .bind(r.user_id)
-    .bind(r.account_id)
+    .bind(scope.stored_opt(r.user_id)?)
+    .bind(scope.stored(r.account_id)?)
     .bind(r.during_tests)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// True if any enabled `plugin_settings` row exists (e.g. ticketing plugins).

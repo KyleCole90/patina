@@ -28,7 +28,7 @@ pub fn partition(table: &str, at: NaiveDateTime) -> String {
 
 /// Whether the month's child table exists.
 pub async fn partition_exists(conn: &mut PgConnection, table: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT to_regclass('public.' || $1) IS NOT NULL")
+    sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
         .bind(table)
         .fetch_one(conn)
         .await
@@ -85,15 +85,15 @@ pub(crate) async fn ensure_partition(
     let start = format!("{y:04}-{m:02}-01 00:00:00");
     let end = format!("{ny:04}-{nm:02}-01 00:00:00");
     sqlx::query(&format!(
-        "CREATE TABLE IF NOT EXISTS public.{table} (
-            LIKE public.{parent} INCLUDING ALL,
+        "CREATE TABLE IF NOT EXISTS {table} (
+            LIKE {parent} INCLUDING ALL,
             CHECK (created_at >= TIMESTAMP '{start}' AND created_at < TIMESTAMP '{end}')
-         ) INHERITS (public.{parent})"
+         ) INHERITS ({parent})"
     ))
     .execute(&mut *conn)
     .await?;
     let has_fk: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = ('public.' || $1)::regclass AND contype = 'f')",
+        "SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = $1::regclass AND contype = 'f')",
     )
     .bind(&table)
     .fetch_one(&mut *conn)
@@ -101,7 +101,7 @@ pub(crate) async fn ensure_partition(
     if !has_fk {
         for (col, target) in references {
             sqlx::query(&format!(
-                "ALTER TABLE public.{table} ADD FOREIGN KEY ({col}) REFERENCES public.{target}(id)"
+                "ALTER TABLE {table} ADD FOREIGN KEY ({col}) REFERENCES {target}(id)"
             ))
             .execute(&mut *conn)
             .await?;
@@ -116,7 +116,7 @@ pub const FEATURE_FLAG_TABLE: &str = "auditor_feature_flag_records";
 pub async fn insert_feature_flag(conn: &mut PgConnection, r: &FeatureFlagRecord<'_>) -> Result<(), sqlx::Error> {
     let table = partition(FEATURE_FLAG_TABLE, r.created_at);
     sqlx::query(&format!(
-        "INSERT INTO public.{table} (uuid, feature_flag_id, root_account_id, context_type, context_id, feature_name,
+        "INSERT INTO {table} (uuid, feature_flag_id, root_account_id, context_type, context_id, feature_name,
            event_type, state_before, state_after, request_id, user_id, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, 'feature_flag', $7, $8, $9, $10, $11)"
     ))

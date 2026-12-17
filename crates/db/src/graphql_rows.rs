@@ -1947,10 +1947,10 @@ pub async fn inbox_preferences(pool: &PgPool, root: i64, user: &str, now: NaiveD
     if let Some(row) = existing {
         return Ok(row);
     }
-    sqlx::query_as(
-        "INSERT INTO public.inbox_settings (root_account_id, user_id, created_at, updated_at)
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, root).await?; let __r = sqlx::query_as(
+        "INSERT INTO inbox_settings (root_account_id, user_id, created_at, updated_at)
          VALUES ($1, $2, $3, $3) RETURNING *"
-    ).bind(root).bind(user).bind(now).fetch_one(pool).await
+    ).bind(scope.stored(root)?).bind(user).bind(now).fetch_one(&mut *scope.tx).await?; scope.tx.commit().await?; Ok(__r) }
 }
 
 #[derive(FromRow)]
@@ -1982,14 +1982,16 @@ pub async fn set_internal_setting(
     value: &str,
     now: NaiveDateTime,
 ) -> Result<InternalSetting, sqlx::Error> {
+    let mut tx = crate::shards::begin_write(pool).await?;
+    let __res = {
     sqlx::query_as(
         "WITH changed AS (
-           UPDATE public.settings SET value = $2,
+           UPDATE settings SET value = $2,
              updated_at = CASE WHEN value IS DISTINCT FROM $2 THEN $3 ELSE updated_at END
            WHERE name = $1
            RETURNING id, name, secret, value, created_at, updated_at
          ), added AS (
-           INSERT INTO public.settings (name, value, created_at, updated_at)
+           INSERT INTO settings (name, value, created_at, updated_at)
            SELECT $1, $2, $3, $3 WHERE NOT EXISTS (SELECT FROM changed)
            RETURNING id, name, secret, value, created_at, updated_at
          )
@@ -1999,8 +2001,12 @@ pub async fn set_internal_setting(
     .bind(name)
     .bind(value)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
+
+    }?;
+    tx.commit().await?;
+    Ok(__res)
 }
 
 /// Repeat the visibility check in the write itself in case a site
@@ -2011,20 +2017,26 @@ pub async fn change_public_setting(
     value: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<Option<InternalSetting>, sqlx::Error> {
+    let mut tx = crate::shards::begin_write(pool).await?;
+    let __res = {
     let query = if let Some(value) = value {
         sqlx::query_as(
-            "UPDATE public.settings SET value = $2,
+            "UPDATE settings SET value = $2,
                updated_at = CASE WHEN value IS DISTINCT FROM $2 THEN $3 ELSE updated_at END
              WHERE id = $1 AND NOT secret
              RETURNING id, name, secret, value, created_at, updated_at",
         ).bind(id).bind(value).bind(now)
     } else {
         sqlx::query_as(
-            "DELETE FROM public.settings WHERE id = $1 AND NOT secret
+            "DELETE FROM settings WHERE id = $1 AND NOT secret
              RETURNING id, name, secret, value, created_at, updated_at",
         ).bind(id)
     };
-    query.fetch_optional(pool).await
+    query.fetch_optional(&mut *tx).await
+
+    }?;
+    tx.commit().await?;
+    Ok(__res)
 }
 
 #[derive(FromRow)]
@@ -2080,57 +2092,65 @@ pub struct InboxChange<'a> {
 pub async fn save_inbox_preferences(
     pool: &PgPool, root: i64, user: &str, v: InboxChange<'_>, now: NaiveDateTime,
 ) -> Result<InboxPreferences, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, root).await?;
+    let local_root = scope.stored(root)?;
     let existing: Option<InboxPreferences> = sqlx::query_as(
-        "SELECT * FROM public.inbox_settings WHERE root_account_id = $1 AND user_id = $2 LIMIT 1",
-    ).bind(root).bind(user).fetch_optional(pool).await?;
+        "SELECT * FROM inbox_settings WHERE root_account_id = $1 AND user_id = $2 LIMIT 1",
+    ).bind(local_root).bind(user).fetch_optional(&mut *scope.tx).await?;
     let inserting = existing.is_none();
-    let query = if let Some(row) = existing {
+    let query = if let Some(mut row) = existing {
         if row.use_signature == v.use_signature && row.signature.as_deref() == v.signature
             && row.use_out_of_office == v.use_out_of_office && row.out_of_office_first_date == v.first
             && row.out_of_office_last_date == v.last && row.out_of_office_subject.as_deref() == v.subject
             && row.out_of_office_message.as_deref() == v.message {
+            row.id = scope.returned(row.id)?;
+            row.root_account_id = scope.returned(row.root_account_id)?;
             return Ok(row);
         }
         sqlx::query_as(
-            "UPDATE public.inbox_settings SET use_signature=$2, signature=$3, use_out_of_office=$4,
+            "UPDATE inbox_settings SET use_signature=$2, signature=$3, use_out_of_office=$4,
               out_of_office_first_date=$5, out_of_office_last_date=$6, out_of_office_subject=$7,
               out_of_office_message=$8, updated_at=$9 WHERE id=$1 RETURNING *",
         ).bind(row.id)
     } else {
         sqlx::query_as(
-            "INSERT INTO public.inbox_settings (root_account_id, use_signature, signature, use_out_of_office,
+            "INSERT INTO inbox_settings (root_account_id, use_signature, signature, use_out_of_office,
              out_of_office_first_date, out_of_office_last_date, out_of_office_subject, out_of_office_message,
              created_at, updated_at, user_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10) RETURNING *",
-        ).bind(root)
+        ).bind(local_root)
     };
     let query = query.bind(v.use_signature).bind(v.signature).bind(v.use_out_of_office)
         .bind(v.first).bind(v.last).bind(v.subject).bind(v.message).bind(now);
     let query = if inserting { query.bind(user) } else { query };
-    query.fetch_one(pool).await
+    let mut row: InboxPreferences = query.fetch_one(&mut *scope.tx).await?;
+    row.id = scope.returned(row.id)?;
+    row.root_account_id = scope.returned(row.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(row)
 }
 
 /// Submission#delete_submission_drafts! destroys the attachment links,
 /// retaining the uploaded files. Lock drafts before collecting their ids so
 /// a concurrent new draft cannot be removed by either DELETE.
 pub async fn delete_submission_drafts(pool: &PgPool, id: i64) -> Result<Vec<i64>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.submission_drafts WHERE submission_id = $1 ORDER BY id FOR UPDATE",
+        "SELECT id FROM submission_drafts WHERE submission_id = $1 ORDER BY id FOR UPDATE",
     )
-    .bind(id)
-    .fetch_all(&mut *tx)
+    .bind(scope.stored(id)?)
+    .fetch_all(&mut *scope.tx)
     .await?;
     if !ids.is_empty() {
-        sqlx::query("DELETE FROM public.submission_draft_attachments WHERE submission_draft_id = ANY($1)")
+        sqlx::query("DELETE FROM submission_draft_attachments WHERE submission_draft_id = ANY($1)")
             .bind(&ids)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
-        sqlx::query("DELETE FROM public.submission_drafts WHERE id = ANY($1)")
+        sqlx::query("DELETE FROM submission_drafts WHERE id = ANY($1)")
             .bind(&ids)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
     }
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(ids)
 }
 
@@ -2154,8 +2174,10 @@ pub async fn save_calculation_method(
     pool: &PgPool, context: (&str, i64), root: i64,
     method: &str, number: Option<i16>, now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, root).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.outcome_calculation_methods AS m
+        "INSERT INTO outcome_calculation_methods AS m
          (context_type, context_id, root_account_id, calculation_method, calculation_int, workflow_state, created_at, updated_at)
          VALUES ($1,$2,$3,$4,$5,'active',$6,$6)
          ON CONFLICT (context_type, context_id) DO UPDATE
@@ -2166,20 +2188,27 @@ pub async fn save_calculation_method(
     )
     .bind(context.0)
     .bind(context.1)
-    .bind(root)
+    .bind(scope.stored(root)?)
     .bind(method)
     .bind(number)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn delete_calculation_method(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.outcome_calculation_methods SET workflow_state='deleted', updated_at=$2 WHERE id=$1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE outcome_calculation_methods SET workflow_state='deleted', updated_at=$2 WHERE id=$1")
+        .bind(scope.stored(id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2198,17 +2227,17 @@ pub async fn scale_record(
 }
 
 pub async fn delete_scale(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE public.outcome_proficiency_ratings SET workflow_state='deleted', updated_at=$2
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE outcome_proficiency_ratings SET workflow_state='deleted', updated_at=$2
                  WHERE outcome_proficiency_id=$1 AND workflow_state <> 'deleted'")
-        .bind(id)
+        .bind(scope.stored(id)?)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
-    sqlx::query("UPDATE public.outcome_proficiencies SET workflow_state='deleted', updated_at=$2 WHERE id=$1")
-        .bind(id)
+    sqlx::query("UPDATE outcome_proficiencies SET workflow_state='deleted', updated_at=$2 WHERE id=$1")
+        .bind(scope.stored(id)?)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
-    tx.commit().await
+    scope.tx.commit().await
 }

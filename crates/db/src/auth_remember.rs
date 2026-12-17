@@ -24,16 +24,23 @@ pub async fn insert_session_persistence_token(
     token_salt: &str,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, pseudonym_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.session_persistence_tokens (token_salt, crypted_token, pseudonym_id, created_at, updated_at)
+        "INSERT INTO session_persistence_tokens (token_salt, crypted_token, pseudonym_id, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $4) RETURNING id",
     )
     .bind(token_salt)
     .bind(crypted_token)
-    .bind(pseudonym_id)
+    .bind(scope.stored(pseudonym_id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `SessionPersistenceToken.where(id: token_id).first` joined with its pseudonym.
@@ -59,10 +66,12 @@ pub async fn delete_session_persistence_token(
     pool: &PgPool,
     token_id: i64,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM public.session_persistence_tokens WHERE id = $1")
-        .bind(token_id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, token_id).await?;
+    sqlx::query("DELETE FROM session_persistence_tokens WHERE id = $1")
+        .bind(scope.stored(token_id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -76,8 +85,9 @@ pub async fn record_remember_me_login(
     update_last_request_at: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, pseudonym_id).await?;
     sqlx::query(
-        "UPDATE public.pseudonyms
+        "UPDATE pseudonyms
          SET login_count = login_count + 1,
              last_login_at = $2,
              current_login_at = $3,
@@ -87,13 +97,14 @@ pub async fn record_remember_me_login(
              updated_at = $3
          WHERE id = $1",
     )
-    .bind(pseudonym_id)
+    .bind(scope.stored(pseudonym_id)?)
     .bind(prev_login_at)
     .bind(now)
     .bind(prev_login_ip)
     .bind(remote_ip)
     .bind(update_last_request_at)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }

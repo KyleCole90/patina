@@ -64,7 +64,7 @@ pub async fn create(
     now: NaiveDateTime,
 ) -> Result<CourseReport, sqlx::Error> {
     sqlx::query_as(&format!(
-        "INSERT INTO public.course_reports (root_account_id, course_id, user_id, workflow_state, report_type, parameters, created_at, updated_at) \
+        "INSERT INTO course_reports (root_account_id, course_id, user_id, workflow_state, report_type, parameters, created_at, updated_at) \
          VALUES ($1, $2, $3, 'created', $4, $5, $6, $6) RETURNING {COLUMNS}"
     ))
     .bind(root_account_id)
@@ -79,6 +79,6 @@ pub async fn create(
 
 /// `completion: 0` on the report's new Progress.
 pub async fn zero_progress(conn: &mut sqlx::PgConnection, progress_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.progresses SET completion = 0 WHERE id = $1").bind(progress_id).execute(conn).await?;
+    sqlx::query("UPDATE progresses SET completion = 0 WHERE id = $1").bind(progress_id).execute(conn).await?;
     Ok(())
 }

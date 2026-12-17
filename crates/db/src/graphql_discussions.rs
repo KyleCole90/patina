@@ -696,25 +696,35 @@ pub async fn insert_default_topic_participant(
     summary_enabled: bool,
     now: NaiveDateTime,
 ) -> Result<TopicParticipantFullRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?;
+    let mut __res: TopicParticipantFullRow = {
     sqlx::query_as(
-        "INSERT INTO public.discussion_topic_participants \
+        "INSERT INTO discussion_topic_participants \
            (discussion_topic_id, user_id, unread_entry_count, workflow_state, subscribed, \
             root_account_id, sort_order, summary_enabled, created_at, updated_at) \
          VALUES ($1, $2, $3, 'unread', $4, $5, 'inherit', $6, $7, $7) \
-         ON CONFLICT (discussion_topic_id, user_id) DO UPDATE SET updated_at = public.discussion_topic_participants.updated_at \
+         ON CONFLICT (discussion_topic_id, user_id) DO UPDATE SET updated_at = discussion_topic_participants.updated_at \
          RETURNING id, discussion_topic_id, user_id, unread_entry_count, workflow_state, \
                    subscribed, root_account_id, sort_order, expanded, summary_enabled, \
                    preferred_language, show_pinned_entries, has_unread_pinned_entry",
     )
-    .bind(topic_id)
-    .bind(user_id)
+    .bind(scope.stored(topic_id)?)
+    .bind(scope.stored(user_id)?)
     .bind(unread_entry_count.max(0))
     .bind(subscribed)
-    .bind(root_account_id)
+    .bind(scope.stored(root_account_id)?)
     .bind(summary_enabled)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.discussion_topic_id = scope.returned(__res.discussion_topic_id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    __res.root_account_id = scope.returned(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn user_has_active_entry_in_topic(

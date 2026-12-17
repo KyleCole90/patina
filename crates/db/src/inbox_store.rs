@@ -288,21 +288,23 @@ pub async fn shard_count(pool: &PgPool) -> Result<i64, Error> {
 /// Reset `users.unread_conversations_count` if out of sync with visible unread CPs.
 // write-safety: a recount; Rails' rerun finds the counter in sync
 pub async fn reset_unread_conversations_counter(pool: &PgPool, user_id: i64) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
     let unread: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM public.conversation_participants \
+        "SELECT COUNT(*) FROM conversation_participants \
          WHERE user_id = $1 AND last_message_at IS NOT NULL AND workflow_state = 'unread'",
     )
-    .bind(user_id)
-    .fetch_one(pool)
+    .bind(scope.stored(user_id)?)
+    .fetch_one(&mut *scope.tx)
     .await?;
     sqlx::query(
-        "UPDATE public.users SET unread_conversations_count = $2 \
+        "UPDATE users SET unread_conversations_count = $2 \
          WHERE id = $1 AND unread_conversations_count IS DISTINCT FROM $2",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(unread as i32)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -311,13 +313,14 @@ pub async fn reset_unread_counts_for_users(pool: &PgPool, user_ids: &[i64]) -> R
     if user_ids.is_empty() {
         return Ok(());
     }
-    let rows: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT user_id, COUNT(*) FROM public.conversation_participants \
+
+    let mut scope = crate::shards::WriteScope::for_any(pool, user_ids).await?;    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT user_id, COUNT(*) FROM conversation_participants \
          WHERE user_id = ANY($1) AND last_message_at IS NOT NULL AND workflow_state = 'unread' \
          GROUP BY user_id",
     )
-    .bind(user_ids)
-    .fetch_all(pool)
+    .bind(scope.stored_slice(user_ids)?)
+    .fetch_all(&mut *scope.tx)
     .await?;
     let mut map = std::collections::HashMap::with_capacity(rows.len());
     for (uid, cnt) in rows {
@@ -326,14 +329,15 @@ pub async fn reset_unread_counts_for_users(pool: &PgPool, user_ids: &[i64]) -> R
     for &uid in user_ids {
         let cnt = *map.get(&uid).unwrap_or(&0);
         sqlx::query(
-            "UPDATE public.users SET unread_conversations_count = $2 \
+            "UPDATE users SET unread_conversations_count = $2 \
              WHERE id = $1 AND unread_conversations_count IS DISTINCT FROM $2",
         )
         .bind(uid)
         .bind(cnt)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
     }
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -354,7 +358,7 @@ pub(crate) async fn bump_unread_count_on<'a>(
     now: NaiveDateTime,
 ) -> Result<(), Error> {
     sqlx::query(
-        "UPDATE public.users \
+        "UPDATE users \
          SET unread_conversations_count = GREATEST(COALESCE(unread_conversations_count, 0) + $2, 0), \
              updated_at = $3 \
          WHERE id = $1",
@@ -842,19 +846,21 @@ pub async fn insert_message_attachment_associations(
     if attachment_ids.is_empty() {
         return Ok(());
     }
-    sqlx::query(
-        "INSERT INTO public.attachment_associations \
+
+    let mut scope = crate::shards::WriteScope::for_parent(pool, message_id).await?;    sqlx::query(
+        "INSERT INTO attachment_associations \
          (attachment_id, context_type, context_id, root_account_id, created_at, updated_at) \
          SELECT a.id, 'ConversationMessage', $1, a.root_account_id, $3, $3 \
-         FROM public.attachments a \
+         FROM attachments a \
          WHERE a.id = ANY($2) \
          ORDER BY a.id",
     )
-    .bind(message_id)
-    .bind(attachment_ids)
+    .bind(scope.stored(message_id)?)
+    .bind(scope.stored_slice(attachment_ids)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -883,19 +889,30 @@ pub async fn update_media_object_context(
     context_id: i64,
     now: NaiveDateTime,
 ) -> Result<MediaObjectRow, Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: MediaObjectRow = {
     sqlx::query_as(
-        "UPDATE public.media_objects \
+        "UPDATE media_objects \
          SET context_type = $2, context_id = $3, updated_at = $4 \
          WHERE id = $1 \
          RETURNING id, media_id, old_media_id, media_type, title, user_entered_title, \
                    user_id, context_id, context_type, root_account_id, attachment_id, workflow_state",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(context_type)
-    .bind(context_id)
+    .bind(scope.stored(context_id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.user_id = scope.returned_opt(__res.user_id)?;
+    __res.context_id = scope.returned_opt(__res.context_id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
+    __res.attachment_id = scope.returned_opt(__res.attachment_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Create a `MediaObject` and its `before_create :create_attachment` pending attachment
@@ -934,8 +951,8 @@ pub async fn create_media_object_for_user(
         .bind(folder.id)
         .fetch_one(pool)
         .await?;
-        let att_id: i64 = sqlx::query_scalar(
-            "INSERT INTO public.attachments \
+        let att_id: i64 = { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?; let __raw = sqlx::query_scalar(
+            "INSERT INTO attachments \
              (context_type, context_id, root_account_id, folder_id, \
               filename, display_name, content_type, media_entry_id, \
               uuid, locked, file_state, workflow_state, position, category, \
@@ -946,20 +963,20 @@ pub async fn create_media_object_for_user(
                      'inherit', false, $7, $7, $7) \
              RETURNING id",
         )
-        .bind(user_id)
-        .bind(root_account_id)
+        .bind(scope.stored(user_id)?)
+        .bind(scope.stored(root_account_id)?)
         .bind(folder.id)
         .bind(media_type)
         .bind(media_id)
         .bind(pos)
         .bind(now)
-        .fetch_one(pool)
-        .await?;
+        .fetch_one(&mut *scope.tx)
+        .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; __r };
         Some(att_id)
     };
 
-    sqlx::query_as(
-        "INSERT INTO public.media_objects \
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?; let __r = sqlx::query_as(
+        "INSERT INTO media_objects \
          (media_id, media_type, user_id, context_type, context_id, root_account_id, \
           attachment_id, workflow_state, created_at, updated_at) \
          VALUES ($1, $2, $3, 'User', $3, $4, $5, 'active', $6, $6) \
@@ -968,12 +985,12 @@ pub async fn create_media_object_for_user(
     )
     .bind(media_id)
     .bind(media_type)
-    .bind(user_id)
-    .bind(root_account_id)
+    .bind(scope.stored(user_id)?)
+    .bind(scope.stored(root_account_id)?)
     .bind(attachment_id)
     .bind(now)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; Ok(__r) }
 }
 
 /// `Users` by IDs.
@@ -1132,49 +1149,52 @@ pub async fn user_accepted_group_ids(
 
 /// `Conversation#mark_all_as_read!`.
 pub async fn mark_all_as_read(pool: &PgPool, user_id: i64) -> Result<u64, Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
     let res = sqlx::query(
-        "UPDATE public.conversation_participants SET workflow_state = 'read' \
+        "UPDATE conversation_participants SET workflow_state = 'read' \
          WHERE user_id = $1 AND last_message_at IS NOT NULL AND workflow_state = 'unread'",
     )
-    .bind(user_id)
-    .execute(pool)
+    .bind(scope.stored(user_id)?)
+    .execute(&mut *scope.tx)
     .await?;
     if res.rows_affected() > 0 {
-        sqlx::query("UPDATE public.users SET unread_conversations_count = 0 WHERE id = $1")
-            .bind(user_id)
-            .execute(pool)
+        sqlx::query("UPDATE users SET unread_conversations_count = 0 WHERE id = $1")
+            .bind(scope.stored(user_id)?)
+            .execute(&mut *scope.tx)
             .await?;
     }
-    Ok(res.rows_affected())
+    let __res = res.rows_affected();
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `Conversation#delete_for_all`.
 pub async fn delete_conversation_for_all(pool: &PgPool, conversation_id: i64) -> Result<(), Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, conversation_id).await?;
     sqlx::query(
-        "DELETE FROM public.stream_item_instances \
+        "DELETE FROM stream_item_instances \
          WHERE stream_item_id IN ( \
-           SELECT id FROM public.stream_items \
+           SELECT id FROM stream_items \
            WHERE asset_type = 'Conversation' AND asset_id = $1 \
          )",
     )
-    .bind(conversation_id)
-    .execute(&mut *tx)
+    .bind(scope.stored(conversation_id)?)
+    .execute(&mut *scope.tx)
     .await?;
     sqlx::query(
-        "DELETE FROM public.conversation_message_participants \
+        "DELETE FROM conversation_message_participants \
          WHERE conversation_message_id IN ( \
-           SELECT id FROM public.conversation_messages WHERE conversation_id = $1 \
+           SELECT id FROM conversation_messages WHERE conversation_id = $1 \
          )",
     )
-    .bind(conversation_id)
-    .execute(&mut *tx)
+    .bind(scope.stored(conversation_id)?)
+    .execute(&mut *scope.tx)
     .await?;
-    sqlx::query("DELETE FROM public.conversation_participants WHERE conversation_id = $1")
-        .bind(conversation_id)
-        .execute(&mut *tx)
+    sqlx::query("DELETE FROM conversation_participants WHERE conversation_id = $1")
+        .bind(scope.stored(conversation_id)?)
+        .execute(&mut *scope.tx)
         .await?;
-    tx.commit().await
+    scope.tx.commit().await
 }
 
 /// `ConversationMessageParticipant.query_deleted(user_id, options)`.
@@ -1220,46 +1240,47 @@ pub async fn restore_message_participant(
     message_id: i64,
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
     let restored_msg_ids: Vec<i64> = sqlx::query_scalar(
-        "UPDATE public.conversation_message_participants \
+        "UPDATE conversation_message_participants \
          SET workflow_state = 'active', deleted_at = NULL, updated_at = $3 \
          WHERE user_id = $1 AND conversation_message_id = $2 \
          RETURNING conversation_message_id",
     )
-    .bind(user_id)
-    .bind(message_id)
+    .bind(scope.stored(user_id)?)
+    .bind(scope.stored(message_id)?)
     .bind(now)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *scope.tx)
     .await?;
 
     let (count, latest): (i64, Option<NaiveDateTime>) = sqlx::query_as(
         "SELECT COUNT(cm.id), MAX(cm.created_at) \
-         FROM public.conversation_messages cm \
-         JOIN public.conversation_message_participants cmp ON cmp.conversation_message_id = cm.id \
+         FROM conversation_messages cm \
+         JOIN conversation_message_participants cmp ON cmp.conversation_message_id = cm.id \
          WHERE cm.conversation_id = $1 AND cmp.user_id = $2 \
            AND (cmp.workflow_state <> 'deleted' OR cmp.workflow_state IS NULL)",
     )
-    .bind(conversation_id)
-    .bind(user_id)
-    .fetch_one(&mut *tx)
+    .bind(scope.stored(conversation_id)?)
+    .bind(scope.stored(user_id)?)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     sqlx::query(
-        "UPDATE public.conversation_participants \
+        "UPDATE conversation_participants \
          SET message_count = $3, last_message_at = $4, updated_at = $5 \
          WHERE conversation_id = $1 AND user_id = $2",
     )
-    .bind(conversation_id)
-    .bind(user_id)
+    .bind(scope.stored(conversation_id)?)
+    .bind(scope.stored(user_id)?)
     .bind(count as i32)
     .bind(latest)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
 
-    tx.commit().await?;
-    Ok(restored_msg_ids)
+    let __res = scope.returned_slice(restored_msg_ids)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `ConversationBatch.in_progress.order(:id)` for `user_id`.
@@ -1289,68 +1310,70 @@ pub async fn soft_delete_message_participants(
     message_ids: Option<&[i64]>,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
     match message_ids {
         None => {
             sqlx::query(
-                "UPDATE public.conversation_message_participants \
+                "UPDATE conversation_message_participants \
                  SET workflow_state = 'deleted', deleted_at = $3 \
                  WHERE user_id = $2 AND conversation_message_id IN ( \
-                   SELECT id FROM public.conversation_messages WHERE conversation_id = $1 \
+                   SELECT id FROM conversation_messages WHERE conversation_id = $1 \
                  )",
             )
-            .bind(conversation_id)
-            .bind(user_id)
+            .bind(scope.stored(conversation_id)?)
+            .bind(scope.stored(user_id)?)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
         }
         Some(ids) => {
             if !ids.is_empty() {
                 sqlx::query(
-                    "UPDATE public.conversation_message_participants \
+                    "UPDATE conversation_message_participants \
                      SET workflow_state = 'deleted', deleted_at = $4 \
                      WHERE user_id = $2 AND conversation_message_id = ANY($3) \
                        AND conversation_message_id IN ( \
-                         SELECT id FROM public.conversation_messages WHERE conversation_id = $1 \
+                         SELECT id FROM conversation_messages WHERE conversation_id = $1 \
                        )",
                 )
-                .bind(conversation_id)
-                .bind(user_id)
+                .bind(scope.stored(conversation_id)?)
+                .bind(scope.stored(user_id)?)
                 .bind(ids)
                 .bind(now)
-                .execute(pool)
+                .execute(&mut *scope.tx)
                 .await?;
             }
             // If only generated messages remain, soft-delete all too
             let has_human: bool = sqlx::query_scalar(
                 "SELECT EXISTS( \
-                   SELECT 1 FROM public.conversation_messages cm \
-                   JOIN public.conversation_message_participants cmp ON cmp.conversation_message_id = cm.id \
+                   SELECT 1 FROM conversation_messages cm \
+                   JOIN conversation_message_participants cmp ON cmp.conversation_message_id = cm.id \
                    WHERE cm.conversation_id = $1 AND cmp.user_id = $2 \
                      AND NOT COALESCE(cm.generated, false) \
                      AND (cmp.workflow_state <> 'deleted' OR cmp.workflow_state IS NULL) \
                  )",
             )
-            .bind(conversation_id)
-            .bind(user_id)
-            .fetch_one(pool)
+            .bind(scope.stored(conversation_id)?)
+            .bind(scope.stored(user_id)?)
+            .fetch_one(&mut *scope.tx)
             .await?;
             if !has_human {
                 sqlx::query(
-                    "UPDATE public.conversation_message_participants \
+                    "UPDATE conversation_message_participants \
                      SET workflow_state = 'deleted', deleted_at = $3 \
                      WHERE user_id = $2 AND conversation_message_id IN ( \
-                       SELECT id FROM public.conversation_messages WHERE conversation_id = $1 \
+                       SELECT id FROM conversation_messages WHERE conversation_id = $1 \
                      )",
                 )
-                .bind(conversation_id)
-                .bind(user_id)
+                .bind(scope.stored(conversation_id)?)
+                .bind(scope.stored(user_id)?)
                 .bind(now)
-                .execute(pool)
+                .execute(&mut *scope.tx)
                 .await?;
             }
         }
     }
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1361,14 +1384,16 @@ pub async fn save_participant(
     cp: &ConversationParticipantRow,
     now: NaiveDateTime,
 ) -> Result<ConversationParticipantRow, Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, cp.id).await?;
+    let mut __res: ConversationParticipantRow = {
     sqlx::query_as(&format!(
-        "UPDATE public.conversation_participants \
+        "UPDATE conversation_participants \
          SET workflow_state = $2, subscribed = $3, label = $4, tags = $5, \
              message_count = $6, last_message_at = $7, has_attachments = $8, \
              has_media_objects = $9, visible_last_authored_at = $10, updated_at = $11 \
          WHERE id = $1 RETURNING {CP_COLS}"
     ))
-    .bind(cp.id)
+    .bind(scope.stored(cp.id)?)
     .bind(&cp.workflow_state)
     .bind(cp.subscribed)
     .bind(&cp.label)
@@ -1379,8 +1404,15 @@ pub async fn save_participant(
     .bind(cp.has_media_objects)
     .bind(cp.visible_last_authored_at)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.conversation_id = scope.returned(__res.conversation_id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Find existing private conversation by `private_hash` for `user_id`.
@@ -1439,9 +1471,9 @@ pub async fn create_conversation_with_participants(
     user_ids: &[i64],
     now: NaiveDateTime,
 ) -> Result<ConversationRow, Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id.unwrap_or(0)).await?;
     let conv: ConversationRow = sqlx::query_as(&format!(
-        "INSERT INTO public.conversations \
+        "INSERT INTO conversations \
          (private_hash, has_attachments, has_media_objects, tags, root_account_ids, \
           subject, context_type, context_id, updated_at) \
          VALUES ($1, false, false, $2, $3, $4, $5, $6, $7) RETURNING {CONV_COLS}"
@@ -1451,14 +1483,14 @@ pub async fn create_conversation_with_participants(
     .bind(root_account_ids)
     .bind(subject)
     .bind(context_type)
-    .bind(context_id)
+    .bind(scope.stored_opt(context_id)?)
     .bind(now)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     for &uid in user_ids {
         sqlx::query(
-            "INSERT INTO public.conversation_participants \
+            "INSERT INTO conversation_participants \
              (conversation_id, user_id, workflow_state, subscribed, has_attachments, \
               has_media_objects, message_count, tags, root_account_ids, private_hash, updated_at) \
              VALUES ($1, $2, 'read', true, false, false, 0, '', $3, $4, $5)",
@@ -1468,12 +1500,15 @@ pub async fn create_conversation_with_participants(
         .bind(root_account_ids)
         .bind(private_hash)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
     }
 
-    tx.commit().await?;
-    Ok(conv)
+    let mut __res = conv;
+    __res.id = scope.returned(__res.id)?;
+    __res.context_id = scope.returned_opt(__res.context_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Update `conversations` tags, root_account_ids, has_attachments, has_media_objects, updated_at.
@@ -1486,20 +1521,22 @@ pub async fn update_conversation_meta(
     has_media_objects: bool,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query(
-        "UPDATE public.conversations \
+        "UPDATE conversations \
          SET tags = $2, root_account_ids = $3, has_attachments = $4, \
              has_media_objects = $5, updated_at = $6 \
          WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(tags)
     .bind(root_account_ids)
     .bind(has_attachments)
     .bind(has_media_objects)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1507,27 +1544,31 @@ pub async fn update_conversation_meta(
 /// changed): `update_all` of the conversation's participants, messages and
 /// message participants whose ids differ, leaving `updated_at` alone.
 pub async fn cascade_root_account_ids(pool: &PgPool, conversation_id: i64, root_account_ids: &str) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, conversation_id).await?;
     for sql in [
-        "UPDATE public.conversation_participants SET root_account_ids = $2 \
+        "UPDATE conversation_participants SET root_account_ids = $2 \
          WHERE conversation_id = $1 AND root_account_ids IS DISTINCT FROM $2",
-        "UPDATE public.conversation_messages SET root_account_ids = $2 \
+        "UPDATE conversation_messages SET root_account_ids = $2 \
          WHERE conversation_id = $1 AND root_account_ids IS DISTINCT FROM $2",
-        "UPDATE public.conversation_message_participants cmp SET root_account_ids = $2 \
-         FROM public.conversation_messages cm \
+        "UPDATE conversation_message_participants cmp SET root_account_ids = $2 \
+         FROM conversation_messages cm \
          WHERE cm.id = cmp.conversation_message_id AND cm.conversation_id = $1 \
            AND cmp.root_account_ids IS DISTINCT FROM $2",
     ] {
-        sqlx::query(sql).bind(conversation_id).bind(root_account_ids).execute(pool).await?;
+        sqlx::query(sql).bind(scope.stored(conversation_id)?).bind(root_account_ids).execute(&mut *scope.tx).await?;
     }
+    scope.tx.commit().await?;
     Ok(())
 }
 
 pub async fn touch_conversation(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), Error> {
-    sqlx::query("UPDATE public.conversations SET updated_at = $2 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE conversations SET updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1552,8 +1593,10 @@ pub async fn insert_conversation_message(
     ooo_hash: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<ConversationMessageRow, Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, conversation_id.unwrap_or(0)).await?;
+    let mut __res: ConversationMessageRow = {
     sqlx::query_as(&format!(
-        "INSERT INTO public.conversation_messages \
+        "INSERT INTO conversation_messages \
          (conversation_id, author_id, created_at, generated, body, forwarded_message_ids, \
           attachment_ids, media_comment_id, media_comment_type, \
           context_id, context_type, has_attachments, has_media_objects, root_account_ids, \
@@ -1561,8 +1604,8 @@ pub async fn insert_conversation_message(
          VALUES ($1, $2, $16, $3, $4, $5, $6, $7, $8, $10, $9, $11, $12, $13, $14, $15, $17) \
          RETURNING {MSG_COLS}"
     ))
-    .bind(conversation_id)
-    .bind(author_id)
+    .bind(scope.stored_opt(conversation_id)?)
+    .bind(scope.stored(author_id)?)
     .bind(generated)
     .bind(body)
     .bind(forwarded_message_ids)
@@ -1570,7 +1613,7 @@ pub async fn insert_conversation_message(
     .bind(media_comment_id)
     .bind(media_comment_type)
     .bind(context_type)
-    .bind(context_id)
+    .bind(scope.stored_opt(context_id)?)
     .bind(has_attachments)
     .bind(has_media_objects)
     .bind(root_account_ids)
@@ -1578,8 +1621,17 @@ pub async fn insert_conversation_message(
     .bind(now)
     .bind(now)
     .bind(ooo_hash)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.conversation_id = scope.returned_opt(__res.conversation_id)?;
+    __res.author_id = scope.returned_opt(__res.author_id)?;
+    __res.context_id = scope.returned_opt(__res.context_id)?;
+    __res.asset_id = scope.returned_opt(__res.asset_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// All `conversation_participants` for a conversation.
@@ -1624,19 +1676,19 @@ pub async fn upsert_message_participants(
         return Ok(());
     }
     let user_ids: Vec<i64> = rows.iter().map(|r| r.user_id).collect();
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, message_id).await?;
     sqlx::query(
-        "DELETE FROM public.conversation_message_participants \
+        "DELETE FROM conversation_message_participants \
          WHERE conversation_message_id = $1 AND user_id = ANY($2)",
     )
-    .bind(message_id)
+    .bind(scope.stored(message_id)?)
     .bind(&user_ids)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
 
     for r in rows {
         sqlx::query(
-            "INSERT INTO public.conversation_message_participants \
+            "INSERT INTO conversation_message_participants \
              (conversation_message_id, conversation_participant_id, user_id, tags, \
               workflow_state, root_account_ids) \
              VALUES ($1, $2, $3, $4, 'active', $5)",
@@ -1646,10 +1698,10 @@ pub async fn upsert_message_participants(
         .bind(r.user_id)
         .bind(r.tags.as_deref())
         .bind(&r.root_account_ids)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
     }
-    tx.commit().await
+    scope.tx.commit().await
 }
 
 /// Increment `message_count` on `conversation_participants` by participant IDs.
@@ -1661,15 +1713,17 @@ pub async fn increment_participant_message_counts(
     if cp_ids.is_empty() {
         return Ok(());
     }
-    sqlx::query(
-        "UPDATE public.conversation_participants \
+
+    let mut scope = crate::shards::WriteScope::for_any(pool, cp_ids).await?;    sqlx::query(
+        "UPDATE conversation_participants \
          SET message_count = COALESCE(message_count, 0) + 1, root_account_ids = $2 \
          WHERE id = ANY($1)",
     )
-    .bind(cp_ids)
+    .bind(scope.stored_slice(cp_ids)?)
     .bind(root_account_ids)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1680,16 +1734,18 @@ pub async fn update_participant_tags(
     root_account_ids: &str,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, cp_id).await?;
     sqlx::query(
-        "UPDATE public.conversation_participants \
+        "UPDATE conversation_participants \
          SET tags = $2, root_account_ids = $3, updated_at = $4 WHERE id = $1",
     )
-    .bind(cp_id)
+    .bind(scope.stored(cp_id)?)
     .bind(tags)
     .bind(root_account_ids)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1706,35 +1762,36 @@ pub async fn update_participants_after_message(
     has_attachments: bool,
     has_media_objects: bool,
 ) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, conversation_id).await?;
     // 1. Non-skipped participants who have NULL last_message_at or subscribed = true
     match only_user_ids {
         Some(only) => {
             sqlx::query(
-                "UPDATE public.conversation_participants \
+                "UPDATE conversation_participants \
                  SET last_message_at = $2, workflow_state = 'unread' \
                  WHERE conversation_id = $1 AND user_id = ANY($3) \
                    AND NOT (user_id = ANY($4)) \
                    AND (last_message_at IS NULL OR COALESCE(subscribed, true))",
             )
-            .bind(conversation_id)
+            .bind(scope.stored(conversation_id)?)
             .bind(message_created_at)
             .bind(only)
-            .bind(skip_user_ids)
-            .execute(pool)
+            .bind(scope.stored_slice(skip_user_ids)?)
+            .execute(&mut *scope.tx)
             .await?;
         }
         None => {
             sqlx::query(
-                "UPDATE public.conversation_participants \
+                "UPDATE conversation_participants \
                  SET last_message_at = $2, workflow_state = 'unread' \
                  WHERE conversation_id = $1 \
                    AND NOT (user_id = ANY($3)) \
                    AND (last_message_at IS NULL OR COALESCE(subscribed, true))",
             )
-            .bind(conversation_id)
+            .bind(scope.stored(conversation_id)?)
             .bind(message_created_at)
-            .bind(skip_user_ids)
-            .execute(pool)
+            .bind(scope.stored_slice(skip_user_ids)?)
+            .execute(&mut *scope.tx)
             .await?;
         }
     }
@@ -1759,7 +1816,7 @@ pub async fn update_participants_after_message(
         ""
     };
     let sql = format!(
-        "UPDATE public.conversation_participants \
+        "UPDATE conversation_participants \
          SET {lma_expr}, \
              last_authored_at = CASE WHEN (last_authored_at IS NULL OR last_authored_at < $2) AND user_id = $3 THEN $2 ELSE last_authored_at END, \
              visible_last_authored_at = CASE WHEN (visible_last_authored_at IS NULL OR visible_last_authored_at < $2) AND user_id = $3 THEN $2 ELSE visible_last_authored_at END \
@@ -1767,37 +1824,38 @@ pub async fn update_participants_after_message(
          WHERE conversation_id = $1 AND user_id = ANY($4){only_clause}"
     );
     let mut q = sqlx::query(&sql)
-        .bind(conversation_id)
+        .bind(scope.stored(conversation_id)?)
         .bind(message_created_at)
-        .bind(author_id)
-        .bind(skip_user_ids);
+        .bind(scope.stored(author_id)?)
+        .bind(scope.stored_slice(skip_user_ids)?);
     if let Some(only) = only_user_ids {
         q = q.bind(only);
     }
-    q.execute(pool).await?;
+    q.execute(&mut *scope.tx).await?;
 
     if has_attachments {
         sqlx::query(
-            "UPDATE public.conversation_participants SET has_attachments = true \
+            "UPDATE conversation_participants SET has_attachments = true \
              WHERE conversation_id = $1 AND has_attachments = false \
              AND ($2::bigint[] IS NULL OR user_id = ANY($2))",
         )
-        .bind(conversation_id)
+        .bind(scope.stored(conversation_id)?)
         .bind(only_user_ids)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
     }
     if has_media_objects {
         sqlx::query(
-            "UPDATE public.conversation_participants SET has_media_objects = true \
+            "UPDATE conversation_participants SET has_media_objects = true \
              WHERE conversation_id = $1 AND has_media_objects = false \
              AND ($2::bigint[] IS NULL OR user_id = ANY($2))",
         )
-        .bind(conversation_id)
+        .bind(scope.stored(conversation_id)?)
         .bind(only_user_ids)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
     }
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1817,15 +1875,16 @@ pub async fn add_group_participants(
     if new_user_ids.is_empty() {
         return Ok(false);
     }
+    let mut scope = crate::shards::WriteScope::for_parent(pool, conversation_id).await?;
     let (last_message_at, message_count): (Option<NaiveDateTime>, i32) = if no_messages {
         (None, 0)
     } else {
         let (lma, cnt): (Option<NaiveDateTime>, i64) = sqlx::query_as(
-            "SELECT MAX(created_at), COUNT(*) FROM public.conversation_messages \
+            "SELECT MAX(created_at), COUNT(*) FROM conversation_messages \
              WHERE conversation_id = $1 AND NOT COALESCE(generated, false)",
         )
-        .bind(conversation_id)
-        .fetch_one(pool)
+        .bind(scope.stored(conversation_id)?)
+        .fetch_one(&mut *scope.tx)
         .await?;
         let Some(lma) = lma else {
             return Ok(false);
@@ -1833,27 +1892,26 @@ pub async fn add_group_participants(
         (Some(lma), cnt as i32)
     };
 
-    let mut tx = pool.begin().await?;
     // Increment unread_conversations_count for added users
     sqlx::query(
-        "UPDATE public.users \
+        "UPDATE users \
          SET unread_conversations_count = COALESCE(unread_conversations_count, 0) + 1, \
              updated_at = $2 \
          WHERE id = ANY($1)",
     )
-    .bind(new_user_ids)
+    .bind(scope.stored_slice(new_user_ids)?)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
 
     for &uid in new_user_ids {
         sqlx::query(
-            "INSERT INTO public.conversation_participants \
+            "INSERT INTO conversation_participants \
              (conversation_id, user_id, workflow_state, last_message_at, subscribed, \
               has_attachments, has_media_objects, message_count, root_account_ids, updated_at) \
              VALUES ($1, $2, 'unread', $3, true, $4, $5, $6, $7, $8)",
         )
-        .bind(conversation_id)
+        .bind(scope.stored(conversation_id)?)
         .bind(uid)
         .bind(last_message_at)
         .bind(has_attachments)
@@ -1861,31 +1919,31 @@ pub async fn add_group_participants(
         .bind(message_count)
         .bind(root_account_ids)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
     }
 
     if !no_messages {
         sqlx::query(
-            "INSERT INTO public.conversation_message_participants \
+            "INSERT INTO conversation_message_participants \
              (conversation_message_id, conversation_participant_id, user_id, workflow_state, \
               root_account_ids, created_at, updated_at) \
              SELECT cm.id, cp.id, cp.user_id, 'active', $4, $5, $5 \
-             FROM public.conversation_messages cm \
-             JOIN public.conversation_participants cp ON cp.conversation_id = cm.conversation_id \
-             JOIN public.conversation_message_participants cmp ON cmp.conversation_message_id = cm.id \
+             FROM conversation_messages cm \
+             JOIN conversation_participants cp ON cp.conversation_id = cm.conversation_id \
+             JOIN conversation_message_participants cmp ON cmp.conversation_message_id = cm.id \
              WHERE cm.conversation_id = $1 AND cmp.user_id = $2 AND cp.user_id = ANY($3)",
         )
-        .bind(conversation_id)
-        .bind(current_user_id)
-        .bind(new_user_ids)
+        .bind(scope.stored(conversation_id)?)
+        .bind(scope.stored(current_user_id)?)
+        .bind(scope.stored_slice(new_user_ids)?)
         .bind(root_account_ids)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
     }
 
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(true)
 }
 
@@ -1957,8 +2015,10 @@ pub async fn create_conversation_batch(
     workflow_state: &str,
     now: NaiveDateTime,
 ) -> Result<ConversationBatchRow, Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let mut __res: ConversationBatchRow = {
     sqlx::query_as(
-        "INSERT INTO public.conversation_batches \
+        "INSERT INTO conversation_batches \
          (workflow_state, user_id, recipient_ids, root_conversation_message_id, \
           conversation_message_ids, tags, created_at, updated_at, context_type, \
           context_id, subject, \"group\") \
@@ -1968,17 +2028,25 @@ pub async fn create_conversation_batch(
                    context_type, context_id, subject, \"group\"",
     )
     .bind(workflow_state)
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(recipient_ids)
-    .bind(root_message_id)
+    .bind(scope.stored(root_message_id)?)
     .bind(tags)
     .bind(context_type)
-    .bind(context_id)
+    .bind(scope.stored_opt(context_id)?)
     .bind(subject)
     .bind(is_group)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    __res.root_conversation_message_id = scope.returned(__res.root_conversation_message_id)?;
+    __res.context_id = scope.returned_opt(__res.context_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn finish_conversation_batch(
@@ -1988,17 +2056,19 @@ pub async fn finish_conversation_batch(
     conversation_message_ids: &str,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, batch_id).await?;
     sqlx::query(
-        "UPDATE public.conversation_batches \
+        "UPDATE conversation_batches \
          SET workflow_state = $2, conversation_message_ids = $3, updated_at = $4 \
          WHERE id = $1",
     )
-    .bind(batch_id)
+    .bind(scope.stored(batch_id)?)
     .bind(workflow_state)
     .bind(conversation_message_ids)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2588,7 +2658,7 @@ pub async fn update_progress_completion_and_job(
     now: NaiveDateTime,
 ) -> Result<(), Error> {
     sqlx::query(
-        "UPDATE public.progresses \
+        "UPDATE progresses \
          SET completion = $2, delayed_job_id = COALESCE($3, delayed_job_id), updated_at = $4 \
          WHERE id = $1",
     )
@@ -2713,32 +2783,33 @@ pub async fn upsert_conversation_stream_item(
     user_ids: &[i64],
     now: NaiveDateTime,
 ) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, conversation_id).await?;
     let (ct, cid) = context.map_or((None, None), |(t, i)| (Some(t), Some(i)));
     let stream_item_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.stream_items \
+        "INSERT INTO stream_items \
          (asset_type, asset_id, context_type, context_id, data, created_at, updated_at) \
          VALUES ('Conversation', $1, $2, $3, $4, $5, $5) \
          ON CONFLICT (asset_type, asset_id) \
          DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at \
          RETURNING id",
     )
-    .bind(conversation_id)
+    .bind(scope.stored(conversation_id)?)
     .bind(ct)
     .bind(cid)
     .bind(data_yaml)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await?;
     let mut ids = user_ids.to_vec();
     ids.sort_unstable();
     ids.dedup();
-    sqlx::query("DELETE FROM public.stream_item_instances WHERE stream_item_id = $1 AND user_id = ANY($2)")
+    sqlx::query("DELETE FROM stream_item_instances WHERE stream_item_id = $1 AND user_id = ANY($2)")
         .bind(stream_item_id)
         .bind(&ids)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
     sqlx::query(
-        "INSERT INTO public.stream_item_instances \
+        "INSERT INTO stream_item_instances \
          (stream_item_id, user_id, hidden, workflow_state, context_type, context_id) \
          SELECT $1, u, false, NULL, $2, $3 FROM UNNEST($4::bigint[]) AS u",
     )
@@ -2746,13 +2817,14 @@ pub async fn upsert_conversation_stream_item(
     .bind(ct)
     .bind(cid)
     .bind(&ids)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = ANY($1)")
+    sqlx::query("UPDATE users SET updated_at = $2 WHERE id = ANY($1)")
         .bind(&ids)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2774,9 +2846,11 @@ pub async fn request_zone_name(pool: &PgPool, user_id: i64, root_account_id: i64
 pub async fn change_reply_course(
     pool: &PgPool, id: i64, course: i64, now: NaiveDateTime,
 ) -> Result<(), Error> {
-    sqlx::query("UPDATE public.conversations SET context_type = 'Course', context_id = $2, updated_at = $3
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE conversations SET context_type = 'Course', context_id = $2, updated_at = $3
                  WHERE id = $1 AND (context_type IS DISTINCT FROM 'Course' OR context_id IS DISTINCT FROM $2)")
-        .bind(id).bind(course).bind(now).execute(pool).await?;
+        .bind(scope.stored(id)?).bind(scope.stored(course)?).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 

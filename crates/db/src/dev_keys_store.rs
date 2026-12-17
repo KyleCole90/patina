@@ -157,7 +157,7 @@ pub async fn soft_delete_token(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.access_tokens SET workflow_state = 'deleted', purpose = COALESCE(purpose, $2), updated_at = $3
+        "UPDATE access_tokens SET workflow_state = 'deleted', purpose = COALESCE(purpose, $2), updated_at = $3
          WHERE id = $1",
     )
     .bind(id)
@@ -234,7 +234,7 @@ pub async fn insert(
 /// Writes every column in `f` and bumps `updated_at`.
 pub async fn update(db: impl PgExecutor<'_>, id: i64, f: &Fields, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.developer_keys SET name = $2, email = $3, icon_url = $4, notes = $5, redirect_uri = $6,
+        "UPDATE developer_keys SET name = $2, email = $3, icon_url = $4, notes = $5, redirect_uri = $6,
            redirect_uris = $7, unified_tool_id = $8, vendor_code = $9, client_credentials_audience = $10,
            scopes = $11, auto_expire_tokens = $12, visible = $13, test_cluster_only = $14,
            require_scopes = $15, allow_includes = $16, workflow_state = $17, updated_at = $18
@@ -357,7 +357,7 @@ pub async fn set_binding_state(
     workflow_state: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.developer_key_account_bindings SET workflow_state = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE developer_key_account_bindings SET workflow_state = $2, updated_at = $3 WHERE id = $1")
         .bind(id)
         .bind(workflow_state)
         .bind(now)

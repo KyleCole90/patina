@@ -780,24 +780,28 @@ pub async fn has_brand_overrides(pool: &PgPool) -> Result<bool, sqlx::Error> {
 
 /// Points a topic at its new assignment (`submittable.assignment = @assignment`).
 pub async fn link_topic_assignment(pool: &PgPool, topic_id: i64, assignment_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
     // `old_assignment_id` follows `assignment_id` on save
-    sqlx::query("UPDATE public.discussion_topics SET assignment_id = $2, old_assignment_id = $2, updated_at = $3 WHERE id = $1")
-        .bind(topic_id)
-        .bind(assignment_id)
+    sqlx::query("UPDATE discussion_topics SET assignment_id = $2, old_assignment_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(topic_id)?)
+        .bind(scope.stored(assignment_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
 /// `publish!` after a REST create with `assignment` params (`publish_later`):
 /// the saved-unpublished topic is published, which stamps `last_reply_at`.
 pub async fn stamp_topic_publish_later(pool: &PgPool, topic_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.discussion_topics SET last_reply_at = $2 WHERE id = $1")
-        .bind(topic_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, topic_id).await?;
+    sqlx::query("UPDATE discussion_topics SET last_reply_at = $2 WHERE id = $1")
+        .bind(scope.stored(topic_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -805,21 +809,21 @@ pub async fn stamp_topic_publish_later(pool: &PgPool, topic_id: i64, now: NaiveD
 /// when the follow-up `update_api_assignment` can't be served: Rails then redoes
 /// the whole request without a half-built assignment in its way.
 pub async fn undo_topic_assignment_create(pool: &PgPool, topic_id: i64, assignment_id: i64) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE public.discussion_topics SET assignment_id = NULL, old_assignment_id = NULL WHERE id = $1 AND assignment_id = $2")
-        .bind(topic_id)
-        .bind(assignment_id)
-        .execute(&mut *tx)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
+    sqlx::query("UPDATE discussion_topics SET assignment_id = NULL, old_assignment_id = NULL WHERE id = $1 AND assignment_id = $2")
+        .bind(scope.stored(topic_id)?)
+        .bind(scope.stored(assignment_id)?)
+        .execute(&mut *scope.tx)
         .await?;
     for q in [
-        "DELETE FROM public.versions WHERE versionable_type = 'Assignment' AND versionable_id = $1",
-        "DELETE FROM public.post_policies WHERE assignment_id = $1",
-        "DELETE FROM public.submissions WHERE assignment_id = $1",
-        "DELETE FROM public.assignments WHERE id = $1",
+        "DELETE FROM versions WHERE versionable_type = 'Assignment' AND versionable_id = $1",
+        "DELETE FROM post_policies WHERE assignment_id = $1",
+        "DELETE FROM submissions WHERE assignment_id = $1",
+        "DELETE FROM assignments WHERE id = $1",
     ] {
-        sqlx::query(q).bind(assignment_id).execute(&mut *tx).await?;
+        sqlx::query(q).bind(scope.stored(assignment_id)?).execute(&mut *scope.tx).await?;
     }
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -829,15 +833,22 @@ pub async fn restore_topic_assignment(
     topic_id: i64,
     now: NaiveDateTime,
 ) -> Result<Option<i64>, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, topic_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "UPDATE public.assignments a SET workflow_state = 'published', updated_at = $2
-         FROM public.discussion_topics t WHERE t.id = $1 AND a.id = t.old_assignment_id
+        "UPDATE assignments a SET workflow_state = 'published', updated_at = $2
+         FROM discussion_topics t WHERE t.id = $1 AND a.id = t.old_assignment_id
          AND a.workflow_state = 'deleted' RETURNING a.id",
     )
-    .bind(topic_id)
+    .bind(scope.stored(topic_id)?)
     .bind(now)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned_opt(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `Assignment#has_submitted_submissions?`
@@ -1626,15 +1637,15 @@ pub async fn create_materialized_view_row(
     topic_id: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<MaterializedViewRow, sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO public.discussion_topic_materialized_views \
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, topic_id).await?; let __r = sqlx::query(
+        "INSERT INTO discussion_topic_materialized_views \
          (discussion_topic_id, created_at, updated_at) VALUES ($1, $2, $2) \
          ON CONFLICT DO NOTHING",
     )
-    .bind(topic_id)
+    .bind(scope.stored(topic_id)?)
     .bind(now)
-    .execute(pool)
-    .await?;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
     find_materialized_view(pool, topic_id).await?.ok_or(sqlx::Error::RowNotFound)
 }
 
@@ -2887,7 +2898,7 @@ pub async fn upsert_announcement_a11y_scan(
         "unpublished"
     };
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.accessibility_resource_scans \
+        "SELECT id FROM accessibility_resource_scans \
          WHERE announcement_id = $1 ORDER BY id ASC LIMIT 1",
     )
     .bind(topic.id)
@@ -2895,7 +2906,7 @@ pub async fn upsert_announcement_a11y_scan(
     .await?;
     if let Some(id) = existing {
         sqlx::query_as(
-            "UPDATE public.accessibility_resource_scans SET \
+            "UPDATE accessibility_resource_scans SET \
                 course_id = $2, workflow_state = $3, resource_name = $4, \
                 resource_workflow_state = $5, resource_updated_at = $6, \
                 issue_count = 0, error_message = NULL, updated_at = $7 \
@@ -2914,7 +2925,7 @@ pub async fn upsert_announcement_a11y_scan(
         .await
     } else {
         sqlx::query_as(
-            "INSERT INTO public.accessibility_resource_scans \
+            "INSERT INTO accessibility_resource_scans \
                 (course_id, root_account_id, announcement_id, workflow_state, resource_name, \
                  resource_workflow_state, resource_updated_at, issue_count, is_syllabus, \
                  created_at, updated_at) \
@@ -2940,7 +2951,7 @@ pub async fn delete_rescannable_a11y_issues(
     scan_id: i64,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "DELETE FROM public.accessibility_issues \
+        "DELETE FROM accessibility_issues \
          WHERE accessibility_resource_scan_id = $1 \
            AND workflow_state IN ('active', 'resolved')",
     )
@@ -2976,7 +2987,7 @@ pub async fn insert_announcement_a11y_issue(
     now: NaiveDateTime,
 ) -> Result<A11yIssueRow, sqlx::Error> {
     sqlx::query_as(
-        "INSERT INTO public.accessibility_issues \
+        "INSERT INTO accessibility_issues \
             (accessibility_resource_scan_id, course_id, root_account_id, announcement_id, \
              rule_type, node_path, metadata, workflow_state, is_syllabus, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'active', false, $8, $8) \
@@ -3003,7 +3014,7 @@ pub async fn finish_announcement_a11y_scan(
     now: NaiveDateTime,
 ) -> Result<A11yScanRow, sqlx::Error> {
     sqlx::query_as(
-        "UPDATE public.accessibility_resource_scans SET \
+        "UPDATE accessibility_resource_scans SET \
             workflow_state = $2, issue_count = $3, error_message = $4, \
             closed_at = NULL, updated_at = $5 \
          WHERE id = $1 \
@@ -3043,7 +3054,7 @@ pub async fn upsert_and_queue_a11y_course_statistic(
     now: NaiveDateTime,
 ) -> Result<Option<i64>, sqlx::Error> {
     let existing: Option<(i64, String)> = sqlx::query_as(
-        "SELECT id, workflow_state FROM public.accessibility_course_statistics \
+        "SELECT id, workflow_state FROM accessibility_course_statistics \
          WHERE course_id = $1 LIMIT 1",
     )
     .bind(course_id)
@@ -3053,7 +3064,7 @@ pub async fn upsert_and_queue_a11y_course_statistic(
         Some((_, state)) if state == "queued" || state == "in_progress" => Ok(None),
         Some((id, _)) => {
             sqlx::query(
-                "UPDATE public.accessibility_course_statistics \
+                "UPDATE accessibility_course_statistics \
                  SET workflow_state = 'queued', updated_at = $2 WHERE id = $1",
             )
             .bind(id)
@@ -3064,7 +3075,7 @@ pub async fn upsert_and_queue_a11y_course_statistic(
         }
         None => {
             let id: i64 = sqlx::query_scalar(
-                "INSERT INTO public.accessibility_course_statistics \
+                "INSERT INTO accessibility_course_statistics \
                     (course_id, root_account_id, workflow_state, created_at, updated_at) \
                  VALUES ($1, $2, 'queued', $3, $3) RETURNING id",
             )
@@ -3256,8 +3267,8 @@ pub async fn log_asset_access(
         .await?;
 
         if let Some((id, view_score)) = existing {
-            sqlx::query(
-                "UPDATE public.asset_user_accesses \
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+                "UPDATE asset_user_accesses \
                  SET view_score = $2, last_access = $3, updated_at = $3, \
                      membership_type = COALESCE(membership_type, $4) \
                  WHERE id = $1",
@@ -3266,12 +3277,12 @@ pub async fn log_asset_access(
             .bind(view_score.unwrap_or(0.0) + 1.0)
             .bind(now)
             .bind(membership_type)
-            .execute(pool)
-            .await
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; Ok(__r) }
             .map(|_| crate::asset_access::record(id, false))
         } else {
-            sqlx::query_scalar::<_, i64>(
-                "INSERT INTO public.asset_user_accesses \
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query_scalar::<_, i64>(
+                "INSERT INTO asset_user_accesses \
                  (asset_code, asset_group_code, user_id, context_id, context_type, \
                   last_access, created_at, updated_at, asset_category, view_score, \
                   action_level, display_name, membership_type, root_account_id) \
@@ -3279,16 +3290,16 @@ pub async fn log_asset_access(
             )
             .bind(asset_code)
             .bind(asset_group_code)
-            .bind(user_id)
-            .bind(context_id)
+            .bind(scope.stored(user_id)?)
+            .bind(scope.stored(context_id)?)
             .bind(context_type)
             .bind(now)
             .bind(asset_category)
             .bind(crate::asset_access::display_name(asset_code, display_name))
             .bind(membership_type)
-            .bind(root_account_id)
-            .fetch_one(pool)
-            .await
+            .bind(scope.stored(root_account_id)?)
+            .fetch_one(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; Ok(__r) }
             .map(|id| crate::asset_access::record(id, false))
         }
     })
@@ -3426,7 +3437,7 @@ async fn add_announcement_participants(
 ) -> Result<(), sqlx::Error> {
     if !others.is_empty() {
         sqlx::query(
-            "INSERT INTO public.discussion_topic_participants \
+            "INSERT INTO discussion_topic_participants \
              (discussion_topic_id, user_id, unread_entry_count, workflow_state, subscribed, \
               root_account_id, created_at, updated_at, sort_order, summary_enabled, \
               show_pinned_entries, has_unread_pinned_entry) \
@@ -3453,26 +3464,26 @@ pub async fn sync_announcement_participants(
     remove_invisible: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?;
     if remove_invisible {
         sqlx::query(
-            "DELETE FROM public.discussion_topic_participants
+            "DELETE FROM discussion_topic_participants
              WHERE discussion_topic_id = $1 AND NOT (user_id = ANY($2))",
         )
-        .bind(topic_id)
-        .bind(users)
-        .execute(&mut *tx)
+        .bind(scope.stored(topic_id)?)
+        .bind(scope.stored_slice(users)?)
+        .execute(&mut *scope.tx)
         .await?;
     }
     let current: Vec<i64> = sqlx::query_scalar(
-        "SELECT user_id FROM public.discussion_topic_participants WHERE discussion_topic_id = $1",
+        "SELECT user_id FROM discussion_topic_participants WHERE discussion_topic_id = $1",
     )
-    .bind(topic_id)
-    .fetch_all(&mut *tx)
+    .bind(scope.stored(topic_id)?)
+    .fetch_all(&mut *scope.tx)
     .await?;
     let new: Vec<_> = users.iter().copied().filter(|u| !current.contains(u)).collect();
-    add_announcement_participants(&mut tx, topic_id, root_account_id, &new, now).await?;
-    tx.commit().await
+    add_announcement_participants(&mut scope.tx, topic_id, root_account_id, &new, now).await?;
+    scope.tx.commit().await
 }
 
 pub async fn topic_in_unpublished_module(pool: &PgPool, topic_id: i64) -> Result<bool, sqlx::Error> {
@@ -3738,18 +3749,18 @@ pub async fn ensure_course_assignment_group(
         return Ok(());
     }
     let context_code = format!("course_{course_id}");
-    sqlx::query(
-        "INSERT INTO public.assignment_groups ( \
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query(
+        "INSERT INTO assignment_groups ( \
            name, position, group_weight, context_id, context_type, context_code, \
            root_account_id, workflow_state, created_at, updated_at \
          ) VALUES ('Assignments', 1, 0.0, $1, 'Course', $2, $3, 'available', $4, $4)",
     )
-    .bind(course_id)
+    .bind(scope.stored(course_id)?)
     .bind(&context_code)
-    .bind(root_account_id)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .execute(pool)
-    .await?;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
     Ok(())
 }
 
@@ -4063,9 +4074,9 @@ pub async fn insert_discussion_topic(
         },
         inp.context_id
     );
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, inp.context_id).await?;
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.discussion_topics ( \
+        "INSERT INTO discussion_topics ( \
            title, message, context_id, context_type, context_code, user_id, \
            workflow_state, discussion_type, delayed_post_at, unlock_at, lock_at, \
            todo_date, posted_at, last_reply_at, podcast_enabled, podcast_has_student_posts, \
@@ -4087,10 +4098,10 @@ pub async fn insert_discussion_topic(
     )
     .bind(inp.title)
     .bind(inp.message)
-    .bind(inp.context_id)
+    .bind(scope.stored(inp.context_id)?)
     .bind(inp.context_type)
     .bind(&context_code)
-    .bind(inp.user_id)
+    .bind(scope.stored(inp.user_id)?)
     .bind(inp.workflow_state)
     .bind(inp.discussion_type)
     .bind(inp.delayed_post_at)
@@ -4112,74 +4123,75 @@ pub async fn insert_discussion_topic(
     .bind(inp.expanded_locked)
     .bind(inp.anonymous_state)
     .bind(inp.is_section_specific)
-    .bind(inp.root_account_id)
-    .bind(inp.group_category_id)
+    .bind(scope.stored(inp.root_account_id)?)
+    .bind(scope.stored_opt(inp.group_category_id)?)
     .bind(inp.is_announcement)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     if inp.is_section_specific {
         for &sid in inp.section_ids {
             sqlx::query(
-                "INSERT INTO public.discussion_topic_section_visibilities \
+                "INSERT INTO discussion_topic_section_visibilities \
                  (discussion_topic_id, course_section_id, workflow_state, created_at, updated_at) \
                  VALUES ($1, $2, 'active', $3, $3)",
             )
             .bind(id)
             .bind(sid)
             .bind(inp.now)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
         }
     }
 
     // after_create :create_participant
     sqlx::query(
-        "INSERT INTO public.discussion_topic_participants \
+        "INSERT INTO discussion_topic_participants \
          (discussion_topic_id, user_id, unread_entry_count, workflow_state, subscribed, \
           root_account_id, created_at, updated_at, sort_order, summary_enabled, \
           show_pinned_entries, has_unread_pinned_entry) \
          VALUES ($1, $2, 0, 'read', $5, $3, $4, $4, 'inherit', FALSE, TRUE, FALSE)",
     )
     .bind(id)
-    .bind(inp.user_id)
-    .bind(inp.root_account_id)
+    .bind(scope.stored(inp.user_id)?)
+    .bind(scope.stored(inp.root_account_id)?)
     .bind(inp.now)
     .bind(!inp.is_announcement)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
     let others: Vec<i64> = inp.announcement_participant_ids.iter().copied().filter(|&u| u != inp.user_id).collect();
-    add_announcement_participants(&mut tx, id, inp.root_account_id, &others, inp.now).await?;
+    add_announcement_participants(&mut scope.tx, id, inp.root_account_id, &others, inp.now).await?;
 
     // after_create :create_materialized_view; the empty arrays read back as
     // the nil columns' `[]`, so the update leaves them NULL
     sqlx::query(
-        "INSERT INTO public.discussion_topic_materialized_views \
+        "INSERT INTO discussion_topic_materialized_views \
          (discussion_topic_id, json_structure, generation_started_at, created_at, updated_at) \
          VALUES ($1, '[]', $2, $2, $2)",
     )
     .bind(id)
     .bind(inp.now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
 
     // after_save :touch_context
     if inp.context_type == "Course" {
-        sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+        sqlx::query("UPDATE courses SET updated_at = $1 WHERE id = $2")
             .bind(inp.now)
-            .bind(inp.context_id)
-            .execute(&mut *tx)
+            .bind(scope.stored(inp.context_id)?)
+            .execute(&mut *scope.tx)
             .await?;
     } else if inp.context_type == "Group" {
-        sqlx::query("UPDATE public.groups SET updated_at = $1 WHERE id = $2")
+        sqlx::query("UPDATE groups SET updated_at = $1 WHERE id = $2")
             .bind(inp.now)
-            .bind(inp.context_id)
-            .execute(&mut *tx)
+            .bind(scope.stored(inp.context_id)?)
+            .execute(&mut *scope.tx)
             .await?;
     }
 
-    tx.commit().await?;
-    Ok(id)
+    let __res = scope.returned(id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub struct UpdateTopicInput<'a> {
@@ -4230,7 +4242,7 @@ pub async fn replace_topic_sections(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let existing: Vec<i64> = sqlx::query_scalar(
-        "SELECT course_section_id FROM public.discussion_topic_section_visibilities \
+        "SELECT course_section_id FROM discussion_topic_section_visibilities \
          WHERE discussion_topic_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(topic_id)
@@ -4239,7 +4251,7 @@ pub async fn replace_topic_sections(
     for &old_sid in &existing {
         if !section_ids.contains(&old_sid) {
             sqlx::query(
-                "UPDATE public.discussion_topic_section_visibilities \
+                "UPDATE discussion_topic_section_visibilities \
                  SET workflow_state = 'deleted', updated_at = $1 \
                  WHERE discussion_topic_id = $2 AND course_section_id = $3 \
                    AND workflow_state <> 'deleted'",
@@ -4254,7 +4266,7 @@ pub async fn replace_topic_sections(
     for &new_sid in section_ids {
         if !existing.contains(&new_sid) {
             sqlx::query(
-                "INSERT INTO public.discussion_topic_section_visibilities \
+                "INSERT INTO discussion_topic_section_visibilities \
                  (discussion_topic_id, course_section_id, workflow_state, created_at, updated_at) \
                  VALUES ($1, $2, 'active', $3, $3)",
             )
@@ -4272,9 +4284,9 @@ pub async fn update_discussion_topic(
     pool: &PgPool,
     inp: &UpdateTopicInput<'_>,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, inp.id).await?;
     sqlx::query(
-        "UPDATE public.discussion_topics SET \
+        "UPDATE discussion_topics SET \
            title = $1, message = $2, workflow_state = $3, discussion_type = $4, \
            delayed_post_at = $5, unlock_at = $6, lock_at = $7, todo_date = $8, \
            posted_at = $9, editor_id = $10, edited_at = $11, \
@@ -4296,7 +4308,7 @@ pub async fn update_discussion_topic(
     .bind(inp.lock_at)
     .bind(inp.todo_date)
     .bind(inp.posted_at)
-    .bind(inp.editor_id)
+    .bind(scope.stored_opt(inp.editor_id)?)
     .bind(inp.edited_at)
     .bind(inp.podcast_enabled)
     .bind(inp.podcast_has_student_posts)
@@ -4314,43 +4326,43 @@ pub async fn update_discussion_topic(
     .bind(inp.anonymous_state)
     .bind(inp.is_section_specific)
     .bind(inp.topic_updated_at)
-    .bind(inp.id)
+    .bind(scope.stored(inp.id)?)
     .bind(inp.last_reply_at)
     .bind(inp.remove_attachment)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
 
     if inp.replace_sections {
         if !inp.is_section_specific {
             sqlx::query(
-                "UPDATE public.discussion_topic_section_visibilities \
+                "UPDATE discussion_topic_section_visibilities \
                  SET workflow_state = 'deleted', updated_at = $1 \
                  WHERE discussion_topic_id = $2 AND workflow_state <> 'deleted'",
             )
             .bind(inp.now)
-            .bind(inp.id)
-            .execute(&mut *tx)
+            .bind(scope.stored(inp.id)?)
+            .execute(&mut *scope.tx)
             .await?;
         } else {
-            replace_topic_sections(&mut tx, inp.id, inp.section_ids, inp.now).await?;
+            replace_topic_sections(&mut scope.tx, inp.id, inp.section_ids, inp.now).await?;
         }
     }
 
     if inp.context_type == "Course" {
-        sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+        sqlx::query("UPDATE courses SET updated_at = $1 WHERE id = $2")
             .bind(inp.now)
-            .bind(inp.context_id)
-            .execute(&mut *tx)
+            .bind(scope.stored(inp.context_id)?)
+            .execute(&mut *scope.tx)
             .await?;
     } else if inp.context_type == "Group" {
-        sqlx::query("UPDATE public.groups SET updated_at = $1 WHERE id = $2")
+        sqlx::query("UPDATE groups SET updated_at = $1 WHERE id = $2")
             .bind(inp.now)
-            .bind(inp.context_id)
-            .execute(&mut *tx)
+            .bind(scope.stored(inp.context_id)?)
+            .execute(&mut *scope.tx)
             .await?;
     }
 
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -4619,74 +4631,74 @@ pub async fn insert_topic_at_position(
     target_pos: i32,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
     let cur_pos: Option<i32> = sqlx::query_scalar(
-        "SELECT position FROM public.discussion_topics WHERE id = $1",
+        "SELECT position FROM discussion_topics WHERE id = $1",
     )
-    .bind(topic_id)
-    .fetch_one(&mut *tx)
+    .bind(scope.stored(topic_id)?)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     let pos = target_pos.max(1);
     match cur_pos {
         Some(old) if old == pos => {
-            tx.commit().await?;
+            scope.tx.commit().await?;
             return Ok(());
         }
         Some(old) if pos < old => {
             sqlx::query(
-                "UPDATE public.discussion_topics \
+                "UPDATE discussion_topics \
                  SET position = position + 1 \
                  WHERE context_type = $1 AND context_id = $2 \
                    AND pinned = TRUE AND workflow_state <> 'deleted' \
                    AND position >= $3 AND position < $4",
             )
             .bind(context_type)
-            .bind(context_id)
+            .bind(scope.stored(context_id)?)
             .bind(pos)
             .bind(old)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
         }
         Some(old) => {
             sqlx::query(
-                "UPDATE public.discussion_topics \
+                "UPDATE discussion_topics \
                  SET position = position - 1 \
                  WHERE context_type = $1 AND context_id = $2 \
                    AND pinned = TRUE AND workflow_state <> 'deleted' \
                    AND position > $3 AND position <= $4",
             )
             .bind(context_type)
-            .bind(context_id)
+            .bind(scope.stored(context_id)?)
             .bind(old)
             .bind(pos)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
         }
         None => {
             sqlx::query(
-                "UPDATE public.discussion_topics \
+                "UPDATE discussion_topics \
                  SET position = position + 1 \
                  WHERE context_type = $1 AND context_id = $2 \
                    AND pinned = TRUE AND workflow_state <> 'deleted' \
                    AND position >= $3",
             )
             .bind(context_type)
-            .bind(context_id)
+            .bind(scope.stored(context_id)?)
             .bind(pos)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
         }
     }
     sqlx::query(
-        "UPDATE public.discussion_topics SET position = $1, updated_at = $2 WHERE id = $3",
+        "UPDATE discussion_topics SET position = $1, updated_at = $2 WHERE id = $3",
     )
     .bind(pos)
     .bind(now)
-    .bind(topic_id)
-    .execute(&mut *tx)
+    .bind(scope.stored(topic_id)?)
+    .execute(&mut *scope.tx)
     .await?;
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -4814,9 +4826,9 @@ pub async fn duplicate_discussion_topic(
         .context_code
         .clone()
         .unwrap_or_else(|| src.effective_context_code());
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.discussion_topics ( \
+        "INSERT INTO discussion_topics ( \
            title, message, context_id, context_type, context_code, user_id, \
            workflow_state, could_be_locked, podcast_enabled, require_initial_post, \
            podcast_has_student_posts, discussion_type, delayed_post_at, unlock_at, lock_at, \
@@ -4838,10 +4850,10 @@ pub async fn duplicate_discussion_topic(
     )
     .bind(new_title)
     .bind(src.message.as_deref())
-    .bind(src.context_id)
+    .bind(scope.stored(src.context_id)?)
     .bind(&src.context_type)
     .bind(&context_code)
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(workflow_state)
     .bind(src.could_be_locked)
     .bind(src.podcast_enabled)
@@ -4865,75 +4877,76 @@ pub async fn duplicate_discussion_topic(
     .bind(src.anonymous_state.as_deref())
     .bind(src.reply_to_entry_required_count)
     .bind(now)
-    .bind(src.root_account_id)
-    .bind(src.group_category_id)
+    .bind(scope.stored(src.root_account_id)?)
+    .bind(scope.stored_opt(src.group_category_id)?)
     .bind(last_reply_at)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     if src.is_section_specific {
         let sids: Vec<i64> = sqlx::query_scalar(
-            "SELECT course_section_id FROM public.discussion_topic_section_visibilities \
+            "SELECT course_section_id FROM discussion_topic_section_visibilities \
              WHERE discussion_topic_id = $1 AND workflow_state = 'active' \
              ORDER BY id ASC",
         )
-        .bind(src.id)
-        .fetch_all(&mut *tx)
+        .bind(scope.stored(src.id)?)
+        .fetch_all(&mut *scope.tx)
         .await?;
         for sid in sids {
             sqlx::query(
-                "INSERT INTO public.discussion_topic_section_visibilities \
+                "INSERT INTO discussion_topic_section_visibilities \
                  (discussion_topic_id, course_section_id, workflow_state, created_at, updated_at) \
                  VALUES ($1, $2, 'active', $3, $3)",
             )
             .bind(id)
             .bind(sid)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
         }
     }
 
     sqlx::query(
-        "INSERT INTO public.discussion_topic_participants \
+        "INSERT INTO discussion_topic_participants \
          (discussion_topic_id, user_id, unread_entry_count, workflow_state, subscribed, \
           root_account_id, created_at, updated_at, sort_order, summary_enabled, \
           show_pinned_entries, has_unread_pinned_entry) \
          VALUES ($1, $2, 0, 'read', TRUE, $3, $4, $4, 'inherit', FALSE, TRUE, FALSE)",
     )
     .bind(id)
-    .bind(user_id)
-    .bind(src.root_account_id)
+    .bind(scope.stored(user_id)?)
+    .bind(scope.stored(src.root_account_id)?)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
 
     sqlx::query(
-        "INSERT INTO public.discussion_topic_materialized_views \
+        "INSERT INTO discussion_topic_materialized_views \
          (discussion_topic_id, json_structure, generation_started_at, created_at, updated_at) \
          VALUES ($1, '[]', $2, $2, $2)",
     )
     .bind(id)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
 
     if src.context_type == "Course" {
-        sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+        sqlx::query("UPDATE courses SET updated_at = $1 WHERE id = $2")
             .bind(now)
-            .bind(src.context_id)
-            .execute(&mut *tx)
+            .bind(scope.stored(src.context_id)?)
+            .execute(&mut *scope.tx)
             .await?;
     } else if src.context_type == "Group" {
-        sqlx::query("UPDATE public.groups SET updated_at = $1 WHERE id = $2")
+        sqlx::query("UPDATE groups SET updated_at = $1 WHERE id = $2")
             .bind(now)
-            .bind(src.context_id)
-            .execute(&mut *tx)
+            .bind(scope.stored(src.context_id)?)
+            .execute(&mut *scope.tx)
             .await?;
     }
 
-    tx.commit().await?;
-    Ok(id)
+    let __res = scope.returned(id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Port of `DiscussionTopic#sync_attachment_with_publish_state`:
@@ -4978,12 +4991,12 @@ pub async fn sync_attachment_publish_state(
         folder_id = parent_id;
     }
     if cur_locked != Some(locked) {
-        sqlx::query("UPDATE public.attachments SET locked = $1, updated_at = $2 WHERE id = $3")
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, attachment_id).await?; let __r = sqlx::query("UPDATE attachments SET locked = $1, updated_at = $2 WHERE id = $3")
             .bind(locked)
             .bind(now)
-            .bind(attachment_id)
-            .execute(pool)
-            .await?;
+            .bind(scope.stored(attachment_id)?)
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
     }
     Ok(())
 }
@@ -5107,30 +5120,30 @@ pub async fn log_asset_participate(
         let asset_group_code = asset_group_code.as_str();
         let display_name = display_name.as_deref();
         let membership_type = membership_type.as_deref();
-        let updated: Option<i64> = sqlx::query_scalar(
-            "UPDATE public.asset_user_accesses \
+        let updated: Option<i64> = { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __raw = sqlx::query_scalar(
+            "UPDATE asset_user_accesses \
              SET view_score = COALESCE(view_score, 0) + 1, \
                  participate_score = COALESCE(participate_score, 0) + 1, \
                  action_level = 'participate', last_access = $5, updated_at = $5, \
                  membership_type = COALESCE(membership_type, $6) \
-             WHERE id = (SELECT id FROM public.asset_user_accesses \
+             WHERE id = (SELECT id FROM asset_user_accesses \
                          WHERE user_id = $1 AND context_id = $2 AND context_type = $3 AND asset_code = $4 \
                          ORDER BY id ASC LIMIT 1) RETURNING id",
         )
-        .bind(user_id)
-        .bind(context_id)
+        .bind(scope.stored(user_id)?)
+        .bind(scope.stored(context_id)?)
         .bind(context_type)
         .bind(asset_code)
         .bind(now)
         .bind(membership_type)
-        .fetch_optional(pool)
-        .await?;
+        .fetch_optional(&mut *scope.tx)
+        .await?; let __r = scope.returned_opt(__raw)?; scope.tx.commit().await?; __r };
         if let Some(id) = updated {
             crate::asset_access::record(id, true);
             return Ok(());
         }
-        sqlx::query_scalar::<_, i64>(
-            "INSERT INTO public.asset_user_accesses \
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO asset_user_accesses \
              (asset_code, asset_group_code, user_id, context_id, context_type, \
               last_access, created_at, updated_at, asset_category, view_score, participate_score, \
               action_level, display_name, membership_type, root_account_id) \
@@ -5138,16 +5151,16 @@ pub async fn log_asset_participate(
         )
         .bind(asset_code)
         .bind(asset_group_code)
-        .bind(user_id)
-        .bind(context_id)
+        .bind(scope.stored(user_id)?)
+        .bind(scope.stored(context_id)?)
         .bind(context_type)
         .bind(now)
         .bind(asset_category)
         .bind(crate::asset_access::display_name(asset_code, display_name))
         .bind(membership_type)
-        .bind(root_account_id)
-        .fetch_one(pool)
-        .await
+        .bind(scope.stored(root_account_id)?)
+        .fetch_one(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; Ok(__r) }
         .map(|id| crate::asset_access::record(id, true))
     })
     .await
@@ -5155,19 +5168,19 @@ pub async fn log_asset_participate(
 
 /// `StreamItem.delete_all_for(topic, topic)` (`item.destroy` with its instances).
 pub async fn delete_topic_stream_items(pool: &PgPool, topic_id: i64) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, topic_id).await?;
     sqlx::query(
-        "DELETE FROM public.stream_item_instances WHERE stream_item_id IN ( \
-           SELECT id FROM public.stream_items WHERE asset_type = 'DiscussionTopic' AND asset_id = $1)",
+        "DELETE FROM stream_item_instances WHERE stream_item_id IN ( \
+           SELECT id FROM stream_items WHERE asset_type = 'DiscussionTopic' AND asset_id = $1)",
     )
-    .bind(topic_id)
-    .execute(&mut *tx)
+    .bind(scope.stored(topic_id)?)
+    .execute(&mut *scope.tx)
     .await?;
-    sqlx::query("DELETE FROM public.stream_items WHERE asset_type = 'DiscussionTopic' AND asset_id = $1")
-        .bind(topic_id)
-        .execute(&mut *tx)
+    sqlx::query("DELETE FROM stream_items WHERE asset_type = 'DiscussionTopic' AND asset_id = $1")
+        .bind(scope.stored(topic_id)?)
+        .execute(&mut *scope.tx)
         .await?;
-    tx.commit().await
+    scope.tx.commit().await
 }
 
 /// `DiscussionTopic#locked_by_module?`: the topic has module tags and every active
@@ -5202,15 +5215,17 @@ pub async fn topic_stream_instance_users(pool: &PgPool, topic_id: i64) -> Result
 /// `partially_clear_stream_items(section_specific: true)`: drop the topic's stream
 /// item instances for users outside its remaining `participants`.
 pub async fn delete_topic_stream_instances_except(pool: &PgPool, topic_id: i64, keep: &[i64]) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, topic_id).await?;
     sqlx::query(
-        "DELETE FROM public.stream_item_instances WHERE stream_item_id IN ( \
-           SELECT id FROM public.stream_items WHERE asset_type = 'DiscussionTopic' AND asset_id = $1) \
+        "DELETE FROM stream_item_instances WHERE stream_item_id IN ( \
+           SELECT id FROM stream_items WHERE asset_type = 'DiscussionTopic' AND asset_id = $1) \
          AND NOT (user_id = ANY($2))",
     )
-    .bind(topic_id)
-    .bind(keep)
-    .execute(pool)
+    .bind(scope.stored(topic_id)?)
+    .bind(scope.stored_slice(keep)?)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -5272,7 +5287,7 @@ async fn sync_child_topic(
     now: NaiveDateTime,
 ) -> Result<(i64, bool), sqlx::Error> {
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.discussion_topics \
+        "SELECT id FROM discussion_topics \
          WHERE context_type = 'Group' AND context_id = $1 AND root_topic_id = $2 ORDER BY id LIMIT 1",
     )
     .bind(gid)
@@ -5303,7 +5318,7 @@ async fn sync_child_topic(
                          r.user_id, r.discussion_type, r.workflow_state, r.allow_rating, \
                          r.only_graders_can_rate, r.sort_by_rating, r.sort_order, r.sort_order_locked, \
                          r.expanded, r.expanded_locked, c.reply_to_entry_required_count) \
-                 FROM public.discussion_topics c, public.discussion_topics r \
+                 FROM discussion_topics c, public.discussion_topics r \
                  WHERE c.id = $1 AND r.id = $2"
             ))
             .bind(cid)
@@ -5313,10 +5328,10 @@ async fn sync_child_topic(
             .await?;
             if changed {
                 sqlx::query(&format!(
-                    "UPDATE public.discussion_topics c SET {synced}, updated_at = $4 \
+                    "UPDATE discussion_topics c SET {synced}, updated_at = $4 \
                      , edited_at = CASE WHEN (c.message,c.title) IS DISTINCT FROM (r.message,$3::text) \
                          THEN $4 ELSE c.edited_at END \
-                     FROM public.discussion_topics r WHERE c.id = $1 AND r.id = $2"
+                     FROM discussion_topics r WHERE c.id = $1 AND r.id = $2"
                 ))
                 .bind(cid)
                 .bind(root_id)
@@ -5324,7 +5339,7 @@ async fn sync_child_topic(
                 .bind(now)
                 .execute(&mut **tx)
                 .await?;
-                sqlx::query("UPDATE public.groups SET updated_at = $1 WHERE id = $2")
+                sqlx::query("UPDATE groups SET updated_at = $1 WHERE id = $2")
                     .bind(now)
                     .bind(gid)
                     .execute(&mut **tx)
@@ -5334,7 +5349,7 @@ async fn sync_child_topic(
         }
         None => {
             let cid: i64 = sqlx::query_scalar(
-                "INSERT INTO public.discussion_topics ( \
+                "INSERT INTO discussion_topics ( \
                    title, message, context_id, context_type, context_code, user_id, root_topic_id, \
                    reply_to_entry_required_count, assignment_id, old_assignment_id, attachment_id, group_category_id, \
                    workflow_state, discussion_type, posted_at, allow_rating, only_graders_can_rate, \
@@ -5346,7 +5361,7 @@ async fn sync_child_topic(
                    r.only_graders_can_rate, r.sort_by_rating, r.sort_order, r.sort_order_locked, \
                    r.expanded, r.expanded_locked, r.root_account_id, \
                    CASE WHEN r.group_category_id IS NULL THEN NULL ELSE TIMESTAMP '2000-01-01 00:00:00' END, $4, $4 \
-                 FROM public.discussion_topics r WHERE r.id = $2 RETURNING id",
+                 FROM discussion_topics r WHERE r.id = $2 RETURNING id",
             )
             .bind(gid)
             .bind(root_id)
@@ -5356,23 +5371,23 @@ async fn sync_child_topic(
             .await?;
             // after_create :create_participant, :create_materialized_view; after_save :touch_context
             sqlx::query(
-                "INSERT INTO public.discussion_topic_participants \
+                "INSERT INTO discussion_topic_participants \
                  (discussion_topic_id, user_id, unread_entry_count, workflow_state, subscribed, \
                   root_account_id, created_at, updated_at, sort_order, summary_enabled, \
                   show_pinned_entries, has_unread_pinned_entry) \
                  SELECT $1, t.user_id, 0, 'read', \
-                   EXISTS (SELECT 1 FROM public.group_memberships gm \
+                   EXISTS (SELECT 1 FROM group_memberships gm \
                            WHERE gm.group_id = t.context_id AND gm.user_id = t.user_id \
                              AND gm.workflow_state = 'accepted'), \
                    t.root_account_id, $2, $2, 'inherit', FALSE, TRUE, FALSE \
-                 FROM public.discussion_topics t WHERE t.id = $1 AND t.user_id IS NOT NULL",
+                 FROM discussion_topics t WHERE t.id = $1 AND t.user_id IS NOT NULL",
             )
             .bind(cid)
             .bind(now)
             .execute(&mut **tx)
             .await?;
             sqlx::query(
-                "INSERT INTO public.discussion_topic_materialized_views \
+                "INSERT INTO discussion_topic_materialized_views \
                  (discussion_topic_id, json_structure, generation_started_at, created_at, updated_at) \
                  VALUES ($1, '[]', $2, $2, $2)",
             )
@@ -5380,7 +5395,7 @@ async fn sync_child_topic(
             .bind(now)
             .execute(&mut **tx)
             .await?;
-            sqlx::query("UPDATE public.groups SET updated_at = $1 WHERE id = $2")
+            sqlx::query("UPDATE groups SET updated_at = $1 WHERE id = $2")
                 .bind(now)
                 .bind(gid)
                 .execute(&mut **tx)
@@ -5400,46 +5415,46 @@ pub async fn refresh_subtopics(
     groups: &[(i64, String)],
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, root_id).await?;
     let mut ids = Vec::with_capacity(groups.len());
     for (gid, title) in groups {
-        let (id, _) = sync_child_topic(&mut tx, root_id, *gid, title, now).await?;
+        let (id, _) = sync_child_topic(&mut scope.tx, root_id, *gid, title, now).await?;
         ids.push(id);
     }
     // `AttachmentAssociation.copy_associations(self, sub_topics) if sub_topics.any?`
     if !ids.is_empty() {
         sqlx::query(
-            "DELETE FROM public.attachment_associations \
+            "DELETE FROM attachment_associations \
              WHERE context_type = 'DiscussionTopic' AND context_id = ANY($1) AND context_concern IS NULL",
         )
         .bind(&ids)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
         sqlx::query(
-            "INSERT INTO public.attachment_associations \
+            "INSERT INTO attachment_associations \
                (context_type, context_id, attachment_id, user_id, context_concern, root_account_id, created_at, updated_at) \
              SELECT 'DiscussionTopic', t.id, a.attachment_id, a.user_id, NULL, t.root_account_id, $3, $3 \
-             FROM public.attachment_associations a \
+             FROM attachment_associations a \
              CROSS JOIN unnest($2::bigint[]) WITH ORDINALITY AS k(id, n) \
-             JOIN public.discussion_topics t ON t.id = k.id \
+             JOIN discussion_topics t ON t.id = k.id \
              WHERE a.context_type = 'DiscussionTopic' AND a.context_id = $1 AND a.context_concern IS NULL \
              ORDER BY a.id, k.n",
         )
-        .bind(root_id)
+        .bind(scope.stored(root_id)?)
         .bind(&ids)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
     }
     sqlx::query(
-        "UPDATE public.discussion_topics SET workflow_state = 'deleted' \
+        "UPDATE discussion_topics SET workflow_state = 'deleted' \
          WHERE root_topic_id = $1 AND NOT (id = ANY($2))",
     )
-    .bind(root_id)
+    .bind(scope.stored(root_id)?)
     .bind(&ids)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(ids)
 }
 
@@ -5451,16 +5466,22 @@ pub async fn set_author_participant_subscribed(
     user_id: i64,
     subscribed: bool,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, topic_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.discussion_topic_participants SET subscribed = $3 \
+        "UPDATE discussion_topic_participants SET subscribed = $3 \
          WHERE discussion_topic_id = $1 AND user_id = $2",
     )
-    .bind(topic_id)
-    .bind(user_id)
+    .bind(scope.stored(topic_id)?)
+    .bind(scope.stored(user_id)?)
     .bind(subscribed)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `Group#has_member?(user)`.
@@ -5541,13 +5562,19 @@ pub async fn assignment_due_at_and_checkpoints(
 
 /// `group_category=` on a topic update (`process_group_parameters`).
 pub async fn set_topic_group_category(pool: &PgPool, topic_id: i64, category_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.discussion_topics SET group_category_id = $2, updated_at = $3 WHERE id = $1")
-        .bind(topic_id)
-        .bind(category_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, topic_id).await?;
+    let __res = {
+    sqlx::query("UPDATE discussion_topics SET group_category_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(topic_id)?)
+        .bind(scope.stored(category_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// What blocks moving a graded topic into a group category here: entries
@@ -5571,15 +5598,21 @@ pub async fn set_topic_summary_enabled(
     enabled: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, topic_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.discussion_topics SET summary_enabled = $2, updated_at = $3 WHERE id = $1",
+        "UPDATE discussion_topics SET summary_enabled = $2, updated_at = $3 WHERE id = $1",
     )
-    .bind(topic_id)
+    .bind(scope.stored(topic_id)?)
     .bind(enabled)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn find_summary_for_topic(
@@ -5635,8 +5668,8 @@ pub async fn upsert_summary_feedback(
     now: NaiveDateTime,
 ) -> Result<SummaryFeedbackRow, sqlx::Error> {
     if let Some(existing) = find_summary_feedback(pool, summary_id, user_id).await? {
-        sqlx::query_as(
-            "UPDATE public.discussion_topic_summary_feedback \
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?; let __r = sqlx::query_as(
+            "UPDATE discussion_topic_summary_feedback \
              SET liked = $2, disliked = $3, summary_disabled = $4, comment = $5, updated_at = $6 \
              WHERE id = $1 \
              RETURNING id, liked, disliked, summary_disabled, comment",
@@ -5647,25 +5680,25 @@ pub async fn upsert_summary_feedback(
         .bind(summary_disabled)
         .bind(comment)
         .bind(now)
-        .fetch_one(pool)
-        .await
+        .fetch_one(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; Ok(__r) }
     } else {
-        sqlx::query_as(
-            "INSERT INTO public.discussion_topic_summary_feedback \
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?; let __r = sqlx::query_as(
+            "INSERT INTO discussion_topic_summary_feedback \
              (root_account_id, discussion_topic_summary_id, user_id, liked, disliked, summary_disabled, comment, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) \
              RETURNING id, liked, disliked, summary_disabled, comment",
         )
-        .bind(root_account_id)
-        .bind(summary_id)
-        .bind(user_id)
+        .bind(scope.stored(root_account_id)?)
+        .bind(scope.stored(summary_id)?)
+        .bind(scope.stored(user_id)?)
         .bind(liked)
         .bind(disliked)
         .bind(summary_disabled)
         .bind(comment)
         .bind(now)
-        .fetch_one(pool)
-        .await
+        .fetch_one(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; Ok(__r) }
     }
 }
 
@@ -5677,7 +5710,7 @@ pub async fn create_insight(
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.discussion_topic_insights \
+        "INSERT INTO discussion_topic_insights \
          (discussion_topic_id, user_id, root_account_id, workflow_state, created_at, updated_at) \
          VALUES ($1, $2, $3, 'created', $4, $4) RETURNING id",
     )
@@ -5713,8 +5746,10 @@ pub async fn update_insight_entry_feedback(
     notes: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, entry_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.discussion_topic_insight_entries \
+        "UPDATE discussion_topic_insight_entries \
          SET ai_evaluation_human_reviewer_id = $2, \
              ai_evaluation_human_feedback_liked = $3, \
              ai_evaluation_human_feedback_disliked = $4, \
@@ -5722,15 +5757,19 @@ pub async fn update_insight_entry_feedback(
              updated_at = $6 \
          WHERE id = $1",
     )
-    .bind(entry_id)
-    .bind(reviewer_id)
+    .bind(scope.stored(entry_id)?)
+    .bind(scope.stored(reviewer_id)?)
     .bind(liked)
     .bind(disliked)
     .bind(notes)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn migrate_disallow_side_comment_topics(
@@ -5738,19 +5777,22 @@ pub async fn migrate_disallow_side_comment_topics(
     course_id: i64,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
     let res = sqlx::query(
-        "UPDATE public.discussion_topics \
+        "UPDATE discussion_topics \
          SET discussion_type = 'threaded', updated_at = $2 \
          WHERE context_type = 'Course' AND context_id = $1 \
            AND workflow_state <> 'deleted' \
            AND (type IS NULL OR type = 'DiscussionTopic') \
            AND discussion_type = 'side_comment'",
     )
-    .bind(course_id)
+    .bind(scope.stored(course_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
-    Ok(res.rows_affected() as i64)
+    let __res = res.rows_affected() as i64;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn list_side_comment_topic_ids(
@@ -5779,8 +5821,9 @@ pub async fn update_topics_discussion_type(
     if ids.is_empty() {
         return Ok(0);
     }
-    let res = sqlx::query(
-        "UPDATE public.discussion_topics \
+
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;    let res = sqlx::query(
+        "UPDATE discussion_topics \
          SET discussion_type = $3, updated_at = $4 \
          WHERE context_type = 'Course' AND context_id = $1 \
            AND id = ANY($2) \
@@ -5788,13 +5831,15 @@ pub async fn update_topics_discussion_type(
            AND (type IS NULL OR type = 'DiscussionTopic') \
            AND discussion_type = 'side_comment'",
     )
-    .bind(course_id)
-    .bind(ids)
+    .bind(scope.stored(course_id)?)
+    .bind(scope.stored_slice(ids)?)
     .bind(discussion_type)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
-    Ok(res.rows_affected())
+    let __res = res.rows_affected();
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn find_pending_topic_a11y_scan(
@@ -5834,7 +5879,7 @@ pub async fn upsert_topic_a11y_scan(
         "unpublished"
     };
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.accessibility_resource_scans \
+        "SELECT id FROM accessibility_resource_scans \
          WHERE discussion_topic_id = $1 ORDER BY id ASC LIMIT 1",
     )
     .bind(topic.id)
@@ -5842,7 +5887,7 @@ pub async fn upsert_topic_a11y_scan(
     .await?;
     if let Some(id) = existing {
         sqlx::query_as(
-            "UPDATE public.accessibility_resource_scans SET \
+            "UPDATE accessibility_resource_scans SET \
                 course_id = $2, workflow_state = $3, resource_name = $4, \
                 resource_workflow_state = $5, resource_updated_at = $6, \
                 issue_count = 0, error_message = NULL, updated_at = $7 \
@@ -5861,7 +5906,7 @@ pub async fn upsert_topic_a11y_scan(
         .await
     } else {
         sqlx::query_as(
-            "INSERT INTO public.accessibility_resource_scans \
+            "INSERT INTO accessibility_resource_scans \
                 (course_id, root_account_id, discussion_topic_id, workflow_state, resource_name, \
                  resource_workflow_state, resource_updated_at, issue_count, is_syllabus, \
                  created_at, updated_at) \
@@ -5891,7 +5936,7 @@ pub async fn finish_topic_a11y_scan(
     now: NaiveDateTime,
 ) -> Result<A11yScanRow, sqlx::Error> {
     sqlx::query_as(
-        "UPDATE public.accessibility_resource_scans \
+        "UPDATE accessibility_resource_scans \
          SET workflow_state = $2, issue_count = $3, error_message = $4, updated_at = $5 \
          WHERE id = $1 \
          RETURNING id, course_id, COALESCE(announcement_id, discussion_topic_id) AS announcement_id, \
@@ -5935,7 +5980,7 @@ pub async fn insert_topic_a11y_issue(
         .await;
     }
     sqlx::query_as(
-        "INSERT INTO public.accessibility_issues \
+        "INSERT INTO accessibility_issues \
             (accessibility_resource_scan_id, course_id, root_account_id, discussion_topic_id, \
              rule_type, node_path, metadata, workflow_state, is_syllabus, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'active', false, $8, $8) \
@@ -6045,8 +6090,9 @@ pub async fn upsert_stream_item_preserving_seq(
     if user_ids.is_empty() {
         return Ok(());
     }
-    let existing: Option<i64> = sqlx::query_scalar(
-        "UPDATE public.stream_items \
+
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;    let existing: Option<i64> = sqlx::query_scalar(
+        "UPDATE stream_items \
          SET data = $1, updated_at = $2 \
          WHERE asset_type = $3 AND asset_id = $4 \
          RETURNING id",
@@ -6054,14 +6100,14 @@ pub async fn upsert_stream_item_preserving_seq(
     .bind(data_yaml)
     .bind(now)
     .bind(asset_type)
-    .bind(asset_id)
-    .fetch_optional(pool)
+    .bind(scope.stored(asset_id)?)
+    .fetch_optional(&mut *scope.tx)
     .await?;
     let stream_item_id = match existing {
         Some(id) => id,
         None => {
             sqlx::query_scalar(
-                "INSERT INTO public.stream_items \
+                "INSERT INTO stream_items \
                  (asset_type, asset_id, context_type, context_id, data, created_at, updated_at) \
                  VALUES ($1, $2, $3, $4, $5, $6, $6) \
                  ON CONFLICT (asset_type, asset_id) \
@@ -6069,12 +6115,12 @@ pub async fn upsert_stream_item_preserving_seq(
                  RETURNING id",
             )
             .bind(asset_type)
-            .bind(asset_id)
+            .bind(scope.stored(asset_id)?)
             .bind(context_type)
-            .bind(context_id)
+            .bind(scope.stored(context_id)?)
             .bind(data_yaml)
             .bind(now)
-            .fetch_one(pool)
+            .fetch_one(&mut *scope.tx)
             .await?
         }
     };
@@ -6082,35 +6128,36 @@ pub async fn upsert_stream_item_preserving_seq(
     sorted.sort_unstable();
     sorted.dedup();
     sqlx::query(
-        "DELETE FROM public.stream_item_instances \
+        "DELETE FROM stream_item_instances \
          WHERE stream_item_id = $1 AND user_id = ANY($2)",
     )
     .bind(stream_item_id)
     .bind(&sorted)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
     let states: Vec<&str> = sorted
         .iter()
         .map(|uid| read_states.get(uid).map_or("unread", String::as_str))
         .collect();
     sqlx::query(
-        "INSERT INTO public.stream_item_instances \
+        "INSERT INTO stream_item_instances \
          (stream_item_id, user_id, hidden, workflow_state, context_type, context_id) \
          SELECT $1, u.uid, false, u.ws, $2, $3 \
          FROM UNNEST($4::bigint[], $5::varchar[]) AS u(uid, ws)",
     )
     .bind(stream_item_id)
     .bind(context_type)
-    .bind(context_id)
+    .bind(scope.stored(context_id)?)
     .bind(&sorted)
     .bind(&states)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
-    sqlx::query("UPDATE public.users SET updated_at = $1 WHERE id = ANY($2)")
+    sqlx::query("UPDATE users SET updated_at = $1 WHERE id = ANY($2)")
         .bind(now)
         .bind(&sorted)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 

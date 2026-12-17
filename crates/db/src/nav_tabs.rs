@@ -301,20 +301,26 @@ pub async fn upsert_badge_count(
     root_account: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course).await?;
+    let __res = {
     sqlx::query(
-        "INSERT INTO public.content_participation_counts
+        "INSERT INTO content_participation_counts
            (content_type, context_type, context_id, user_id, unread_count, created_at, updated_at, root_account_id)
          VALUES ('Submission', 'Course', $1, $2, $3, $4, $4, $5)
          ON CONFLICT (context_id, context_type, user_id, content_type) DO NOTHING",
     )
-    .bind(course)
-    .bind(user)
+    .bind(scope.stored(course)?)
+    .bind(scope.stored(user)?)
     .bind(unread_count)
     .bind(now)
-    .bind(root_account)
-    .execute(pool)
+    .bind(scope.stored(root_account)?)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Updates an existing `Submission` `ContentParticipationCount` row when its
@@ -326,19 +332,25 @@ pub async fn update_badge_count(
     unread_count: i32,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.content_participation_counts
+        "UPDATE content_participation_counts
          SET unread_count = $3, updated_at = $4
          WHERE context_type = 'Course' AND context_id = $1
            AND user_id = $2 AND content_type = 'Submission'",
     )
-    .bind(course)
-    .bind(user)
+    .bind(scope.stored(course)?)
+    .bind(scope.stored(user)?)
     .bind(unread_count)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `Account#canvas_authentication?`: an active (non-deleted) `canvas`

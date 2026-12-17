@@ -312,7 +312,7 @@ pub async fn create_media_attachment(
     };
     let uploaded_full = format!("{root_name}/Uploaded Media");
     let root_id: i64 = match sqlx::query_scalar(
-        "SELECT id FROM public.folders WHERE context_type = $1 AND context_id = $2 \
+        "SELECT id FROM folders WHERE context_type = $1 AND context_id = $2 \
          AND parent_folder_id IS NULL AND workflow_state <> 'deleted' ORDER BY id ASC LIMIT 1",
     )
     .bind(n.context_type)
@@ -323,7 +323,7 @@ pub async fn create_media_attachment(
         Some(id) => id,
         None => {
             sqlx::query_scalar(
-                "INSERT INTO public.folders (name, full_name, context_id, context_type, workflow_state, \
+                "INSERT INTO folders (name, full_name, context_id, context_type, workflow_state, \
                  created_at, updated_at, root_account_id) \
                  VALUES ($1, $1, $2, $3, 'visible', $4, $4, $5) RETURNING id",
             )
@@ -337,7 +337,7 @@ pub async fn create_media_attachment(
         }
     };
     let folder_id: i64 = match sqlx::query_scalar(
-        "SELECT id FROM public.folders WHERE context_type = $1 AND context_id = $2 \
+        "SELECT id FROM folders WHERE context_type = $1 AND context_id = $2 \
          AND unique_type = 'media' AND workflow_state <> 'deleted' ORDER BY id ASC LIMIT 1",
     )
     .bind(n.context_type)
@@ -348,10 +348,10 @@ pub async fn create_media_attachment(
         Some(id) => id,
         None => {
             sqlx::query_scalar(
-                "INSERT INTO public.folders (name, full_name, context_id, context_type, parent_folder_id, \
+                "INSERT INTO folders (name, full_name, context_id, context_type, parent_folder_id, \
                  workflow_state, position, unique_type, root_account_id, created_at, updated_at) \
                  VALUES ('Uploaded Media', $1, $2, $3, $4, 'hidden', \
-                         (SELECT COALESCE(MAX(position), 0) + 1 FROM public.folders WHERE parent_folder_id = $4), \
+                         (SELECT COALESCE(MAX(position), 0) + 1 FROM folders WHERE parent_folder_id = $4), \
                          'media', $5, $6, $6) RETURNING id",
             )
             .bind(&uploaded_full)
@@ -366,12 +366,12 @@ pub async fn create_media_attachment(
     };
     let namespace = format!("account_{}", n.root_account_id);
     let att_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.attachments (context_type, context_id, folder_id, content_type, filename, \
+        "INSERT INTO attachments (context_type, context_id, folder_id, content_type, filename, \
          uuid, display_name, workflow_state, locked, file_state, position, namespace, media_entry_id, \
          modified_at, root_account_id, category, visibility_level, only_visible_to_overrides, \
          created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $5, 'pending_upload', false, 'hidden', \
-                 (SELECT COALESCE(MAX(position), 0) + 1 FROM public.attachments WHERE folder_id = $3), \
+                 (SELECT COALESCE(MAX(position), 0) + 1 FROM attachments WHERE folder_id = $3), \
                  $7, $8, $9, $10, 'uncategorized', 'inherit', false, $9, $9) \
          RETURNING id",
     )
@@ -413,7 +413,7 @@ pub async fn insert_media_object(
     att_id: Option<i64>,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.media_objects (user_id, context_id, context_type, workflow_state, title, \
+        "INSERT INTO media_objects (user_id, context_id, context_type, workflow_state, title, \
          user_entered_title, media_id, media_type, root_account_id, created_at, updated_at, \
          attachment_id, viewer_restrictions) \
          VALUES ($1, $2, $3, 'active', $4, $5, $6, $7, $8, $9, $9, $10, $11::jsonb) \

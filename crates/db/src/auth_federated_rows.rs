@@ -27,11 +27,13 @@ pub async fn user(pool: &PgPool, id: i64) -> Result<Option<FedUser>, sqlx::Error
 }
 
 pub async fn update_user(pool: &PgPool, id: i64, u: &FedUser, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.users SET name = $2, short_name = $3, sortable_name = $4, time_zone = $5, locale = $6,
+        "UPDATE users SET name = $2, short_name = $3, sortable_name = $4, time_zone = $5, locale = $6,
          preferences = $7, stuck_sis_fields = $8, updated_at = $9 WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(&u.name)
     .bind(&u.short_name)
     .bind(&u.sortable_name)
@@ -40,9 +42,13 @@ pub async fn update_user(pool: &PgPool, id: i64, u: &FedUser, now: NaiveDateTime
     .bind(&u.preferences)
     .bind(&u.stuck_sis_fields)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// A provisioned login: the pseudonym columns `provision_user` sets, and
@@ -73,9 +79,9 @@ pub async fn insert_user_and_login(
     login: &NewLogin<'_>,
     now: NaiveDateTime,
 ) -> Result<(i64, i64), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, login.account_id).await?;
     let user_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.users (name, short_name, sortable_name, time_zone, locale, preferences, stuck_sis_fields,
+        "INSERT INTO users (name, short_name, sortable_name, time_zone, locale, preferences, stuck_sis_fields,
                                    workflow_state, uuid, lti_id, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, 'registered', $8, $9, $10, $10) RETURNING id",
     )
@@ -89,10 +95,10 @@ pub async fn insert_user_and_login(
     .bind(uuid)
     .bind(lti_id)
     .bind(now)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
     let login_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.pseudonyms (user_id, account_id, workflow_state, unique_id, unique_id_normalized, sis_user_id,
+        "INSERT INTO pseudonyms (user_id, account_id, workflow_state, unique_id, unique_id_normalized, sis_user_id,
                                         integration_id, crypted_password, password_salt, password_auto_generated,
                                         persistence_token, single_access_token, perishable_token, position,
                                         stuck_sis_fields, unique_ids, login_count, failed_login_count, last_request_at,
@@ -102,7 +108,7 @@ pub async fn insert_user_and_login(
                  1, 0, $12, $12, $13, $14, $12, $12) RETURNING id",
     )
     .bind(user_id)
-    .bind(login.account_id)
+    .bind(scope.stored(login.account_id)?)
     .bind(login.unique_id)
     .bind(login.unique_id_normalized)
     .bind(login.sis_user_id)
@@ -114,11 +120,13 @@ pub async fn insert_user_and_login(
     .bind(login.perishable_token)
     .bind(now)
     .bind(login.remote_ip)
-    .bind(login.provider_id)
+    .bind(scope.stored(login.provider_id)?)
     .bind(login.unique_ids)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
-    tx.commit().await?;
+    let user_id = scope.returned(user_id)?;
+    let login_id = scope.returned(login_id)?;
+    scope.tx.commit().await?;
     Ok((user_id, login_id))
 }
 
@@ -141,14 +149,20 @@ pub async fn update_login_ids(
     integration_id: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.pseudonyms SET sis_user_id = $2, integration_id = $3, updated_at = $4 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("UPDATE pseudonyms SET sis_user_id = $2, integration_id = $3, updated_at = $4 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(sis_user_id)
         .bind(integration_id)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `Account#get_role_by_name`: a built-in role by name, else the
@@ -210,12 +224,12 @@ pub async fn email_channel(pool: &PgPool, user_id: i64, path: &str) -> Result<Op
 
 /// An autoconfirmed channel's save: active, with its notification policies.
 pub async fn activate_channel(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE public.communication_channels SET workflow_state = 'active', updated_at = $2 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE communication_channels SET workflow_state = 'active', updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
-    crate::registration_rows::build_policies_for_channel(&mut tx, id, now).await?;
-    tx.commit().await
+    crate::registration_rows::build_policies_for_channel(&mut scope.tx, id, now).await?;
+    scope.tx.commit().await
 }

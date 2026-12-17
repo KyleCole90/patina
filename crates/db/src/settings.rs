@@ -20,14 +20,14 @@ pub async fn get_or_set_nx(pool: &PgPool, name: &str, default: &str) -> Result<O
     if let Some(v) = get_raw(pool, name).await? {
         return Ok(v);
     }
-    sqlx::query(
-        "INSERT INTO public.settings (name, value, created_at, updated_at) \
+    { let mut tx = crate::shards::begin_write(pool).await?; let __r = sqlx::query(
+        "INSERT INTO settings (name, value, created_at, updated_at) \
          VALUES ($1, $2, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC') ON CONFLICT (name) DO NOTHING",
     )
     .bind(name)
     .bind(default)
-    .execute(pool)
-    .await?;
+    .execute(&mut *tx)
+    .await?; tx.commit().await?; __r };
     get(pool, name).await
 }
 

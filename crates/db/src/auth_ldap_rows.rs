@@ -31,33 +31,39 @@ pub async fn find_pseudonym_for_auth_configuration(
 
 /// `update_attribute(:last_timeout_failure, Time.zone.now)`
 pub async fn set_auth_provider_last_timeout_failure(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.authentication_providers SET last_timeout_failure = $2, updated_at = $2 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE authentication_providers SET last_timeout_failure = $2, updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
 /// `infer_auth_provider`'s `save!` when inferred providers persist.
 pub async fn set_pseudonym_auth_provider(pool: &PgPool, id: i64, provider_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.pseudonyms SET authentication_provider_id = $2, updated_at = $3 WHERE id = $1")
-        .bind(id)
-        .bind(provider_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE pseudonyms SET authentication_provider_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(id)?)
+        .bind(scope.stored(provider_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
 /// `add_ldap_channel`'s `save_without_session_maintenance`.
 pub async fn set_pseudonym_communication_channel(pool: &PgPool, id: i64, cc_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.pseudonyms SET communication_channel_id = $2, updated_at = $3 WHERE id = $1")
-        .bind(id)
-        .bind(cc_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE pseudonyms SET communication_channel_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(id)?)
+        .bind(scope.stored(cc_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -77,9 +83,11 @@ pub async fn canvas_provider_settings(pool: &PgPool, account_id: i64) -> Result<
 /// A channel `add_ldap_channel` builds leaves `build_pseudonym_on_confirm`
 /// unset (`insert_comm_channel` writes a boolean).
 pub async fn unset_build_pseudonym_on_confirm(pool: &PgPool, cc_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.communication_channels SET build_pseudonym_on_confirm = NULL WHERE id = $1")
-        .bind(cc_id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, cc_id).await?;
+    sqlx::query("UPDATE communication_channels SET build_pseudonym_on_confirm = NULL WHERE id = $1")
+        .bind(scope.stored(cc_id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }

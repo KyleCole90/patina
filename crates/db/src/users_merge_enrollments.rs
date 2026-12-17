@@ -103,9 +103,9 @@ pub async fn plan(
 pub async fn write_past_lti_ids(conn: &mut PgConnection, plan: &Plan, target: i64) -> Result<(), sqlx::Error> {
     for course in &plan.past_lti_courses {
         sqlx::query(
-            "INSERT INTO public.user_past_lti_ids (user_id, context_id, context_type, user_uuid, user_lti_id, user_lti_context_id)
+            "INSERT INTO user_past_lti_ids (user_id, context_id, context_type, user_uuid, user_lti_id, user_lti_context_id)
              SELECT $1, $2, 'Course', $3, $4, $5
-             WHERE NOT EXISTS (SELECT 1 FROM public.user_past_lti_ids
+             WHERE NOT EXISTS (SELECT 1 FROM user_past_lti_ids
                                 WHERE user_id = $1 AND context_type = 'Course' AND context_id = $2)",
         )
         .bind(target)
@@ -127,7 +127,7 @@ async fn records(conn: &mut PgConnection, md: i64, rows: &[(i64, i64, String)]) 
     };
     for (id, _, ws) in rows {
         sqlx::query(
-            "INSERT INTO public.user_merge_data_records (user_merge_data_id, context_id, previous_user_id, context_type, previous_workflow_state)
+            "INSERT INTO user_merge_data_records (user_merge_data_id, context_id, previous_user_id, context_type, previous_workflow_state)
              VALUES ($1, $2, $3, 'Enrollment', $4)",
         )
         .bind(md)
@@ -147,10 +147,10 @@ async fn destroy_enrollment(conn: &mut PgConnection, e: &ConflictRow, now: Naive
     // student's memberships when their last section goes away.
     if !matches!(e.workflow_state.as_str(), "deleted" | "rejected") {
         let groups: Vec<i64> = sqlx::query_scalar(
-            "UPDATE public.group_memberships m SET workflow_state = 'deleted', updated_at = $4
-             FROM public.groups g WHERE m.group_id = g.id AND m.user_id = $1 AND m.workflow_state = 'accepted'
+            "UPDATE group_memberships m SET workflow_state = 'deleted', updated_at = $4
+             FROM groups g WHERE m.group_id = g.id AND m.user_id = $1 AND m.workflow_state = 'accepted'
                AND g.context_type = 'Course' AND g.context_id = $2 AND g.workflow_state <> 'deleted'
-               AND NOT EXISTS (SELECT 1 FROM public.enrollments WHERE course_id = $2 AND user_id = $1
+               AND NOT EXISTS (SELECT 1 FROM enrollments WHERE course_id = $2 AND user_id = $1
                                AND type = 'StudentEnrollment' AND id <> $3 AND workflow_state NOT IN ('deleted','rejected'))
              RETURNING m.group_id",
         ).bind(e.user_id).bind(e.course_id).bind(e.id).bind(now).fetch_all(&mut *conn).await?;
@@ -165,10 +165,10 @@ async fn destroy_enrollment(conn: &mut PgConnection, e: &ConflictRow, now: Naive
     // The enrollment's due-date callback runs before UserMerge selects
     // graded and unsubmitted work. A deleted submission must not win.
     sqlx::query(
-        "UPDATE public.submissions s SET workflow_state = 'deleted', updated_at = $3
+        "UPDATE submissions s SET workflow_state = 'deleted', updated_at = $3
          WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'
-           AND EXISTS (SELECT 1 FROM public.enrollments WHERE id = $4 AND type IN ('StudentEnrollment','StudentViewEnrollment'))
-           AND NOT EXISTS (SELECT 1 FROM public.enrollments WHERE course_id = $1 AND user_id = $2
+           AND EXISTS (SELECT 1 FROM enrollments WHERE id = $4 AND type IN ('StudentEnrollment','StudentViewEnrollment'))
+           AND NOT EXISTS (SELECT 1 FROM enrollments WHERE course_id = $1 AND user_id = $2
              AND type IN ('StudentEnrollment','StudentViewEnrollment') AND workflow_state <> 'deleted')",
     ).bind(e.course_id).bind(e.user_id).bind(now).bind(e.id).execute(&mut *conn).await?;
     es::soft_delete_enrollment_scores(&mut *conn, e.id, now).await?;
@@ -181,7 +181,7 @@ pub async fn write_move(conn: &mut PgConnection, md: i64, plan: &Plan, from: i64
         let associated = column == "associated_user_id";
         for c in plan.conflicts.iter().filter(|c| c.associated == associated) {
             let scope: Vec<(i64, i64, String)> = sqlx::query_as(
-                "SELECT id, user_id, workflow_state FROM public.enrollments
+                "SELECT id, user_id, workflow_state FROM enrollments
                  WHERE id IN ($1, $2)",
             )
             .bind(c.keeper.id)
@@ -192,13 +192,13 @@ pub async fn write_move(conn: &mut PgConnection, md: i64, plan: &Plan, from: i64
                 // the target's row takes the keeper's state, which is recalculated,
                 // and the source's keeper goes
                 records(&mut *conn, md, &scope).await?;
-                sqlx::query("UPDATE public.enrollments SET workflow_state = $2 WHERE id = $1")
+                sqlx::query("UPDATE enrollments SET workflow_state = $2 WHERE id = $1")
                     .bind(c.other.id)
                     .bind(&c.keeper.workflow_state)
                     .execute(&mut *conn)
                     .await?;
                 sqlx::query(
-                    "UPDATE public.enrollment_states SET lock_version = COALESCE(lock_version, 0) + 1, state_is_current = false WHERE enrollment_id = $1",
+                    "UPDATE enrollment_states SET lock_version = COALESCE(lock_version, 0) + 1, state_is_current = false WHERE enrollment_id = $1",
                 )
                 .bind(c.other.id)
                 .execute(&mut *conn)
@@ -218,7 +218,7 @@ pub async fn write_move(conn: &mut PgConnection, md: i64, plan: &Plan, from: i64
         }
         if associated {
             let observers: Vec<ConflictRow> = sqlx::query_as(
-                "SELECT id, user_id, workflow_state, course_id, root_account_id FROM public.enrollments
+                "SELECT id, user_id, workflow_state, course_id, root_account_id FROM enrollments
                  WHERE type = 'ObserverEnrollment' AND workflow_state <> 'deleted'
                    AND ((user_id = $1 AND associated_user_id = $2) OR (user_id = $2 AND associated_user_id = $1))",
             ).bind(from).bind(target).fetch_all(&mut *conn).await?;
@@ -228,10 +228,10 @@ pub async fn write_move(conn: &mut PgConnection, md: i64, plan: &Plan, from: i64
             }
         }
         let rows = sqlx::query_as(&format!(
-            "SELECT id, user_id, workflow_state FROM public.enrollments WHERE workflow_state <> 'deleted' AND {column} = $1",
+            "SELECT id, user_id, workflow_state FROM enrollments WHERE workflow_state <> 'deleted' AND {column} = $1",
         )).bind(from).fetch_all(&mut *conn).await?;
         records(conn, md, &rows).await?;
-        sqlx::query(&format!("UPDATE public.enrollments SET {column} = $2, updated_at = $3
+        sqlx::query(&format!("UPDATE enrollments SET {column} = $2, updated_at = $3
                                WHERE {column} = $1 AND workflow_state <> 'deleted'"))
             .bind(from).bind(target).bind(now).execute(&mut *conn).await?;
     }
@@ -256,15 +256,15 @@ pub async fn split(
     conn: &mut PgConnection, md: i64, source: i64, restored: i64, logins: &[i64], now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let old: Vec<i64> = sqlx::query_scalar(
-        "SELECT context_id FROM public.user_merge_data_records
+        "SELECT context_id FROM user_merge_data_records
          WHERE user_merge_data_id = $1 AND context_type = 'Enrollment' AND previous_user_id = $2",
     ).bind(md).bind(restored).fetch_all(&mut *conn).await?;
     for existing in [true, false] {
         let courses: Vec<i64> = sqlx::query_scalar(
-            "UPDATE public.enrollments e SET user_id = $1, updated_at = $2
+            "UPDATE enrollments e SET user_id = $1, updated_at = $2
              WHERE user_id <> $1 AND CASE WHEN $3 THEN e.id = ANY($4)
              ELSE e.id <> ALL($4) AND e.sis_pseudonym_id = ANY($5) END
-             AND NOT EXISTS (SELECT 1 FROM public.enrollments t WHERE t.user_id = $1
+             AND NOT EXISTS (SELECT 1 FROM enrollments t WHERE t.user_id = $1
                  AND t.course_section_id = e.course_section_id AND t.type = e.type AND t.role_id = e.role_id)
              RETURNING course_id",
         ).bind(restored).bind(now).bind(existing).bind(&old).bind(logins).fetch_all(&mut *conn).await?;
@@ -274,19 +274,19 @@ pub async fn split(
         }
         if existing {
             sqlx::query(
-                "UPDATE public.enrollments e SET associated_user_id = $3, updated_at = $4
-                 FROM public.user_merge_data_records r WHERE r.user_merge_data_id = $1 AND r.context_type = 'Enrollment'
+                "UPDATE enrollments e SET associated_user_id = $3, updated_at = $4
+                 FROM user_merge_data_records r WHERE r.user_merge_data_id = $1 AND r.context_type = 'Enrollment'
                  AND r.context_id = e.id AND r.previous_user_id NOT IN ($2,$3)
                  AND e.type = 'ObserverEnrollment' AND e.associated_user_id = $2
-                 AND NOT EXISTS (SELECT 1 FROM public.enrollments t WHERE t.user_id = e.user_id
+                 AND NOT EXISTS (SELECT 1 FROM enrollments t WHERE t.user_id = e.user_id
                     AND t.course_section_id = e.course_section_id AND t.type = e.type AND t.role_id = e.role_id
                     AND t.associated_user_id = $3)",
             ).bind(md).bind(source).bind(restored).bind(now).execute(&mut *conn).await?;
         }
     }
     sqlx::query(
-        "UPDATE public.account_users SET user_id = $2 WHERE user_id <> $2 AND id IN (
-            SELECT context_id FROM public.user_merge_data_records WHERE user_merge_data_id = $1
+        "UPDATE account_users SET user_id = $2 WHERE user_id <> $2 AND id IN (
+            SELECT context_id FROM user_merge_data_records WHERE user_merge_data_id = $1
             AND context_type = 'AccountUser' AND previous_user_id = $2)",
     ).bind(md).bind(restored).execute(&mut *conn).await?;
     Ok(())
@@ -299,8 +299,8 @@ async fn transfer_enrollment_data(
 ) -> Result<(), sqlx::Error> {
     const COURSE: &str = "context_type = 'Course' AND context_id = ANY($3)";
     const COURSE_OR_GROUP: &str = "(context_type = 'Course' AND context_id = ANY($3)) OR
-        (context_type = 'Group' AND context_id IN (SELECT id FROM public.groups WHERE context_type = 'Course' AND context_id = ANY($3)))";
-    let entries = format!("discussion_topic_id IN (SELECT id FROM public.discussion_topics WHERE {COURSE_OR_GROUP})");
+        (context_type = 'Group' AND context_id IN (SELECT id FROM groups WHERE context_type = 'Course' AND context_id = ANY($3)))";
+    let entries = format!("discussion_topic_id IN (SELECT id FROM discussion_topics WHERE {COURSE_OR_GROUP})");
     for (table, column, scope) in [
         ("asset_user_accesses", "user_id", COURSE_OR_GROUP),
         ("calendar_events", "user_id", COURSE_OR_GROUP),
@@ -310,21 +310,21 @@ async fn transfer_enrollment_data(
         ("discussion_topics", "user_id", COURSE_OR_GROUP),
         ("discussion_topics", "editor_id", COURSE_OR_GROUP),
         ("page_views", "user_id", COURSE),
-        ("rubric_assessments", "user_id", "artifact_type = 'Submission' AND artifact_id IN (SELECT id FROM public.submissions WHERE course_id = ANY($3))"),
-        ("rubric_assessments", "assessor_id", "artifact_type = 'Submission' AND artifact_id IN (SELECT id FROM public.submissions WHERE course_id = ANY($3))"),
+        ("rubric_assessments", "user_id", "artifact_type = 'Submission' AND artifact_id IN (SELECT id FROM submissions WHERE course_id = ANY($3))"),
+        ("rubric_assessments", "assessor_id", "artifact_type = 'Submission' AND artifact_id IN (SELECT id FROM submissions WHERE course_id = ANY($3))"),
         ("submission_comments", "author_id", "context_id = ANY($3)"),
         ("web_conference_participants", "user_id", "web_conference_id IN (
-             SELECT id FROM public.web_conferences WHERE context_type = 'Course' AND context_id = ANY($3))"),
+             SELECT id FROM web_conferences WHERE context_type = 'Course' AND context_id = ANY($3))"),
         ("web_conferences", "user_id", COURSE),
-        ("wiki_pages", "user_id", "wiki_id IN (SELECT wiki_id FROM public.courses WHERE id = ANY($3))"),
+        ("wiki_pages", "user_id", "wiki_id IN (SELECT wiki_id FROM courses WHERE id = ANY($3))"),
     ] {
-        sqlx::query(&format!("UPDATE public.{table} SET {column} = $2 WHERE {column} = $1 AND ({scope})"))
+        sqlx::query(&format!("UPDATE {table} SET {column} = $2 WHERE {column} = $1 AND ({scope})"))
             .bind(source).bind(restored).bind(courses).execute(&mut *conn).await?;
     }
     sqlx::query(
-        "UPDATE public.context_module_progressions SET user_id = $2, lock_version = COALESCE(lock_version,0)+1
-         WHERE user_id = $1 AND context_module_id IN (SELECT id FROM public.context_modules WHERE context_id = ANY($3))
-           AND context_module_id NOT IN (SELECT context_module_id FROM public.context_module_progressions WHERE user_id = $2)",
+        "UPDATE context_module_progressions SET user_id = $2, lock_version = COALESCE(lock_version,0)+1
+         WHERE user_id = $1 AND context_module_id IN (SELECT id FROM context_modules WHERE context_id = ANY($3))
+           AND context_module_id NOT IN (SELECT context_module_id FROM context_module_progressions WHERE user_id = $2)",
     ).bind(source).bind(restored).bind(courses).execute(&mut *conn).await?;
     Ok(())
 }

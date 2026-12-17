@@ -146,23 +146,23 @@ pub async fn create(
     let Some(action_date) = alert.graded_at.filter(|_| observing) else {
         return Ok(false);
     };
-    sqlx::query(
-        "INSERT INTO public.observer_alerts
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, alert.student_id).await?; let __r = sqlx::query(
+        "INSERT INTO observer_alerts
            (observer_alert_threshold_id, context_type, context_id, alert_type, workflow_state,
             action_date, title, created_at, updated_at, user_id, observer_id)
          VALUES ($1, $2, $3, $4, 'unread', $5::text::timestamp, $6, $7, $7, $8, $9)",
     )
     .bind(threshold_id)
     .bind(alert.context_type)
-    .bind(alert.assignment_id)
+    .bind(scope.stored(alert.assignment_id)?)
     .bind(alert_type)
     .bind(action_date.pg_literal())
     .bind(title)
     .bind(now)
-    .bind(alert.student_id)
+    .bind(scope.stored(alert.student_id)?)
     .bind(observer_id)
-    .execute(pool)
-    .await?;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
     Ok(true)
 }
 

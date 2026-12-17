@@ -195,7 +195,7 @@ pub async fn upsert_controls(db: impl sqlx::PgExecutor<'_>, kind: &str, rows: &[
         .collect::<Vec<_>>()
         .join(", ");
     let mut qb = sqlx::QueryBuilder::new(
-        "INSERT INTO public.lti_context_controls (account_id, course_id, deployment_id, available, registration_id, app_id, \
+        "INSERT INTO lti_context_controls (account_id, course_id, deployment_id, available, registration_id, app_id, \
          workflow_state, created_by_id, updated_by_id, root_account_id, path, created_at, updated_at) ",
     );
     qb.push_values(rows, |mut b, r| {
@@ -234,7 +234,7 @@ pub async fn insert_control_history(
     now: chrono::NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.lti_registration_history_entries
+        "INSERT INTO lti_registration_history_entries
            (root_account_id, lti_registration_id, created_by_id, diff, update_type, comment, created_at, updated_at,
             old_context_controls, new_context_controls, app_id)
          VALUES ($1, $2, $3, $4::jsonb, 'control_edit', $5, $6, $6, $7::jsonb, $8::jsonb, $9)
@@ -336,7 +336,7 @@ pub struct NewControl {
 
 pub async fn insert_control(db: impl sqlx::PgExecutor<'_>, c: &NewControl, now: chrono::NaiveDateTime) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.lti_context_controls (available, path, deployment_id, registration_id, account_id, course_id, \
+        "INSERT INTO lti_context_controls (available, path, deployment_id, registration_id, account_id, course_id, \
            created_by_id, updated_by_id, created_at, updated_at, root_account_id, app_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11) RETURNING id",
     )
@@ -365,7 +365,7 @@ pub async fn restore_control(
 ) -> Result<u64, sqlx::Error> {
     // `save!` writes nothing when no attribute changed
     let r = sqlx::query(
-        "UPDATE public.lti_context_controls SET available = $2, updated_by_id = $3, workflow_state = 'active', updated_at = $4 \
+        "UPDATE lti_context_controls SET available = $2, updated_by_id = $3, workflow_state = 'active', updated_at = $4 \
          WHERE id = $1 AND (available IS DISTINCT FROM $2 OR updated_by_id IS DISTINCT FROM $3 OR workflow_state <> 'active')",
     )
     .bind(id)
@@ -380,7 +380,7 @@ pub async fn restore_control(
 /// `ContextExternalTool#destroy`'s `Lti::ContextControl.where(deployment_id:)
 /// .update_all(workflow_state: "deleted")`: every state, no `updated_at`.
 pub async fn delete_deployment_controls(db: &mut sqlx::PgConnection, deployment_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.lti_context_controls SET workflow_state = 'deleted' WHERE deployment_id = $1")
+    sqlx::query("UPDATE lti_context_controls SET workflow_state = 'deleted' WHERE deployment_id = $1")
         .bind(deployment_id)
         .execute(db)
         .await?;
@@ -400,7 +400,7 @@ pub async fn write_tool_defaults(
     d: &ToolDefaults,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.context_external_tools SET url=$2, domain=$3, is_rce_favorite=$4, settings=$5, updated_at=$6 WHERE id=$1")
+    sqlx::query("UPDATE context_external_tools SET url=$2, domain=$3, is_rce_favorite=$4, settings=$5, updated_at=$6 WHERE id=$1")
         .bind(id)
         .bind(&d.url)
         .bind(&d.domain)
@@ -420,7 +420,7 @@ pub async fn mark_tool_deleted(
     identity_hash: &str,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.context_external_tools SET workflow_state = 'deleted', updated_at = $3, identity_hash = $2 WHERE id = $1")
+    sqlx::query("UPDATE context_external_tools SET workflow_state = 'deleted', updated_at = $3, identity_hash = $2 WHERE id = $1")
         .bind(id)
         .bind(identity_hash)
         .bind(now)
@@ -470,7 +470,7 @@ pub async fn insert_reset_version(
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO public.lti_overlay_versions (account_id, lti_overlay_id, created_by_id, diff, created_at, updated_at, root_account_id, caused_by_reset) \
+        "INSERT INTO lti_overlay_versions (account_id, lti_overlay_id, created_by_id, diff, created_at, updated_at, root_account_id, caused_by_reset) \
          VALUES ($1, $2, $3, $4::jsonb, $5, $5, $6, TRUE)",
     )
     .bind(account_id)
@@ -488,7 +488,7 @@ pub async fn insert_reset_version(
 /// `updated_at`.
 pub async fn reset_overlay(db: &mut sqlx::PgConnection, id: i64, clear_data: bool, updated_by_id: i64, now: chrono::NaiveDateTime) -> Result<(), sqlx::Error> {
     let data = if clear_data { ", data = '{}'" } else { "" };
-    sqlx::query(&format!("UPDATE public.lti_overlays SET updated_by_id = $2{data}, updated_at = $3 WHERE id = $1"))
+    sqlx::query(&format!("UPDATE lti_overlays SET updated_by_id = $2{data}, updated_at = $3 WHERE id = $1"))
         .bind(id)
         .bind(updated_by_id)
         .bind(now)
@@ -606,13 +606,19 @@ pub async fn active_binding_exists(pool: &PgPool, registration_id: i64, account_
 
 /// `update!(rejected_at: Time.current)`: the date in the request's zone.
 pub async fn reject_update_request(pool: &PgPool, id: i64, today: chrono::NaiveDate, now: chrono::NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.lti_registration_update_requests SET rejected_at = $1, updated_at = $2 WHERE id = $3")
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("UPDATE lti_registration_update_requests SET rejected_at = $1, updated_at = $2 WHERE id = $3")
         .bind(today)
         .bind(now)
-        .bind(id)
-        .execute(pool)
+        .bind(scope.stored(id)?)
+        .execute(&mut *scope.tx)
         .await
         .map(|_| ())
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `rab.developer_key_account_binding_id`.
@@ -646,7 +652,7 @@ pub async fn delete_dkab_with_root(
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.developer_key_account_bindings SET workflow_state='deleted',
+        "UPDATE developer_key_account_bindings SET workflow_state='deleted',
         root_account_id=COALESCE(root_account_id,$2),updated_at=$3 WHERE id=$1",
     )
     .bind(id)
@@ -688,13 +694,15 @@ pub async fn report_missing_copy(
     data: &str,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO public.error_reports (category, email, data, created_at, updated_at) VALUES ($1, $2, $3, $4, $4)")
+    let mut tx = crate::shards::begin_write(pool).await?;
+    sqlx::query("INSERT INTO error_reports (category, email, data, created_at, updated_at) VALUES ($1, $2, $3, $4, $4)")
         .bind(category)
         .bind(email)
         .bind(data)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -741,7 +749,7 @@ pub async fn mark_deleted(db: &mut sqlx::PgConnection, table: Deletable, id: i64
         Deletable::ToolConfiguration => "lti_tool_configurations",
         Deletable::Registration => "lti_registrations",
     };
-    sqlx::query(&format!("UPDATE public.{table} SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1"))
+    sqlx::query(&format!("UPDATE {table} SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1"))
         .bind(id)
         .bind(now)
         .execute(db)
@@ -783,7 +791,7 @@ pub async fn insert_registration(
     now: chrono::NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.lti_registrations
+        "INSERT INTO lti_registrations
            (account_id, root_account_id, created_by_id, updated_by_id, name, admin_nickname, vendor,
             description, workflow_state, lock_deploying, template_registration_id, internal_service,
             created_at, updated_at)
@@ -824,7 +832,7 @@ pub async fn update_registration(
     now: chrono::NaiveDateTime,
 ) -> Result<u64, sqlx::Error> {
     let r = sqlx::query(
-        "UPDATE public.lti_registrations
+        "UPDATE lti_registrations
          SET name = $2, admin_nickname = $3, vendor = $4, description = $5,
              workflow_state = $6, lock_deploying = $7, updated_by_id = $8, updated_at = $9
          WHERE id = $1
@@ -857,7 +865,7 @@ pub async fn update_registration_workflow_state(
     let r = match updated_by_id {
         Some(uid) => {
             sqlx::query(
-                "UPDATE public.lti_registrations
+                "UPDATE lti_registrations
                  SET workflow_state = $2, updated_by_id = $3, updated_at = $4
                  WHERE id = $1 AND (workflow_state IS DISTINCT FROM $2 OR updated_by_id IS DISTINCT FROM $3)",
             )
@@ -870,7 +878,7 @@ pub async fn update_registration_workflow_state(
         }
         None => {
             sqlx::query(
-                "UPDATE public.lti_registrations
+                "UPDATE lti_registrations
                  SET workflow_state = $2, updated_at = $3
                  WHERE id = $1 AND workflow_state IS DISTINCT FROM $2",
             )
@@ -926,7 +934,7 @@ pub async fn insert_lti_developer_key(
     now: chrono::NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.developer_keys
+        "INSERT INTO developer_keys
            (account_id, root_account_id, lti_registration_id, name, icon_url, email, notes,
             test_cluster_only, client_credentials_audience, public_jwk, public_jwk_url,
             redirect_uris, oidc_initiation_url, scopes, visible, require_scopes, api_key,
@@ -1021,7 +1029,7 @@ pub async fn update_lti_developer_key(
     now: chrono::NaiveDateTime,
 ) -> Result<u64, sqlx::Error> {
     let r = sqlx::query(
-        "UPDATE public.developer_keys
+        "UPDATE developer_keys
          SET name = $2, icon_url = $3, email = $4, notes = $5, test_cluster_only = $6,
              client_credentials_audience = $7, oidc_initiation_url = $8, public_jwk = $9::jsonb,
              public_jwk_url = $10, redirect_uris = $11, scopes = $12, require_scopes = $13, updated_at = $14
@@ -1054,7 +1062,7 @@ pub async fn update_lti_developer_key(
 }
 
 pub async fn delete_active_access_tokens(db: impl sqlx::PgExecutor<'_>, developer_key_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM public.access_tokens WHERE developer_key_id = $1 AND workflow_state = 'active'")
+    sqlx::query("DELETE FROM access_tokens WHERE developer_key_id = $1 AND workflow_state = 'active'")
         .bind(developer_key_id)
         .execute(db)
         .await
@@ -1135,7 +1143,7 @@ pub async fn insert_tool_config(
     now: chrono::NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.lti_tool_configurations
+        "INSERT INTO lti_tool_configurations
            (developer_key_id, lti_registration_id, unified_tool_id, title, description, domain, tool_id,
             privacy_level, target_link_uri, oidc_initiation_url, oidc_initiation_urls, public_jwk_url,
             public_jwk, custom_fields, scopes, redirect_uris, launch_settings, placements,
@@ -1174,7 +1182,7 @@ pub async fn update_tool_config(
     now: chrono::NaiveDateTime,
 ) -> Result<u64, sqlx::Error> {
     let r = sqlx::query(
-        "UPDATE public.lti_tool_configurations
+        "UPDATE lti_tool_configurations
          SET title = $2, description = $3, domain = $4, tool_id = $5, privacy_level = $6,
              target_link_uri = $7, oidc_initiation_url = $8, oidc_initiation_urls = $9::jsonb,
              public_jwk_url = $10, public_jwk = $11::jsonb, custom_fields = $12::jsonb,
@@ -1232,7 +1240,7 @@ pub async fn update_ims_registration(
     now: chrono::NaiveDateTime,
 ) -> Result<u64, sqlx::Error> {
     let r = sqlx::query(
-        "UPDATE public.lti_ims_registrations
+        "UPDATE lti_ims_registrations
          SET client_name = $2, jwks_uri = $3, initiate_login_uri = $4, redirect_uris = $5,
              lti_tool_configuration = $6::jsonb, scopes = $7, logo_uri = $8,
              client_uri = $9, tos_uri = $10, policy_uri = $11, updated_at = $12
@@ -1269,7 +1277,7 @@ pub async fn accept_update_request(
     today: chrono::NaiveDate,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.lti_registration_update_requests SET accepted_at = $1, updated_at = $2 WHERE id = $3")
+    sqlx::query("UPDATE lti_registration_update_requests SET accepted_at = $1, updated_at = $2 WHERE id = $3")
         .bind(today)
         .bind(now)
         .bind(id)
@@ -1314,7 +1322,7 @@ pub async fn insert_reg_binding(
     now: chrono::NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.lti_registration_account_bindings
+        "INSERT INTO lti_registration_account_bindings
            (registration_id, account_id, root_account_id, created_by_id, updated_by_id,
             workflow_state, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
@@ -1340,7 +1348,7 @@ pub async fn update_reg_binding(
     now: chrono::NaiveDateTime,
 ) -> Result<u64, sqlx::Error> {
     let r = sqlx::query(
-        "UPDATE public.lti_registration_account_bindings
+        "UPDATE lti_registration_account_bindings
          SET created_by_id = $2, updated_by_id = $3, workflow_state = $4, updated_at = $5
          WHERE id = $1
            AND (created_by_id IS DISTINCT FROM $2 OR updated_by_id IS DISTINCT FROM $3
@@ -1363,7 +1371,7 @@ pub async fn set_reg_binding_dkab_id(
     now: chrono::NaiveDateTime,
 ) -> Result<u64, sqlx::Error> {
     let r = sqlx::query(
-        "UPDATE public.lti_registration_account_bindings
+        "UPDATE lti_registration_account_bindings
          SET developer_key_account_binding_id = $2, updated_at = $3
          WHERE id = $1 AND developer_key_account_binding_id IS DISTINCT FROM $2",
     )
@@ -1404,7 +1412,7 @@ pub async fn insert_dkab(
     now: chrono::NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.developer_key_account_bindings
+        "INSERT INTO developer_key_account_bindings
            (developer_key_id, account_id, root_account_id, workflow_state, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $5)
          RETURNING id",
@@ -1425,7 +1433,7 @@ pub async fn update_dkab_state(
     now: chrono::NaiveDateTime,
 ) -> Result<u64, sqlx::Error> {
     let r = sqlx::query(
-        "UPDATE public.developer_key_account_bindings
+        "UPDATE developer_key_account_bindings
          SET workflow_state = $2, updated_at = $3
          WHERE id = $1 AND workflow_state IS DISTINCT FROM $2",
     )
@@ -1472,7 +1480,7 @@ pub async fn insert_overlay(
     now: chrono::NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.lti_overlays
+        "INSERT INTO lti_overlays
            (registration_id, account_id, root_account_id, updated_by_id, data, workflow_state, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5::jsonb, 'active', $6, $6)
          RETURNING id",
@@ -1495,7 +1503,7 @@ pub async fn update_overlay(
     now: chrono::NaiveDateTime,
 ) -> Result<u64, sqlx::Error> {
     let r = sqlx::query(
-        "UPDATE public.lti_overlays
+        "UPDATE lti_overlays
          SET updated_by_id = $2, data = $3::jsonb, updated_at = $4
          WHERE id = $1 AND (updated_by_id IS DISTINCT FROM $2 OR data IS DISTINCT FROM $3::jsonb)",
     )
@@ -1519,7 +1527,7 @@ pub async fn insert_overlay_version(
     now: chrono::NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.lti_overlay_versions
+        "INSERT INTO lti_overlay_versions
            (account_id, lti_overlay_id, created_by_id, diff, created_at, updated_at, root_account_id, caused_by_reset)
          VALUES ($1, $2, $3, $4::jsonb, $5, $5, $6, $7)
          RETURNING id",
@@ -1563,7 +1571,7 @@ pub async fn insert_lti_deployment(
     now: chrono::NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.context_external_tools
+        "INSERT INTO context_external_tools
            (context_type, context_id, root_account_id, name, description, tool_id, url, domain,
             consumer_key, shared_secret, workflow_state, settings, not_selectable,
             allow_membership_service_access, is_rce_favorite, identity_hash, lti_version,
@@ -1611,7 +1619,7 @@ pub async fn insert_control_opt_app(
     now: chrono::NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.lti_context_controls (available, path, deployment_id, registration_id, account_id, course_id, \
+        "INSERT INTO lti_context_controls (available, path, deployment_id, registration_id, account_id, course_id, \
            created_by_id, updated_by_id, created_at, updated_at, root_account_id, app_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11) RETURNING id",
     )
@@ -1636,7 +1644,7 @@ pub async fn insert_history_entry_tx(
     now: chrono::NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.lti_registration_history_entries
+        "INSERT INTO lti_registration_history_entries
            (root_account_id, lti_registration_id, created_by_id, diff, update_type, comment, created_at, updated_at,
             old_configuration, new_configuration, old_context_controls, new_context_controls, app_id)
          VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $7, $8::jsonb, $9::jsonb, $10::jsonb, $11::jsonb, $12)
@@ -1831,7 +1839,7 @@ pub async fn insert_ims_registration(
     now: chrono::NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.lti_ims_registrations
+        "INSERT INTO lti_ims_registrations
            (lti_tool_configuration, developer_key_id, lti_registration_id, redirect_uris,
             initiate_login_uri, client_name, jwks_uri, logo_uri, contacts, client_uri,
             policy_uri, tos_uri, scopes, root_account_id, guid, unified_tool_id,
@@ -1876,7 +1884,7 @@ pub async fn insert_update_request(
     now: chrono::NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.lti_registration_update_requests
+        "INSERT INTO lti_registration_update_requests
            (root_account_id, lti_registration_id, uuid, lti_ims_registration, created_by_id,
             accepted_at, reinstall, tool_initiated, created_at, updated_at)
          VALUES ($1, $2, $3::uuid, $4::jsonb, $5, $6, FALSE, FALSE, $7, $7)
@@ -1900,13 +1908,13 @@ pub async fn link_dk_and_ims_to_registration(
     reg_id: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.developer_keys SET lti_registration_id = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE developer_keys SET lti_registration_id = $2, updated_at = $3 WHERE id = $1")
         .bind(dk_id)
         .bind(reg_id)
         .bind(now)
         .execute(&mut *db)
         .await?;
-    sqlx::query("UPDATE public.lti_ims_registrations SET lti_registration_id = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE lti_ims_registrations SET lti_registration_id = $2, updated_at = $3 WHERE id = $1")
         .bind(ims_id)
         .bind(reg_id)
         .bind(now)
@@ -1921,7 +1929,7 @@ pub async fn update_dk_scopes_only(
     scopes: Option<&str>,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.developer_keys SET scopes = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE developer_keys SET scopes = $2, updated_at = $3 WHERE id = $1")
         .bind(dk_id)
         .bind(scopes)
         .bind(now)
@@ -1976,7 +1984,7 @@ pub async fn soft_delete_ims_by_id(
     id: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.lti_ims_registrations SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE lti_ims_registrations SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
         .bind(id)
         .bind(now)
         .execute(db)
@@ -1989,7 +1997,7 @@ pub async fn soft_delete_tool_config_by_id(
     id: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.lti_tool_configurations SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE lti_tool_configurations SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
         .bind(id)
         .bind(now)
         .execute(db)
@@ -2003,7 +2011,7 @@ pub async fn soft_delete_tool_configs_for_reg(
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.lti_tool_configurations SET workflow_state = 'deleted', updated_at = $2
+        "UPDATE lti_tool_configurations SET workflow_state = 'deleted', updated_at = $2
          WHERE lti_registration_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(reg_id)
@@ -2019,7 +2027,7 @@ pub async fn soft_delete_ims_for_reg(
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.lti_ims_registrations SET workflow_state = 'deleted', updated_at = $2
+        "UPDATE lti_ims_registrations SET workflow_state = 'deleted', updated_at = $2
          WHERE lti_registration_id = $1 AND COALESCE(workflow_state, 'active') <> 'deleted'",
     )
     .bind(reg_id)
@@ -2047,7 +2055,7 @@ pub async fn soft_delete_dkab(
     id: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.developer_key_account_bindings SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE developer_key_account_bindings SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
         .bind(id)
         .bind(now)
         .execute(db)
@@ -2060,7 +2068,7 @@ pub async fn soft_delete_developer_key(
     id: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.developer_keys SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE developer_keys SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
         .bind(id)
         .bind(now)
         .execute(db)
@@ -2074,7 +2082,7 @@ pub async fn soft_delete_reg_bindings_for_reg(
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.lti_registration_account_bindings SET workflow_state = 'deleted', updated_at = $2
+        "UPDATE lti_registration_account_bindings SET workflow_state = 'deleted', updated_at = $2
          WHERE registration_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(reg_id)
@@ -2089,7 +2097,7 @@ pub async fn soft_delete_registration(
     id: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.lti_registrations SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE lti_registrations SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
         .bind(id)
         .bind(now)
         .execute(db)

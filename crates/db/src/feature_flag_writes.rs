@@ -25,7 +25,7 @@ pub async fn insert(
     now: NaiveDateTime,
 ) -> Result<FlagRow, sqlx::Error> {
     sqlx::query_as(
-        "INSERT INTO public.feature_flags (context_id, context_type, feature, state, created_at, updated_at, root_account_ids)
+        "INSERT INTO feature_flags (context_id, context_type, feature, state, created_at, updated_at, root_account_ids)
          VALUES ($1, $2, $3, $4, $5, $5, $6)
          RETURNING id, context_id, context_type, feature, state",
     )
@@ -40,7 +40,7 @@ pub async fn insert(
 }
 
 pub async fn update_state(conn: &mut PgConnection, id: i64, state: &str, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.feature_flags SET state = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE feature_flags SET state = $2, updated_at = $3 WHERE id = $1")
         .bind(id)
         .bind(state)
         .bind(now)
@@ -50,7 +50,7 @@ pub async fn update_state(conn: &mut PgConnection, id: i64, state: &str, now: Na
 }
 
 pub async fn delete(conn: &mut PgConnection, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM public.feature_flags WHERE id = $1").bind(id).execute(conn).await.map(drop)
+    sqlx::query("DELETE FROM feature_flags WHERE id = $1").bind(id).execute(conn).await.map(drop)
 }
 
 /// `context.touch`.
@@ -60,7 +60,7 @@ pub async fn touch(conn: &mut PgConnection, context: ContextRef, now: NaiveDateT
         ContextRef::Course(_) => "courses",
         ContextRef::User(_) => "users",
     };
-    sqlx::query(&format!("UPDATE public.{table} SET updated_at = $2 WHERE id = $1"))
+    sqlx::query(&format!("UPDATE {table} SET updated_at = $2 WHERE id = $1"))
         .bind(context.id())
         .bind(now)
         .execute(conn)
@@ -90,13 +90,19 @@ pub async fn other_roots_provisioned(pool: &PgPool, excluding: i64) -> Result<Ve
 
 /// `account.save` after only `settings` changed.
 pub async fn set_account_settings(pool: &PgPool, account: i64, yaml: &str, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.accounts SET settings = $2, updated_at = $3 WHERE id = $1")
-        .bind(account)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account).await?;
+    let __res = {
+    sqlx::query("UPDATE accounts SET settings = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(account)?)
         .bind(yaml)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Whether any sub-account of `root_account_id` has a `feature_flags` row for
@@ -123,14 +129,16 @@ pub async fn any_subaccount_flag(
 
 /// Account#all_courses restricts the rollback to the root account.
 pub async fn rollback_assignments(pool: &PgPool, account: i64) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account).await?;
     sqlx::query(
-        "UPDATE public.assignments SET workflow_state = 'unpublished'
+        "UPDATE assignments SET workflow_state = 'unpublished'
          WHERE workflow_state IN ('outcome_alignment_cloning', 'failed_to_clone_outcome_alignment')
            AND context_type = 'Course'
-           AND context_id IN (SELECT id FROM public.courses WHERE root_account_id = $1)",
+           AND context_id IN (SELECT id FROM courses WHERE root_account_id = $1)",
     )
-    .bind(account)
-    .execute(pool)
+    .bind(scope.stored(account)?)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }

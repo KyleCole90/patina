@@ -141,8 +141,8 @@ pub async fn log_user_asset_access(
         .fetch_optional(pool)
         .await?;
         if let Some((id, view_score)) = existing {
-            sqlx::query(
-                "UPDATE public.asset_user_accesses
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+                "UPDATE asset_user_accesses
                  SET view_score = $2, last_access = $3, updated_at = $3,
                      action_level = CASE WHEN action_level = 'participate' THEN action_level ELSE 'view' END
                  WHERE id = $1",
@@ -150,23 +150,23 @@ pub async fn log_user_asset_access(
             .bind(id)
             .bind(view_score.unwrap_or(0.0) + 1.0)
             .bind(now)
-            .execute(pool)
-            .await
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; Ok(__r) }
             .map(|_| crate::asset_access::record(id, false))
         } else {
-            sqlx::query_scalar::<_, i64>(
-                "INSERT INTO public.asset_user_accesses
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query_scalar::<_, i64>(
+                "INSERT INTO asset_user_accesses
                     (asset_code, asset_group_code, user_id, context_id, context_type,
                      last_access, created_at, updated_at, asset_category, view_score,
                      action_level, root_account_id)
                  VALUES ($1, 'other', $2, $2, 'User', $3, $3, $3, 'calendar', 1.0, 'view', $4) RETURNING id",
             )
             .bind(asset_code)
-            .bind(user_id)
+            .bind(scope.stored(user_id)?)
             .bind(now)
-            .bind(root_account_id)
-            .fetch_one(pool)
-            .await
+            .bind(scope.stored(root_account_id)?)
+            .fetch_one(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; Ok(__r) }
             .map(|id| crate::asset_access::record(id, false))
         }
     })

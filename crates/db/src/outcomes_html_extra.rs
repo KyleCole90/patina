@@ -193,16 +193,22 @@ pub async fn touch_context(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let sql = match context_type {
-        "Course" => "UPDATE public.courses SET updated_at = $2 WHERE id = $1",
-        "Account" => "UPDATE public.accounts SET updated_at = $2 WHERE id = $1",
+        "Course" => "UPDATE courses SET updated_at = $2 WHERE id = $1",
+        "Account" => "UPDATE accounts SET updated_at = $2 WHERE id = $1",
         _ => return Ok(()),
     };
-    sqlx::query(sql)
-        .bind(context_id)
+
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
+    let __res = {    sqlx::query(sql)
+        .bind(scope.stored(context_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn find_lo_full(pool: &PgPool, id: i64) -> Result<Option<LoFullRow>, sqlx::Error> {
@@ -262,30 +268,30 @@ pub async fn soft_delete_lo_and_links(
     outcome_id: i64,
     now: NaiveDateTime,
 ) -> Result<Option<LoFullRow>, sqlx::Error> {
-    sqlx::query(
-        "UPDATE public.content_tags SET workflow_state = 'deleted', updated_at = $2
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, outcome_id).await?; let __r = sqlx::query(
+        "UPDATE content_tags SET workflow_state = 'deleted', updated_at = $2
          WHERE content_type = 'LearningOutcome' AND content_id = $1
            AND tag_type = 'learning_outcome_association' AND workflow_state <> 'deleted'",
     )
-    .bind(outcome_id)
+    .bind(scope.stored(outcome_id)?)
     .bind(now)
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "UPDATE public.content_tags SET workflow_state = 'deleted', updated_at = $2
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, outcome_id).await?; let __r = sqlx::query(
+        "UPDATE content_tags SET workflow_state = 'deleted', updated_at = $2
          WHERE learning_outcome_id = $1 AND tag_type = 'learning_outcome' AND workflow_state <> 'deleted'",
     )
-    .bind(outcome_id)
+    .bind(scope.stored(outcome_id)?)
     .bind(now)
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "UPDATE public.learning_outcomes SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, outcome_id).await?; let __r = sqlx::query(
+        "UPDATE learning_outcomes SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
     )
-    .bind(outcome_id)
+    .bind(scope.stored(outcome_id)?)
     .bind(now)
-    .execute(pool)
-    .await?;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
     find_lo_full(pool, outcome_id).await
 }
 
@@ -637,25 +643,27 @@ pub async fn find_or_create_outcome_alignment(
     mastery_score: Option<f64>,
     now: NaiveDateTime,
 ) -> Result<CtFullRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
+    let mut __res: CtFullRow = {
     let context_code = format!("{}_{context_id}", context_type.to_ascii_lowercase());
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.content_tags
+        "SELECT id FROM content_tags
          WHERE learning_outcome_id = $1 AND content_type = $2 AND content_id = $3
            AND context_type = $4 AND context_id = $5
            AND tag_type = 'learning_outcome' AND workflow_state <> 'deleted'
          ORDER BY id ASC LIMIT 1",
     )
-    .bind(outcome_id)
+    .bind(scope.stored(outcome_id)?)
     .bind(content_type)
-    .bind(content_id)
+    .bind(scope.stored(content_id)?)
     .bind(context_type)
-    .bind(context_id)
-    .fetch_optional(pool)
+    .bind(scope.stored(context_id)?)
+    .fetch_optional(&mut *scope.tx)
     .await?;
 
     let id = if let Some(eid) = existing {
         sqlx::query(
-            "UPDATE public.content_tags
+            "UPDATE content_tags
              SET tag = $2, mastery_score = COALESCE($3, mastery_score), updated_at = $4
              WHERE id = $1",
         )
@@ -663,35 +671,48 @@ pub async fn find_or_create_outcome_alignment(
         .bind(tag_name)
         .bind(mastery_score)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
         eid
     } else {
         sqlx::query_scalar(
-            "INSERT INTO public.content_tags
+            "INSERT INTO content_tags
                 (content_id, content_type, context_id, context_type, context_code,
                  title, tag, comments, tag_type, learning_outcome_id, mastery_score,
                  workflow_state, root_account_id, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, '', 'learning_outcome', $8, $9, 'active', $10, $11, $11)
              RETURNING id",
         )
-        .bind(content_id)
+        .bind(scope.stored(content_id)?)
         .bind(content_type)
-        .bind(context_id)
+        .bind(scope.stored(context_id)?)
         .bind(context_type)
         .bind(&context_code)
         .bind(title)
         .bind(tag_name)
-        .bind(outcome_id)
+        .bind(scope.stored(outcome_id)?)
         .bind(mastery_score)
-        .bind(root_account_id)
+        .bind(scope.stored(root_account_id)?)
         .bind(now)
-        .fetch_one(pool)
+        .fetch_one(&mut *scope.tx)
         .await?
     };
 
-    let sql = format!("SELECT {CT_COLS} FROM public.content_tags WHERE id = $1");
-    sqlx::query_as(&sql).bind(id).fetch_one(pool).await
+    let sql = format!("SELECT {CT_COLS} FROM content_tags WHERE id = $1");
+    sqlx::query_as(&sql).bind(id).fetch_one(&mut *scope.tx).await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.content_id = scope.returned_opt(__res.content_id)?;
+    __res.context_id = scope.returned(__res.context_id)?;
+    __res.context_module_id = scope.returned_opt(__res.context_module_id)?;
+    __res.learning_outcome_id = scope.returned_opt(__res.learning_outcome_id)?;
+    __res.rubric_association_id = scope.returned_opt(__res.rubric_association_id)?;
+    __res.cloned_item_id = scope.returned_opt(__res.cloned_item_id)?;
+    __res.associated_asset_id = scope.returned_opt(__res.associated_asset_id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn find_outcome_alignment_by_id(
@@ -718,19 +739,25 @@ pub async fn soft_delete_outcome_alignment(
     context_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.content_tags SET workflow_state = 'deleted', updated_at = $5
+        "UPDATE content_tags SET workflow_state = 'deleted', updated_at = $5
          WHERE id = $1 AND learning_outcome_id = $2 AND context_type = $3 AND context_id = $4
            AND tag_type = 'learning_outcome' AND workflow_state <> 'deleted'",
     )
-    .bind(alignment_id)
-    .bind(outcome_id)
+    .bind(scope.stored(alignment_id)?)
+    .bind(scope.stored(outcome_id)?)
     .bind(context_type)
-    .bind(context_id)
+    .bind(scope.stored(context_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn find_course_student_by_uuid(

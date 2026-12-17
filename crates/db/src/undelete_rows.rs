@@ -481,24 +481,34 @@ pub async fn restore_group_category(
     id: i64,
     now: NaiveDateTime,
 ) -> Result<RestorableGroupCategory, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: RestorableGroupCategory = {
     sqlx::query_as(
         "WITH restored_groups AS (
-            UPDATE public.groups g SET workflow_state = 'available', deleted_at = NULL
-            FROM public.group_categories c
+            UPDATE groups g SET workflow_state = 'available', deleted_at = NULL
+            FROM group_categories c
             WHERE c.id = $1 AND g.group_category_id = c.id
               AND g.deleted_at BETWEEN c.deleted_at - INTERVAL '10 minutes' AND c.deleted_at
          )
-         UPDATE public.group_categories
+         UPDATE group_categories
          SET deleted_at = NULL, updated_at = $2
          WHERE id = $1
          RETURNING id, context_id, context_type, name, role, deleted_at, self_signup,
                    group_limit, auto_leader, created_at, updated_at, sis_source_id,
                    root_account_id, sis_batch_id, non_collaborative, self_signup_end_at",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.context_id = scope.returned_opt(__res.context_id)?;
+    __res.root_account_id = scope.returned(__res.root_account_id)?;
+    __res.sis_batch_id = scope.returned_opt(__res.sis_batch_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -547,16 +557,18 @@ pub async fn restore_assignment_group(
     id: i64,
     now: NaiveDateTime,
 ) -> Result<RestorableAssignmentGroup, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: RestorableAssignmentGroup = {
     sqlx::query_as(
         "WITH restored_scores AS (
-            UPDATE public.scores s SET workflow_state = 'active', updated_at = $2
-            FROM public.enrollments e, public.assignment_groups ag
+            UPDATE scores s SET workflow_state = 'active', updated_at = $2
+            FROM enrollments e, public.assignment_groups ag
             WHERE s.assignment_group_id = ag.id AND ag.id = $1 AND s.workflow_state = 'deleted'
               AND s.enrollment_id = e.id AND e.course_id = ag.context_id
               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
               AND e.workflow_state NOT IN ('completed', 'deleted')
          )
-         UPDATE public.assignment_groups
+         UPDATE assignment_groups
          SET workflow_state = 'available', updated_at = $2
          WHERE id = $1
          RETURNING id, name, context_id, context_type, position, assignment_weighting_scheme,
@@ -564,10 +576,18 @@ pub async fn restore_assignment_group(
                    context_code, sis_source_id, rules, migration_id, default_assignment_name,
                    integration_data, root_account_id",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.context_id = scope.returned(__res.context_id)?;
+    __res.cloned_item_id = scope.returned_opt(__res.cloned_item_id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Non-deleted group membership id for `(group_id, user_id)`.
@@ -902,7 +922,7 @@ pub async fn restore_state(
         _ => "",
     };
     let column = if kind == RecordKind::Attachment { "file_state" } else { "workflow_state" };
-    let sql = format!("UPDATE public.{} SET {column} = $3, updated_at = $4{extra}
+    let sql = format!("UPDATE {} SET {column} = $3, updated_at = $4{extra}
                        WHERE id = $1 AND context_type = $5 AND context_id = $2 AND {column} IS DISTINCT FROM $3", kind.table());
     sqlx::query(&sql).bind(id).bind(cid).bind(state).bind(now).bind(context).execute(&mut *conn).await?;
     Ok(())
@@ -944,8 +964,8 @@ pub async fn student_topic_entries(pool: &PgPool, id: i64) -> Result<bool, sqlx:
 }
 
 pub async fn restore_topic_sections(conn: &mut sqlx::PgConnection, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.discussion_topic_section_visibilities SET workflow_state = 'active', updated_at = $2
-        WHERE id IN (SELECT DISTINCT ON(course_section_id) id FROM public.discussion_topic_section_visibilities
+    sqlx::query("UPDATE discussion_topic_section_visibilities SET workflow_state = 'active', updated_at = $2
+        WHERE id IN (SELECT DISTINCT ON(course_section_id) id FROM discussion_topic_section_visibilities
         WHERE discussion_topic_id = $1 ORDER BY course_section_id, id) AND workflow_state <> 'active'")
         .bind(id).bind(now).execute(conn).await?;
     Ok(())
@@ -959,15 +979,15 @@ pub async fn restore_module_tags(conn: &mut sqlx::PgConnection, id: i64, now: Na
                COALESCE(a.workflow_state, w.workflow_state, d.workflow_state, q.workflow_state,
                  CASE WHEN f.file_state = 'deleted' THEN 'deleted' WHEN f.id IS NOT NULL AND NOT f.locked THEN 'active' END,
                  'unpublished') AS state
-        FROM public.context_modules m JOIN public.content_tags t ON t.context_module_id = m.id
-        LEFT JOIN public.assignments a ON t.content_type = 'Assignment' AND a.id = t.content_id
-        LEFT JOIN public.wiki_pages w ON t.content_type = 'WikiPage' AND w.id = t.content_id
-        LEFT JOIN public.discussion_topics d ON t.content_type = 'DiscussionTopic' AND d.id = t.content_id
-        LEFT JOIN public.quizzes q ON t.content_type IN ('Quiz','Quizzes::Quiz') AND q.id = t.content_id
-        LEFT JOIN public.attachments f ON t.content_type = 'Attachment' AND f.id = t.content_id
+        FROM context_modules m JOIN content_tags t ON t.context_module_id = m.id
+        LEFT JOIN assignments a ON t.content_type = 'Assignment' AND a.id = t.content_id
+        LEFT JOIN wiki_pages w ON t.content_type = 'WikiPage' AND w.id = t.content_id
+        LEFT JOIN discussion_topics d ON t.content_type = 'DiscussionTopic' AND d.id = t.content_id
+        LEFT JOIN quizzes q ON t.content_type IN ('Quiz','Quizzes::Quiz') AND q.id = t.content_id
+        LEFT JOIN attachments f ON t.content_type = 'Attachment' AND f.id = t.content_id
         WHERE m.id = $1 AND m.workflow_state = 'deleted' AND t.workflow_state = 'deleted'
           AND t.updated_at BETWEEN m.deleted_at - INTERVAL '5 seconds' AND m.deleted_at + INTERVAL '5 seconds')
-        UPDATE public.content_tags t SET title = c.title, updated_at = $2,
+        UPDATE content_tags t SET title = c.title, updated_at = $2,
           workflow_state = CASE WHEN c.state IN ('active','available','published') THEN 'active' ELSE 'unpublished' END
         FROM candidates c WHERE t.id = c.id AND c.state <> 'deleted'")
         .bind(id).bind(now).execute(conn).await?;
@@ -976,29 +996,29 @@ pub async fn restore_module_tags(conn: &mut sqlx::PgConnection, id: i64, now: Na
 
 pub async fn restore_attachment_folders(conn: &mut sqlx::PgConnection, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query("WITH RECURSIVE ancestors(id, parent_folder_id) AS (
-        SELECT id, parent_folder_id FROM public.folders WHERE id = $1 AND workflow_state = 'deleted'
-        UNION SELECT f.id, f.parent_folder_id FROM public.folders f JOIN ancestors a ON f.id = a.parent_folder_id
+        SELECT id, parent_folder_id FROM folders WHERE id = $1 AND workflow_state = 'deleted'
+        UNION SELECT f.id, f.parent_folder_id FROM folders f JOIN ancestors a ON f.id = a.parent_folder_id
               WHERE f.workflow_state = 'deleted')
-        UPDATE public.folders SET workflow_state = 'visible', updated_at = $2 WHERE id IN (SELECT id FROM ancestors)")
+        UPDATE folders SET workflow_state = 'visible', updated_at = $2 WHERE id IN (SELECT id FROM ancestors)")
         .bind(id).bind(now).execute(conn).await?;
     Ok(())
 }
 
 pub async fn restore_rubric_associations(conn: &mut sqlx::PgConnection, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.rubric_associations SET workflow_state = 'active', updated_at = $2
+    sqlx::query("UPDATE rubric_associations SET workflow_state = 'active', updated_at = $2
                 WHERE rubric_id = $1 AND workflow_state = 'deleted'")
         .bind(id).bind(now).execute(conn).await?;
     Ok(())
 }
 
 pub async fn restore_assignment_links(conn: &mut sqlx::PgConnection, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.lti_resource_links SET workflow_state = 'active', updated_at = $2
+    sqlx::query("UPDATE lti_resource_links SET workflow_state = 'active', updated_at = $2
                  WHERE context_type = 'Assignment' AND context_id = $1 AND workflow_state = 'deleted'")
         .bind(id).bind(now).execute(&mut *conn).await?;
-    sqlx::query("UPDATE public.comment_bank_items SET workflow_state = 'active'
+    sqlx::query("UPDATE comment_bank_items SET workflow_state = 'active'
                  WHERE assignment_id = $1 AND workflow_state = 'deleted'")
         .bind(id).execute(&mut *conn).await?;
-    sqlx::query("UPDATE public.content_tags SET workflow_state = 'active', updated_at = $2
+    sqlx::query("UPDATE content_tags SET workflow_state = 'active', updated_at = $2
                  WHERE context_type = 'Assignment' AND context_id = $1 AND content_type = 'ContextExternalTool'")
         .bind(id).bind(now).execute(&mut *conn).await?;
     Ok(())

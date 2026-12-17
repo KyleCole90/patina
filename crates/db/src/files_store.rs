@@ -668,12 +668,18 @@ pub async fn touch_context(pool: &PgPool, context_type: &str, context_id: i64, n
         "Quizzes::Quiz" => "quizzes",
         _ => return Ok(()),
     };
-    sqlx::query(&format!("UPDATE public.{table} SET updated_at = $2 WHERE id = $1"))
-        .bind(context_id)
+
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
+    let __res = {    sqlx::query(&format!("UPDATE {table} SET updated_at = $2 WHERE id = $1"))
+        .bind(scope.stored(context_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(|_| ())
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `Folder.get_or_create_root_folder_for(context, name)`
@@ -704,8 +710,8 @@ pub async fn get_or_create_root_folder(
 
     // `folder.insert`: only the given columns (no position or locked), the
     // before_create root account, and after_save's `touch_context`
-    let inserted = sqlx::query_as::<_, FolderRow>(&format!(
-        "INSERT INTO public.folders
+    let inserted = { let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?; let __r = sqlx::query_as::<_, FolderRow>(&format!(
+        "INSERT INTO folders
             (name, full_name, context_type, context_id,
              workflow_state, root_account_id, created_at, updated_at)
          VALUES ($1, $1, $2, $3, 'visible', $4, $5, $5)
@@ -714,11 +720,11 @@ pub async fn get_or_create_root_folder(
     ))
     .bind(name)
     .bind(context_type)
-    .bind(context_id)
+    .bind(scope.stored(context_id)?)
     .bind(folder_root_account_id(context_type, root_account_id))
     .bind(now)
-    .fetch_optional(pool)
-    .await?;
+    .fetch_optional(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
 
     if let Some(f) = inserted {
         touch_context(pool, context_type, context_id, now).await?;
@@ -758,21 +764,21 @@ pub async fn user_default_folder(pool: &PgPool, user_id: i64, name: &str, now: N
         return Ok(id);
     }
     let root = get_or_create_root_folder(pool, "User", user_id, 0, now).await?;
-    let id = sqlx::query_scalar(
-        "INSERT INTO public.folders
+    let id = { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __raw = sqlx::query_scalar(
+        "INSERT INTO folders
            (name, full_name, context_id, context_type, parent_folder_id,
             workflow_state, position, root_account_id, created_at, updated_at)
          VALUES ($1, $2, $3, 'User', $4, 'visible',
-                 (SELECT COALESCE(MAX(position), 0) + 1 FROM public.folders WHERE parent_folder_id = $4), 0, $5, $5)
+                 (SELECT COALESCE(MAX(position), 0) + 1 FROM folders WHERE parent_folder_id = $4), 0, $5, $5)
          RETURNING id",
     )
     .bind(name)
     .bind(format!("{}/{name}", root.full_name.as_deref().unwrap_or("my files")))
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(root.id)
     .bind(now)
-    .fetch_one(pool)
-    .await?;
+    .fetch_one(&mut *scope.tx)
+    .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; __r };
     touch_context(pool, "User", user_id, now).await?;
     Ok(id)
 }
@@ -806,8 +812,8 @@ pub async fn get_or_create_unfiled_folder(
     let pos = next_folder_position(pool, root.id).await?;
     let full_name = format!("{}/unfiled", root.name.as_deref().unwrap_or(""));
     // `save!`: locked stays NULL; after_save `touch_context`
-    let f = sqlx::query_as::<_, FolderRow>(&format!(
-        "INSERT INTO public.folders
+    let f = { let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?; let __r = sqlx::query_as::<_, FolderRow>(&format!(
+        "INSERT INTO folders
             (name, full_name, context_type, context_id, parent_folder_id,
              workflow_state, locked, position, root_account_id, created_at, updated_at)
          VALUES ('unfiled', $1, $2, $3, $4, 'visible', NULL, $5, $6, $7, $7)
@@ -815,13 +821,13 @@ pub async fn get_or_create_unfiled_folder(
     ))
     .bind(full_name)
     .bind(context_type)
-    .bind(context_id)
+    .bind(scope.stored(context_id)?)
     .bind(root.id)
     .bind(pos)
-    .bind(root_account_id)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .fetch_one(pool)
-    .await?;
+    .fetch_one(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
     touch_context(pool, context_type, context_id, now).await?;
     Ok(f)
 }
@@ -856,8 +862,8 @@ pub async fn get_or_create_unique_folder(
     let name = deduplicate_folder_name(pool, root.id, default_name, None).await?;
     let full_name = format!("{}/{name}", root.full_name.as_deref().unwrap_or(""));
     let pos = next_folder_position(pool, root.id).await?;
-    let inserted = sqlx::query_as::<_, FolderRow>(&format!(
-        "INSERT INTO public.folders
+    let inserted = { let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?; let __r = sqlx::query_as::<_, FolderRow>(&format!(
+        "INSERT INTO folders
             (name, full_name, context_type, context_id, parent_folder_id,
              workflow_state, locked, position, unique_type, root_account_id, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, 'hidden', CASE WHEN $7 = 'student annotation documents' THEN NULL ELSE false END, $6, $7, $8, $9, $9)
@@ -867,14 +873,14 @@ pub async fn get_or_create_unique_folder(
     .bind(&name)
     .bind(&full_name)
     .bind(context_type)
-    .bind(context_id)
+    .bind(scope.stored(context_id)?)
     .bind(root.id)
     .bind(pos)
     .bind(unique_type)
-    .bind(root_account_id)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .fetch_optional(pool)
-    .await?;
+    .fetch_optional(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
     if let Some(f) = inserted {
         return Ok(f);
     }
@@ -969,8 +975,8 @@ async fn assert_path(
             } else {
                 "visible"
             };
-            current = sqlx::query_as::<_, FolderRow>(&format!(
-                "INSERT INTO public.folders
+            current = { let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?; let __r = sqlx::query_as::<_, FolderRow>(&format!(
+                "INSERT INTO folders
                     (name, full_name, context_type, context_id, parent_folder_id,
                      workflow_state, position, root_account_id, created_at, updated_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
@@ -979,14 +985,14 @@ async fn assert_path(
             .bind(&name)
             .bind(&full_name)
             .bind(context_type)
-            .bind(context_id)
+            .bind(scope.stored(context_id)?)
             .bind(current.id)
             .bind(ws)
             .bind(pos)
-            .bind(root_account_id)
+            .bind(scope.stored(root_account_id)?)
             .bind(now)
-            .fetch_one(pool)
-            .await?;
+            .fetch_one(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
             // `after_save :touch_context`
             touch_context(pool, context_type, context_id, now).await?;
         }
@@ -1311,33 +1317,35 @@ pub async fn update_subfolder_full_names(
     parent_full_name: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, folder_id).await?;
     let children: Vec<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT id, name FROM public.folders WHERE parent_folder_id = $1",
+        "SELECT id, name FROM folders WHERE parent_folder_id = $1",
     )
-    .bind(folder_id)
-    .fetch_all(pool)
+    .bind(scope.stored(folder_id)?)
+    .fetch_all(&mut *scope.tx)
     .await?;
     let mut stack: Vec<(i64, String)> = children
         .into_iter()
         .map(|(id, name)| (id, format!("{parent_full_name}/{}", name.unwrap_or_default())))
         .collect();
     while let Some((cid, full_name)) = stack.pop() {
-        sqlx::query("UPDATE public.folders SET full_name = $1, updated_at = $2 WHERE id = $3")
+        sqlx::query("UPDATE folders SET full_name = $1, updated_at = $2 WHERE id = $3")
             .bind(&full_name)
             .bind(now)
             .bind(cid)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
         let grand: Vec<(i64, Option<String>)> = sqlx::query_as(
-            "SELECT id, name FROM public.folders WHERE parent_folder_id = $1",
+            "SELECT id, name FROM folders WHERE parent_folder_id = $1",
         )
         .bind(cid)
-        .fetch_all(pool)
+        .fetch_all(&mut *scope.tx)
         .await?;
         for (gid, gname) in grand {
             stack.push((gid, format!("{full_name}/{}", gname.unwrap_or_default())));
         }
     }
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1347,37 +1355,39 @@ pub async fn soft_delete_folder_tree(
     folder_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, folder_id).await?;
     let tree_ids: Vec<i64> = sqlx::query_scalar(
         "WITH RECURSIVE sub AS (
-            SELECT id FROM public.folders WHERE id = $1
+            SELECT id FROM folders WHERE id = $1
             UNION
-            SELECT f.id FROM public.folders f JOIN sub ON f.parent_folder_id = sub.id
+            SELECT f.id FROM folders f JOIN sub ON f.parent_folder_id = sub.id
          )
          SELECT id FROM sub",
     )
-    .bind(folder_id)
-    .fetch_all(pool)
+    .bind(scope.stored(folder_id)?)
+    .fetch_all(&mut *scope.tx)
     .await?;
 
     sqlx::query(
-        "UPDATE public.attachments
+        "UPDATE attachments
          SET file_state = 'deleted', deleted_at = $1, updated_at = $1, modified_at = $1
          WHERE folder_id = ANY($2) AND file_state <> 'deleted'",
     )
     .bind(now)
     .bind(&tree_ids)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
 
     sqlx::query(
-        "UPDATE public.folders
+        "UPDATE folders
          SET workflow_state = 'deleted', deleted_at = $1, updated_at = $1
          WHERE id = ANY($2) AND workflow_state <> 'deleted'",
     )
     .bind(now)
     .bind(&tree_ids)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1387,15 +1397,17 @@ pub async fn soft_delete_attachment(
     attachment_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, attachment_id).await?;
     sqlx::query(
-        "UPDATE public.attachments
+        "UPDATE attachments
          SET file_state = 'deleted', deleted_at = $1, updated_at = $1, modified_at = $1
          WHERE id = $2",
     )
     .bind(now)
-    .bind(attachment_id)
-    .execute(pool)
+    .bind(scope.stored(attachment_id)?)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1918,8 +1930,10 @@ async fn insert_attachment_row(
     pos: Option<i32>,
     has_filename: bool,
 ) -> Result<AttachmentRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, a.context_id).await?;
+    let mut __res: AttachmentRow = {
     sqlx::query_as(&format!(
-        "INSERT INTO public.attachments
+        "INSERT INTO attachments
             (context_type, context_id, root_account_id, folder_id, user_id,
              filename, display_name, content_type, uuid, locked, file_state,
              workflow_state, position, category, namespace, size, md5,
@@ -1931,10 +1945,10 @@ async fn insert_attachment_row(
          RETURNING {ATTACHMENT_COLS}"
     ))
     .bind(a.context_type)
-    .bind(a.context_id)
-    .bind(a.root_account_id)
-    .bind(a.folder_id)
-    .bind(a.user_id)
+    .bind(scope.stored(a.context_id)?)
+    .bind(scope.stored(a.root_account_id)?)
+    .bind(scope.stored_opt(a.folder_id)?)
+    .bind(scope.stored_opt(a.user_id)?)
     .bind(has_filename.then_some(a.filename))
     .bind(a.display_name)
     .bind(a.content_type)
@@ -1948,8 +1962,21 @@ async fn insert_attachment_row(
     .bind(a.size)
     .bind(a.md5)
     .bind(a.now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.context_id = scope.returned_opt(__res.context_id)?;
+    __res.folder_id = scope.returned_opt(__res.folder_id)?;
+    __res.user_id = scope.returned_opt(__res.user_id)?;
+    __res.root_attachment_id = scope.returned_opt(__res.root_attachment_id)?;
+    __res.cloned_item_id = scope.returned_opt(__res.cloned_item_id)?;
+    __res.replacement_attachment_id = scope.returned_opt(__res.replacement_attachment_id)?;
+    __res.usage_rights_id = scope.returned_opt(__res.usage_rights_id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn active_display_name_exists(
@@ -1999,8 +2026,10 @@ pub async fn update_uploaded_attachment(
     md5: &str,
     now: NaiveDateTime,
 ) -> Result<AttachmentRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: AttachmentRow = {
     sqlx::query_as(&format!(
-        "UPDATE public.attachments
+        "UPDATE attachments
          SET filename = $1, display_name = $2, content_type = $3,
              size = $4, md5 = $5, workflow_state = 'processed',
              updated_at = $6, modified_at = $6
@@ -2013,9 +2042,22 @@ pub async fn update_uploaded_attachment(
     .bind(size)
     .bind(md5)
     .bind(now)
-    .bind(id)
-    .fetch_one(pool)
+    .bind(scope.stored(id)?)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.context_id = scope.returned_opt(__res.context_id)?;
+    __res.folder_id = scope.returned_opt(__res.folder_id)?;
+    __res.user_id = scope.returned_opt(__res.user_id)?;
+    __res.root_attachment_id = scope.returned_opt(__res.root_attachment_id)?;
+    __res.cloned_item_id = scope.returned_opt(__res.cloned_item_id)?;
+    __res.replacement_attachment_id = scope.returned_opt(__res.replacement_attachment_id)?;
+    __res.usage_rights_id = scope.returned_opt(__res.usage_rights_id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Marks an attachment `file_state = 'available'` (`api_create_success`).
@@ -2024,16 +2066,31 @@ pub async fn mark_attachment_available(
     id: i64,
     now: NaiveDateTime,
 ) -> Result<AttachmentRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: AttachmentRow = {
     sqlx::query_as(&format!(
-        "UPDATE public.attachments
+        "UPDATE attachments
          SET file_state = 'available', updated_at = $1
          WHERE id = $2
          RETURNING {ATTACHMENT_COLS}"
     ))
     .bind(now)
-    .bind(id)
-    .fetch_one(pool)
+    .bind(scope.stored(id)?)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.context_id = scope.returned_opt(__res.context_id)?;
+    __res.folder_id = scope.returned_opt(__res.folder_id)?;
+    __res.user_id = scope.returned_opt(__res.user_id)?;
+    __res.root_attachment_id = scope.returned_opt(__res.root_attachment_id)?;
+    __res.cloned_item_id = scope.returned_opt(__res.cloned_item_id)?;
+    __res.replacement_attachment_id = scope.returned_opt(__res.replacement_attachment_id)?;
+    __res.usage_rights_id = scope.returned_opt(__res.usage_rights_id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Handles `on_duplicate = overwrite`: copies access attributes, repoints associations/tags/replacements,
@@ -2071,44 +2128,44 @@ pub async fn overwrite_duplicates(
         att.file_state.as_deref().unwrap_or("available")
     };
 
-    sqlx::query(
-        "UPDATE public.attachments SET replacement_attachment_id = $1 WHERE id = ANY($2)",
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, att.id).await?; let __r = sqlx::query(
+        "UPDATE attachments SET replacement_attachment_id = $1 WHERE id = ANY($2)",
     )
-    .bind(att.id)
+    .bind(scope.stored(att.id)?)
     .bind(&dup_ids)
-    .execute(pool)
-    .await?;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
 
-    sqlx::query(
-        "UPDATE public.attachment_associations SET attachment_id = $1 WHERE attachment_id = ANY($2)",
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, att.id).await?; let __r = sqlx::query(
+        "UPDATE attachment_associations SET attachment_id = $1 WHERE attachment_id = ANY($2)",
     )
-    .bind(att.id)
+    .bind(scope.stored(att.id)?)
     .bind(&dup_ids)
-    .execute(pool)
-    .await?;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
 
-    sqlx::query(
-        "UPDATE public.content_tags SET content_id = $1, updated_at = $2
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, att.id).await?; let __r = sqlx::query(
+        "UPDATE content_tags SET content_id = $1, updated_at = $2
          WHERE content_type = 'Attachment' AND content_id = ANY($3)",
     )
-    .bind(att.id)
+    .bind(scope.stored(att.id)?)
     .bind(now)
     .bind(&dup_ids)
-    .execute(pool)
-    .await?;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
 
-    sqlx::query(
-        "UPDATE public.attachments
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, att.id).await?; let __r = sqlx::query(
+        "UPDATE attachments
          SET file_state = 'deleted', deleted_at = $1, updated_at = $1
          WHERE id = ANY($2)",
     )
     .bind(now)
     .bind(&dup_ids)
-    .execute(pool)
-    .await?;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
 
-    sqlx::query_as(&format!(
-        "UPDATE public.attachments
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, att.id).await?; let __r = sqlx::query_as(&format!(
+        "UPDATE attachments
          SET could_be_locked = $1, file_state = $2, locked = $3,
              unlock_at = $4, lock_at = $5, usage_rights_id = $6, updated_at = $7
          WHERE id = $8
@@ -2121,9 +2178,9 @@ pub async fn overwrite_duplicates(
     .bind(first.lock_at)
     .bind(first.usage_rights_id)
     .bind(now)
-    .bind(att.id)
-    .fetch_one(pool)
-    .await
+    .bind(scope.stored(att.id)?)
+    .fetch_one(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; Ok(__r) }
 }
 
 /// Updates an attachment's `display_name` (used by `on_duplicate = rename`).
@@ -2132,11 +2189,13 @@ pub async fn update_attachment_display_name(
     id: i64,
     display_name: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.attachments SET display_name = $1 WHERE id = $2")
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE attachments SET display_name = $1 WHERE id = $2")
         .bind(display_name)
-        .bind(id)
-        .execute(pool)
+        .bind(scope.stored(id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2147,15 +2206,30 @@ pub async fn update_attachment_uuid(
     uuid: &str,
     now: NaiveDateTime,
 ) -> Result<AttachmentRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: AttachmentRow = {
     sqlx::query_as(&format!(
-        "UPDATE public.attachments SET uuid = $1, updated_at = $2 WHERE id = $3
+        "UPDATE attachments SET uuid = $1, updated_at = $2 WHERE id = $3
          RETURNING {ATTACHMENT_COLS}"
     ))
     .bind(uuid)
     .bind(now)
-    .bind(id)
-    .fetch_one(pool)
+    .bind(scope.stored(id)?)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.context_id = scope.returned_opt(__res.context_id)?;
+    __res.folder_id = scope.returned_opt(__res.folder_id)?;
+    __res.user_id = scope.returned_opt(__res.user_id)?;
+    __res.root_attachment_id = scope.returned_opt(__res.root_attachment_id)?;
+    __res.cloned_item_id = scope.returned_opt(__res.cloned_item_id)?;
+    __res.replacement_attachment_id = scope.returned_opt(__res.replacement_attachment_id)?;
+    __res.usage_rights_id = scope.returned_opt(__res.usage_rights_id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Finds or creates a `usage_rights` row for a context (`UsageRightsController#set_usage_rights`).
@@ -2185,19 +2259,19 @@ pub async fn find_or_create_usage_rights(
     if let Some(ur) = existing {
         return Ok(ur);
     }
-    sqlx::query_as(
-        "INSERT INTO public.usage_rights
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?; let __r = sqlx::query_as(
+        "INSERT INTO usage_rights
             (context_type, context_id, use_justification, license, legal_copyright)
          VALUES ($1, $2, $3, $4, $5)
          RETURNING id, context_id, context_type, use_justification, license, legal_copyright",
     )
     .bind(context_type)
-    .bind(context_id)
+    .bind(scope.stored(context_id)?)
     .bind(use_justification)
     .bind(license)
     .bind(legal_copyright)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; Ok(__r) }
 }
 
 /// Enumerates all active attachment IDs recursively under `folder_ids` in `context`.
@@ -2244,34 +2318,37 @@ pub async fn assign_usage_rights_to_files(
     if file_ids.is_empty() {
         return Ok(0);
     }
-    let res = if usage_rights_id.is_some() && publish {
+
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;    let res = if usage_rights_id.is_some() && publish {
         sqlx::query(
-            "UPDATE public.attachments
+            "UPDATE attachments
              SET usage_rights_id = $1, locked = false
              WHERE context_type = $2 AND context_id = $3
                AND file_state <> 'deleted' AND id = ANY($4)",
         )
-        .bind(usage_rights_id)
+        .bind(scope.stored_opt(usage_rights_id)?)
         .bind(context_type)
-        .bind(context_id)
-        .bind(file_ids)
-        .execute(pool)
+        .bind(scope.stored(context_id)?)
+        .bind(scope.stored_slice(file_ids)?)
+        .execute(&mut *scope.tx)
         .await?
     } else {
         sqlx::query(
-            "UPDATE public.attachments
+            "UPDATE attachments
              SET usage_rights_id = $1
              WHERE context_type = $2 AND context_id = $3
                AND file_state <> 'deleted' AND id = ANY($4)",
         )
-        .bind(usage_rights_id)
+        .bind(scope.stored_opt(usage_rights_id)?)
         .bind(context_type)
-        .bind(context_id)
-        .bind(file_ids)
-        .execute(pool)
+        .bind(scope.stored(context_id)?)
+        .bind(scope.stored_slice(file_ids)?)
+        .execute(&mut *scope.tx)
         .await?
     };
-    Ok(res.rows_affected())
+    let __res = res.rows_affected();
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Inserts a new folder row and returns its ID.
@@ -2291,8 +2368,10 @@ pub async fn insert_folder(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.folders
+        "INSERT INTO folders
             (name, full_name, context_type, context_id, parent_folder_id,
              workflow_state, locked, lock_at, unlock_at, position,
              root_account_id, created_at, updated_at)
@@ -2302,17 +2381,22 @@ pub async fn insert_folder(
     .bind(name)
     .bind(full_name)
     .bind(context_type)
-    .bind(context_id)
-    .bind(parent_folder_id)
+    .bind(scope.stored(context_id)?)
+    .bind(scope.stored(parent_folder_id)?)
     .bind(workflow_state)
     .bind(locked)
     .bind(lock_at)
     .bind(unlock_at)
     .bind(position)
-    .bind(root_account_id)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Updates an existing folder's editable fields.
@@ -2330,8 +2414,9 @@ pub async fn update_folder(
     position: Option<i32>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, folder_id).await?;
     sqlx::query(
-        "UPDATE public.folders
+        "UPDATE folders
          SET name = $1, full_name = $2, parent_folder_id = $3,
              workflow_state = $4, locked = $5, lock_at = $6,
              unlock_at = $7, position = $8, updated_at = $9
@@ -2339,16 +2424,17 @@ pub async fn update_folder(
     )
     .bind(name)
     .bind(full_name)
-    .bind(parent_folder_id)
+    .bind(scope.stored_opt(parent_folder_id)?)
     .bind(workflow_state)
     .bind(locked)
     .bind(lock_at)
     .bind(unlock_at)
     .bind(position)
     .bind(now)
-    .bind(folder_id)
-    .execute(pool)
+    .bind(scope.stored(folder_id)?)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2364,10 +2450,12 @@ pub async fn copy_attachment_row(
     position: i32,
     now: NaiveDateTime,
 ) -> Result<AttachmentRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, viewer.unwrap_or(0)).await?;
+    let mut __res: AttachmentRow = {
     let root_att_id = src.root_attachment_id.unwrap_or(src.id);
     let root_account_id = dest_folder.root_account_id.unwrap_or(0);
     sqlx::query_as(&format!(
-        "INSERT INTO public.attachments
+        "INSERT INTO attachments
             (context_type, context_id, root_account_id, folder_id, user_id,
              filename, display_name, content_type, uuid, locked, file_state,
              workflow_state, position, category, root_attachment_id, size, md5,
@@ -2382,8 +2470,8 @@ pub async fn copy_attachment_row(
     .bind(&dest_folder.context_type)
     .bind(dest_folder.context_id)
     .bind(root_account_id)
-    .bind(dest_folder.id)
-    .bind(viewer)
+    .bind(scope.stored(dest_folder.id)?)
+    .bind(scope.stored_opt(viewer)?)
     .bind(&src.filename)
     .bind(display_name)
     .bind(&src.content_type)
@@ -2397,8 +2485,21 @@ pub async fn copy_attachment_row(
     .bind(&src.encoding)
     .bind(&src.media_entry_id)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.context_id = scope.returned_opt(__res.context_id)?;
+    __res.folder_id = scope.returned_opt(__res.folder_id)?;
+    __res.user_id = scope.returned_opt(__res.user_id)?;
+    __res.root_attachment_id = scope.returned_opt(__res.root_attachment_id)?;
+    __res.cloned_item_id = scope.returned_opt(__res.cloned_item_id)?;
+    __res.replacement_attachment_id = scope.returned_opt(__res.replacement_attachment_id)?;
+    __res.usage_rights_id = scope.returned_opt(__res.usage_rights_id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Updates an attachment's editable metadata fields and returns the updated row.
@@ -2416,15 +2517,15 @@ pub async fn update_attachment_metadata(
     duration: Option<DurationChange>,
     now: NaiveDateTime,
 ) -> Result<AttachmentRow, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, folder_id.unwrap_or(0)).await?;
     let att = sqlx::query_as::<_, AttachmentRow>(&format!(
-        "UPDATE public.attachments
+        "UPDATE attachments
          SET folder_id = $1, display_name = $2, lock_at = $3, unlock_at = $4,
              locked = $5, file_state = $6, visibility_level = $7, updated_at = $8
          WHERE id = $9
          RETURNING {ATTACHMENT_COLS}"
     ))
-    .bind(folder_id)
+    .bind(scope.stored_opt(folder_id)?)
     .bind(display_name)
     .bind(lock_at)
     .bind(unlock_at)
@@ -2432,8 +2533,8 @@ pub async fn update_attachment_metadata(
     .bind(file_state)
     .bind(visibility_level)
     .bind(now)
-    .bind(attachment_id)
-    .fetch_one(&mut *tx)
+    .bind(scope.stored(attachment_id)?)
+    .fetch_one(&mut *scope.tx)
     .await?;
     // ContentTag.update_for synchronizes publication state but preserves
     // the custom title of each Attachment item. Touch every parent module.
@@ -2447,23 +2548,33 @@ pub async fn update_attachment_metadata(
         };
         sqlx::query(
             "WITH tags AS (
-               UPDATE public.content_tags SET workflow_state = $2, updated_at = $3
+               UPDATE content_tags SET workflow_state = $2, updated_at = $3
                WHERE content_type = 'Attachment' AND content_id = $1 AND workflow_state <> 'deleted'
                RETURNING context_module_id
              )
-             UPDATE public.context_modules SET updated_at = $3 WHERE id IN (SELECT context_module_id FROM tags)",
+             UPDATE context_modules SET updated_at = $3 WHERE id IN (SELECT context_module_id FROM tags)",
         )
         .bind(att.id)
         .bind(state)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
     }
     if let Some(change) = duration {
-        save_attachment_duration(&mut tx, &att, change, now).await?;
+        save_attachment_duration(&mut scope.tx, &att, change, now).await?;
     }
-    tx.commit().await?;
-    Ok(att)
+    let mut __res = att;
+    __res.id = scope.returned(__res.id)?;
+    __res.context_id = scope.returned_opt(__res.context_id)?;
+    __res.folder_id = scope.returned_opt(__res.folder_id)?;
+    __res.user_id = scope.returned_opt(__res.user_id)?;
+    __res.root_attachment_id = scope.returned_opt(__res.root_attachment_id)?;
+    __res.cloned_item_id = scope.returned_opt(__res.cloned_item_id)?;
+    __res.replacement_attachment_id = scope.returned_opt(__res.replacement_attachment_id)?;
+    __res.usage_rights_id = scope.returned_opt(__res.usage_rights_id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Filters a list of attachment IDs to those active (non-deleted) in a context.
@@ -2554,21 +2665,22 @@ pub async fn upsert_purgatory(
     deleted_by_user_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, deleted_by_user_id.unwrap_or(0)).await?;
     let old_filename = att.filename.as_deref().unwrap_or("");
     let existing: Option<i64> =
-        sqlx::query_scalar("SELECT id FROM public.purgatories WHERE attachment_id = $1 LIMIT 1")
-            .bind(att.id)
-            .fetch_optional(pool)
+        sqlx::query_scalar("SELECT id FROM purgatories WHERE attachment_id = $1 LIMIT 1")
+            .bind(scope.stored(att.id)?)
+            .fetch_optional(&mut *scope.tx)
             .await?;
     if let Some(pid) = existing {
         sqlx::query(
-            "UPDATE public.purgatories
+            "UPDATE purgatories
              SET deleted_by_user_id = $1, old_filename = $2, old_display_name = $3,
                  old_content_type = $4, old_workflow_state = $5, old_file_state = $6,
                  new_instfs_uuid = NULL, workflow_state = 'active', updated_at = $7
              WHERE id = $8",
         )
-        .bind(deleted_by_user_id)
+        .bind(scope.stored_opt(deleted_by_user_id)?)
         .bind(old_filename)
         .bind(&att.display_name)
         .bind(&att.content_type)
@@ -2576,27 +2688,28 @@ pub async fn upsert_purgatory(
         .bind(&att.file_state)
         .bind(now)
         .bind(pid)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
     } else {
         sqlx::query(
-            "INSERT INTO public.purgatories
+            "INSERT INTO purgatories
                 (attachment_id, deleted_by_user_id, old_filename, old_display_name,
                  old_content_type, old_workflow_state, old_file_state, new_instfs_uuid,
                  workflow_state, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, 'active', $8, $8)",
         )
-        .bind(att.id)
-        .bind(deleted_by_user_id)
+        .bind(scope.stored(att.id)?)
+        .bind(scope.stored_opt(deleted_by_user_id)?)
         .bind(old_filename)
         .bind(&att.display_name)
         .bind(&att.content_type)
         .bind(&att.workflow_state)
         .bind(&att.file_state)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
     }
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2609,43 +2722,45 @@ pub async fn replace_attachment_and_children(
     md5: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, root_att_id).await?;
     let canvadoc_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.canvadocs
+        "SELECT id FROM canvadocs
          WHERE attachment_id IN (
-             SELECT id FROM public.attachments WHERE id = $1 OR root_attachment_id = $1
+             SELECT id FROM attachments WHERE id = $1 OR root_attachment_id = $1
          )",
     )
-    .bind(root_att_id)
-    .fetch_all(pool)
+    .bind(scope.stored(root_att_id)?)
+    .fetch_all(&mut *scope.tx)
     .await?;
     if !canvadoc_ids.is_empty() {
-        sqlx::query("DELETE FROM public.canvadocs_submissions WHERE canvadoc_id = ANY($1)")
+        sqlx::query("DELETE FROM canvadocs_submissions WHERE canvadoc_id = ANY($1)")
             .bind(&canvadoc_ids)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
         sqlx::query(
-            "DELETE FROM public.anonymous_or_moderation_events WHERE canvadoc_id = ANY($1)",
+            "DELETE FROM anonymous_or_moderation_events WHERE canvadoc_id = ANY($1)",
         )
         .bind(&canvadoc_ids)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
-        sqlx::query("DELETE FROM public.canvadocs WHERE id = ANY($1)")
+        sqlx::query("DELETE FROM canvadocs WHERE id = ANY($1)")
             .bind(&canvadoc_ids)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
     }
     sqlx::query(
-        "UPDATE public.attachments
+        "UPDATE attachments
          SET filename = 'file_removed.pdf', display_name = 'file_removed.pdf',
              content_type = 'application/pdf', size = $2, md5 = $3, updated_at = $4
          WHERE id = $1 OR root_attachment_id = $1",
     )
-    .bind(root_att_id)
+    .bind(scope.stored(root_att_id)?)
     .bind(size)
     .bind(md5)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2655,16 +2770,23 @@ async fn ensure_cloned_item(
     item_id: i64,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, item_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.cloned_items (original_item_id, original_item_type, created_at, updated_at)
+        "INSERT INTO cloned_items (original_item_id, original_item_type, created_at, updated_at)
          VALUES ($1, $2, $3, $3)
          RETURNING id",
     )
-    .bind(item_id)
+    .bind(scope.stored(item_id)?)
     .bind(item_type)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Recursively clones `src_folder` (and all its active subfolders and active files)
@@ -2701,14 +2823,14 @@ pub fn clone_folder<'a>(
             Some(cid) => cid,
             None => {
                 let cid = ensure_cloned_item(pool, "Folder", src_folder.id, now).await?;
-                sqlx::query("UPDATE public.folders SET cloned_item_id = $1,
+                { let mut scope = crate::shards::WriteScope::for_parent(pool, src_folder.id).await?; let __r = sqlx::query("UPDATE folders SET cloned_item_id = $1,
                              updated_at = CASE WHEN $3 THEN $4 ELSE updated_at END WHERE id = $2")
                     .bind(cid)
-                    .bind(src_folder.id)
+                    .bind(scope.stored(src_folder.id)?)
                     .bind(touch_source)
                     .bind(now)
-                    .execute(pool)
-                    .await?;
+                    .execute(&mut *scope.tx)
+                    .await?; scope.tx.commit().await?; __r };
                 cid
             }
         };
@@ -2759,8 +2881,8 @@ pub fn clone_folder<'a>(
         };
         let pos = next_folder_position(pool, dest_parent.id).await?;
         let dest_root_account_id = dest_parent.root_account_id.unwrap_or(0);
-        let new_folder: FolderRow = sqlx::query_as(&format!(
-            "INSERT INTO public.folders
+        let new_folder: FolderRow = { let mut scope = crate::shards::WriteScope::for_parent(pool, src_folder.id).await?; let __r = sqlx::query_as(&format!(
+            "INSERT INTO folders
                 (name, full_name, context_id, context_type, parent_folder_id,
                  root_account_id, workflow_state, locked, lock_at, unlock_at,
                  position, submission_context_code, cloned_item_id, unique_type,
@@ -2772,7 +2894,7 @@ pub fn clone_folder<'a>(
         .bind(&full_name)
         .bind(dest_parent.context_id)
         .bind(&dest_parent.context_type)
-        .bind(dest_parent.id)
+        .bind(scope.stored(dest_parent.id)?)
         .bind(dest_root_account_id)
         .bind(&src_folder.workflow_state)
         .bind(src_folder.locked)
@@ -2783,8 +2905,8 @@ pub fn clone_folder<'a>(
         .bind(cloned_item_id)
         .bind(&unique_type)
         .bind(now)
-        .fetch_one(pool)
-        .await?;
+        .fetch_one(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
 
         // Clone active subfolders first (matches Folder#subcontent order)
         let sub_folders: Vec<FolderRow> = sqlx::query_as(&format!(
@@ -2821,17 +2943,17 @@ pub fn clone_folder<'a>(
                 Some(cid) => cid,
                 None => {
                     let cid = ensure_cloned_item(pool, "Attachment", f.id, now).await?;
-                    sqlx::query("UPDATE public.attachments SET cloned_item_id = $1 WHERE id = $2")
+                    { let mut scope = crate::shards::WriteScope::for_parent(pool, src_folder.id).await?; let __r = sqlx::query("UPDATE attachments SET cloned_item_id = $1 WHERE id = $2")
                         .bind(cid)
                         .bind(f.id)
-                        .execute(pool)
-                        .await?;
+                        .execute(&mut *scope.tx)
+                        .await?; scope.tx.commit().await?; __r };
                     cid
                 }
             };
             let root_att_id = f.root_attachment_id.unwrap_or(f.id);
-            sqlx::query(
-                "INSERT INTO public.attachments
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, src_folder.id).await?; let __r = sqlx::query(
+                "INSERT INTO attachments
                     (context_type, context_id, root_account_id, folder_id, user_id,
                      filename, display_name, content_type, uuid, locked, lock_at, unlock_at,
                      file_state, workflow_state, position, category, root_attachment_id,
@@ -2867,8 +2989,8 @@ pub fn clone_folder<'a>(
             .bind(&f.media_entry_id)
             .bind(&f.visibility_level)
             .bind(now)
-            .execute(pool)
-            .await?;
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
             att_pos += 1;
         }
 
@@ -3091,12 +3213,12 @@ pub async fn save_attachment_duration(
 ) -> Result<(), sqlx::Error> {
     match change {
         DurationChange::Replace(seconds) => {
-            sqlx::query("DELETE FROM public.estimated_durations WHERE attachment_id = $1")
+            sqlx::query("DELETE FROM estimated_durations WHERE attachment_id = $1")
                 .bind(att.id)
                 .execute(&mut *conn)
                 .await?;
             sqlx::query(
-                "INSERT INTO public.estimated_durations (duration, attachment_id, root_account_id, created_at, updated_at)
+                "INSERT INTO estimated_durations (duration, attachment_id, root_account_id, created_at, updated_at)
                  VALUES (make_interval(secs => $1), $2, $3, $4, $4)",
             )
             .bind(seconds)
@@ -3108,7 +3230,7 @@ pub async fn save_attachment_duration(
         }
         DurationChange::Update(id, seconds) => {
             sqlx::query(
-                "UPDATE public.estimated_durations SET duration = make_interval(secs => $1), updated_at = $2
+                "UPDATE estimated_durations SET duration = make_interval(secs => $1), updated_at = $2
                  WHERE id = $3 AND attachment_id = $4 AND duration IS DISTINCT FROM make_interval(secs => $1)",
             )
             .bind(seconds)
@@ -3119,7 +3241,7 @@ pub async fn save_attachment_duration(
             .await?;
         }
         DurationChange::Destroy(id) => {
-            sqlx::query("DELETE FROM public.estimated_durations WHERE id = $1 AND attachment_id = $2")
+            sqlx::query("DELETE FROM estimated_durations WHERE id = $1 AND attachment_id = $2")
                 .bind(id)
                 .bind(att.id)
                 .execute(conn)
@@ -3197,11 +3319,11 @@ pub async fn clone_attachment_into(
         Some(c) => c,
         None => {
             let c = ensure_cloned_item(pool, "Attachment", source_id, now).await?;
-            sqlx::query("UPDATE public.attachments SET cloned_item_id = $1 WHERE id = $2")
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?; let __r = sqlx::query("UPDATE attachments SET cloned_item_id = $1 WHERE id = $2")
                 .bind(c)
-                .bind(source_id)
-                .execute(pool)
-                .await?;
+                .bind(scope.stored(source_id)?)
+                .execute(&mut *scope.tx)
+                .await?; scope.tx.commit().await?; __r };
             c
         }
     };
@@ -3221,8 +3343,8 @@ pub async fn clone_attachment_into(
     if existing.is_some() {
         return Ok(existing);
     }
-    let row: (i64, String) = sqlx::query_as(
-        "INSERT INTO public.attachments \
+    let row: (i64, String) = { let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?; let __r = sqlx::query_as(
+        "INSERT INTO attachments \
            (context_id, context_type, size, folder_id, content_type, filename, uuid, display_name, \
             created_at, updated_at, workflow_state, user_id, locked, file_state, deleted_at, position, \
             lock_at, unlock_at, could_be_locked, root_attachment_id, cloned_item_id, migration_id, \
@@ -3235,19 +3357,19 @@ pub async fn clone_attachment_into(
             s.namespace, s.media_entry_id, s.md5, s.encoding, s.need_notify, s.upload_error_message, \
             s.replacement_attachment_id, s.usage_rights_id, s.modified_at, s.viewed_at, s.instfs_uuid, \
             $8, s.category, s.word_count, s.visibility_level, s.only_visible_to_overrides \
-         FROM public.attachments s WHERE s.id = $1 \
+         FROM attachments s WHERE s.id = $1 \
          RETURNING id, uuid",
     )
-    .bind(source_id)
-    .bind(context_id)
+    .bind(scope.stored(source_id)?)
+    .bind(scope.stored(context_id)?)
     .bind(context_type)
     .bind(uuid)
     .bind(now)
     .bind(cloned_item_id)
     .bind(migration_key)
-    .bind(root_account_id)
-    .fetch_one(pool)
-    .await?;
+    .bind(scope.stored_opt(root_account_id)?)
+    .fetch_one(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
     Ok(Some(row))
 }
 
@@ -3271,15 +3393,18 @@ pub async fn update_attachment_word_count(
     word_count: i32,
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     let res = sqlx::query(
-        "UPDATE public.attachments SET word_count = $2, updated_at = $3 WHERE id = $1",
+        "UPDATE attachments SET word_count = $2, updated_at = $3 WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(word_count)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
-    Ok(res.rows_affected() > 0)
+    let __res = res.rows_affected() > 0;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Active root folders in a context matching `name`.
@@ -3406,8 +3531,10 @@ pub async fn insert_web_folder(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.folders
+        "INSERT INTO folders
             (name, full_name, context_type, context_id, parent_folder_id,
              workflow_state, locked, lock_at, unlock_at, position,
              root_account_id, created_at, updated_at)
@@ -3417,17 +3544,22 @@ pub async fn insert_web_folder(
     .bind(name)
     .bind(full_name)
     .bind(context_type)
-    .bind(context_id)
-    .bind(parent_folder_id)
+    .bind(scope.stored(context_id)?)
+    .bind(scope.stored(parent_folder_id)?)
     .bind(workflow_state)
     .bind(locked)
     .bind(lock_at)
     .bind(unlock_at)
     .bind(position)
-    .bind(root_account_id)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3444,24 +3576,26 @@ pub async fn update_web_folder(
     position: Option<i32>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, folder_id).await?;
     sqlx::query(
-        "UPDATE public.folders
+        "UPDATE folders
          SET name = $2, full_name = $3, parent_folder_id = $4, workflow_state = $5,
              locked = $6, lock_at = $7, unlock_at = $8, position = $9, updated_at = $10
          WHERE id = $1",
     )
-    .bind(folder_id)
+    .bind(scope.stored(folder_id)?)
     .bind(name)
     .bind(full_name)
-    .bind(parent_folder_id)
+    .bind(scope.stored_opt(parent_folder_id)?)
     .bind(workflow_state)
     .bind(locked)
     .bind(lock_at)
     .bind(unlock_at)
     .bind(position)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -3593,15 +3727,15 @@ pub async fn promote_attachment(
     tx: &mut sqlx::PgConnection, id: i64, child: i64,
     instfs: Option<&str>, filename: Option<&str>, now: NaiveDateTime,
 ) -> Result<(i64, Option<String>, Option<i64>, bool), sqlx::Error> {
-        let promoted = sqlx::query_as("UPDATE public.attachments a
+        let promoted = sqlx::query_as("UPDATE attachments a
             SET root_attachment_id=NULL, filename=COALESCE($5,src.filename,a.filename),
                 size=src.size,md5=src.md5,content_type=COALESCE(a.content_type,src.content_type),
                 instfs_uuid=$3,workflow_state='processed',updated_at=$4
-            FROM public.attachments src WHERE src.id=$1 AND a.id=$2 AND a.root_attachment_id=src.id
+            FROM attachments src WHERE src.id=$1 AND a.id=$2 AND a.root_attachment_id=src.id
             RETURNING a.id,a.context_type,a.context_id,COALESCE(a.encoding IS NULL AND a.content_type LIKE '%text%'
               AND a.context_type<>'SisBatch',false)")
             .bind(id).bind(child).bind(instfs).bind(now).bind(filename).fetch_one(&mut *tx).await?;
-        sqlx::query("UPDATE public.attachments SET root_attachment_id=$2 WHERE root_attachment_id=$1")
+        sqlx::query("UPDATE attachments SET root_attachment_id=$2 WHERE root_attachment_id=$1")
             .bind(id).bind(child).execute(&mut *tx).await?;
     Ok(promoted)
 }
@@ -3612,27 +3746,31 @@ pub async fn purge_generated_attachment(
     pool: &PgPool, id: i64, broken: bool, promote: Option<i64>,
     instfs: Option<&str>, filename: Option<&str>, now: NaiveDateTime,
 ) -> Result<Option<(i64, Option<String>, Option<i64>, bool)>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let local_id = scope.stored(id)?;
     let mut promoted = None;
     if broken {
-        sqlx::query("UPDATE public.attachments SET root_attachment_id=NULL,file_state='broken'
-                     WHERE root_attachment_id=$1").bind(id).execute(&mut *tx).await?;
+        sqlx::query("UPDATE attachments SET root_attachment_id=NULL,file_state='broken'
+                     WHERE root_attachment_id=$1").bind(local_id).execute(&mut *scope.tx).await?;
     } else if let Some(child) = promote {
-        promoted = Some(promote_attachment(&mut tx, id, child, instfs, filename, now).await?);
+        let local_child = scope.stored(child)?;
+        let (pid, ctx_type, ctx_id, flag) =
+            promote_attachment(&mut scope.tx, local_id, local_child, instfs, filename, now).await?;
+        promoted = Some((scope.returned(pid)?, ctx_type, scope.returned_opt(ctx_id)?, flag));
     }
     for sql in [
-        "UPDATE public.attachments a SET position=a.position-1 FROM public.attachments removed
+        "UPDATE attachments a SET position=a.position-1 FROM attachments removed
          WHERE removed.id=$1 AND a.folder_id IS NOT DISTINCT FROM removed.folder_id AND a.position>removed.position",
-        "DELETE FROM public.media_tracks WHERE attachment_id=$1",
-        "DELETE FROM public.estimated_durations WHERE attachment_id=$1",
-        "DELETE FROM public.lti_asset_reports WHERE lti_asset_id IN
-           (SELECT id FROM public.lti_assets WHERE attachment_id=$1)",
-        "DELETE FROM public.lti_assets WHERE attachment_id=$1",
-        "DELETE FROM public.attachments WHERE id=$1",
+        "DELETE FROM media_tracks WHERE attachment_id=$1",
+        "DELETE FROM estimated_durations WHERE attachment_id=$1",
+        "DELETE FROM lti_asset_reports WHERE lti_asset_id IN
+           (SELECT id FROM lti_assets WHERE attachment_id=$1)",
+        "DELETE FROM lti_assets WHERE attachment_id=$1",
+        "DELETE FROM attachments WHERE id=$1",
     ] {
-        sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+        sqlx::query(sql).bind(local_id).execute(&mut *scope.tx).await?;
     }
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(promoted)
 }
 
@@ -3683,13 +3821,19 @@ pub async fn merged_user_exists(pool: &PgPool, user_id: i64) -> Result<bool, sql
 
 /// `folder.parent_folder = parent; folder.save` with nothing else changed.
 pub async fn set_folder_parent(pool: &PgPool, folder_id: i64, parent_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.folders SET parent_folder_id = $2, updated_at = $3 WHERE id = $1")
-        .bind(folder_id)
-        .bind(parent_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, folder_id).await?;
+    let __res = {
+    sqlx::query("UPDATE folders SET parent_folder_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(folder_id)?)
+        .bind(scope.stored(parent_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(|_| ())
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `Attachment.make_unique_filename` (`app/models/attachment.rb:2315-2334`).

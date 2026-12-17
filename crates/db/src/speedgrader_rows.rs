@@ -303,11 +303,13 @@ pub async fn mark_assignment_grades_published(
     assignment_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.assignments SET grades_published_at = $1, updated_at = $1 WHERE id = $2")
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
+    sqlx::query("UPDATE assignments SET grades_published_at = $1, updated_at = $1 WHERE id = $2")
         .bind(now)
-        .bind(assignment_id)
-        .execute(pool)
+        .bind(scope.stored(assignment_id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -369,19 +371,28 @@ pub async fn create_moderation_grader(
     slot_taken: bool,
     now: NaiveDateTime,
 ) -> Result<ModerationGraderRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
+    let mut __res = {
     sqlx::query_as::<_, ModerationGraderRow>(
-        "INSERT INTO public.moderation_graders
+        "INSERT INTO moderation_graders
             (assignment_id, user_id, anonymous_id, slot_taken, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $5)
          RETURNING id, anonymous_id, assignment_id, user_id, slot_taken, NULL::varchar AS user_name",
     )
-    .bind(assignment_id)
-    .bind(user_id)
+    .bind(scope.stored(assignment_id)?)
+    .bind(scope.stored(user_id)?)
     .bind(anonymous_id)
     .bind(slot_taken)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.assignment_id = scope.returned(__res.assignment_id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_moderation_grader_slot(
@@ -390,12 +401,14 @@ pub async fn update_moderation_grader_slot(
     slot_taken: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.moderation_graders SET slot_taken = $1, updated_at = $2 WHERE id = $3")
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE moderation_graders SET slot_taken = $1, updated_at = $2 WHERE id = $3")
         .bind(slot_taken)
         .bind(now)
-        .bind(id)
-        .execute(pool)
+        .bind(scope.stored(id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -501,23 +514,33 @@ pub async fn insert_provisional_grade(
     graded_anonymously: Option<bool>,
     now: NaiveDateTime,
 ) -> Result<ProvisionalGradeRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, submission_id).await?;
+    let mut __res = {
     sqlx::query_as::<_, ProvisionalGradeRow>(
-        "INSERT INTO public.moderated_grading_provisional_grades
+        "INSERT INTO moderated_grading_provisional_grades
             (submission_id, scorer_id, final, score, grade, graded_at, graded_anonymously, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
          RETURNING id, grade, score, graded_at, scorer_id, submission_id, created_at, updated_at,
                    final, source_provisional_grade_id, graded_anonymously",
     )
-    .bind(submission_id)
-    .bind(scorer_id)
+    .bind(scope.stored(submission_id)?)
+    .bind(scope.stored(scorer_id)?)
     .bind(is_final)
     .bind(score)
     .bind(grade)
     .bind(graded_at)
     .bind(graded_anonymously)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.scorer_id = scope.returned(__res.scorer_id)?;
+    __res.submission_id = scope.returned(__res.submission_id)?;
+    __res.source_provisional_grade_id = scope.returned_opt(__res.source_provisional_grade_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_provisional_grade_score(
@@ -528,8 +551,10 @@ pub async fn update_provisional_grade_score(
     graded_at: Option<NaiveDateTime>,
     now: NaiveDateTime,
 ) -> Result<ProvisionalGradeRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, pg_id).await?;
+    let mut __res = {
     sqlx::query_as::<_, ProvisionalGradeRow>(
-        "UPDATE public.moderated_grading_provisional_grades
+        "UPDATE moderated_grading_provisional_grades
          SET score = $1, grade = $2, graded_at = $3, updated_at = $4
          WHERE id = $5
          RETURNING id, grade, score, graded_at, scorer_id, submission_id, created_at, updated_at,
@@ -539,23 +564,33 @@ pub async fn update_provisional_grade_score(
     .bind(grade)
     .bind(graded_at)
     .bind(now)
-    .bind(pg_id)
-    .fetch_one(pool)
+    .bind(scope.stored(pg_id)?)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.scorer_id = scope.returned(__res.scorer_id)?;
+    __res.submission_id = scope.returned(__res.submission_id)?;
+    __res.source_provisional_grade_id = scope.returned_opt(__res.source_provisional_grade_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn delete_non_permanent_moderation_ignores(
     pool: &PgPool,
     assignment_id: i64,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
     sqlx::query(
-        "DELETE FROM public.ignores
+        "DELETE FROM ignores
          WHERE asset_type = 'Assignment' AND asset_id = $1
            AND purpose = 'moderation' AND (permanent = false OR permanent IS NULL)",
     )
-    .bind(assignment_id)
-    .execute(pool)
+    .bind(scope.stored(assignment_id)?)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -626,17 +661,27 @@ pub async fn create_selection(
     student_id: i64,
     now: NaiveDateTime,
 ) -> Result<ModerationSelectionRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
+    let mut __res = {
     sqlx::query_as::<_, ModerationSelectionRow>(
-        "INSERT INTO public.moderated_grading_selections
+        "INSERT INTO moderated_grading_selections
             (assignment_id, student_id, created_at, updated_at)
          VALUES ($1, $2, $3, $3)
          RETURNING id, assignment_id, student_id, selected_provisional_grade_id, created_at, updated_at",
     )
-    .bind(assignment_id)
-    .bind(student_id)
+    .bind(scope.stored(assignment_id)?)
+    .bind(scope.stored(student_id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.assignment_id = scope.returned(__res.assignment_id)?;
+    __res.student_id = scope.returned(__res.student_id)?;
+    __res.selected_provisional_grade_id = scope.returned_opt(__res.selected_provisional_grade_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_selection_grade<'e, E>(
@@ -649,7 +694,7 @@ where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
     sqlx::query(
-        "UPDATE public.moderated_grading_selections
+        "UPDATE moderated_grading_selections
          SET selected_provisional_grade_id = $1, updated_at = $2
          WHERE id = $3",
     )
@@ -674,7 +719,7 @@ where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
     sqlx::query(
-        "INSERT INTO public.anonymous_or_moderation_events
+        "INSERT INTO anonymous_or_moderation_events
             (assignment_id, submission_id, user_id, event_type, payload, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5::jsonb, $6, $6)",
     )
@@ -876,7 +921,7 @@ where
     if submission_ids.is_empty() {
         return Ok(());
     }
-    sqlx::query("UPDATE public.submissions SET updated_at = $1 WHERE id = ANY($2)")
+    sqlx::query("UPDATE submissions SET updated_at = $1 WHERE id = ANY($2)")
         .bind(now)
         .bind(submission_ids)
         .execute(exec)
@@ -1246,17 +1291,19 @@ pub async fn upsert_user_pref_sub_key(
     sub_key_json: &str,
     value: &str,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
     sqlx::query(
-        "INSERT INTO public.user_preference_values (user_id, key, sub_key, value)
+        "INSERT INTO user_preference_values (user_id, key, sub_key, value)
          VALUES ($1, $2, $3, $4)
          ON CONFLICT (user_id, key, sub_key) DO UPDATE SET value = EXCLUDED.value",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(key)
     .bind(sub_key_json)
     .bind(value)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1266,12 +1313,14 @@ pub async fn update_user_preferences_yaml(
     preferences_yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET preferences = $1, updated_at = $2 WHERE id = $3")
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    sqlx::query("UPDATE users SET preferences = $1, updated_at = $2 WHERE id = $3")
         .bind(preferences_yaml)
         .bind(now)
-        .bind(user_id)
-        .execute(pool)
+        .bind(scope.stored(user_id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1530,8 +1579,8 @@ pub async fn insert_rubric_assessment(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<SgRubricAssessment, sqlx::Error> {
-    let row = sqlx::query_as::<_, SgRubricAssessment>(
-        "INSERT INTO public.rubric_assessments
+    let row = { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?; let __r = sqlx::query_as::<_, SgRubricAssessment>(
+        "INSERT INTO rubric_assessments
             (user_id, rubric_id, rubric_association_id, score, data, artifact_id, artifact_type,
              assessment_type, assessor_id, artifact_attempt, hide_points, root_account_id,
              created_at, updated_at)
@@ -1540,21 +1589,21 @@ pub async fn insert_rubric_assessment(
                    updated_at, artifact_id, artifact_type, assessment_type, assessor_id,
                    artifact_attempt, hide_points, root_account_id",
     )
-    .bind(user_id)
-    .bind(rubric_id)
-    .bind(rubric_association_id)
+    .bind(scope.stored(user_id)?)
+    .bind(scope.stored(rubric_id)?)
+    .bind(scope.stored(rubric_association_id)?)
     .bind(score)
     .bind(data_yaml)
-    .bind(artifact_id)
+    .bind(scope.stored(artifact_id)?)
     .bind(artifact_type)
     .bind(assessment_type)
-    .bind(assessor_id)
+    .bind(scope.stored(assessor_id)?)
     .bind(artifact_attempt)
     .bind(hide_points)
-    .bind(root_account_id)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .fetch_one(pool)
-    .await?;
+    .fetch_one(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
     version_rubric_assessment(pool, row.id, None, now).await?;
     Ok(row)
 }
@@ -1574,8 +1623,8 @@ pub async fn update_rubric_assessment(
     now: NaiveDateTime,
 ) -> Result<SgRubricAssessment, sqlx::Error> {
     let before = rubric_assessment_attrs(pool, id).await?;
-    let row = sqlx::query_as::<_, SgRubricAssessment>(
-        "UPDATE public.rubric_assessments
+    let row = { let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?; let __r = sqlx::query_as::<_, SgRubricAssessment>(
+        "UPDATE rubric_assessments
          SET assessor_id = $1, score = $2, data = $3, artifact_attempt = $4,
              hide_points = $5, updated_at = $6
          WHERE id = $7
@@ -1583,15 +1632,15 @@ pub async fn update_rubric_assessment(
                    updated_at, artifact_id, artifact_type, assessment_type, assessor_id,
                    artifact_attempt, hide_points, root_account_id",
     )
-    .bind(assessor_id)
+    .bind(scope.stored(assessor_id)?)
     .bind(score)
     .bind(data_yaml)
     .bind(artifact_attempt)
     .bind(hide_points)
     .bind(now)
-    .bind(id)
-    .fetch_one(pool)
-    .await?;
+    .bind(scope.stored(id)?)
+    .fetch_one(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
     // `check_if_changes_are_worth_versioning` runs before `htmlify_rating_comments`,
     // so assigned ratings with comments differ from the stored ones (which
     // carry `comments_html`).
@@ -1731,44 +1780,46 @@ pub async fn complete_assessment_request(
     was_assigned: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, rubric_assessment_id).await?;
     sqlx::query(
-        "UPDATE public.assessment_requests
+        "UPDATE assessment_requests
          SET rubric_assessment_id = $1,
              assessor_id = $2,
              workflow_state = 'completed',
              updated_at = $3
          WHERE id = $4",
     )
-    .bind(rubric_assessment_id)
-    .bind(assessor_id)
+    .bind(scope.stored(rubric_assessment_id)?)
+    .bind(scope.stored(assessor_id)?)
     .bind(now)
-    .bind(ar_id)
-    .execute(pool)
+    .bind(scope.stored(ar_id)?)
+    .execute(&mut *scope.tx)
     .await?;
 
     sqlx::query(
-        "DELETE FROM public.ignores
+        "DELETE FROM ignores
          WHERE asset_type = 'AssessmentRequest' AND asset_id = $1 AND user_id = $2",
     )
-    .bind(ar_id)
-    .bind(assessor_id)
-    .execute(pool)
+    .bind(scope.stored(ar_id)?)
+    .bind(scope.stored(assessor_id)?)
+    .execute(&mut *scope.tx)
     .await?;
 
     if was_assigned {
         sqlx::query(
-            "UPDATE public.planner_overrides
+            "UPDATE planner_overrides
              SET marked_complete = true, updated_at = $1
              WHERE plannable_type = 'AssessmentRequest'
                AND plannable_id = $2
                AND user_id = $3",
         )
         .bind(now)
-        .bind(ar_id)
-        .bind(assessor_id)
-        .execute(pool)
+        .bind(scope.stored(ar_id)?)
+        .bind(scope.stored(assessor_id)?)
+        .execute(&mut *scope.tx)
         .await?;
     }
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1918,8 +1969,8 @@ pub async fn upsert_rubric_outcome_result(
 ) -> Result<i64, sqlx::Error> {
     let context_code = format!("{}_{}", r.context_type.to_lowercase(), r.context_id);
     if let Some(id) = existing_id {
-        sqlx::query(
-            "UPDATE public.learning_outcome_results
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, existing_id.unwrap_or(0)).await?; let __r = sqlx::query(
+            "UPDATE learning_outcome_results
              SET workflow_state = 'active',
                  learning_outcome_id = $2,
                  user_uuid = COALESCE($3, user_uuid),
@@ -1946,13 +1997,13 @@ pub async fn upsert_rubric_outcome_result(
              WHERE id = $1",
         )
         .bind(id)
-        .bind(r.learning_outcome_id)
+        .bind(scope.stored(r.learning_outcome_id)?)
         .bind(r.user_uuid)
         .bind(r.title)
         .bind(r.context_type)
-        .bind(r.context_id)
+        .bind(scope.stored(r.context_id)?)
         .bind(&context_code)
-        .bind(r.artifact_id)
+        .bind(scope.stored(r.artifact_id)?)
         .bind(r.score)
         .bind(r.possible)
         .bind(r.percent)
@@ -1962,14 +2013,14 @@ pub async fn upsert_rubric_outcome_result(
         .bind(r.assessed_at)
         .bind(r.hide_points)
         .bind(r.hidden)
-        .bind(r.root_account_id)
+        .bind(scope.stored(r.root_account_id)?)
         .bind(r.now)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
         Ok(id)
     } else {
-        sqlx::query_scalar::<_, i64>(
-            "INSERT INTO public.learning_outcome_results (
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, existing_id.unwrap_or(0)).await?; let __r = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO learning_outcome_results (
                  content_tag_id, learning_outcome_id, user_id, user_uuid, title,
                  context_type, context_id, context_code,
                  association_type, association_id,
@@ -1992,16 +2043,16 @@ pub async fn upsert_rubric_outcome_result(
              )
              RETURNING id",
         )
-        .bind(r.content_tag_id)
-        .bind(r.learning_outcome_id)
-        .bind(r.user_id)
+        .bind(scope.stored(r.content_tag_id)?)
+        .bind(scope.stored(r.learning_outcome_id)?)
+        .bind(scope.stored(r.user_id)?)
         .bind(r.user_uuid)
         .bind(r.title)
         .bind(r.context_type)
-        .bind(r.context_id)
+        .bind(scope.stored(r.context_id)?)
         .bind(&context_code)
-        .bind(r.association_id)
-        .bind(r.artifact_id)
+        .bind(scope.stored(r.association_id)?)
+        .bind(scope.stored(r.artifact_id)?)
         .bind(r.score)
         .bind(r.possible)
         .bind(r.percent)
@@ -2011,10 +2062,10 @@ pub async fn upsert_rubric_outcome_result(
         .bind(r.assessed_at)
         .bind(r.hide_points)
         .bind(r.hidden)
-        .bind(r.root_account_id)
+        .bind(scope.stored(r.root_account_id)?)
         .bind(r.now)
-        .fetch_one(pool)
-        .await
+        .fetch_one(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; Ok(__r) }
     }
 }
 
@@ -2025,20 +2076,20 @@ pub async fn clear_submissions_graded_anonymously(
     if submission_ids.is_empty() {
         return Ok(());
     }
-    sqlx::query("UPDATE public.submissions SET graded_anonymously = NULL WHERE id = ANY($1)")
-        .bind(submission_ids)
-        .execute(pool)
-        .await?;
+    { let mut scope = crate::shards::WriteScope::for_any(pool, submission_ids).await?; let __r = sqlx::query("UPDATE submissions SET graded_anonymously = NULL WHERE id = ANY($1)")
+        .bind(scope.stored_slice(submission_ids)?)
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     // Match `SimplyVersioned` updating the latest version in-place when grading
     // without explicit versioning (first grade) and reflecting `graded_anonymously: nil`.
     for &sub_id in submission_ids {
         if let Some(full) = crate::submissions_grading::load_submission_by_id(pool, sub_id).await? {
             let yaml_body = full.to_version_yaml();
-            sqlx::query(
-                "UPDATE public.versions
+            { let mut scope = crate::shards::WriteScope::for_any(pool, submission_ids).await?; let __r = sqlx::query(
+                "UPDATE versions
                  SET yaml = $2
                  WHERE id = (
-                     SELECT id FROM public.versions
+                     SELECT id FROM versions
                      WHERE versionable_type = 'Submission' AND versionable_id = $1
                      ORDER BY number DESC, id DESC
                      LIMIT 1
@@ -2046,8 +2097,8 @@ pub async fn clear_submissions_graded_anonymously(
             )
             .bind(sub_id)
             .bind(&yaml_body)
-            .execute(pool)
-            .await?;
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
         }
     }
     Ok(())
@@ -2707,8 +2758,9 @@ pub async fn apply_provisional_grade_to_submission(
     workflow_state: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, sub_id).await?;
     sqlx::query(
-        "UPDATE public.submissions
+        "UPDATE submissions
          SET grade = $2,
              score = $3,
              published_grade = $2,
@@ -2721,15 +2773,16 @@ pub async fn apply_provisional_grade_to_submission(
              updated_at = $6
          WHERE id = $1",
     )
-    .bind(sub_id)
+    .bind(scope.stored(sub_id)?)
     .bind(grade)
     .bind(score)
     .bind(graded_anonymously)
-    .bind(scorer_id)
+    .bind(scope.stored(scorer_id)?)
     .bind(now)
     .bind(workflow_state)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2745,8 +2798,9 @@ pub async fn apply_rubric_grade_to_submission(
     set_posted_at: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, sub_id).await?;
     sqlx::query(
-        "UPDATE public.submissions
+        "UPDATE submissions
          SET grade = $2,
              score = $3,
              published_grade = $2,
@@ -2761,16 +2815,17 @@ pub async fn apply_rubric_grade_to_submission(
              updated_at = $6
          WHERE id = $1",
     )
-    .bind(sub_id)
+    .bind(scope.stored(sub_id)?)
     .bind(grade)
     .bind(score)
-    .bind(grader_id)
+    .bind(scope.stored(grader_id)?)
     .bind(graded_anonymously)
     .bind(now)
     .bind(workflow_state)
     .bind(set_posted_at)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2780,22 +2835,28 @@ pub async fn insert_submission_version(
     yaml_body: &str,
     now: NaiveDateTime,
 ) -> Result<i32, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, sub_id).await?;
+    let __res = {
     sqlx::query_scalar::<_, i32>(
         &format!(
-        "INSERT INTO public.{table} (versionable_id, versionable_type, number, yaml, created_at)
+        "INSERT INTO {table} (versionable_id, versionable_type, number, yaml, created_at)
          VALUES ($1, 'Submission',
-                 COALESCE((SELECT MAX(number) FROM public.versions
+                 COALESCE((SELECT MAX(number) FROM versions
                            WHERE versionable_id = $1 AND versionable_type = 'Submission'), 0) + 1,
                  $2, $3)
          RETURNING number",
         table = crate::assignment_versions::versions_table(sub_id),
     ),
     )
-    .bind(sub_id)
+    .bind(scope.stored(sub_id)?)
     .bind(yaml_body)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn max_submission_version_number(
@@ -2816,8 +2877,9 @@ pub async fn publish_provisional_comments(
     provisional_grade_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, provisional_grade_id).await?;
     sqlx::query(
-        "INSERT INTO public.submission_comments (
+        "INSERT INTO submission_comments (
              comment, submission_id, author_id, author_name, group_comment_id,
              created_at, updated_at, attachment_ids, assessment_request_id,
              media_comment_id, media_comment_type, context_id, context_type,
@@ -2830,13 +2892,14 @@ pub async fn publish_provisional_comments(
              media_comment_id, media_comment_type, context_id, context_type,
              cached_attachments, anonymous, teacher_only_comment, hidden,
              NULL, draft, edited_at, attempt, root_account_id, workflow_state
-         FROM public.submission_comments
+         FROM submission_comments
          WHERE provisional_grade_id = $1",
     )
-    .bind(provisional_grade_id)
+    .bind(scope.stored(provisional_grade_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2882,8 +2945,8 @@ pub async fn publish_provisional_rubric_assessments(
 
         if let Some((eid, hide_points)) = existing {
             let before = rubric_assessment_attrs(pool, eid).await?;
-            sqlx::query(
-                "UPDATE public.rubric_assessments
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, submission_id).await?; let __r = sqlx::query(
+                "UPDATE rubric_assessments
                  SET score = $2, data = $3, updated_at = $4
                  WHERE id = $1",
             )
@@ -2891,8 +2954,8 @@ pub async fn publish_provisional_rubric_assessments(
             .bind(ra.score)
             .bind(&ra.data)
             .bind(now)
-            .execute(pool)
-            .await?;
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
             // `publish_rubric_assessments!` assigns `score` and `data`
             version_rubric_assessment(pool, eid, Some((&before, &["score", "data"], false)), now).await?;
             published.push(PublishedRubricAssessment {
@@ -2901,27 +2964,27 @@ pub async fn publish_provisional_rubric_assessments(
                 hide_points,
             });
         } else {
-            let id: i64 = sqlx::query_scalar(
-                "INSERT INTO public.rubric_assessments (
+            let id: i64 = { let mut scope = crate::shards::WriteScope::for_parent(pool, submission_id).await?; let __raw = sqlx::query_scalar(
+                "INSERT INTO rubric_assessments (
                      user_id, rubric_id, rubric_association_id, score, data,
                      created_at, updated_at, artifact_id, artifact_type,
                      assessment_type, assessor_id, artifact_attempt, hide_points, root_account_id
                  ) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, 'Submission', $8, $9, $10, false, $11)
                  RETURNING id",
             )
-            .bind(student_id)
+            .bind(scope.stored(student_id)?)
             .bind(ra.rubric_id)
             .bind(ra.rubric_association_id)
             .bind(ra.score)
             .bind(&ra.data)
             .bind(now)
-            .bind(submission_id)
+            .bind(scope.stored(submission_id)?)
             .bind(&ra.assessment_type)
             .bind(ra.assessor_id)
             .bind(ra.artifact_attempt)
             .bind(ra.root_account_id)
-            .fetch_one(pool)
-            .await?;
+            .fetch_one(&mut *scope.tx)
+            .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; __r };
             version_rubric_assessment(pool, id, None, now).await?;
             // `rubric_assessments.build` leaves `hide_points` at its default
             published.push(PublishedRubricAssessment {
@@ -2964,8 +3027,9 @@ pub async fn insert_grade_change_record(
     grading_period_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
     sqlx::query(
-        "INSERT INTO public.auditor_grade_change_records (
+        "INSERT INTO auditor_grade_change_records (
              uuid, account_id, root_account_id, assignment_id, context_id, context_type,
              event_type, excused_after, excused_before, grade_after, grade_before,
              graded_anonymously, grader_id, points_possible_after, points_possible_before,
@@ -2980,26 +3044,27 @@ pub async fn insert_grade_change_record(
          )",
     )
     .bind(uuid)
-    .bind(account_id)
-    .bind(root_account_id)
-    .bind(assignment_id)
-    .bind(course_id)
+    .bind(scope.stored(account_id)?)
+    .bind(scope.stored(root_account_id)?)
+    .bind(scope.stored(assignment_id)?)
+    .bind(scope.stored(course_id)?)
     .bind(excused_after)
     .bind(excused_before)
     .bind(grade_after)
     .bind(grade_before)
     .bind(graded_anonymously)
-    .bind(grader_id)
+    .bind(scope.stored_opt(grader_id)?)
     .bind(points_possible)
     .bind(score_after)
     .bind(score_before)
-    .bind(student_id)
-    .bind(submission_id)
+    .bind(scope.stored(student_id)?)
+    .bind(scope.stored(submission_id)?)
     .bind(version_number)
     .bind(now)
-    .bind(grading_period_id)
-    .execute(pool)
+    .bind(scope.stored_opt(grading_period_id)?)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -3513,12 +3578,14 @@ pub async fn update_rubric_association_summary_data(
     summary_data_yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.rubric_associations SET summary_data = $2, updated_at = $3 WHERE id = $1")
-        .bind(assoc_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assoc_id).await?;
+    sqlx::query("UPDATE rubric_associations SET summary_data = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(assoc_id)?)
         .bind(summary_data_yaml)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -3530,21 +3597,22 @@ pub async fn ensure_grade_change_partition(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let table = crate::auditors::partition("auditor_grade_change_records", now);
-    let mut conn = pool.acquire().await?;
-    if crate::auditors::partition_exists(&mut conn, &table).await? {
+    let mut tx = crate::shards::begin_write(pool).await?;
+    if crate::auditors::partition_exists(&mut tx, &table).await? {
         return Ok(());
     }
     let y = now.year();
     let m = now.month();
     let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
     let ddl = format!(
-        "CREATE TABLE IF NOT EXISTS public.{table} (
-            LIKE public.auditor_grade_change_records INCLUDING ALL,
+        "CREATE TABLE IF NOT EXISTS {table} (
+            LIKE auditor_grade_change_records INCLUDING ALL,
             CHECK (created_at >= TIMESTAMP '{y:04}-{m:02}-01 00:00:00'
                    AND created_at < TIMESTAMP '{ny:04}-{nm:02}-01 00:00:00')
-        ) INHERITS (public.auditor_grade_change_records)"
+        ) INHERITS (auditor_grade_change_records)"
     );
-    sqlx::query(&ddl).execute(&mut *conn).await?;
+    sqlx::query(&ddl).execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -3883,26 +3951,26 @@ pub async fn update_peer_review_submission_after_destroy(
         (count, ts)
     };
     if completed_count < required {
-        sqlx::query(
-            "UPDATE public.submissions
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, pr_sub_id).await?; let __r = sqlx::query(
+            "UPDATE submissions
              SET workflow_state = 'unsubmitted', submitted_at = NULL, submission_type = NULL, updated_at = $2
              WHERE id = $1",
         )
         .bind(sub_id)
         .bind(now)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     } else if required > 0 {
         if let Some(correct_ts) = times.iter().take(required as usize).max().copied() {
             if cur_submitted_at != Some(correct_ts) {
-                sqlx::query(
-                    "UPDATE public.submissions SET submitted_at = $2, updated_at = $3 WHERE id = $1",
+                { let mut scope = crate::shards::WriteScope::for_parent(pool, pr_sub_id).await?; let __r = sqlx::query(
+                    "UPDATE submissions SET submitted_at = $2, updated_at = $3 WHERE id = $1",
                 )
                 .bind(sub_id)
                 .bind(correct_ts)
                 .bind(now)
-                .execute(pool)
-                .await?;
+                .execute(&mut *scope.tx)
+                .await?; scope.tx.commit().await?; __r };
             }
         }
     }
@@ -3929,12 +3997,14 @@ pub async fn update_version_yaml(
     yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.versions SET yaml = $2, updated_at = $3 WHERE id = $1")
-        .bind(version_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, version_id).await?;
+    sqlx::query("UPDATE versions SET yaml = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(version_id)?)
         .bind(yaml)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -3977,18 +4047,20 @@ pub async fn update_conflicting_lor_score(
     percent: Option<f64>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, lor_id).await?;
     sqlx::query(
-        "UPDATE public.learning_outcome_results \
+        "UPDATE learning_outcome_results \
          SET score = $2, possible = $3, percent = $4, updated_at = $5 \
          WHERE id = $1",
     )
-    .bind(lor_id)
+    .bind(scope.stored(lor_id)?)
     .bind(score)
     .bind(possible)
     .bind(percent)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -3996,9 +4068,11 @@ pub async fn insert_deleted_rubric_outcome_result(
     pool: &PgPool,
     r: &RubricOutcomeResultInput<'_>,
 ) -> Result<i64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, r.context_id).await?;
+    let __res = {
     let context_code = format!("{}_{}", r.context_type.to_lowercase(), r.context_id);
     sqlx::query_scalar(
-        "INSERT INTO public.learning_outcome_results (
+        "INSERT INTO learning_outcome_results (
              content_tag_id, learning_outcome_id, user_id, user_uuid, title,
              context_id, context_type, context_code,
              association_id, association_type, artifact_id, artifact_type,
@@ -4016,16 +4090,16 @@ pub async fn insert_deleted_rubric_outcome_result(
              'deleted', $20, $21, $21
          ) RETURNING id",
     )
-    .bind(r.content_tag_id)
-    .bind(r.learning_outcome_id)
-    .bind(r.user_id)
+    .bind(scope.stored(r.content_tag_id)?)
+    .bind(scope.stored(r.learning_outcome_id)?)
+    .bind(scope.stored(r.user_id)?)
     .bind(r.user_uuid)
     .bind(r.title)
-    .bind(r.context_id)
+    .bind(scope.stored(r.context_id)?)
     .bind(r.context_type)
     .bind(&context_code)
-    .bind(r.association_id)
-    .bind(r.artifact_id)
+    .bind(scope.stored(r.association_id)?)
+    .bind(scope.stored(r.artifact_id)?)
     .bind(r.score)
     .bind(r.possible)
     .bind(r.percent)
@@ -4035,10 +4109,15 @@ pub async fn insert_deleted_rubric_outcome_result(
     .bind(r.assessed_at)
     .bind(r.hide_points)
     .bind(r.hidden)
-    .bind(r.root_account_id)
+    .bind(scope.stored(r.root_account_id)?)
     .bind(r.now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn set_submissions_graded_anonymously(
@@ -4049,10 +4128,12 @@ pub async fn set_submissions_graded_anonymously(
     if submission_ids.is_empty() {
         return Ok(());
     }
-    sqlx::query("UPDATE public.submissions SET graded_anonymously = $2 WHERE id = ANY($1)")
-        .bind(submission_ids)
+
+    let mut scope = crate::shards::WriteScope::for_any(pool, submission_ids).await?;    sqlx::query("UPDATE submissions SET graded_anonymously = $2 WHERE id = ANY($1)")
+        .bind(scope.stored_slice(submission_ids)?)
         .bind(val)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }

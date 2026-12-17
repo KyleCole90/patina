@@ -104,8 +104,8 @@ pub async fn log_submit(
         let membership_type = crate::courses_rows::first_course_enrollment_type(pool, course_id, user_id).await?;
         let id: i64 = match existing {
             Some(id) => {
-                sqlx::query(
-                    "UPDATE public.asset_user_accesses
+                { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+                    "UPDATE asset_user_accesses
                      SET participate_score = COALESCE(participate_score, 0) + 1, action_level = 'participate',
                          last_access = $2, updated_at = $2,
                          asset_category = COALESCE(asset_category, $3), asset_group_code = COALESCE(asset_group_code, $4),
@@ -117,13 +117,13 @@ pub async fn log_submit(
                 .bind(asset_category)
                 .bind(asset_group_code)
                 .bind(membership_type.as_deref())
-                .execute(pool)
-                .await?;
+                .execute(&mut *scope.tx)
+                .await?; scope.tx.commit().await?; __r };
                 id
             }
             None => {
-                sqlx::query_scalar(
-                    "INSERT INTO public.asset_user_accesses
+                { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __raw = sqlx::query_scalar(
+                    "INSERT INTO asset_user_accesses
                        (asset_code, asset_group_code, user_id, context_id, context_type, last_access,
                         created_at, updated_at, asset_category, participate_score, action_level,
                         display_name, membership_type, root_account_id)
@@ -132,15 +132,15 @@ pub async fn log_submit(
                 )
                 .bind(asset_code)
                 .bind(asset_group_code)
-                .bind(user_id)
-                .bind(course_id)
+                .bind(scope.stored(user_id)?)
+                .bind(scope.stored(course_id)?)
                 .bind(now)
                 .bind(asset_category)
                 .bind(display_name(asset_code, title))
                 .bind(membership_type.as_deref())
-                .bind(root_account_id)
-                .fetch_one(pool)
-                .await?
+                .bind(scope.stored(root_account_id)?)
+                .fetch_one(&mut *scope.tx)
+                .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; __r }
             }
         };
         record(id, true);

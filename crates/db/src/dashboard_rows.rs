@@ -47,23 +47,35 @@ pub async fn update_user_preferences(
     prefs_yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET preferences = $1, updated_at = $2 WHERE id = $3")
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
+    sqlx::query("UPDATE users SET preferences = $1, updated_at = $2 WHERE id = $3")
         .bind(prefs_yaml)
         .bind(now)
-        .bind(user_id)
-        .execute(pool)
+        .bind(scope.stored(user_id)?)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 // write-safety: `user.touch`; Rails' rerun touches it again
 pub async fn touch_user(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET updated_at = $1 WHERE id = $2")
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
+    sqlx::query("UPDATE users SET updated_at = $1 WHERE id = $2")
         .bind(now)
-        .bind(user_id)
-        .execute(pool)
+        .bind(scope.stored(user_id)?)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -122,35 +134,41 @@ pub async fn upsert_pref_value(
     sub_key: Option<&str>,
     value_yaml: &str,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
     match sub_key {
         Some(sk) => {
             sqlx::query(
-                "INSERT INTO public.user_preference_values (user_id, key, sub_key, value)
+                "INSERT INTO user_preference_values (user_id, key, sub_key, value)
                  VALUES ($1, $2, $3, $4)
                  ON CONFLICT (user_id, key, sub_key) DO UPDATE SET value = EXCLUDED.value",
             )
-            .bind(user_id)
+            .bind(scope.stored(user_id)?)
             .bind(key)
             .bind(sk)
             .bind(value_yaml)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await
             .map(drop)
         }
         None => {
             sqlx::query(
-                "INSERT INTO public.user_preference_values (user_id, key, sub_key, value)
+                "INSERT INTO user_preference_values (user_id, key, sub_key, value)
                  VALUES ($1, $2, NULL, $3)
                  ON CONFLICT (user_id, key) WHERE sub_key IS NULL DO UPDATE SET value = EXCLUDED.value",
             )
-            .bind(user_id)
+            .bind(scope.stored(user_id)?)
             .bind(key)
             .bind(value_yaml)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await
             .map(drop)
         }
     }
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn delete_pref_value(
@@ -159,39 +177,45 @@ pub async fn delete_pref_value(
     key: &str,
     sub_key: Option<&str>,
 ) -> Result<u64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
     let res = match sub_key {
         Some(sk) => {
             sqlx::query(
-                "DELETE FROM public.user_preference_values
+                "DELETE FROM user_preference_values
                  WHERE user_id = $1 AND key = $2 AND sub_key = $3",
             )
-            .bind(user_id)
+            .bind(scope.stored(user_id)?)
             .bind(key)
             .bind(sk)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?
         }
         None => {
             sqlx::query(
-                "DELETE FROM public.user_preference_values
+                "DELETE FROM user_preference_values
                  WHERE user_id = $1 AND key = $2 AND sub_key IS NULL",
             )
-            .bind(user_id)
+            .bind(scope.stored(user_id)?)
             .bind(key)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?
         }
     };
-    Ok(res.rows_affected())
+    let __res = res.rows_affected();
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn delete_all_pref_values(pool: &PgPool, user_id: i64, key: &str) -> Result<u64, sqlx::Error> {
-    let res = sqlx::query("DELETE FROM public.user_preference_values WHERE user_id = $1 AND key = $2")
-        .bind(user_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let res = sqlx::query("DELETE FROM user_preference_values WHERE user_id = $1 AND key = $2")
+        .bind(scope.stored(user_id)?)
         .bind(key)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
-    Ok(res.rows_affected())
+    let __res = res.rows_affected();
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn course_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
@@ -590,29 +614,35 @@ pub async fn create_or_find_favorite(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<FavoriteRow, sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO public.favorites (user_id, context_id, context_type, root_account_id, created_at, updated_at)
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+        "INSERT INTO favorites (user_id, context_id, context_type, root_account_id, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $5)
          ON CONFLICT (user_id, context_id, context_type) DO NOTHING",
     )
-    .bind(user_id)
-    .bind(context_id)
+    .bind(scope.stored(user_id)?)
+    .bind(scope.stored(context_id)?)
     .bind(context_type)
-    .bind(root_account_id)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .execute(pool)
-    .await?;
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
     find_favorite(pool, user_id, context_type, context_id)
         .await?
         .ok_or(sqlx::Error::RowNotFound)
 }
 
 pub async fn delete_favorite(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM public.favorites WHERE id = $1")
-        .bind(id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("DELETE FROM favorites WHERE id = $1")
+        .bind(scope.stored(id)?)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn delete_favorites_by_type(
@@ -620,12 +650,18 @@ pub async fn delete_favorites_by_type(
     user_id: i64,
     context_type: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM public.favorites WHERE user_id = $1 AND context_type = $2")
-        .bind(user_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
+    sqlx::query("DELETE FROM favorites WHERE user_id = $1 AND context_type = $2")
+        .bind(scope.stored(user_id)?)
         .bind(context_type)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -872,24 +908,34 @@ pub async fn create_planner_note(
     linked_object_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<PlannerNoteRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let mut __res: PlannerNoteRow = {
     sqlx::query_as(
-        "INSERT INTO public.planner_notes
+        "INSERT INTO planner_notes
            (user_id, title, details, course_id, todo_date, workflow_state,
             linked_object_type, linked_object_id, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $8)
          RETURNING id, todo_date, title, details, user_id, course_id, workflow_state,
                    created_at, updated_at, linked_object_type, linked_object_id",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(title)
     .bind(details)
-    .bind(course_id)
+    .bind(scope.stored_opt(course_id)?)
     .bind(todo_date)
     .bind(linked_object_type)
-    .bind(linked_object_id)
+    .bind(scope.stored_opt(linked_object_id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    __res.course_id = scope.returned_opt(__res.course_id)?;
+    __res.linked_object_id = scope.returned_opt(__res.linked_object_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_planner_note(
@@ -901,21 +947,31 @@ pub async fn update_planner_note(
     todo_date: crate::civil_date::WideTime,
     now: NaiveDateTime,
 ) -> Result<PlannerNoteRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: PlannerNoteRow = {
     sqlx::query_as(
-        "UPDATE public.planner_notes
+        "UPDATE planner_notes
          SET title = $2, details = $3, course_id = $4, todo_date = $5, updated_at = $6
          WHERE id = $1
          RETURNING id, todo_date, title, details, user_id, course_id, workflow_state,
                    created_at, updated_at, linked_object_type, linked_object_id",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(title)
     .bind(details)
-    .bind(course_id)
+    .bind(scope.stored_opt(course_id)?)
     .bind(todo_date)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    __res.course_id = scope.returned_opt(__res.course_id)?;
+    __res.linked_object_id = scope.returned_opt(__res.linked_object_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn soft_delete_planner_note(
@@ -923,17 +979,27 @@ pub async fn soft_delete_planner_note(
     id: i64,
     now: NaiveDateTime,
 ) -> Result<PlannerNoteRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: PlannerNoteRow = {
     sqlx::query_as(
-        "UPDATE public.planner_notes
+        "UPDATE planner_notes
          SET workflow_state = 'deleted', updated_at = $2
          WHERE id = $1
          RETURNING id, todo_date, title, details, user_id, course_id, workflow_state,
                    created_at, updated_at, linked_object_type, linked_object_id",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    __res.course_id = scope.returned_opt(__res.course_id)?;
+    __res.linked_object_id = scope.returned_opt(__res.linked_object_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 // ============================================================================
@@ -1009,21 +1075,30 @@ pub async fn create_planner_override(
     dismissed: bool,
     now: NaiveDateTime,
 ) -> Result<PlannerOverrideRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let mut __res: PlannerOverrideRow = {
     sqlx::query_as(
-        "INSERT INTO public.planner_overrides
+        "INSERT INTO planner_overrides
            (plannable_type, plannable_id, user_id, workflow_state, marked_complete, dismissed, created_at, updated_at)
          VALUES ($1, $2, $3, 'active', $4, $5, $6, $6)
          RETURNING id, plannable_type, plannable_id, user_id, workflow_state, marked_complete,
                    deleted_at, created_at, updated_at, dismissed",
     )
     .bind(plannable_type)
-    .bind(plannable_id)
-    .bind(user_id)
+    .bind(scope.stored(plannable_id)?)
+    .bind(scope.stored(user_id)?)
     .bind(marked_complete)
     .bind(dismissed)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.plannable_id = scope.returned(__res.plannable_id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_planner_override(
@@ -1033,19 +1108,28 @@ pub async fn update_planner_override(
     dismissed: bool,
     now: NaiveDateTime,
 ) -> Result<PlannerOverrideRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: PlannerOverrideRow = {
     sqlx::query_as(
-        "UPDATE public.planner_overrides
+        "UPDATE planner_overrides
          SET marked_complete = $2, dismissed = $3, updated_at = $4
          WHERE id = $1
          RETURNING id, plannable_type, plannable_id, user_id, workflow_state, marked_complete,
                    deleted_at, created_at, updated_at, dismissed",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(marked_complete)
     .bind(dismissed)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.plannable_id = scope.returned(__res.plannable_id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn soft_delete_planner_override(
@@ -1053,17 +1137,26 @@ pub async fn soft_delete_planner_override(
     id: i64,
     now: NaiveDateTime,
 ) -> Result<PlannerOverrideRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: PlannerOverrideRow = {
     sqlx::query_as(
-        "UPDATE public.planner_overrides
+        "UPDATE planner_overrides
          SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2
          WHERE id = $1
          RETURNING id, plannable_type, plannable_id, user_id, workflow_state, marked_complete,
                    deleted_at, created_at, updated_at, dismissed",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.plannable_id = scope.returned(__res.plannable_id)?;
+    __res.user_id = scope.returned(__res.user_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `item.context_module_tags` (`PlannerApiHelper#mark_doneable_tag`):
@@ -1700,28 +1793,40 @@ pub async fn stream_summary_counts(
 }
 
 pub async fn hide_stream_item(pool: &PgPool, user_id: i64, stream_item_id: i64) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.stream_item_instances SET hidden = true
-         WHERE id = (SELECT id FROM public.stream_item_instances
+        "UPDATE stream_item_instances SET hidden = true
+         WHERE id = (SELECT id FROM stream_item_instances
                      WHERE user_id = $1 AND stream_item_id = $2
                      ORDER BY id LIMIT 1)",
     )
-    .bind(user_id)
-    .bind(stream_item_id)
-    .execute(pool)
+    .bind(scope.stored(user_id)?)
+    .bind(scope.stored(stream_item_id)?)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn hide_all_stream_items(pool: &PgPool, user_id: i64) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.stream_item_instances SET hidden = true
+        "UPDATE stream_item_instances SET hidden = true
          WHERE user_id = $1 AND hidden = false",
     )
-    .bind(user_id)
-    .execute(pool)
+    .bind(scope.stored(user_id)?)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn has_visible_stream_items(
@@ -2170,21 +2275,27 @@ pub async fn upsert_ignore(
     permanent: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
     sqlx::query(
-        "INSERT INTO public.ignores (asset_type, asset_id, user_id, purpose, permanent, created_at, updated_at)
+        "INSERT INTO ignores (asset_type, asset_id, user_id, purpose, permanent, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $6)
          ON CONFLICT (asset_id, asset_type, user_id, purpose)
          DO UPDATE SET permanent = EXCLUDED.permanent",
     )
     .bind(asset_type)
-    .bind(asset_id)
-    .bind(user_id)
+    .bind(scope.stored(asset_id)?)
+    .bind(scope.stored(user_id)?)
     .bind(purpose)
     .bind(permanent)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 // ============================================================================
@@ -2291,12 +2402,14 @@ pub async fn history_asset_name(pool: &PgPool, access: &AssetUserAccessRow) -> R
 pub async fn repair_history_labels(
     pool: &PgPool, repairs: &[(i64, Option<String>)], now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, repairs.first().map(|x| x.0).unwrap_or(0)).await?;
     let (ids, labels): (Vec<_>, Vec<_>) = repairs.iter().cloned().unzip();
     sqlx::query(
-        "UPDATE public.asset_user_accesses a SET display_name = r.label, updated_at = $3
+        "UPDATE asset_user_accesses a SET display_name = r.label, updated_at = $3
          FROM unnest($1::bigint[], $2::text[]) r(id, label)
          WHERE a.id = r.id AND a.display_name = a.asset_code",
-    ).bind(ids).bind(labels).bind(now).execute(pool).await.map(drop)
+    ).bind(ids).bind(labels).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await
 }
 
 pub async fn asset_user_accesses_by_ids(
@@ -2469,21 +2582,28 @@ pub async fn create_mcc_account_named(
     now: NaiveDateTime,
     name: &str,
 ) -> Result<i64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.accounts
+        "INSERT INTO accounts
            (name, workflow_state, parent_account_id, root_account_id, external_status,
             uuid, lti_guid, stuck_sis_fields, created_at, updated_at)
          VALUES ($5, 'active', $1, $1, 'active', $2, $3,
                  'name,parent_account_id', $4, $4)
          RETURNING id",
     )
-    .bind(root_account_id)
+    .bind(scope.stored(root_account_id)?)
     .bind(uuid)
     .bind(lti_guid)
     .bind(now)
     .bind(name)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_account_settings(
@@ -2492,13 +2612,19 @@ pub async fn update_account_settings(
     settings_yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.accounts SET settings = $2, updated_at = $3 WHERE id = $1")
-        .bind(account_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?;
+    let __res = {
+    sqlx::query("UPDATE accounts SET settings = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(account_id)?)
         .bind(settings_yaml)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn has_recent_feedback(

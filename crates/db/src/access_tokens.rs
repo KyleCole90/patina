@@ -58,16 +58,18 @@ pub async fn touch_at(
     if last_used_at.is_some_and(|t| t >= now - chrono::Duration::minutes(10)) {
         return Ok(());
     }
-    sqlx::query(
-        "UPDATE public.access_tokens SET last_used_at = $2, updated_at = $2
-         WHERE id IN (SELECT id FROM public.access_tokens
+
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;    sqlx::query(
+        "UPDATE access_tokens SET last_used_at = $2, updated_at = $2
+         WHERE id IN (SELECT id FROM access_tokens
                       WHERE id = $1 AND last_used_at IS NOT DISTINCT FROM $3
                       FOR UPDATE SKIP LOCKED)",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(at)
     .bind(last_used_at)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }

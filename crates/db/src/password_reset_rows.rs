@@ -72,44 +72,44 @@ pub async fn reset_password(
     pool: &PgPool,
     r: &Reset<'_>,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, r.pseudonym_id).await?;
     sqlx::query(
-        "UPDATE public.pseudonyms
+        "UPDATE pseudonyms
          SET crypted_password = $2, password_salt = $3, persistence_token = $4,
              password_auto_generated = false, updated_at = $5
          WHERE id = $1",
     )
-    .bind(r.pseudonym_id)
+    .bind(scope.stored(r.pseudonym_id)?)
     .bind(r.crypted)
     .bind(r.salt)
     .bind(r.persistence_token)
     .bind(r.now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
     sqlx::query(
-        "UPDATE public.communication_channels
+        "UPDATE communication_channels
          SET confirmation_code = $2, confirmation_code_expires_at = NULL,
              workflow_state = CASE WHEN $3 THEN 'active' ELSE workflow_state END, updated_at = $4
          WHERE id = $1",
     )
-    .bind(r.cc_id)
+    .bind(scope.stored(r.cc_id)?)
     .bind(r.new_code)
     .bind(r.confirm)
     .bind(r.now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
     if let Some(login) = r.login {
-        crate::registration_rows::build_login(&mut tx, r.cc_id, login, r.now).await?;
+        crate::registration_rows::build_login(&mut scope.tx, r.cc_id, login, r.now).await?;
     }
     if r.confirm {
-        crate::registration_rows::build_channel_policies(&mut tx, r.cc_id, r.notifications_disabled, r.now).await?;
+        crate::registration_rows::build_channel_policies(&mut scope.tx, r.cc_id, r.notifications_disabled, r.now).await?;
     }
     if let Some(uid) = r.register_user {
-        sqlx::query("UPDATE public.users SET workflow_state = 'registered', updated_at = $2 WHERE id = $1")
+        sqlx::query("UPDATE users SET workflow_state = 'registered', updated_at = $2 WHERE id = $1")
             .bind(uid)
             .bind(r.now)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
     }
-    tx.commit().await
+    scope.tx.commit().await
 }

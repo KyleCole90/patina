@@ -45,13 +45,19 @@ pub async fn rehash_access_token(
     crypted_token: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.access_tokens SET crypted_token = $2, updated_at = $3 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("UPDATE access_tokens SET crypted_token = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(crypted_token)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(|_| ())
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn set_pseudonym_persistence_token(
@@ -60,13 +66,19 @@ pub async fn set_pseudonym_persistence_token(
     token: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.pseudonyms SET persistence_token = $2, updated_at = $3 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("UPDATE pseudonyms SET persistence_token = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(token)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(|_| ())
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `token.user`: any workflow state.
@@ -95,13 +107,15 @@ pub async fn first_active_auth_type(pool: &PgPool, account_id: i64) -> Result<Op
 pub async fn save_validated_credentials(
     pool: &PgPool, id: i64, provider: Option<i64>, perishable: Option<&str>, now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query(
-        "UPDATE public.pseudonyms SET authentication_provider_id = COALESCE($2, authentication_provider_id),
+        "UPDATE pseudonyms SET authentication_provider_id = COALESCE($2, authentication_provider_id),
             perishable_token = COALESCE($3, perishable_token),
             updated_at = $4 WHERE id = $1",
     )
-    .bind(id).bind(provider).bind(perishable).bind(now)
-    .execute(pool).await?;
+    .bind(scope.stored(id)?).bind(scope.stored_opt(provider)?).bind(perishable).bind(now)
+    .execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -193,19 +207,25 @@ pub async fn ensure_user_account_association_with_root(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?;
+    let __res = {
     sqlx::query(
-        "INSERT INTO public.user_account_associations
+        "INSERT INTO user_account_associations
             (user_id, account_id, depth, created_at, updated_at, root_account_id)
          VALUES ($1, $2, 0, $3, $3, $4)
          ON CONFLICT (user_id, account_id) DO NOTHING",
     )
-    .bind(user_id)
-    .bind(account_id)
+    .bind(scope.stored(user_id)?)
+    .bind(scope.stored(account_id)?)
     .bind(now)
-    .bind(root_account_id)
-    .execute(pool)
+    .bind(scope.stored(root_account_id)?)
+    .execute(&mut *scope.tx)
     .await
     .map(|_| ())
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn quiz_assignment_and_type(pool: &PgPool, quiz_id: i64) -> Result<Option<(Option<i64>, Option<String>)>, sqlx::Error> {
@@ -249,84 +269,84 @@ pub async fn clear_quiz_for_replacement(
     let Some((question_count, quiz_data_is_null, assignment_id, last_assignment_id, quiz_type, course_id)) = row else {
         return Ok(());
     };
-    let qq_rows = sqlx::query(
-        "UPDATE public.quiz_questions SET workflow_state = 'deleted', updated_at = $2
+    let qq_rows = { let mut scope = crate::shards::WriteScope::for_parent(pool, quiz_id).await?; let __r = sqlx::query(
+        "UPDATE quiz_questions SET workflow_state = 'deleted', updated_at = $2
          WHERE quiz_id = $1 AND workflow_state <> 'deleted'",
     )
-    .bind(quiz_id)
+    .bind(scope.stored(quiz_id)?)
     .bind(now)
-    .execute(pool)
-    .await?
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r }
     .rows_affected();
-    let qg_rows = sqlx::query("DELETE FROM public.quiz_groups WHERE quiz_id = $1")
-        .bind(quiz_id)
-        .execute(pool)
-        .await?
+    let qg_rows = { let mut scope = crate::shards::WriteScope::for_parent(pool, quiz_id).await?; let __r = sqlx::query("DELETE FROM quiz_groups WHERE quiz_id = $1")
+        .bind(scope.stored(quiz_id)?)
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r }
         .rows_affected();
     let edited = qq_rows > 0 || qg_rows > 0;
     if edited {
-        sqlx::query("UPDATE public.quizzes SET last_edited_at = $2, updated_at = $2 WHERE id = $1")
-            .bind(quiz_id)
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, quiz_id).await?; let __r = sqlx::query("UPDATE quizzes SET last_edited_at = $2, updated_at = $2 WHERE id = $1")
+            .bind(scope.stored(quiz_id)?)
             .bind(now)
-            .execute(pool)
-            .await?;
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
     }
     let new_last_aid = assignment_id.or(last_assignment_id);
     let attrs_changed = question_count != Some(0) || !quiz_data_is_null || new_last_aid != last_assignment_id;
     // `after_save :touch_context` on `Quizzes::Quiz`
     if let Some(cid) = course_id {
-        sqlx::query("UPDATE public.courses SET updated_at = $2 WHERE id = $1")
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, quiz_id).await?; let __r = sqlx::query("UPDATE courses SET updated_at = $2 WHERE id = $1")
             .bind(cid)
             .bind(now)
-            .execute(pool)
-            .await?;
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
     }
     if attrs_changed {
-        sqlx::query(
-            "UPDATE public.quizzes
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, quiz_id).await?; let __r = sqlx::query(
+            "UPDATE quizzes
              SET question_count = 0, quiz_data = NULL, last_assignment_id = $2, updated_at = $3
              WHERE id = $1",
         )
-        .bind(quiz_id)
+        .bind(scope.stored(quiz_id)?)
         .bind(new_last_aid)
         .bind(now)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     }
     if test_mode {
-        sqlx::query("UPDATE public.quizzes SET unpublished_question_count = 0 WHERE id = $1")
-            .bind(quiz_id)
-            .execute(pool)
-            .await?;
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, quiz_id).await?; let __r = sqlx::query("UPDATE quizzes SET unpublished_question_count = 0 WHERE id = $1")
+            .bind(scope.stored(quiz_id)?)
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
     }
     if let Some(aid) = assignment_id
         && matches!(quiz_type.as_deref(), Some("assignment" | "graded_survey"))
     {
-        sqlx::query(
-            "UPDATE public.quizzes SET workflow_state = 'deleted', assignment_id = NULL, updated_at = $2
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, quiz_id).await?; let __r = sqlx::query(
+            "UPDATE quizzes SET workflow_state = 'deleted', assignment_id = NULL, updated_at = $2
              WHERE assignment_id = $1 AND id <> $3",
         )
         .bind(aid)
         .bind(now)
-        .bind(quiz_id)
-        .execute(pool)
-        .await?;
-        sqlx::query(
-            "UPDATE public.assignment_groups SET updated_at = $2
-             WHERE id = (SELECT assignment_group_id FROM public.assignments WHERE id = $1)",
+        .bind(scope.stored(quiz_id)?)
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, quiz_id).await?; let __r = sqlx::query(
+            "UPDATE assignment_groups SET updated_at = $2
+             WHERE id = (SELECT assignment_group_id FROM assignments WHERE id = $1)",
         )
         .bind(aid)
         .bind(now)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     }
     // `after_save :touch_context` on `Quizzes::Quiz`
     if let Some(cid) = course_id {
-        sqlx::query("UPDATE public.courses SET updated_at = $2 WHERE id = $1")
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, quiz_id).await?; let __r = sqlx::query("UPDATE courses SET updated_at = $2 WHERE id = $1")
             .bind(cid)
             .bind(now)
-            .execute(pool)
-            .await?;
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
     }
     if attrs_changed {
         let mut after = crate::quiz_versions::snapshot(pool, quiz_id).await?;
@@ -369,27 +389,28 @@ pub async fn clear_quiz_for_replacement(
 
 /// `AssessmentQuestionBank#clear_for_replacement` + `bank.save!`.
 pub async fn clear_bank_for_replacement(pool: &PgPool, bank_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, bank_id).await?;
     let aq_rows = sqlx::query(
-        "UPDATE public.assessment_questions
+        "UPDATE assessment_questions
          SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2
          WHERE assessment_question_bank_id = $1",
     )
-    .bind(bank_id)
+    .bind(scope.stored(bank_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?
     .rows_affected();
     if aq_rows > 0 {
-        sqlx::query("UPDATE public.assessment_question_banks SET updated_at = $2 WHERE id = $1")
-            .bind(bank_id)
+        sqlx::query("UPDATE assessment_question_banks SET updated_at = $2 WHERE id = $1")
+            .bind(scope.stored(bank_id)?)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
     }
     let groups: Vec<(i64, i64)> =
-        sqlx::query_as("SELECT id, quiz_id FROM public.quiz_groups WHERE assessment_question_bank_id = $1")
-            .bind(bank_id)
-            .fetch_all(pool)
+        sqlx::query_as("SELECT id, quiz_id FROM quiz_groups WHERE assessment_question_bank_id = $1")
+            .bind(scope.stored(bank_id)?)
+            .fetch_all(&mut *scope.tx)
             .await?;
     if !groups.is_empty() {
         let gids: Vec<i64> = groups.iter().map(|(g, _)| *g).collect();
@@ -397,23 +418,24 @@ pub async fn clear_bank_for_replacement(pool: &PgPool, bank_id: i64, now: NaiveD
         qids.sort_unstable();
         qids.dedup();
         sqlx::query(
-            "UPDATE public.quiz_questions SET workflow_state = 'deleted', updated_at = $2
+            "UPDATE quiz_questions SET workflow_state = 'deleted', updated_at = $2
              WHERE quiz_group_id = ANY($1) AND workflow_state <> 'deleted'",
         )
         .bind(&gids)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
-        sqlx::query("UPDATE public.quizzes SET last_edited_at = $2, updated_at = $2 WHERE id = ANY($1)")
+        sqlx::query("UPDATE quizzes SET last_edited_at = $2, updated_at = $2 WHERE id = ANY($1)")
             .bind(&qids)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
-        sqlx::query("DELETE FROM public.quiz_groups WHERE assessment_question_bank_id = $1")
-            .bind(bank_id)
-            .execute(pool)
+        sqlx::query("DELETE FROM quiz_groups WHERE assessment_question_bank_id = $1")
+            .bind(scope.stored(bank_id)?)
+            .execute(&mut *scope.tx)
             .await?;
     }
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -461,18 +483,25 @@ pub async fn insert_import_migration(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.content_migrations
+        "INSERT INTO content_migrations
             (context_id, user_id, workflow_state, migration_settings, created_at, updated_at, context_type, root_account_id)
          VALUES ($1, $2, 'created', $3, $4, $4, 'Course', $5) RETURNING id",
     )
-    .bind(course_id)
-    .bind(user_id)
+    .bind(scope.stored(course_id)?)
+    .bind(scope.stored_opt(user_id)?)
     .bind(settings)
     .bind(now)
-    .bind(root_account_id)
-    .fetch_one(pool)
+    .bind(scope.stored(root_account_id)?)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// The QTI upload: `Attachment.new(context: migration, uploaded_data:,
@@ -491,8 +520,10 @@ pub struct ImportAttachment<'a> {
 }
 
 pub async fn insert_import_attachment(pool: &PgPool, a: &ImportAttachment<'_>) -> Result<i64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, a.root_account_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.attachments
+        "INSERT INTO attachments
             (context_id, context_type, size, content_type, filename, uuid, display_name, created_at, updated_at,
              workflow_state, locked, file_state, root_attachment_id, namespace, md5, modified_at, root_account_id,
              category, visibility_level, only_visible_to_overrides)
@@ -500,27 +531,38 @@ pub async fn insert_import_attachment(pool: &PgPool, a: &ImportAttachment<'_>) -
                  'processed', false, 'available', $7, $8, $9, $6, $10, 'uncategorized', 'inherit', false)
          RETURNING id",
     )
-    .bind(a.migration_id)
+    .bind(scope.stored(a.migration_id)?)
     .bind(a.size)
     .bind(a.content_type)
     .bind(a.filename)
     .bind(a.uuid)
     .bind(a.now)
-    .bind(a.root_attachment_id)
+    .bind(scope.stored_opt(a.root_attachment_id)?)
     .bind(a.namespace)
     .bind(a.md5)
-    .bind(a.root_account_id)
-    .fetch_one(pool)
+    .bind(scope.stored(a.root_account_id)?)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// The attachment's `touch_context`, then `migration.attachment = ...; save!`.
 pub async fn set_migration_attachment(pool: &PgPool, id: i64, attachment_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.content_migrations SET attachment_id = $2, updated_at = $3 WHERE id = $1")
-        .bind(id)
-        .bind(attachment_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("UPDATE content_migrations SET attachment_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(id)?)
+        .bind(scope.stored(attachment_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(|_| ())
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }

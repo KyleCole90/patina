@@ -75,12 +75,18 @@ pub async fn touch_last_request_at(
     id: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.pseudonyms SET last_request_at = $2 WHERE id = $1 AND last_request_at < $2 - interval '10 minutes'")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("UPDATE pseudonyms SET last_request_at = $2 WHERE id = $1 AND last_request_at < $2 - interval '10 minutes'")
+        .bind(scope.stored(id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(|_| ())
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `PseudonymSession.create!(pseudonym)`'s save: the record save always
@@ -92,16 +98,22 @@ pub async fn record_session_login(
     id: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.pseudonyms
+        "UPDATE pseudonyms
          SET last_request_at = CASE WHEN last_request_at IS NULL OR last_request_at < $2 - interval '10 minutes'
                                     THEN $2 ELSE last_request_at END,
              updated_at = $2
          WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(|_| ())
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }

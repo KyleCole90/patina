@@ -25,18 +25,20 @@ async fn update_assignment_score_statistics(
     root_account_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    let __res = {
     // Rails reads the statistics, then writes each row through `to_json`
     // and `::DOUBLE PRECISION`, which round-trips a float exactly
     sqlx::query(
         "WITH want_assignments AS (
-           SELECT a.id, a.created_at FROM public.assignments a
+           SELECT a.id, a.created_at FROM assignments a
            WHERE a.context_id = $1 AND a.context_type = 'Course' AND a.workflow_state = 'published'
          ), interesting_submissions AS (
            SELECT s.assignment_id, s.user_id, s.score, a.created_at
-           FROM public.submissions s JOIN want_assignments a ON s.assignment_id = a.id
+           FROM submissions s JOIN want_assignments a ON s.assignment_id = a.id
            WHERE s.excused IS NOT true AND s.score IS NOT NULL AND s.workflow_state = 'graded'
          ), want_users AS (
-           SELECT e.user_id FROM public.enrollments e
+           SELECT e.user_id FROM enrollments e
            WHERE e.type = 'StudentEnrollment' AND e.course_id = $1
              AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
          ), stats AS (
@@ -50,7 +52,7 @@ async fn update_assignment_score_statistics(
            GROUP BY s.assignment_id
            ORDER BY MIN(s.created_at)
          )
-         INSERT INTO public.score_statistics
+         INSERT INTO score_statistics
            (assignment_id, maximum, minimum, mean, lower_q, median, upper_q, count, created_at, updated_at, root_account_id)
          SELECT id, max, min, avg, lower_q, median, upper_q, count::int, $2, $2, $3 FROM stats
          ON CONFLICT (assignment_id) DO UPDATE SET
@@ -66,12 +68,16 @@ async fn update_assignment_score_statistics(
            score_statistics.count IS DISTINCT FROM excluded.count OR
            score_statistics.root_account_id IS DISTINCT FROM excluded.root_account_id",
     )
-    .bind(course_id)
+    .bind(scope.stored(course_id)?)
     .bind(now)
-    .bind(root_account_id)
-    .execute(pool)
+    .bind(scope.stored_opt(root_account_id)?)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 async fn update_course_score_statistic(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
@@ -89,29 +95,29 @@ async fn update_course_score_statistic(pool: &PgPool, course_id: i64, now: Naive
     .await?;
     let scores: Vec<f64> = scores.into_iter().flatten().collect();
     if scores.is_empty() {
-        sqlx::query("DELETE FROM public.course_score_statistics WHERE course_id = $1")
-            .bind(course_id)
-            .execute(pool)
-            .await?;
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query("DELETE FROM course_score_statistics WHERE course_id = $1")
+            .bind(scope.stored(course_id)?)
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
         return Ok(());
     }
     let Some(average) = average_round2(&scores) else {
         return Ok(());
     };
-    sqlx::query(
-        "INSERT INTO public.course_score_statistics (course_id, average, score_count, created_at, updated_at)
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query(
+        "INSERT INTO course_score_statistics (course_id, average, score_count, created_at, updated_at)
          VALUES ($1, $2::numeric, $3, $4, $4)
          ON CONFLICT (course_id) DO UPDATE SET
            average = excluded.average, score_count = excluded.score_count, updated_at = excluded.updated_at
          WHERE course_score_statistics.average IS DISTINCT FROM excluded.average OR
            course_score_statistics.score_count IS DISTINCT FROM excluded.score_count",
     )
-    .bind(course_id)
+    .bind(scope.stored(course_id)?)
     .bind(average)
     .bind(scores.len() as i32)
     .bind(now)
-    .execute(pool)
-    .await
+    .execute(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; Ok(__r) }
     .map(drop)
 }
 

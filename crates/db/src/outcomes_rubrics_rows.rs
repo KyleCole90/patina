@@ -2300,17 +2300,24 @@ pub async fn insert_global_migration(
     settings: &str,
     now: chrono::NaiveDateTime,
 ) -> Result<i64, Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.content_migrations
+        "INSERT INTO content_migrations
             (context_id, context_type, user_id, workflow_state, migration_settings, root_account_id, created_at, updated_at)
          VALUES ($1, 'Account', $2, 'created', $3, 0, $4, $4) RETURNING id",
     )
-    .bind(site_admin_id)
-    .bind(user_id)
+    .bind(scope.stored(site_admin_id)?)
+    .bind(scope.stored(user_id)?)
     .bind(settings)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn course_uuid(pool: &PgPool, course_id: i64) -> Result<Option<String>, Error> {

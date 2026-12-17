@@ -513,8 +513,10 @@ pub async fn insert_calendar_event(
     pool: &PgPool,
     e: &NewCalendarEvent<'_>,
 ) -> Result<CalendarEventRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, e.context_id).await?;
+    let mut __res: CalendarEventRow = {
     let sql = format!(
-        "INSERT INTO public.calendar_events (
+        "INSERT INTO calendar_events (
             title, description, location_name, location_address,
             start_at, end_at, context_id, context_type, workflow_state,
             created_at, updated_at, user_id, all_day, all_day_date,
@@ -539,28 +541,38 @@ pub async fn insert_calendar_event(
         .bind(e.location_address)
         .bind(e.start_at)
         .bind(e.end_at)
-        .bind(e.context_id)
+        .bind(scope.stored(e.context_id)?)
         .bind(e.context_type)
         .bind(e.workflow_state)
         .bind(e.now)
-        .bind(e.user_id)
+        .bind(scope.stored_opt(e.user_id)?)
         .bind(e.all_day)
         .bind(e.all_day_date)
         .bind(e.context_code)
         .bind(e.time_zone_edited)
-        .bind(e.parent_calendar_event_id)
+        .bind(scope.stored_opt(e.parent_calendar_event_id)?)
         .bind(e.effective_context_code)
         .bind(e.participants_per_appointment)
         .bind(e.override_participants_per_appointment)
         .bind(e.comments)
-        .bind(e.root_account_id)
+        .bind(scope.stored_opt(e.root_account_id)?)
         .bind(e.important_dates)
         .bind(e.rrule)
         .bind(e.series_uuid)
         .bind(e.series_head)
         .bind(e.blackout_date)
-        .fetch_one(pool)
+        .fetch_one(&mut *scope.tx)
         .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.context_id = scope.returned(__res.context_id)?;
+    __res.user_id = scope.returned_opt(__res.user_id)?;
+    __res.parent_calendar_event_id = scope.returned_opt(__res.parent_calendar_event_id)?;
+    __res.web_conference_id = scope.returned_opt(__res.web_conference_id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_calendar_event_row(
@@ -568,8 +580,10 @@ pub async fn update_calendar_event_row(
     row: &CalendarEventRow,
     now: NaiveDateTime,
 ) -> Result<CalendarEventRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, row.id).await?;
+    let mut __res: CalendarEventRow = {
     let sql = format!(
-        "UPDATE public.calendar_events SET
+        "UPDATE calendar_events SET
             title = $2,
             description = $3,
             location_name = $4,
@@ -599,18 +613,18 @@ pub async fn update_calendar_event_row(
          RETURNING {CE_COLS}"
     );
     sqlx::query_as(&sql)
-        .bind(row.id)
+        .bind(scope.stored(row.id)?)
         .bind(&row.title)
         .bind(&row.description)
         .bind(&row.location_name)
         .bind(&row.location_address)
         .bind(row.start_at)
         .bind(row.end_at)
-        .bind(row.context_id)
+        .bind(scope.stored(row.context_id)?)
         .bind(&row.context_type)
         .bind(&row.workflow_state)
         .bind(now)
-        .bind(row.user_id)
+        .bind(scope.stored_opt(row.user_id)?)
         .bind(row.all_day)
         .bind(row.all_day_date)
         .bind(&row.context_code)
@@ -619,14 +633,24 @@ pub async fn update_calendar_event_row(
         .bind(row.participants_per_appointment)
         .bind(row.override_participants_per_appointment)
         .bind(&row.comments)
-        .bind(row.root_account_id)
+        .bind(scope.stored_opt(row.root_account_id)?)
         .bind(row.important_dates)
         .bind(&row.rrule)
         .bind(&row.series_uuid)
         .bind(row.series_head)
         .bind(row.blackout_date)
-        .fetch_one(pool)
+        .fetch_one(&mut *scope.tx)
         .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.context_id = scope.returned(__res.context_id)?;
+    __res.user_id = scope.returned_opt(__res.user_id)?;
+    __res.parent_calendar_event_id = scope.returned_opt(__res.parent_calendar_event_id)?;
+    __res.web_conference_id = scope.returned_opt(__res.web_conference_id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn soft_delete_calendar_event(
@@ -634,13 +658,25 @@ pub async fn soft_delete_calendar_event(
     id: i64,
     now: NaiveDateTime,
 ) -> Result<CalendarEventRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: CalendarEventRow = {
     let sql = format!(
-        "UPDATE public.calendar_events
+        "UPDATE calendar_events
          SET workflow_state = 'deleted', deleted_at = $2, web_conference_id = NULL, updated_at = $2
          WHERE id = $1
          RETURNING {CE_COLS}"
     );
-    sqlx::query_as(&sql).bind(id).bind(now).fetch_one(pool).await
+    sqlx::query_as(&sql).bind(scope.stored(id)?).bind(now).fetch_one(&mut *scope.tx).await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.context_id = scope.returned(__res.context_id)?;
+    __res.user_id = scope.returned_opt(__res.user_id)?;
+    __res.parent_calendar_event_id = scope.returned_opt(__res.parent_calendar_event_id)?;
+    __res.web_conference_id = scope.returned_opt(__res.web_conference_id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn set_calendar_event_workflow_state(
@@ -649,49 +685,62 @@ pub async fn set_calendar_event_workflow_state(
     state: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.calendar_events SET workflow_state = $2, updated_at = $3 WHERE id = $1",
+        "UPDATE calendar_events SET workflow_state = $2, updated_at = $3 WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(state)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn cache_child_event_ranges(
     pool: &PgPool,
     parent_id: i64,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, parent_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.calendar_events
+        "UPDATE calendar_events
          SET start_at = sub.min_start, end_at = sub.max_end
          FROM (
              SELECT MIN(start_at) AS min_start, MAX(end_at) AS max_end
-             FROM public.calendar_events
+             FROM calendar_events
              WHERE parent_calendar_event_id = $1 AND workflow_state <> 'deleted'
          ) sub
          WHERE id = $1 AND (sub.min_start IS NOT NULL OR sub.max_end IS NOT NULL)",
     )
-    .bind(parent_id)
-    .execute(pool)
+    .bind(scope.stored(parent_id)?)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn sync_child_events_from_parent(
     pool: &PgPool,
     parent: &CalendarEventRow,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, parent.id).await?;
     // Locked child events also sync start_at/end_at
     sqlx::query(
-        "UPDATE public.calendar_events
+        "UPDATE calendar_events
          SET title = $2, description = $3, location_name = $4, location_address = $5,
              important_dates = $6, start_at = $7, end_at = $8
          WHERE parent_calendar_event_id = $1 AND workflow_state = 'locked'",
     )
-    .bind(parent.id)
+    .bind(scope.stored(parent.id)?)
     .bind(&parent.title)
     .bind(&parent.description)
     .bind(&parent.location_name)
@@ -699,24 +748,25 @@ pub async fn sync_child_events_from_parent(
     .bind(parent.important_dates)
     .bind(parent.start_at)
     .bind(parent.end_at)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
 
     // Unlocked child events sync cascaded attributes only
     sqlx::query(
-        "UPDATE public.calendar_events
+        "UPDATE calendar_events
          SET title = $2, description = $3, location_name = $4, location_address = $5,
              important_dates = $6
          WHERE parent_calendar_event_id = $1 AND workflow_state NOT IN ('deleted', 'locked')",
     )
-    .bind(parent.id)
+    .bind(scope.stored(parent.id)?)
     .bind(&parent.title)
     .bind(&parent.description)
     .bind(&parent.location_name)
     .bind(&parent.location_address)
     .bind(parent.important_dates)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -896,8 +946,10 @@ pub async fn insert_appointment_group(
     row: &AppointmentGroupRow,
     now: NaiveDateTime,
 ) -> Result<AppointmentGroupRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, row.id).await?;
+    let mut __res: AppointmentGroupRow = {
     let sql = format!(
-        "INSERT INTO public.appointment_groups (
+        "INSERT INTO appointment_groups (
             title, description, location_name, location_address,
             workflow_state, created_at, updated_at, start_at, end_at,
             participants_per_appointment, max_appointments_per_participant,
@@ -919,8 +971,13 @@ pub async fn insert_appointment_group(
         .bind(row.min_appointments_per_participant)
         .bind(&row.participant_visibility)
         .bind(row.allow_observer_signup)
-        .fetch_one(pool)
+        .fetch_one(&mut *scope.tx)
         .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_appointment_group(
@@ -928,8 +985,10 @@ pub async fn update_appointment_group(
     row: &AppointmentGroupRow,
     now: NaiveDateTime,
 ) -> Result<AppointmentGroupRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, row.id).await?;
+    let mut __res: AppointmentGroupRow = {
     let sql = format!(
-        "UPDATE public.appointment_groups SET
+        "UPDATE appointment_groups SET
             title = $2,
             description = $3,
             location_name = $4,
@@ -947,7 +1006,7 @@ pub async fn update_appointment_group(
          RETURNING {AG_COLS}"
     );
     sqlx::query_as(&sql)
-        .bind(row.id)
+        .bind(scope.stored(row.id)?)
         .bind(&row.title)
         .bind(&row.description)
         .bind(&row.location_name)
@@ -961,8 +1020,13 @@ pub async fn update_appointment_group(
         .bind(row.min_appointments_per_participant)
         .bind(&row.participant_visibility)
         .bind(row.allow_observer_signup)
-        .fetch_one(pool)
+        .fetch_one(&mut *scope.tx)
         .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn insert_appointment_group_context(
@@ -973,19 +1037,25 @@ pub async fn insert_appointment_group_context(
     context_code: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
+    let __res = {
     sqlx::query(
-        "INSERT INTO public.appointment_group_contexts
+        "INSERT INTO appointment_group_contexts
          (appointment_group_id, context_type, context_id, context_code, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $5)",
     )
-    .bind(ag_id)
+    .bind(scope.stored(ag_id)?)
     .bind(context_type)
-    .bind(context_id)
+    .bind(scope.stored(context_id)?)
     .bind(context_code)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn insert_appointment_group_sub_context(
@@ -996,19 +1066,25 @@ pub async fn insert_appointment_group_sub_context(
     sub_context_code: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, ag_id).await?;
+    let __res = {
     sqlx::query(
-        "INSERT INTO public.appointment_group_sub_contexts
+        "INSERT INTO appointment_group_sub_contexts
          (appointment_group_id, sub_context_type, sub_context_id, sub_context_code, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $5)",
     )
-    .bind(ag_id)
+    .bind(scope.stored(ag_id)?)
     .bind(sub_context_type)
-    .bind(sub_context_id)
+    .bind(scope.stored_opt(sub_context_id)?)
     .bind(sub_context_code)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_appointment_group_cached_dates(
@@ -1016,21 +1092,27 @@ pub async fn update_appointment_group_cached_dates(
     ag_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, ag_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.appointment_groups
+        "UPDATE appointment_groups
          SET start_at = sub.min_start, end_at = sub.max_end, updated_at = $2
          FROM (
              SELECT MIN(start_at) AS min_start, MAX(end_at) AS max_end
-             FROM public.calendar_events
+             FROM calendar_events
              WHERE context_type = 'AppointmentGroup' AND context_id = $1 AND workflow_state <> 'deleted'
          ) sub
          WHERE id = $1",
     )
-    .bind(ag_id)
+    .bind(scope.stored(ag_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn sync_appointment_group_events(
@@ -1039,53 +1121,55 @@ pub async fn sync_appointment_group_events(
     root_account_id: Option<i64>,
     effective_context_code: Option<&str>,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id.unwrap_or(0)).await?;
     if let Some(ecc) = effective_context_code {
         sqlx::query(
-            "UPDATE public.calendar_events
+            "UPDATE calendar_events
              SET title = $2, description = $3, location_name = $4, location_address = $5,
                  root_account_id = COALESCE($6, root_account_id),
                  effective_context_code = $7
              WHERE context_type = 'AppointmentGroup' AND context_id = $1 AND workflow_state <> 'deleted'",
         )
-        .bind(ag.id)
+        .bind(scope.stored(ag.id)?)
         .bind(&ag.title)
         .bind(&ag.description)
         .bind(&ag.location_name)
         .bind(&ag.location_address)
-        .bind(root_account_id)
+        .bind(scope.stored_opt(root_account_id)?)
         .bind(ecc)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
     } else {
         sqlx::query(
-            "UPDATE public.calendar_events
+            "UPDATE calendar_events
              SET title = $2, description = $3, location_name = $4, location_address = $5
              WHERE context_type = 'AppointmentGroup' AND context_id = $1 AND workflow_state <> 'deleted'",
         )
-        .bind(ag.id)
+        .bind(scope.stored(ag.id)?)
         .bind(&ag.title)
         .bind(&ag.description)
         .bind(&ag.location_name)
         .bind(&ag.location_address)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
     }
     // Also sync reservation child events
     sqlx::query(
-        "UPDATE public.calendar_events child
+        "UPDATE calendar_events child
          SET title = $2, description = $3, location_name = $4, location_address = $5
-         FROM public.calendar_events parent
+         FROM calendar_events parent
          WHERE child.parent_calendar_event_id = parent.id
            AND parent.context_type = 'AppointmentGroup' AND parent.context_id = $1
            AND child.workflow_state IN ('active', 'locked')",
     )
-    .bind(ag.id)
+    .bind(scope.stored(ag.id)?)
     .bind(&ag.title)
     .bind(&ag.description)
     .bind(&ag.location_name)
     .bind(&ag.location_address)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1343,8 +1427,10 @@ pub async fn update_account_calendar(
     sub_type: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<AccountCalRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: AccountCalRow = {
     let sql = format!(
-        "UPDATE public.accounts
+        "UPDATE accounts
          SET account_calendar_visible = COALESCE($2, account_calendar_visible),
              account_calendar_subscription_type = COALESCE($3, account_calendar_subscription_type),
              updated_at = $4
@@ -1352,12 +1438,19 @@ pub async fn update_account_calendar(
          RETURNING {ACCT_COLS}"
     );
     sqlx::query_as(&sql)
-        .bind(id)
+        .bind(scope.stored(id)?)
         .bind(visible)
         .bind(sub_type)
         .bind(now)
-        .fetch_one(pool)
+        .fetch_one(&mut *scope.tx)
         .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.parent_account_id = scope.returned_opt(__res.parent_account_id)?;
+    __res.root_account_id = scope.returned(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn bulk_update_account_calendars_visible(
@@ -1368,15 +1461,21 @@ pub async fn bulk_update_account_calendars_visible(
     if ids.is_empty() {
         return Ok(());
     }
-    sqlx::query(
-        "UPDATE public.accounts SET account_calendar_visible = $2
+
+    let mut scope = crate::shards::WriteScope::for_any(pool, ids).await?;
+    let __res = {    sqlx::query(
+        "UPDATE accounts SET account_calendar_visible = $2
          WHERE workflow_state = 'active' AND id = ANY($1)",
     )
-    .bind(ids)
+    .bind(scope.stored_slice(ids)?)
     .bind(visible)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn bulk_update_account_calendars_subscription(
@@ -1387,15 +1486,21 @@ pub async fn bulk_update_account_calendars_subscription(
     if ids.is_empty() {
         return Ok(());
     }
-    sqlx::query(
-        "UPDATE public.accounts SET account_calendar_subscription_type = $2
+
+    let mut scope = crate::shards::WriteScope::for_any(pool, ids).await?;
+    let __res = {    sqlx::query(
+        "UPDATE accounts SET account_calendar_subscription_type = $2
          WHERE workflow_state = 'active' AND id = ANY($1)",
     )
-    .bind(ids)
+    .bind(scope.stored_slice(ids)?)
     .bind(sub_type)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 // ============================================================================
@@ -1812,19 +1917,25 @@ pub async fn upsert_user_preference_value(
     key: &str,
     yaml_value: &str,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
     // Partial unique index `index_user_preference_values_on_key_no_sub_key` on (user_id, key) WHERE sub_key IS NULL
     sqlx::query(
-        "INSERT INTO public.user_preference_values (user_id, key, sub_key, value)
+        "INSERT INTO user_preference_values (user_id, key, sub_key, value)
          VALUES ($1, $2, NULL, $3)
          ON CONFLICT (user_id, key) WHERE sub_key IS NULL
          DO UPDATE SET value = EXCLUDED.value",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(key)
     .bind(yaml_value)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_user_preferences_column(
@@ -1833,13 +1944,19 @@ pub async fn update_user_preferences_column(
     preferences_yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET preferences = $2, updated_at = $3 WHERE id = $1")
-        .bind(user_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
+    sqlx::query("UPDATE users SET preferences = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(user_id)?)
         .bind(preferences_yaml)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Fast read-only check on `public.assignments` to see whether any non-deleted assignment
@@ -1973,31 +2090,32 @@ pub async fn create_default_assignment_group(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
     let context_code = format!("course_{course_id}");
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.assignment_groups (
+        "INSERT INTO assignment_groups (
            name, default_assignment_name, position, group_weight,
            context_id, context_type, context_code, root_account_id,
            workflow_state, created_at, updated_at
          ) VALUES ('Assignments', 'Assignment', 1, 0.0, $1, 'Course', $2, $3, 'available', $4, $4)
          RETURNING id",
     )
-    .bind(course_id)
+    .bind(scope.stored(course_id)?)
     .bind(&context_code)
-    .bind(root_account_id)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
-    sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+    sqlx::query("UPDATE courses SET updated_at = $1 WHERE id = $2")
         .bind(now)
-        .bind(course_id)
-        .execute(&mut *tx)
+        .bind(scope.stored(course_id)?)
+        .execute(&mut *scope.tx)
         .await?;
 
-    tx.commit().await?;
-    Ok(id)
+    let __res = scope.returned(id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Active group categories `(course_id, id, name)` for `calendars#show`.
@@ -2228,12 +2346,18 @@ pub async fn user_all_observer_enrollments(
 /// is nil for non-User contexts so `self.user = user` always sets `user_id`,
 /// while for `User` contexts `self.user` is truthy so `user_id` is left alone.
 pub async fn fill_calendar_event_user(pool: &PgPool, id: i64, user_id: impl Into<Option<i64>>) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.calendar_events SET user_id = $2 WHERE id = $1 AND context_type <> 'User'")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("UPDATE calendar_events SET user_id = $2 WHERE id = $1 AND context_type <> 'User'")
+        .bind(scope.stored(id)?)
         .bind(user_id.into())
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// A front-half event's shortened `rrule`; `updating_user=` also fills a
@@ -2245,16 +2369,28 @@ pub async fn update_calendar_event_rrule(
     updating_user: i64,
     now: NaiveDateTime,
 ) -> Result<CalendarEventRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: CalendarEventRow = {
     let sql = format!(
-        "UPDATE public.calendar_events SET rrule = $2, updated_at = $3, user_id = COALESCE(user_id, $4) WHERE id = $1 RETURNING {CE_COLS}"
+        "UPDATE calendar_events SET rrule = $2, updated_at = $3, user_id = COALESCE(user_id, $4) WHERE id = $1 RETURNING {CE_COLS}"
     );
     sqlx::query_as(&sql)
-        .bind(id)
+        .bind(scope.stored(id)?)
         .bind(rrule)
         .bind(now)
-        .bind(updating_user)
-        .fetch_one(pool)
+        .bind(scope.stored(updating_user)?)
+        .fetch_one(&mut *scope.tx)
         .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.context_id = scope.returned(__res.context_id)?;
+    __res.user_id = scope.returned_opt(__res.user_id)?;
+    __res.parent_calendar_event_id = scope.returned_opt(__res.parent_calendar_event_id)?;
+    __res.web_conference_id = scope.returned_opt(__res.web_conference_id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// First enrollment type per course (`context.enrollments.where(user_id:).first&.type`).
@@ -2333,13 +2469,19 @@ pub async fn update_course_settings(
     settings_yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.courses SET settings = $2, updated_at = $3 WHERE id = $1")
-        .bind(course_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    let __res = {
+    sqlx::query("UPDATE courses SET settings = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(course_id)?)
         .bind(settings_yaml)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Soft-deletes timetable calendar events for course sections not in an updated timetable.
@@ -2351,19 +2493,25 @@ pub async fn soft_delete_section_timetable_events(
     if section_ids.is_empty() {
         return Ok(());
     }
-    sqlx::query(
-        "UPDATE public.calendar_events
+
+    let mut scope = crate::shards::WriteScope::for_any(pool, section_ids).await?;
+    let __res = {    sqlx::query(
+        "UPDATE calendar_events
          SET workflow_state = 'deleted', deleted_at = $2
          WHERE workflow_state IN ('active', 'locked')
            AND timetable_code IS NOT NULL
            AND context_type = 'CourseSection'
            AND context_id = ANY($1)",
     )
-    .bind(section_ids)
+    .bind(scope.stored_slice(section_ids)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// True if any active `media_object` with `media_id` in `media_ids` has a `media_tracks` row.
@@ -2470,12 +2618,18 @@ pub async fn set_calendar_event_web_conference(
     event_id: i64,
     web_conference_id: Option<i64>,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.calendar_events SET web_conference_id = $2 WHERE id = $1")
-        .bind(event_id)
-        .bind(web_conference_id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, web_conference_id.unwrap_or(0)).await?;
+    let __res = {
+    sqlx::query("UPDATE calendar_events SET web_conference_id = $2 WHERE id = $1")
+        .bind(scope.stored(event_id)?)
+        .bind(scope.stored_opt(web_conference_id)?)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `(@context_enrollment || @context).feed_code` for a course or group calendar:

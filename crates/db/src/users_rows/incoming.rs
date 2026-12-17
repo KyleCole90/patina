@@ -79,9 +79,9 @@ pub async fn stage_bounce(
 ) -> Result<i64, Error> {
     let week = now.iso_week();
     sqlx::query_scalar(&format!(
-        "INSERT INTO public.messages_{}_{:02} (id, \"to\", \"from\", subject, body, delay_for, dispatch_at,
+        "INSERT INTO messages_{}_{:02} (id, \"to\", \"from\", subject, body, delay_for, dispatch_at,
             workflow_state, communication_channel_id, user_id, created_at, updated_at, path_type, from_name, to_email)
-         VALUES (nextval('public.messages_id_seq'),$1,$2,$3,$4,0,$5::timestamp + interval '5 minutes','staged',$6,$7,$5,$5,'email',$8,true)
+         VALUES (nextval('messages_id_seq'),$1,$2,$3,$4,0,$5::timestamp + interval '5 minutes','staged',$6,$7,$5,$5,'email',$8,true)
          RETURNING id",
         week.year(),
         week.week()
@@ -114,7 +114,9 @@ pub async fn reply_recipients(pool: &PgPool, conversation: i64, message: i64, au
 }
 
 pub async fn complete_bounce(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), Error> {
-    sqlx::query("UPDATE public.messages SET workflow_state = 'sent', sent_at = $2, updated_at = $2, dispatch_at = $2 WHERE id = $1 AND workflow_state = 'staged'")
-        .bind(id).bind(now).execute(pool).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE messages SET workflow_state = 'sent', sent_at = $2, updated_at = $2, dispatch_at = $2 WHERE id = $1 AND workflow_state = 'staged'")
+        .bind(scope.stored(id)?).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(())
 }

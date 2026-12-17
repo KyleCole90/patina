@@ -25,8 +25,10 @@ pub struct NewCommentFile<'a> {
 
 /// The attachment row: no folder and no position, processed and available.
 pub async fn insert(pool: &PgPool, a: &NewCommentFile<'_>) -> Result<i64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, a.root_account_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "INSERT INTO public.attachments
+        "INSERT INTO attachments
             (context_type, context_id, root_account_id, user_id, filename, display_name, content_type, uuid,
              locked, file_state, workflow_state, category, namespace, size, md5, root_attachment_id,
              visibility_level, only_visible_to_overrides, modified_at, created_at, updated_at)
@@ -34,9 +36,9 @@ pub async fn insert(pool: &PgPool, a: &NewCommentFile<'_>) -> Result<i64, sqlx::
                  'inherit', false, $12, $12, $12)
          RETURNING id",
     )
-    .bind(a.assignment_id)
-    .bind(a.root_account_id)
-    .bind(a.user_id)
+    .bind(scope.stored(a.assignment_id)?)
+    .bind(scope.stored(a.root_account_id)?)
+    .bind(scope.stored(a.user_id)?)
     .bind(a.filename)
     .bind(a.display_name)
     .bind(a.content_type)
@@ -44,10 +46,15 @@ pub async fn insert(pool: &PgPool, a: &NewCommentFile<'_>) -> Result<i64, sqlx::
     .bind(a.namespace)
     .bind(a.size)
     .bind(a.md5)
-    .bind(a.root_attachment_id)
+    .bind(scope.stored_opt(a.root_attachment_id)?)
     .bind(a.now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    let __res = scope.returned(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `attributes.to_yaml` for attachment rows, as `cached_attachments` stores
@@ -132,12 +139,18 @@ fn parse_time(s: &str) -> Option<YamlTime> {
 
 /// `self["attachment_ids"] = ...` and `cached_attachments` on the new comment.
 pub async fn attach(pool: &PgPool, comment_id: i64, ids: &[i64], cached: &str) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, comment_id).await?;
+    let __res = {
     let joined = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-    sqlx::query("UPDATE public.submission_comments SET attachment_ids = $2, cached_attachments = $3 WHERE id = $1")
-        .bind(comment_id)
+    sqlx::query("UPDATE submission_comments SET attachment_ids = $2, cached_attachments = $3 WHERE id = $1")
+        .bind(scope.stored(comment_id)?)
         .bind(joined)
         .bind(cached)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }

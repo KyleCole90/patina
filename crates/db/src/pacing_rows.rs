@@ -1107,64 +1107,71 @@ pub async fn bulk_update_blackout_dates(
     creates: &[BlackoutDateInput],
     now: NaiveDateTime,
 ) -> Result<Option<Vec<BlackoutDateRow>>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    let local_course = scope.stored(course_id)?;
+    let local_root = scope.stored(root_account_id)?;
     if !delete_ids.is_empty() {
         sqlx::query(
-            "DELETE FROM public.blackout_dates
+            "DELETE FROM blackout_dates
              WHERE context_type = 'Course' AND context_id = $1 AND id = ANY($2)",
         )
-        .bind(course_id)
-        .bind(delete_ids)
-        .execute(&mut *tx)
+        .bind(local_course)
+        .bind(scope.stored_slice(delete_ids)?)
+        .execute(&mut *scope.tx)
         .await?;
     }
     for u in updates {
         let Some(id) = u.id else { continue };
         let res = sqlx::query(
-            "UPDATE public.blackout_dates
+            "UPDATE blackout_dates
              SET start_date = $3, end_date = $4, event_title = $5, updated_at = $6
              WHERE context_type = 'Course' AND context_id = $1 AND id = $2",
         )
-        .bind(course_id)
-        .bind(id)
+        .bind(local_course)
+        .bind(scope.stored(id)?)
         .bind(u.start_date)
         .bind(u.end_date)
         .bind(&u.event_title)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
         if res.rows_affected() != 1 {
-            tx.rollback().await?;
+            scope.tx.rollback().await?;
             return Ok(None);
         }
     }
     for c in creates {
         sqlx::query(
-            "INSERT INTO public.blackout_dates
+            "INSERT INTO blackout_dates
                (context_type, context_id, start_date, end_date, event_title, root_account_id, created_at, updated_at)
              VALUES ('Course', $1, $2, $3, $4, $5, $6, $6)",
         )
-        .bind(course_id)
+        .bind(local_course)
         .bind(c.start_date)
         .bind(c.end_date)
         .bind(&c.event_title)
-        .bind(root_account_id)
+        .bind(local_root)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
     }
     // `@blackout_dates.reload` has no ORDER BY: rows come back in heap
     // order, so an updated row moves after the untouched ones.
-    let rows: Vec<BlackoutDateRow> = sqlx::query_as(
+    let mut rows: Vec<BlackoutDateRow> = sqlx::query_as(
         "SELECT id, context_type, context_id, start_date, end_date, event_title,
                 created_at, updated_at, root_account_id
-         FROM public.blackout_dates
+         FROM blackout_dates
          WHERE context_type = 'Course' AND context_id = $1",
     )
-    .bind(course_id)
-    .fetch_all(&mut *tx)
+    .bind(local_course)
+    .fetch_all(&mut *scope.tx)
     .await?;
-    tx.commit().await?;
+    for r in &mut rows {
+        r.id = scope.returned(r.id)?;
+        r.context_id = scope.returned(r.context_id)?;
+        r.root_account_id = scope.returned(r.root_account_id)?;
+    }
+    scope.tx.commit().await?;
     Ok(Some(rows))
 }
 
@@ -1211,20 +1218,27 @@ pub async fn delayed_job_exists(pool: &PgPool, id: i64) -> Result<bool, sqlx::Er
 }
 
 pub async fn touch_delayed_job_run_at(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.delayed_jobs SET run_at = $2, updated_at = $2 WHERE id = $1")
+    let mut tx = crate::shards::job_transaction(pool).await?;
+    sqlx::query("UPDATE delayed_jobs SET run_at = $2, updated_at = $2 WHERE id = $1")
         .bind(id)
         .bind(now)
-        .execute(pool)
-        .await
-        .map(drop)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
 }
 
 pub async fn delete_progress(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM public.progresses WHERE id = $1")
-        .bind(id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("DELETE FROM progresses WHERE id = $1")
+        .bind(scope.stored(id)?)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Create a `course_paces` row and its `course_pace_module_items` in one transaction.
@@ -1234,9 +1248,9 @@ pub async fn create_course_pace(
     items: &[PaceModuleItemWriteInput],
     now: NaiveDateTime,
 ) -> Result<CoursePaceRow, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, pace.course_id).await?;
     let row: CoursePaceRow = sqlx::query_as(
-        "INSERT INTO public.course_paces
+        "INSERT INTO course_paces
            (course_id, course_section_id, user_id, workflow_state, end_date,
             exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
             root_account_id, selected_days_to_skip, assignments_weighting,
@@ -1247,24 +1261,24 @@ pub async fn create_course_pace(
                    root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
                    time_to_complete_calendar_days",
     )
-    .bind(pace.course_id)
-    .bind(pace.course_section_id)
-    .bind(pace.user_id)
+    .bind(scope.stored(pace.course_id)?)
+    .bind(scope.stored_opt(pace.course_section_id)?)
+    .bind(scope.stored_opt(pace.user_id)?)
     .bind(&pace.workflow_state)
     .bind(pace.end_date)
     .bind(pace.exclude_weekends)
     .bind(pace.hard_end_dates)
     .bind(now)
-    .bind(pace.root_account_id)
+    .bind(scope.stored(pace.root_account_id)?)
     .bind(&pace.selected_days_to_skip)
     .bind(&pace.assignments_weighting)
     .bind(pace.time_to_complete_calendar_days)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     for item in items {
         sqlx::query(
-            "INSERT INTO public.course_pace_module_items
+            "INSERT INTO course_pace_module_items
                (course_pace_id, duration, module_item_id, root_account_id, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $5)",
         )
@@ -1273,11 +1287,17 @@ pub async fn create_course_pace(
         .bind(item.module_item_id)
         .bind(item.root_account_id)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
     }
-    tx.commit().await?;
-    Ok(row)
+    let mut __res = row;
+    __res.id = scope.returned(__res.id)?;
+    __res.course_id = scope.returned(__res.course_id)?;
+    __res.course_section_id = scope.returned_opt(__res.course_section_id)?;
+    __res.user_id = scope.returned_opt(__res.user_id)?;
+    __res.root_account_id = scope.returned(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Insert a `course_paces` row with `root_account_id = NULL` so Postgres raises
@@ -1287,18 +1307,18 @@ pub async fn create_course_pace_null_root(
     pace: &PaceWriteInput,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, pace.course_id).await?;
     sqlx::query(
-        "INSERT INTO public.course_paces
+        "INSERT INTO course_paces
            (course_id, course_section_id, user_id, workflow_state, end_date,
             exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
             root_account_id, selected_days_to_skip, assignments_weighting,
             time_to_complete_calendar_days)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, NULL, NULL, $9, $10, $11)",
     )
-    .bind(pace.course_id)
-    .bind(pace.course_section_id)
-    .bind(pace.user_id)
+    .bind(scope.stored(pace.course_id)?)
+    .bind(scope.stored_opt(pace.course_section_id)?)
+    .bind(scope.stored_opt(pace.user_id)?)
     .bind(&pace.workflow_state)
     .bind(pace.end_date)
     .bind(pace.exclude_weekends)
@@ -1307,9 +1327,9 @@ pub async fn create_course_pace_null_root(
     .bind(&pace.selected_days_to_skip)
     .bind(&pace.assignments_weighting)
     .bind(pace.time_to_complete_calendar_days)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1321,9 +1341,10 @@ pub async fn update_course_pace(
     items: Option<&[PaceModuleItemWriteInput]>,
     now: NaiveDateTime,
 ) -> Result<Option<CoursePaceRow>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, pace_id).await?;
+    let local_pace = scope.stored(pace_id)?;
     let row: Option<CoursePaceRow> = sqlx::query_as(
-        "UPDATE public.course_paces
+        "UPDATE course_paces
          SET course_section_id = $2,
              user_id = $3,
              workflow_state = $4,
@@ -1340,9 +1361,9 @@ pub async fn update_course_pace(
                    root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
                    time_to_complete_calendar_days",
     )
-    .bind(pace_id)
-    .bind(pace.course_section_id)
-    .bind(pace.user_id)
+    .bind(local_pace)
+    .bind(scope.stored_opt(pace.course_section_id)?)
+    .bind(scope.stored_opt(pace.user_id)?)
     .bind(&pace.workflow_state)
     .bind(pace.end_date)
     .bind(pace.exclude_weekends)
@@ -1351,11 +1372,11 @@ pub async fn update_course_pace(
     .bind(&pace.assignments_weighting)
     .bind(pace.time_to_complete_calendar_days)
     .bind(now)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *scope.tx)
     .await?;
 
-    let Some(row) = row else {
-        tx.rollback().await?;
+    let Some(mut row) = row else {
+        scope.tx.rollback().await?;
         return Ok(None);
     };
 
@@ -1364,41 +1385,46 @@ pub async fn update_course_pace(
             if let Some(id) = item.id {
                 let res = sqlx::query(
                     // nested attributes save only a changed item
-                    "UPDATE public.course_pace_module_items
+                    "UPDATE course_pace_module_items
                      SET duration = $3, module_item_id = $4, root_account_id = $5,
                          updated_at = CASE WHEN (duration, module_item_id, root_account_id) IS DISTINCT FROM ($3, $4, $5)
                                            THEN $6 ELSE updated_at END
                      WHERE id = $1 AND course_pace_id = $2",
                 )
-                .bind(id)
-                .bind(pace_id)
+                .bind(scope.stored(id)?)
+                .bind(local_pace)
                 .bind(item.duration)
-                .bind(item.module_item_id)
-                .bind(item.root_account_id)
+                .bind(scope.stored(item.module_item_id)?)
+                .bind(scope.stored(item.root_account_id)?)
                 .bind(now)
-                .execute(&mut *tx)
+                .execute(&mut *scope.tx)
                 .await?;
                 if res.rows_affected() != 1 {
-                    tx.rollback().await?;
+                    scope.tx.rollback().await?;
                     return Ok(None);
                 }
             } else {
                 sqlx::query(
-                    "INSERT INTO public.course_pace_module_items
+                    "INSERT INTO course_pace_module_items
                        (course_pace_id, duration, module_item_id, root_account_id, created_at, updated_at)
                      VALUES ($1, $2, $3, $4, $5, $5)",
                 )
-                .bind(pace_id)
+                .bind(local_pace)
                 .bind(item.duration)
-                .bind(item.module_item_id)
-                .bind(item.root_account_id)
+                .bind(scope.stored(item.module_item_id)?)
+                .bind(scope.stored(item.root_account_id)?)
                 .bind(now)
-                .execute(&mut *tx)
+                .execute(&mut *scope.tx)
                 .await?;
             }
         }
     }
-    tx.commit().await?;
+    row.id = scope.returned(row.id)?;
+    row.course_id = scope.returned(row.course_id)?;
+    row.course_section_id = scope.returned_opt(row.course_section_id)?;
+    row.user_id = scope.returned_opt(row.user_id)?;
+    row.root_account_id = scope.returned(row.root_account_id)?;
+    scope.tx.commit().await?;
     Ok(Some(row))
 }
 
@@ -1408,13 +1434,13 @@ pub async fn soft_delete_course_pace(
     pace_id: i64,
     now: NaiveDateTime,
 ) -> Result<Option<CoursePaceRow>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM public.course_pace_module_items WHERE course_pace_id = $1")
-        .bind(pace_id)
-        .execute(&mut *tx)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, pace_id).await?;
+    sqlx::query("DELETE FROM course_pace_module_items WHERE course_pace_id = $1")
+        .bind(scope.stored(pace_id)?)
+        .execute(&mut *scope.tx)
         .await?;
     let row: Option<CoursePaceRow> = sqlx::query_as(
-        "UPDATE public.course_paces
+        "UPDATE course_paces
          SET workflow_state = 'deleted', updated_at = $2
          WHERE id = $1
          RETURNING id, course_id, course_section_id, user_id, workflow_state, end_date,
@@ -1422,12 +1448,20 @@ pub async fn soft_delete_course_pace(
                    root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
                    time_to_complete_calendar_days",
     )
-    .bind(pace_id)
+    .bind(scope.stored(pace_id)?)
     .bind(now)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *scope.tx)
     .await?;
-    tx.commit().await?;
-    Ok(row)
+    let mut __res = row;
+    if let Some(ref mut __r) = __res {
+        __r.id = scope.returned(__r.id)?;
+        __r.course_id = scope.returned(__r.course_id)?;
+        __r.course_section_id = scope.returned_opt(__r.course_section_id)?;
+        __r.user_id = scope.returned_opt(__r.user_id)?;
+        __r.root_account_id = scope.returned(__r.root_account_id)?;
+    }
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Checks if a course is a master blueprint course or a child subscription course.
@@ -1593,25 +1627,29 @@ pub async fn insert_pace_module_item(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?;
     sqlx::query(
-        "INSERT INTO public.course_pace_module_items
+        "INSERT INTO course_pace_module_items
            (course_pace_id, duration, module_item_id, root_account_id, created_at, updated_at)
          VALUES ($1, 0, $2, $3, $4, $4)",
     )
-    .bind(pace_id)
-    .bind(tag_id)
-    .bind(root_account_id)
+    .bind(scope.stored(pace_id)?)
+    .bind(scope.stored(tag_id)?)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
 pub async fn delete_pace_module_item(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM public.course_pace_module_items WHERE id = $1")
-        .bind(id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("DELETE FROM course_pace_module_items WHERE id = $1")
+        .bind(scope.stored(id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 

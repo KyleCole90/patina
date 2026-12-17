@@ -23,15 +23,15 @@ pub async fn user_unfiled_folder(pool: &PgPool, user_id: i64, now: NaiveDateTime
     let root = match sqlx::query_as::<_, FolderRow>(&find_root).bind(user_id).fetch_optional(pool).await? {
         Some(f) => f,
         None => {
-            let ins = sqlx::query_as::<_, FolderRow>(&format!(
-                "INSERT INTO public.folders (name, full_name, workflow_state, context_id, context_type, root_account_id, created_at, updated_at)
+            let ins = { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query_as::<_, FolderRow>(&format!(
+                "INSERT INTO folders (name, full_name, workflow_state, context_id, context_type, root_account_id, created_at, updated_at)
                  VALUES ('my files', 'my files', 'visible', $1, 'User', 0, $2, $2)
                  ON CONFLICT DO NOTHING RETURNING {FOLDER_COLS}"
             ))
-            .bind(user_id)
+            .bind(scope.stored(user_id)?)
             .bind(now)
-            .fetch_optional(pool)
-            .await?;
+            .fetch_optional(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; __r };
             match ins {
                 Some(f) => {
                     created = true;
@@ -54,18 +54,18 @@ pub async fn user_unfiled_folder(pool: &PgPool, user_id: i64, now: NaiveDateTime
         return Ok((f, created));
     }
     let pos = next_folder_position(pool, root.id).await?;
-    let f = sqlx::query_as::<_, FolderRow>(&format!(
-        "INSERT INTO public.folders (name, full_name, workflow_state, context_id, context_type, parent_folder_id,
+    let f = { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query_as::<_, FolderRow>(&format!(
+        "INSERT INTO folders (name, full_name, workflow_state, context_id, context_type, parent_folder_id,
             position, root_account_id, created_at, updated_at)
          VALUES ('unfiled', $1, 'visible', $2, 'User', $3, $4, 0, $5, $5) RETURNING {FOLDER_COLS}"
     ))
     .bind(format!("{}/unfiled", root.full_name.as_deref().unwrap_or("my files")))
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(root.id)
     .bind(pos)
     .bind(now)
-    .fetch_one(pool)
-    .await?;
+    .fetch_one(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
     Ok((f, true))
 }
 
@@ -89,11 +89,13 @@ pub async fn md5_root_candidates(
 }
 
 pub async fn set_root_attachment(pool: &PgPool, id: i64, root_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.attachments SET root_attachment_id = $2 WHERE id = $1")
-        .bind(id)
-        .bind(root_id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE attachments SET root_attachment_id = $2 WHERE id = $1")
+        .bind(scope.stored(id)?)
+        .bind(scope.stored(root_id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -106,37 +108,43 @@ pub async fn attach_to_entry(
     topic_ids: &[i64],
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.discussion_entries SET attachment_id = $2, updated_at = $3 WHERE id = $1")
-        .bind(entry_id)
-        .bind(attachment_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, attachment_id).await?;
+    sqlx::query("UPDATE discussion_entries SET attachment_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(entry_id)?)
+        .bind(scope.stored(attachment_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
-    sqlx::query("UPDATE public.discussion_topics SET updated_at = $2 WHERE id = ANY($1)")
-        .bind(topic_ids)
+    sqlx::query("UPDATE discussion_topics SET updated_at = $2 WHERE id = ANY($1)")
+        .bind(scope.stored_slice(topic_ids)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
 /// `touch_context` for a user's folder or file.
 // write-safety: `user.touch`; Rails' rerun touches it again
 pub async fn touch_user(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
-        .bind(user_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(user_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
 /// Attachment#default_values marks a newly uploaded previewable media file.
 pub async fn mark_previewable_media(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.attachments SET media_entry_id = 'maybe' WHERE id = $1")
-        .bind(id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE attachments SET media_entry_id = 'maybe' WHERE id = $1")
+        .bind(scope.stored(id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -152,12 +160,14 @@ pub async fn save_thumbnail(
     uuid: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, att.id).await?;
+    let __res = {
     sqlx::query(
-        "INSERT INTO public.thumbnails
+        "INSERT INTO thumbnails
          (parent_id, content_type, filename, thumbnail, size, width, height, created_at, updated_at, uuid, namespace)
          VALUES ($1, $2, $3, 'thumb', $4, $5, $6, $7, $7, $8, $9)",
     )
-    .bind(att.id)
+    .bind(scope.stored(att.id)?)
     .bind(att.content_type.as_deref())
     .bind(filename)
     .bind(size)
@@ -166,7 +176,11 @@ pub async fn save_thumbnail(
     .bind(now)
     .bind(uuid)
     .bind(att.namespace.as_deref())
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }

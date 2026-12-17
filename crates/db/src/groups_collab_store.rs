@@ -608,7 +608,7 @@ pub struct NewGroup<'a> {
 
 pub async fn insert_group(conn: &mut PgConnection, g: &NewGroup<'_>) -> Result<GroupRow, Error> {
     sqlx::query_as(&format!(
-        "INSERT INTO public.groups \
+        "INSERT INTO groups \
          (name, description, context_type, context_id, account_id, root_account_id, \
           group_category_id, join_level, is_public, max_membership, storage_quota, \
           sis_source_id, stuck_sis_fields, non_collaborative, workflow_state, default_view, uuid, created_at, updated_at) \
@@ -654,7 +654,7 @@ pub struct UpdateGroup<'a> {
 
 pub async fn update_group(conn: &mut PgConnection, u: &UpdateGroup<'_>) -> Result<GroupRow, Error> {
     let cur: GroupRow =
-        sqlx::query_as(&format!("SELECT {GROUP_COLS} FROM public.groups WHERE id = $1"))
+        sqlx::query_as(&format!("SELECT {GROUP_COLS} FROM groups WHERE id = $1"))
             .bind(u.id)
             .fetch_one(&mut *conn)
             .await?;
@@ -684,7 +684,7 @@ pub async fn update_group(conn: &mut PgConnection, u: &UpdateGroup<'_>) -> Resul
     };
 
     sqlx::query_as(&format!(
-        "UPDATE public.groups SET \
+        "UPDATE groups SET \
          name = $2, description = $3, join_level = $4, is_public = $5, \
          max_membership = $6, storage_quota = $7, avatar_attachment_id = $8, \
          leader_id = $9, group_category_id = $10, sis_source_id = $11, \
@@ -692,7 +692,7 @@ pub async fn update_group(conn: &mut PgConnection, u: &UpdateGroup<'_>) -> Resul
            (name, description, join_level, is_public, max_membership, storage_quota, avatar_attachment_id, \
             leader_id, group_category_id, sis_source_id, stuck_sis_fields) \
            IS DISTINCT FROM ($2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) THEN $13 ELSE updated_at END, \
-         non_collaborative = COALESCE((SELECT non_collaborative FROM public.group_categories \
+         non_collaborative = COALESCE((SELECT non_collaborative FROM group_categories \
                                         WHERE id = $14), non_collaborative) \
          WHERE id = $1 RETURNING {GROUP_COLS}"
     ))
@@ -720,7 +720,7 @@ pub async fn soft_delete_group(
     now: NaiveDateTime,
 ) -> Result<GroupRow, Error> {
     sqlx::query_as(&format!(
-        "UPDATE public.groups SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 \
+        "UPDATE groups SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 \
          WHERE id = $1 RETURNING {GROUP_COLS}"
     ))
     .bind(id)
@@ -733,7 +733,7 @@ pub async fn touch_groups(conn: &mut PgConnection, ids: &[i64], now: NaiveDateTi
     if ids.is_empty() {
         return Ok(());
     }
-    sqlx::query("UPDATE public.groups SET updated_at = $2 WHERE id = ANY($1)")
+    sqlx::query("UPDATE groups SET updated_at = $2 WHERE id = ANY($1)")
         .bind(ids)
         .bind(now)
         .execute(conn)
@@ -743,8 +743,8 @@ pub async fn touch_groups(conn: &mut PgConnection, ids: &[i64], now: NaiveDateTi
 
 pub async fn touch_group_users(conn: &mut PgConnection, group_id: i64, now: NaiveDateTime) -> Result<(), Error> {
     sqlx::query(
-        "UPDATE public.users SET updated_at = $2 \
-         WHERE id IN (SELECT user_id FROM public.group_memberships WHERE group_id = $1 AND workflow_state <> 'deleted') \
+        "UPDATE users SET updated_at = $2 \
+         WHERE id IN (SELECT user_id FROM group_memberships WHERE group_id = $1 AND workflow_state <> 'deleted') \
            AND workflow_state <> 'deleted'",
     )
     .bind(group_id)
@@ -762,7 +762,7 @@ pub async fn touch_context(
 ) -> Result<(), Error> {
     match context_type {
         "Course" => {
-            sqlx::query("UPDATE public.courses SET updated_at = $2 WHERE id = $1")
+            sqlx::query("UPDATE courses SET updated_at = $2 WHERE id = $1")
                 .bind(context_id)
                 .bind(now)
                 .execute(conn)
@@ -770,7 +770,7 @@ pub async fn touch_context(
                 .map(drop)
         }
         "Account" => {
-            sqlx::query("UPDATE public.accounts SET updated_at = $2 WHERE id = $1")
+            sqlx::query("UPDATE accounts SET updated_at = $2 WHERE id = $1")
                 .bind(context_id)
                 .bind(now)
                 .execute(conn)
@@ -906,11 +906,13 @@ pub async fn touch_diff_tag_override_targets(
         if ids.is_empty() {
             continue;
         }
-        sqlx::query(&format!("UPDATE public.{table} SET updated_at = $2 WHERE id = ANY($1)"))
-            .bind(ids)
+        let mut scope = crate::shards::WriteScope::for_any(pool, ids).await?;
+        sqlx::query(&format!("UPDATE {table} SET updated_at = $2 WHERE id = ANY($1)"))
+            .bind(scope.stored_slice(ids)?)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
+        scope.tx.commit().await?;
     }
     Ok(())
 }
@@ -1188,19 +1190,19 @@ pub async fn find_or_create_role_category(
         return Ok(existing);
     }
 
-    sqlx::query_as(&format!(
-        "INSERT INTO public.group_categories \
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?; let __r = sqlx::query_as(&format!(
+        "INSERT INTO group_categories \
          (context_type, context_id, name, role, root_account_id, non_collaborative, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, false, $6, $6) RETURNING {GROUP_CAT_COLS}"
     ))
     .bind(context_type)
-    .bind(context_id)
+    .bind(scope.stored(context_id)?)
     .bind(default_name)
     .bind(role)
-    .bind(root_account_id)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; Ok(__r) }
 }
 
 pub async fn category_name_in_use(
@@ -1260,7 +1262,7 @@ pub async fn insert_group_category(
     c: &NewGroupCategory<'_>,
 ) -> Result<GroupCategoryRow, Error> {
     sqlx::query_as(&format!(
-        "INSERT INTO public.group_categories \
+        "INSERT INTO group_categories \
          (context_type, context_id, name, role, self_signup, self_signup_end_at, \
           group_limit, auto_leader, root_account_id, sis_source_id, non_collaborative, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12) \
@@ -1294,7 +1296,7 @@ pub async fn update_group_category(
     now: NaiveDateTime,
 ) -> Result<GroupCategoryRow, Error> {
     let cur: GroupCategoryRow = sqlx::query_as(&format!(
-        "SELECT {GROUP_CAT_COLS} FROM public.group_categories WHERE id = $1"
+        "SELECT {GROUP_CAT_COLS} FROM group_categories WHERE id = $1"
     ))
     .bind(id)
     .fetch_one(&mut *conn)
@@ -1306,7 +1308,7 @@ pub async fn update_group_category(
     };
 
     sqlx::query_as(&format!(
-        "UPDATE public.group_categories SET \
+        "UPDATE group_categories SET \
          name = $2, self_signup = $3, self_signup_end_at = $4, group_limit = $5, \
          auto_leader = $6, sis_source_id = $7, \
          updated_at = CASE WHEN (name, self_signup, self_signup_end_at, group_limit, auto_leader, sis_source_id) \
@@ -1330,7 +1332,7 @@ pub async fn update_category_groups_max_membership(
     category_id: i64,
     group_limit: Option<i32>,
 ) -> Result<(), Error> {
-    sqlx::query("UPDATE public.groups SET max_membership = $2 WHERE group_category_id = $1")
+    sqlx::query("UPDATE groups SET max_membership = $2 WHERE group_category_id = $1")
         .bind(category_id)
         .bind(group_limit)
         .execute(conn)
@@ -1344,7 +1346,7 @@ pub async fn soft_delete_group_category(
     now: NaiveDateTime,
 ) -> Result<GroupCategoryRow, Error> {
     sqlx::query(
-        "UPDATE public.groups SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 \
+        "UPDATE groups SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 \
          WHERE group_category_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(id)
@@ -1353,7 +1355,7 @@ pub async fn soft_delete_group_category(
     .await?;
 
     sqlx::query_as(&format!(
-        "UPDATE public.group_categories SET deleted_at = $2, updated_at = $2 \
+        "UPDATE group_categories SET deleted_at = $2, updated_at = $2 \
          WHERE id = $1 RETURNING {GROUP_CAT_COLS}"
     ))
     .bind(id)
@@ -1955,7 +1957,7 @@ pub async fn insert_group_membership(
     now: NaiveDateTime,
 ) -> Result<GroupMembershipRow, Error> {
     sqlx::query_as(&format!(
-        "INSERT INTO public.group_memberships \
+        "INSERT INTO group_memberships \
          (group_id, user_id, workflow_state, moderator, root_account_id, uuid, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $7) RETURNING {GM_COLS}"
     ))
@@ -1978,7 +1980,7 @@ pub async fn update_group_membership(
     now: NaiveDateTime,
 ) -> Result<GroupMembershipRow, Error> {
     sqlx::query_as(&format!(
-        "UPDATE public.group_memberships SET workflow_state = $2, moderator = $3, updated_at = $4 \
+        "UPDATE group_memberships SET workflow_state = $2, moderator = $3, updated_at = $4 \
          WHERE id = $1 RETURNING {GM_COLS}"
     ))
     .bind(id)
@@ -1999,10 +2001,10 @@ pub async fn delete_peer_group_memberships(
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, Error> {
     sqlx::query_scalar(
-        "UPDATE public.group_memberships SET workflow_state = 'deleted', updated_at = $4 \
+        "UPDATE group_memberships SET workflow_state = 'deleted', updated_at = $4 \
          WHERE user_id = $3 AND workflow_state <> 'deleted' \
            AND group_id IN ( \
-               SELECT id FROM public.groups WHERE group_category_id = $2 AND id <> $1 \
+               SELECT id FROM groups WHERE group_category_id = $2 AND id <> $1 \
            ) \
          RETURNING group_id",
     )
@@ -2023,15 +2025,15 @@ pub async fn sync_group_leadership(
     now: NaiveDateTime,
 ) -> Result<(), Error> {
     let cur_leader: Option<i64> =
-        sqlx::query_scalar("SELECT leader_id FROM public.groups WHERE id = $1")
+        sqlx::query_scalar("SELECT leader_id FROM groups WHERE id = $1")
             .bind(group_id)
             .fetch_optional(&mut *conn)
             .await?
             .flatten();
 
     let member_user_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT gm.user_id FROM public.group_memberships gm \
-         INNER JOIN public.users u ON u.id = gm.user_id \
+        "SELECT gm.user_id FROM group_memberships gm \
+         INNER JOIN users u ON u.id = gm.user_id \
          WHERE gm.group_id = $1 AND gm.workflow_state <> 'deleted' AND u.workflow_state <> 'deleted' \
          ORDER BY gm.id ASC",
     )
@@ -2042,7 +2044,7 @@ pub async fn sync_group_leadership(
     let mut leader = cur_leader;
     if let Some(lid) = leader {
         if !member_user_ids.contains(&lid) {
-            sqlx::query("UPDATE public.groups SET leader_id = NULL, updated_at = $2 WHERE id = $1")
+            sqlx::query("UPDATE groups SET leader_id = NULL, updated_at = $2 WHERE id = $1")
                 .bind(group_id)
                 .bind(now)
                 .execute(&mut *conn)
@@ -2066,7 +2068,7 @@ pub async fn sync_group_leadership(
                 _ => None,
             };
             if let Some(nl) = new_leader {
-                sqlx::query("UPDATE public.groups SET leader_id = $2, updated_at = $3 WHERE id = $1")
+                sqlx::query("UPDATE groups SET leader_id = $2, updated_at = $3 WHERE id = $1")
                     .bind(group_id)
                     .bind(nl)
                     .bind(now)
@@ -2123,7 +2125,7 @@ pub async fn bulk_upsert_diff_tag_memberships(
     }
     let user_ids: Vec<i64> = user_uuids.iter().map(|(u, _)| *u).collect();
     let existing: Vec<i64> = sqlx::query_scalar(
-        "SELECT user_id FROM public.group_memberships \
+        "SELECT user_id FROM group_memberships \
          WHERE group_id = $1 AND user_id = ANY($2) AND workflow_state <> 'deleted'",
     )
     .bind(group_id)
@@ -2137,7 +2139,7 @@ pub async fn bulk_upsert_diff_tag_memberships(
             continue;
         }
         sqlx::query(
-            "INSERT INTO public.group_memberships \
+            "INSERT INTO group_memberships \
              (group_id, user_id, workflow_state, moderator, root_account_id, uuid, created_at, updated_at) \
              VALUES ($1, $2, 'accepted', false, $3, $4, $5, $5)",
         )
@@ -2888,8 +2890,8 @@ pub async fn log_asset_access(
         .await?;
 
         if let Some((id, view_score)) = existing {
-            sqlx::query(
-                "UPDATE public.asset_user_accesses \
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+                "UPDATE asset_user_accesses \
                  SET view_score = $2, last_access = $3, updated_at = $3, \
                      membership_type = COALESCE(membership_type, $4) \
                  WHERE id = $1",
@@ -2898,12 +2900,12 @@ pub async fn log_asset_access(
             .bind(view_score.unwrap_or(0.0) + 1.0)
             .bind(now)
             .bind(membership_type)
-            .execute(pool)
-            .await
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; Ok(__r) }
             .map(|_| crate::asset_access::record(id, false))
         } else {
-            sqlx::query_scalar::<_, i64>(
-                "INSERT INTO public.asset_user_accesses \
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query_scalar::<_, i64>(
+                "INSERT INTO asset_user_accesses \
                  (asset_code, asset_group_code, user_id, context_id, context_type, \
                   last_access, created_at, updated_at, asset_category, view_score, \
                   action_level, display_name, membership_type, root_account_id) \
@@ -2911,16 +2913,16 @@ pub async fn log_asset_access(
             )
             .bind(asset_code)
             .bind(asset_group_code)
-            .bind(user_id)
-            .bind(context_id)
+            .bind(scope.stored(user_id)?)
+            .bind(scope.stored(context_id)?)
             .bind(context_type)
             .bind(now)
             .bind(asset_category)
             .bind(crate::asset_access::display_name(asset_code, display_name))
             .bind(membership_type)
-            .bind(root_account_id)
-            .fetch_one(pool)
-            .await
+            .bind(scope.stored(root_account_id)?)
+            .fetch_one(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; Ok(__r) }
             .map(|id| crate::asset_access::record(id, false))
         }
     })
@@ -3038,7 +3040,7 @@ pub async fn set_progress_completion(
     completion: f64,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
-    sqlx::query("UPDATE public.progresses SET completion = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE progresses SET completion = $2, updated_at = $3 WHERE id = $1")
         .bind(id)
         .bind(completion)
         .bind(now)
@@ -3686,36 +3688,36 @@ pub async fn soft_delete_collaboration(
     uuid: &str,
     author: Option<(i64, Option<String>)>,
 ) -> Result<(), Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
     sqlx::query(
-        "UPDATE public.collaborations SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2, uuid = $3 \
+        "UPDATE collaborations SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2, uuid = $3 \
          WHERE id = $1",
     )
-    .bind(collab_id)
+    .bind(scope.stored(collab_id)?)
     .bind(now)
     .bind(uuid)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
     if let Some((user_id, gmail)) = author {
-        insert_collaborator_user(&mut tx, collab_id, user_id, gmail.as_deref(), now).await?;
+        insert_collaborator_user(&mut scope.tx, collab_id, user_id, gmail.as_deref(), now).await?;
     }
     sqlx::query(
-        "DELETE FROM public.stream_item_instances WHERE stream_item_id IN ( \
-             SELECT id FROM public.stream_items WHERE asset_type = 'Collaboration' AND asset_id = $1)",
+        "DELETE FROM stream_item_instances WHERE stream_item_id IN ( \
+             SELECT id FROM stream_items WHERE asset_type = 'Collaboration' AND asset_id = $1)",
     )
-    .bind(collab_id)
-    .execute(&mut *tx)
+    .bind(scope.stored(collab_id)?)
+    .execute(&mut *scope.tx)
     .await?;
-    sqlx::query("DELETE FROM public.stream_items WHERE asset_type = 'Collaboration' AND asset_id = $1")
-        .bind(collab_id)
-        .execute(&mut *tx)
+    sqlx::query("DELETE FROM stream_items WHERE asset_type = 'Collaboration' AND asset_id = $1")
+        .bind(scope.stored(collab_id)?)
+        .execute(&mut *scope.tx)
         .await?;
     let touch = match context_type {
-        "Course" => "UPDATE public.courses SET updated_at = $2 WHERE id = $1",
-        _ => "UPDATE public.groups SET updated_at = $2 WHERE id = $1",
+        "Course" => "UPDATE courses SET updated_at = $2 WHERE id = $1",
+        _ => "UPDATE groups SET updated_at = $2 WHERE id = $1",
     };
-    sqlx::query(touch).bind(context_id).bind(now).execute(&mut *tx).await?;
-    tx.commit().await
+    sqlx::query(touch).bind(scope.stored(context_id)?).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await
 }
 
 /// `user.user_services.where(service: "google_drive").first` exists (any state).
@@ -3730,12 +3732,18 @@ pub async fn user_has_any_google_drive_service(pool: &PgPool, user_id: i64) -> R
 
 /// `Collaboration#touch`.
 pub async fn touch_collaboration(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), Error> {
-    sqlx::query("UPDATE public.collaborations SET updated_at = $2 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("UPDATE collaborations SET updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `context.users.where(id:)` for a course: users with a non-deleted enrollment.
@@ -3793,7 +3801,7 @@ pub struct NewConference<'a> {
 /// The first `save`: `web_conferences` row plus `touch_context`.
 pub async fn insert_web_conference(conn: &mut PgConnection, c: &NewConference<'_>) -> Result<i64, Error> {
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.web_conferences \
+        "INSERT INTO web_conferences \
          (title, conference_type, context_id, context_type, added_user_ids, user_id, description, duration, \
           created_at, updated_at, uuid, context_code, type, settings, root_account_id) \
          VALUES ($1, $2, $3, $4, '', $5, $6, $7, $8, $8, $9, $10, $11, $12, $13) RETURNING id",
@@ -3819,8 +3827,8 @@ pub async fn insert_web_conference(conn: &mut PgConnection, c: &NewConference<'_
 
 async fn touch_context_table(conn: &mut PgConnection, context_type: &str, context_id: i64, now: NaiveDateTime) -> Result<(), Error> {
     let sql = match context_type {
-        "Course" => "UPDATE public.courses SET updated_at = $2 WHERE id = $1",
-        _ => "UPDATE public.groups SET updated_at = $2 WHERE id = $1",
+        "Course" => "UPDATE courses SET updated_at = $2 WHERE id = $1",
+        _ => "UPDATE groups SET updated_at = $2 WHERE id = $1",
     };
     sqlx::query(sql).bind(context_id).bind(now).execute(conn).await.map(drop)
 }
@@ -3837,7 +3845,7 @@ pub async fn insert_conference_stream_item(
     now: NaiveDateTime,
 ) -> Result<(), Error> {
     let item: i64 = sqlx::query_scalar(
-        "INSERT INTO public.stream_items (data, created_at, updated_at, context_type, context_id, asset_type, asset_id) \
+        "INSERT INTO stream_items (data, created_at, updated_at, context_type, context_id, asset_type, asset_id) \
          VALUES ($1, $2, $2, $3, $4, 'WebConference', $5) RETURNING id",
     )
     .bind(data)
@@ -3848,7 +3856,7 @@ pub async fn insert_conference_stream_item(
     .fetch_one(&mut *conn)
     .await?;
     sqlx::query(
-        "INSERT INTO public.stream_item_instances (user_id, stream_item_id, hidden, workflow_state, context_type, context_id) \
+        "INSERT INTO stream_item_instances (user_id, stream_item_id, hidden, workflow_state, context_type, context_id) \
          VALUES ($1, $2, false, NULL, $3, $4)",
     )
     .bind(user_id)
@@ -3857,7 +3865,7 @@ pub async fn insert_conference_stream_item(
     .bind(context_id)
     .execute(&mut *conn)
     .await?;
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
         .bind(user_id)
         .bind(now)
         .execute(conn)
@@ -3918,7 +3926,7 @@ pub async fn update_conference_settings(
     context_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
-    sqlx::query("UPDATE public.web_conferences SET settings = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE web_conferences SET settings = $2, updated_at = $3 WHERE id = $1")
         .bind(conference_id)
         .bind(settings)
         .bind(now)
@@ -4062,17 +4070,17 @@ pub async fn close_conference(
     context_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
     sqlx::query(
-        "UPDATE public.web_conferences SET ended_at = $2, start_at = COALESCE(start_at, started_at), \
+        "UPDATE web_conferences SET ended_at = $2, start_at = COALESCE(start_at, started_at), \
          end_at = COALESCE(end_at, $2), updated_at = $2 WHERE id = $1",
     )
-    .bind(conference_id)
+    .bind(scope.stored(conference_id)?)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
-    touch_context_table(&mut tx, context_type, context_id, now).await?;
-    tx.commit().await
+    touch_context_table(&mut scope.tx, context_type, context_id, now).await?;
+    scope.tx.commit().await
 }
 
 /// `short_name` of the conference author.
@@ -4116,13 +4124,19 @@ pub async fn category_has_heterogenous_group(pool: &PgPool, category_id: i64, co
 
 /// `@group_category.sis_source_id = sis_id; save!` after the update renders.
 pub async fn set_group_category_sis_id(pool: &PgPool, category_id: i64, sis: &str, now: NaiveDateTime) -> Result<(), Error> {
-    sqlx::query("UPDATE public.group_categories SET sis_source_id = $2, updated_at = $3 WHERE id = $1")
-        .bind(category_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, category_id).await?;
+    let __res = {
+    sqlx::query("UPDATE group_categories SET sis_source_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(category_id)?)
         .bind(sis)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Account#users is through active_account_users, not all_users.
@@ -4234,7 +4248,7 @@ pub async fn set_web_conference_dates(
     start_at: Option<crate::civil_date::WideTime>,
     end_at: Option<crate::civil_date::WideTime>,
 ) -> Result<(), Error> {
-    sqlx::query("UPDATE public.web_conferences SET start_at = $2, end_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE web_conferences SET start_at = $2, end_at = $3 WHERE id = $1")
         .bind(conference_id)
         .bind(start_at)
         .bind(end_at)
@@ -4253,7 +4267,7 @@ pub async fn set_web_conference_context_code(
     conference_id: i64,
     context_code: &str,
 ) -> Result<(), Error> {
-    sqlx::query("UPDATE public.web_conferences SET context_code = $2 WHERE id = $1")
+    sqlx::query("UPDATE web_conferences SET context_code = $2 WHERE id = $1")
         .bind(conference_id)
         .bind(context_code)
         .execute(&mut *conn)
@@ -4302,7 +4316,7 @@ pub async fn update_web_conference_fields(
     new_plugin: Option<(&str, &str)>,
 ) -> Result<(), Error> {
     sqlx::query(
-        "UPDATE public.web_conferences SET title = $2, description = $3, start_at = $4, end_at = $5, \
+        "UPDATE web_conferences SET title = $2, description = $3, start_at = $4, end_at = $5, \
          settings = $6, updated_at = $7, type = COALESCE($8, type), \
          conference_type = COALESCE($9, conference_type) WHERE id = $1",
     )
@@ -4439,7 +4453,7 @@ pub async fn course_users_not_in_groups(
 
 /// `Group.where(id: category.groups).touch_all`.
 pub async fn touch_category_groups(conn: &mut PgConnection, category_id: i64, now: NaiveDateTime) -> Result<u64, Error> {
-    sqlx::query("UPDATE public.groups SET updated_at = $2 WHERE group_category_id = $1")
+    sqlx::query("UPDATE groups SET updated_at = $2 WHERE group_category_id = $1")
         .bind(category_id)
         .bind(now)
         .execute(conn)
@@ -4505,7 +4519,7 @@ pub struct NewCollaboration<'a> {
 /// Insert a `collaborations` row and touch its context.
 pub async fn insert_collaboration(conn: &mut PgConnection, c: &NewCollaboration<'_>) -> Result<i64, Error> {
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.collaborations \
+        "INSERT INTO collaborations \
          (title, description, url, collaboration_type, type, user_id, context_type, context_id, \
           context_code, uuid, workflow_state, root_account_id, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'active', $11, $12, $12) \
@@ -4537,15 +4551,15 @@ pub async fn update_collaboration_url(
     context_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
-    sqlx::query("UPDATE public.collaborations SET url = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE collaborations SET url = $2, updated_at = $3 WHERE id = $1")
         .bind(collab_id)
         .bind(url)
         .bind(now)
         .execute(&mut *conn)
         .await?;
     let sql = match context_type {
-        "Course" => "UPDATE public.courses SET updated_at = $2 WHERE id = $1",
-        _ => "UPDATE public.groups SET updated_at = $2 WHERE id = $1",
+        "Course" => "UPDATE courses SET updated_at = $2 WHERE id = $1",
+        _ => "UPDATE groups SET updated_at = $2 WHERE id = $1",
     };
     sqlx::query(sql).bind(context_id).bind(now).execute(conn).await.map(drop)
 }
@@ -4564,7 +4578,7 @@ pub async fn edit_collaboration(
 ) -> Result<(), Error> {
     if old.title != title || old.description.as_deref() != description || old.url.as_deref() != url || old.uuid.is_none() {
         sqlx::query(
-            "UPDATE public.collaborations SET title = $2, description = $3, uuid = $4, url = $5, \
+            "UPDATE collaborations SET title = $2, description = $3, uuid = $4, url = $5, \
                     updated_at = $6, context_code = lower(context_type) || '_' || context_id \
              WHERE id = $1",
         )
@@ -4595,7 +4609,7 @@ pub async fn retain_collaborators(
     now: NaiveDateTime,
 ) -> Result<(), Error> {
     sqlx::query(
-        "DELETE FROM public.collaborators WHERE collaboration_id = $1 AND ( \
+        "DELETE FROM collaborators WHERE collaboration_id = $1 AND ( \
             (user_id IS NOT NULL AND user_id <> ALL($2)) OR \
             (group_id IS NOT NULL AND group_id <> ALL($3)))",
     )
@@ -4605,8 +4619,8 @@ pub async fn retain_collaborators(
     .execute(&mut *conn)
     .await?;
     let touch = match context_type {
-        "Course" => "UPDATE public.courses SET updated_at = $2 WHERE id = $1",
-        _ => "UPDATE public.groups SET updated_at = $2 WHERE id = $1",
+        "Course" => "UPDATE courses SET updated_at = $2 WHERE id = $1",
+        _ => "UPDATE groups SET updated_at = $2 WHERE id = $1",
     };
     sqlx::query(touch).bind(context_id).bind(now).execute(conn).await.map(drop)
 }
@@ -4622,7 +4636,7 @@ pub async fn insert_collaboration_stream_item(
     now: NaiveDateTime,
 ) -> Result<(), Error> {
     let item: i64 = sqlx::query_scalar(
-        "INSERT INTO public.stream_items (data, created_at, updated_at, context_type, context_id, asset_type, asset_id) \
+        "INSERT INTO stream_items (data, created_at, updated_at, context_type, context_id, asset_type, asset_id) \
          VALUES ($1, $2, $2, $3, $4, 'Collaboration', $5) RETURNING id",
     )
     .bind(data)
@@ -4633,7 +4647,7 @@ pub async fn insert_collaboration_stream_item(
     .fetch_one(&mut *conn)
     .await?;
     sqlx::query(
-        "INSERT INTO public.stream_item_instances (user_id, stream_item_id, hidden, workflow_state, context_type, context_id) \
+        "INSERT INTO stream_item_instances (user_id, stream_item_id, hidden, workflow_state, context_type, context_id) \
          VALUES ($1, $2, false, NULL, $3, $4)",
     )
     .bind(user_id)
@@ -4642,7 +4656,7 @@ pub async fn insert_collaboration_stream_item(
     .bind(context_id)
     .execute(&mut *conn)
     .await?;
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
         .bind(user_id)
         .bind(now)
         .execute(conn)
@@ -4659,7 +4673,7 @@ pub async fn insert_collaborator_user(
     now: NaiveDateTime,
 ) -> Result<i64, Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.collaborators (collaboration_id, user_id, authorized_service_user_id, created_at, updated_at) \
+        "INSERT INTO collaborators (collaboration_id, user_id, authorized_service_user_id, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $4) RETURNING id",
     )
     .bind(collab_id)
@@ -4678,7 +4692,7 @@ pub async fn insert_collaborator_group(
     now: NaiveDateTime,
 ) -> Result<i64, Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.collaborators (collaboration_id, group_id, created_at, updated_at) \
+        "INSERT INTO collaborators (collaboration_id, group_id, created_at, updated_at) \
          VALUES ($1, $2, $3, $3) RETURNING id",
     )
     .bind(collab_id)
@@ -4863,17 +4877,27 @@ pub async fn create_microsoft_sync_group(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<MicrosoftSyncGroupRow, Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    let mut __res: MicrosoftSyncGroupRow = {
     sqlx::query_as(&format!(
-        "INSERT INTO public.microsoft_sync_groups \
+        "INSERT INTO microsoft_sync_groups \
          (course_id, workflow_state, root_account_id, created_at, updated_at) \
          VALUES ($1, 'pending', $2, $3, $3) \
          RETURNING {MS_SYNC_GROUP_COLS}"
     ))
-    .bind(course_id)
-    .bind(root_account_id)
+    .bind(scope.stored(course_id)?)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.course_id = scope.returned(__res.course_id)?;
+    __res.root_account_id = scope.returned(__res.root_account_id)?;
+    __res.last_error_report_id = scope.returned_opt(__res.last_error_report_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn restore_microsoft_sync_group(
@@ -4881,17 +4905,27 @@ pub async fn restore_microsoft_sync_group(
     id: i64,
     now: NaiveDateTime,
 ) -> Result<MicrosoftSyncGroupRow, Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut __res: MicrosoftSyncGroupRow = {
     sqlx::query_as(&format!(
-        "UPDATE public.microsoft_sync_groups \
+        "UPDATE microsoft_sync_groups \
          SET workflow_state = 'pending', job_state = E'---\\n:restored: true\\n', \
              last_error = NULL, updated_at = $2 \
          WHERE id = $1 \
          RETURNING {MS_SYNC_GROUP_COLS}"
     ))
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.course_id = scope.returned(__res.course_id)?;
+    __res.root_account_id = scope.returned(__res.root_account_id)?;
+    __res.last_error_report_id = scope.returned_opt(__res.last_error_report_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn soft_delete_microsoft_sync_group(
@@ -4899,14 +4933,20 @@ pub async fn soft_delete_microsoft_sync_group(
     id: i64,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.microsoft_sync_groups SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
+        "UPDATE microsoft_sync_groups SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `update_unless_deleted(workflow_state: :manually_scheduled, last_manually_synced_at: now)`
@@ -4917,7 +4957,7 @@ pub async fn mark_microsoft_sync_manual_scheduled(
     now: NaiveDateTime,
 ) -> Result<bool, Error> {
     let rows = sqlx::query(
-        "UPDATE public.microsoft_sync_groups \
+        "UPDATE microsoft_sync_groups \
          SET workflow_state = 'manually_scheduled', last_manually_synced_at = $2 \
          WHERE id = $1 AND workflow_state <> 'deleted'",
     )
@@ -5040,8 +5080,10 @@ pub async fn drive_collaborator(pool: &PgPool, collab: i64, user: i64) -> Result
 }
 
 pub async fn authorize_drive_collaborator(pool: &PgPool, row: i64, service: Option<&str>, now: NaiveDateTime) -> Result<(), Error> {
-    sqlx::query("UPDATE public.collaborators SET authorized_service_user_id=$2, updated_at=$3 WHERE id=$1")
-        .bind(row).bind(service).bind(now).execute(pool).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, row).await?;
+    sqlx::query("UPDATE collaborators SET authorized_service_user_id=$2, updated_at=$3 WHERE id=$1")
+        .bind(scope.stored(row)?).bind(service).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -5068,7 +5110,7 @@ pub async fn drive_emails(pool: &PgPool, users: &[i64], groups: &[i64]) -> Resul
 }
 
 pub async fn set_drive_document(conn: &mut PgConnection, id: i64, doc: &str, url: &str, data: &str, now: NaiveDateTime) -> Result<(), Error> {
-    sqlx::query("UPDATE public.collaborations SET document_id=$2, url=$3, data=$4, updated_at=$5 WHERE id=$1")
+    sqlx::query("UPDATE collaborations SET document_id=$2, url=$3, data=$4, updated_at=$5 WHERE id=$1")
         .bind(id).bind(doc).bind(url).bind(data).bind(now).execute(conn).await?;
     Ok(())
 }
@@ -5086,14 +5128,16 @@ pub async fn content_item_visibility(pool: &PgPool, users: &[String], groups: &[
 }
 
 pub async fn set_content_item(conn: &mut sqlx::PgConnection, id: i64, author: i64, data: &str, lookup: Option<&str>) -> Result<(), Error> {
-    sqlx::query("UPDATE public.collaborations SET user_id = $2, data = $3, resource_link_lookup_uuid = $4::uuid WHERE id = $1")
+    sqlx::query("UPDATE collaborations SET user_id = $2, data = $3, resource_link_lookup_uuid = $4::uuid WHERE id = $1")
         .bind(id).bind(author).bind(data).bind(lookup).execute(conn).await?;
     Ok(())
 }
 
 pub async fn migrate_collaboration(pool: &PgPool, id: i64, lookup: &str, now: NaiveDateTime) -> Result<(), Error> {
-    sqlx::query("UPDATE public.collaborations SET resource_link_lookup_uuid = $2::uuid, updated_at = $3 WHERE id = $1")
-        .bind(id).bind(lookup).bind(now).execute(pool).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE collaborations SET resource_link_lookup_uuid = $2::uuid, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(id)?).bind(lookup).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 

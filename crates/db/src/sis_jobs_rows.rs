@@ -1811,29 +1811,32 @@ pub async fn disable_post_to_sis_assignments(
     course_id: i64,
     dates: Option<(NaiveDateTime, NaiveDateTime)>,
 ) -> Result<u64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
     let res = if let Some((start, end)) = dates {
         sqlx::query(
-            "UPDATE public.assignments SET post_to_sis = false \
+            "UPDATE assignments SET post_to_sis = false \
              WHERE context_type = 'Course' AND context_id = $1 \
                AND workflow_state = 'published' AND post_to_sis = true \
                AND (due_at BETWEEN $2 AND $3 OR due_at IS NULL)",
         )
-        .bind(course_id)
+        .bind(scope.stored(course_id)?)
         .bind(start)
         .bind(end)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?
     } else {
         sqlx::query(
-            "UPDATE public.assignments SET post_to_sis = false \
+            "UPDATE assignments SET post_to_sis = false \
              WHERE context_type = 'Course' AND context_id = $1 \
                AND workflow_state = 'published' AND post_to_sis = true",
         )
-        .bind(course_id)
-        .execute(pool)
+        .bind(scope.stored(course_id)?)
+        .execute(&mut *scope.tx)
         .await?
     };
-    Ok(res.rows_affected())
+    let __res = res.rows_affected();
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Switchman::Shard.find followed by Shard#delayed_jobs_shard_id.

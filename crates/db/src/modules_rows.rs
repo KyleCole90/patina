@@ -2626,11 +2626,13 @@ pub async fn touch_course(
     course_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    sqlx::query("UPDATE courses SET updated_at = $1 WHERE id = $2")
         .bind(now)
-        .bind(course_id)
-        .execute(pool)
+        .bind(scope.stored(course_id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2642,11 +2644,13 @@ pub async fn touch_context_modules(
     if module_ids.is_empty() {
         return Ok(());
     }
-    sqlx::query("UPDATE public.context_modules SET updated_at = $1 WHERE id = ANY($2)")
+
+    let mut scope = crate::shards::WriteScope::for_any(pool, module_ids).await?;    sqlx::query("UPDATE context_modules SET updated_at = $1 WHERE id = ANY($2)")
         .bind(now)
-        .bind(module_ids)
-        .execute(pool)
+        .bind(scope.stored_slice(module_ids)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2686,8 +2690,10 @@ pub async fn insert_context_module(
     requirement_count: Option<i32>,
     now: NaiveDateTime,
 ) -> Result<ContextModuleRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    let mut __res: ContextModuleRow = {
     sqlx::query_as(
-        "INSERT INTO public.context_modules
+        "INSERT INTO context_modules
          (context_id, context_type, root_account_id, name, position, unlock_at,
           require_sequential_progress, prerequisites, completion_requirements,
           completion_events, requirement_count, workflow_state, created_at, updated_at)
@@ -2697,8 +2703,8 @@ pub async fn insert_context_module(
                    unlock_at, require_sequential_progress, completion_events, requirement_count,
                    root_account_id",
     )
-    .bind(course_id)
-    .bind(root_account_id)
+    .bind(scope.stored(course_id)?)
+    .bind(scope.stored(root_account_id)?)
     .bind(name)
     .bind(position)
     .bind(unlock_at)
@@ -2708,8 +2714,13 @@ pub async fn insert_context_module(
     .bind(completion_events)
     .bind(requirement_count)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_progression_collapsed(
@@ -2718,8 +2729,10 @@ pub async fn update_progression_collapsed(
     collapsed: bool,
     now: NaiveDateTime,
 ) -> Result<ProgressionRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, progression_id).await?;
+    let mut __res: ProgressionRow = {
     sqlx::query_as(
-        "UPDATE public.context_module_progressions
+        "UPDATE context_module_progressions
          SET collapsed = $1, updated_at = $2, lock_version = lock_version + 1
          WHERE id = $3
          RETURNING id, context_module_id, user_id, requirements_met, workflow_state,
@@ -2728,18 +2741,28 @@ pub async fn update_progression_collapsed(
     )
     .bind(collapsed)
     .bind(now)
-    .bind(progression_id)
-    .fetch_one(pool)
+    .bind(scope.stored(progression_id)?)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.context_module_id = scope.returned_opt(__res.context_module_id)?;
+    __res.user_id = scope.returned_opt(__res.user_id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 // write-safety: `user.touch`; Rails' rerun touches it again
 pub async fn touch_user(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET updated_at = $1 WHERE id = $2")
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    sqlx::query("UPDATE users SET updated_at = $1 WHERE id = $2")
         .bind(now)
-        .bind(user_id)
-        .execute(pool)
+        .bind(scope.stored(user_id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2762,43 +2785,45 @@ pub async fn soft_delete_conditional_release_rule(
     rule_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, rule_id).await?;
     sqlx::query(
-        "UPDATE public.conditional_release_rules SET deleted_at = $1, updated_at = $1 WHERE id = $2",
+        "UPDATE conditional_release_rules SET deleted_at = $1, updated_at = $1 WHERE id = $2",
     )
     .bind(now)
-    .bind(rule_id)
-    .execute(pool)
+    .bind(scope.stored(rule_id)?)
+    .execute(&mut *scope.tx)
     .await?;
     sqlx::query(
-        "UPDATE public.conditional_release_scoring_ranges SET deleted_at = $1, updated_at = $1
+        "UPDATE conditional_release_scoring_ranges SET deleted_at = $1, updated_at = $1
          WHERE rule_id = $2 AND deleted_at IS NULL",
     )
     .bind(now)
-    .bind(rule_id)
-    .execute(pool)
+    .bind(scope.stored(rule_id)?)
+    .execute(&mut *scope.tx)
     .await?;
     sqlx::query(
-        "UPDATE public.conditional_release_assignment_sets SET deleted_at = $1, updated_at = $1
+        "UPDATE conditional_release_assignment_sets SET deleted_at = $1, updated_at = $1
          WHERE scoring_range_id IN (
-           SELECT id FROM public.conditional_release_scoring_ranges WHERE rule_id = $2
+           SELECT id FROM conditional_release_scoring_ranges WHERE rule_id = $2
          ) AND deleted_at IS NULL",
     )
     .bind(now)
-    .bind(rule_id)
-    .execute(pool)
+    .bind(scope.stored(rule_id)?)
+    .execute(&mut *scope.tx)
     .await?;
     sqlx::query(
-        "UPDATE public.conditional_release_assignment_set_associations SET deleted_at = $1, updated_at = $1
+        "UPDATE conditional_release_assignment_set_associations SET deleted_at = $1, updated_at = $1
          WHERE assignment_set_id IN (
-           SELECT s.id FROM public.conditional_release_assignment_sets s
-           JOIN public.conditional_release_scoring_ranges sr ON sr.id = s.scoring_range_id
+           SELECT s.id FROM conditional_release_assignment_sets s
+           JOIN conditional_release_scoring_ranges sr ON sr.id = s.scoring_range_id
            WHERE sr.rule_id = $2
          ) AND deleted_at IS NULL",
     )
     .bind(now)
-    .bind(rule_id)
-    .execute(pool)
+    .bind(scope.stored(rule_id)?)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -2846,8 +2871,8 @@ pub async fn log_asset_access(
         .await?;
 
         if let Some((id, view_score)) = existing {
-            sqlx::query(
-                "UPDATE public.asset_user_accesses \
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+                "UPDATE asset_user_accesses \
                  SET view_score = $2, last_access = $3, updated_at = $3, \
                      membership_type = COALESCE(membership_type, $4) \
                  WHERE id = $1",
@@ -2856,12 +2881,12 @@ pub async fn log_asset_access(
             .bind(view_score.unwrap_or(0.0) + 1.0)
             .bind(now)
             .bind(membership_type)
-            .execute(pool)
-            .await
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; Ok(__r) }
             .map(|_| crate::asset_access::record(id, false))
         } else {
-            sqlx::query_scalar::<_, i64>(
-                "INSERT INTO public.asset_user_accesses \
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query_scalar::<_, i64>(
+                "INSERT INTO asset_user_accesses \
                  (asset_code, asset_group_code, user_id, context_id, context_type, \
                   last_access, created_at, updated_at, asset_category, view_score, \
                   action_level, display_name, membership_type, root_account_id) \
@@ -2869,16 +2894,16 @@ pub async fn log_asset_access(
             )
             .bind(asset_code)
             .bind(asset_group_code)
-            .bind(user_id)
-            .bind(context_id)
+            .bind(scope.stored(user_id)?)
+            .bind(scope.stored(context_id)?)
             .bind(context_type)
             .bind(now)
             .bind(asset_category)
             .bind(crate::asset_access::display_name(asset_code, display_name))
             .bind(membership_type)
-            .bind(root_account_id)
-            .fetch_one(pool)
-            .await
+            .bind(scope.stored(root_account_id)?)
+            .fetch_one(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; Ok(__r) }
             .map(|id| crate::asset_access::record(id, false))
         }
     })
@@ -3007,7 +3032,7 @@ pub async fn relock_module_progressions(
     module_id: i64,
 ) -> Result<u64, sqlx::Error> {
     let res = sqlx::query(
-        "UPDATE public.context_module_progressions \
+        "UPDATE context_module_progressions \
          SET workflow_state = 'locked', lock_version = lock_version + 1, current = FALSE \
          WHERE context_module_id = $1 AND workflow_state <> 'locked'",
     )
@@ -3024,7 +3049,7 @@ pub async fn soft_delete_context_module(
     now: NaiveDateTime,
 ) -> Result<ContextModuleRow, sqlx::Error> {
     sqlx::query(
-        "UPDATE public.content_tags \
+        "UPDATE content_tags \
          SET workflow_state = 'deleted', updated_at = $2 \
          WHERE context_module_id = $1 AND workflow_state <> 'deleted'",
     )
@@ -3034,7 +3059,7 @@ pub async fn soft_delete_context_module(
     .await?;
 
     let row: ContextModuleRow = sqlx::query_as(
-        "UPDATE public.context_modules \
+        "UPDATE context_modules \
          SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 \
          WHERE id = $1 \
          RETURNING id, context_id, context_type, name, position, prerequisites, \
@@ -3047,7 +3072,7 @@ pub async fn soft_delete_context_module(
     .fetch_one(&mut *conn)
     .await?;
 
-    sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+    sqlx::query("UPDATE courses SET updated_at = $1 WHERE id = $2")
         .bind(now)
         .bind(course_id)
         .execute(&mut *conn)
@@ -3084,7 +3109,7 @@ pub async fn update_module_prerequisites_yaml(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.context_modules SET prerequisites = $2, updated_at = $3 WHERE id = $1",
+        "UPDATE context_modules SET prerequisites = $2, updated_at = $3 WHERE id = $1",
     )
     .bind(module_id)
     .bind(prereqs_yaml)
@@ -3101,7 +3126,7 @@ pub async fn update_module_workflow_state(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.context_modules SET workflow_state = $2, updated_at = $3 WHERE id = $1",
+        "UPDATE context_modules SET workflow_state = $2, updated_at = $3 WHERE id = $1",
     )
     .bind(module_id)
     .bind(state)
@@ -3116,7 +3141,7 @@ pub async fn touch_course_conn(
     course_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+    sqlx::query("UPDATE courses SET updated_at = $1 WHERE id = $2")
         .bind(now)
         .bind(course_id)
         .execute(conn)
@@ -3183,17 +3208,23 @@ pub async fn update_tag_position_and_module(
     module_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, module_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.content_tags SET position = $2, context_module_id = $3, updated_at = $4 \
+        "UPDATE content_tags SET position = $2, context_module_id = $3, updated_at = $4 \
          WHERE id = $1",
     )
-    .bind(tag_id)
+    .bind(scope.stored(tag_id)?)
     .bind(position)
-    .bind(module_id)
+    .bind(scope.stored(module_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `klass.where(id:).update_all(could_be_locked: true)` for one asset table.
@@ -3209,13 +3240,19 @@ pub async fn mark_could_be_locked(
     if ids.is_empty() {
         return Ok(());
     }
-    sqlx::query(&format!(
-        "UPDATE public.{table} SET could_be_locked = TRUE WHERE id = ANY($1)"
+
+    let mut scope = crate::shards::WriteScope::for_any(pool, ids).await?;
+    let __res = {    sqlx::query(&format!(
+        "UPDATE {table} SET could_be_locked = TRUE WHERE id = ANY($1)"
     ))
-    .bind(ids)
-    .execute(pool)
+    .bind(scope.stored_slice(ids)?)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_tag_workflow_state(
@@ -3225,7 +3262,7 @@ pub async fn update_tag_workflow_state(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.content_tags SET workflow_state = $2, updated_at = $3 WHERE id = $1",
+        "UPDATE content_tags SET workflow_state = $2, updated_at = $3 WHERE id = $1",
     )
     .bind(tag_id)
     .bind(state)
@@ -3241,7 +3278,7 @@ pub async fn soft_delete_content_tag(
     now: NaiveDateTime,
 ) -> Result<ContentTagRow, sqlx::Error> {
     sqlx::query_as(
-        "UPDATE public.content_tags \
+        "UPDATE content_tags \
          SET workflow_state = 'deleted', updated_at = CASE WHEN workflow_state = 'deleted' THEN updated_at ELSE $2 END \
          WHERE id = $1 \
          RETURNING id, content_id, content_type, context_id, context_type, title, tag, url, \
@@ -3264,7 +3301,7 @@ pub async fn update_module_completion_requirements(
 ) -> Result<(), sqlx::Error> {
     if let Some(yaml) = reqs_yaml {
         sqlx::query(
-            "UPDATE public.context_modules SET completion_requirements = $2, updated_at = $3 WHERE id = $1",
+            "UPDATE context_modules SET completion_requirements = $2, updated_at = $3 WHERE id = $1",
         )
         .bind(module_id)
         .bind(yaml)
@@ -3273,7 +3310,7 @@ pub async fn update_module_completion_requirements(
         .await
         .map(drop)
     } else {
-        sqlx::query("UPDATE public.context_modules SET updated_at = $2 WHERE id = $1")
+        sqlx::query("UPDATE context_modules SET updated_at = $2 WHERE id = $1")
             .bind(module_id)
             .bind(now)
             .execute(conn)
@@ -3341,7 +3378,7 @@ pub async fn delete_module_overrides(
         return Ok(());
     }
     sqlx::query(
-        "DELETE FROM public.assignment_override_students \
+        "DELETE FROM assignment_override_students \
          WHERE context_module_id = $1 AND assignment_override_id = ANY($2)",
     )
     .bind(module_id)
@@ -3350,7 +3387,7 @@ pub async fn delete_module_overrides(
     .await?;
 
     sqlx::query(
-        "UPDATE public.assignment_overrides \
+        "UPDATE assignment_overrides \
          SET workflow_state = 'deleted', updated_at = $3 \
          WHERE context_module_id = $1 AND id = ANY($2) AND workflow_state = 'active'",
     )
@@ -3439,7 +3476,7 @@ pub async fn update_module_override_row(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.assignment_overrides \
+        "UPDATE assignment_overrides \
          SET set_type = $2, set_id = $3, title = $4, updated_at = $5 \
          WHERE id = $1",
     )
@@ -3463,7 +3500,7 @@ pub async fn insert_module_override_row(
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.assignment_overrides \
+        "INSERT INTO assignment_overrides \
             (context_module_id, root_account_id, set_type, set_id, title, workflow_state, \
              due_at_overridden, unlock_at_overridden, lock_at_overridden, unassign_item, \
              created_at, updated_at) \
@@ -3489,7 +3526,7 @@ pub async fn sync_module_override_students(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let existing: Vec<i64> = sqlx::query_scalar(
-        "SELECT user_id FROM public.assignment_override_students \
+        "SELECT user_id FROM assignment_override_students \
          WHERE assignment_override_id = $1",
     )
     .bind(override_id)
@@ -3500,7 +3537,7 @@ pub async fn sync_module_override_students(
     let to_del: Vec<i64> = existing.iter().copied().filter(|id| !want.contains(id)).collect();
     if !to_del.is_empty() {
         sqlx::query(
-            "DELETE FROM public.assignment_override_students \
+            "DELETE FROM assignment_override_students \
              WHERE assignment_override_id = $1 AND user_id = ANY($2)",
         )
         .bind(override_id)
@@ -3513,7 +3550,7 @@ pub async fn sync_module_override_students(
     for &uid in student_ids {
         if !have.contains(&uid) {
             sqlx::query(
-                "INSERT INTO public.assignment_override_students \
+                "INSERT INTO assignment_override_students \
                     (assignment_override_id, context_module_id, user_id, workflow_state, \
                      root_account_id, created_at, updated_at) \
                  VALUES ($1, $2, $3, 'active', $4, $5, $5)",
@@ -3534,7 +3571,7 @@ pub async fn clear_override_students(
     conn: &mut sqlx::PgConnection,
     override_id: i64,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM public.assignment_override_students WHERE assignment_override_id = $1")
+    sqlx::query("DELETE FROM assignment_override_students WHERE assignment_override_id = $1")
         .bind(override_id)
         .execute(conn)
         .await
@@ -3634,8 +3671,8 @@ pub async fn create_progression_if_missing(
     user_id: i64,
     root_account_id: i64,
 ) -> Result<ProgressionRow, sqlx::Error> {
-    let inserted: Option<ProgressionRow> = sqlx::query_as(
-        "INSERT INTO public.context_module_progressions \
+    let inserted: Option<ProgressionRow> = { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?; let __r = sqlx::query_as(
+        "INSERT INTO context_module_progressions \
             (context_module_id, user_id, workflow_state, created_at, updated_at, \
              lock_version, root_account_id) \
          VALUES ($1, $2, 'locked', now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC', 0, $3) \
@@ -3644,11 +3681,11 @@ pub async fn create_progression_if_missing(
                    created_at, updated_at, collapsed, current_position, completed_at, \
                    current, lock_version, evaluated_at, incomplete_requirements, root_account_id",
     )
-    .bind(module_id)
-    .bind(user_id)
-    .bind(root_account_id)
-    .fetch_optional(pool)
-    .await?;
+    .bind(scope.stored(module_id)?)
+    .bind(scope.stored(user_id)?)
+    .bind(scope.stored(root_account_id)?)
+    .fetch_optional(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
 
     // `create_and_ignore_on_duplicate` runs create callbacks only: no `after_save :touch_user`
     if let Some(row) = inserted {
@@ -3664,8 +3701,8 @@ pub async fn save_evaluated_progression(
     row: &ProgressionRow,
     now: NaiveDateTime,
 ) -> Result<ProgressionRow, sqlx::Error> {
-    let updated: ProgressionRow = sqlx::query_as(
-        "UPDATE public.context_module_progressions \
+    let updated: ProgressionRow = { let mut scope = crate::shards::WriteScope::for_parent(pool, row.id).await?; let __r = sqlx::query_as(
+        "UPDATE context_module_progressions \
          SET workflow_state = $2, \
              requirements_met = $3, \
              incomplete_requirements = $4, \
@@ -3680,7 +3717,7 @@ pub async fn save_evaluated_progression(
                    created_at, updated_at, collapsed, current_position, completed_at, \
                    current, lock_version, evaluated_at, incomplete_requirements, root_account_id",
     )
-    .bind(row.id)
+    .bind(scope.stored(row.id)?)
     .bind(&row.workflow_state)
     .bind(&row.requirements_met)
     .bind(&row.incomplete_requirements)
@@ -3689,8 +3726,8 @@ pub async fn save_evaluated_progression(
     .bind(row.current)
     .bind(row.evaluated_at)
     .bind(now)
-    .fetch_one(pool)
-    .await?;
+    .fetch_one(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; __r };
 
     if let Some(uid) = updated.user_id {
         touch_user(pool, uid, now).await?;
@@ -3704,24 +3741,26 @@ pub async fn mark_progressions_outdated(
     user_ids: &[i64],
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_any(pool, prog_ids).await?;
     if !prog_ids.is_empty() {
         sqlx::query(
             // `update_all` bumps the optimistic `lock_version`
-            "UPDATE public.context_module_progressions \
+            "UPDATE context_module_progressions \
              SET current = false, lock_version = COALESCE(lock_version, 0) + 1 \
              WHERE id = ANY($1) AND current = true",
         )
-        .bind(prog_ids)
-        .execute(pool)
+        .bind(scope.stored_slice(prog_ids)?)
+        .execute(&mut *scope.tx)
         .await?;
     }
     if !user_ids.is_empty() {
-        sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = ANY($1)")
-            .bind(user_ids)
+        sqlx::query("UPDATE users SET updated_at = $2 WHERE id = ANY($1)")
+            .bind(scope.stored_slice(user_ids)?)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
     }
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -4042,14 +4081,16 @@ pub async fn update_context_module_settings(
     requirement_count: Option<i32>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, module_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.context_modules
+        "UPDATE context_modules
          SET name = $2, unlock_at = $3, require_sequential_progress = $4, prerequisites = $5,
              completion_requirements = $6, completion_events = $7, requirement_count = $8,
              updated_at = $9
          WHERE id = $1",
     )
-    .bind(module_id)
+    .bind(scope.stored(module_id)?)
     .bind(name)
     .bind(unlock_at)
     .bind(require_sequential_progress)
@@ -4058,22 +4099,32 @@ pub async fn update_context_module_settings(
     .bind(completion_events)
     .bind(requirement_count)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `context_module_progressions.where(current: true).update_all(current: false)`.
 pub async fn invalidate_module_progressions(pool: &PgPool, module_id: i64) -> Result<u64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, module_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.context_module_progressions
+        "UPDATE context_module_progressions
          SET current = false, lock_version = COALESCE(lock_version, 0) + 1
          WHERE context_module_id = $1 AND current",
     )
-    .bind(module_id)
-    .execute(pool)
+    .bind(scope.stored(module_id)?)
+    .execute(&mut *scope.tx)
     .await
     .map(|r| r.rows_affected())
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `context_module_progressions.where("current IS NULL OR current = false")`, by id.
@@ -4096,11 +4147,17 @@ pub async fn stale_module_progressions(
 
 /// `progression.update_column(:current, true)`.
 pub async fn mark_progression_current(pool: &PgPool, progression_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.context_module_progressions SET current = true WHERE id = $1")
-        .bind(progression_id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, progression_id).await?;
+    let __res = {
+    sqlx::query("UPDATE context_module_progressions SET current = true WHERE id = $1")
+        .bind(scope.stored(progression_id)?)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `ContextModule#concluded_enrollment_user_ids` for one user: every enrollment
@@ -4302,18 +4359,24 @@ pub async fn upsert_user_preference_value(
     key: &str,
     yaml_value: &str,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
     sqlx::query(
-        "INSERT INTO public.user_preference_values (user_id, key, sub_key, value) \
+        "INSERT INTO user_preference_values (user_id, key, sub_key, value) \
          VALUES ($1, $2, NULL, $3) \
          ON CONFLICT (user_id, key) WHERE sub_key IS NULL \
          DO UPDATE SET value = EXCLUDED.value",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(key)
     .bind(yaml_value)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Writes `users.preferences` YAML and bumps `updated_at`.
@@ -4323,13 +4386,19 @@ pub async fn update_user_preferences_yaml(
     preferences_yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET preferences = $2, updated_at = $3 WHERE id = $1")
-        .bind(user_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
+    sqlx::query("UPDATE users SET preferences = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(user_id)?)
         .bind(preferences_yaml)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// Updates editable columns on a module `content_tags` row and returns the updated row.
@@ -4342,8 +4411,10 @@ pub async fn update_content_tag_fields(
     new_tab: Option<bool>,
     now: NaiveDateTime,
 ) -> Result<ContentTagRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, tag_id).await?;
+    let mut __res: ContentTagRow = {
     sqlx::query_as(
-        "UPDATE public.content_tags \
+        "UPDATE content_tags \
          SET title = $2, url = $3, indent = $4, new_tab = $5, updated_at = $6 \
          WHERE id = $1 \
          RETURNING id, content_id, content_type, context_id, context_type, title, tag, url, \
@@ -4352,14 +4423,22 @@ pub async fn update_content_tag_fields(
                    associated_asset_type, new_tab, link_settings::text AS link_settings, \
                    root_account_id, external_data::text AS external_data",
     )
-    .bind(tag_id)
+    .bind(scope.stored(tag_id)?)
     .bind(title)
     .bind(url)
     .bind(indent)
     .bind(new_tab)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.content_id = scope.returned_opt(__res.content_id)?;
+    __res.context_id = scope.returned(__res.context_id)?;
+    __res.context_module_id = scope.returned_opt(__res.context_module_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 fn estimated_duration_col(col: &str) -> Option<&'static str> {
@@ -4391,11 +4470,17 @@ pub async fn find_estimated_duration_id(
 }
 
 pub async fn delete_estimated_duration(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM public.estimated_durations WHERE id = $1")
-        .bind(id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
+    sqlx::query("DELETE FROM estimated_durations WHERE id = $1")
+        .bind(scope.stored(id)?)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn update_estimated_duration(
@@ -4404,15 +4489,21 @@ pub async fn update_estimated_duration(
     duration_iso: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.estimated_durations SET duration = $2::interval, updated_at = $3 WHERE id = $1",
+        "UPDATE estimated_durations SET duration = $2::interval, updated_at = $3 WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(duration_iso)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn insert_estimated_duration(
@@ -4426,17 +4517,23 @@ pub async fn insert_estimated_duration(
     let Some(col) = estimated_duration_col(col) else {
         return Ok(());
     };
-    sqlx::query(&format!(
-        "INSERT INTO public.estimated_durations ({col}, duration, root_account_id, created_at, updated_at) \
+
+    let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?;
+    let __res = {    sqlx::query(&format!(
+        "INSERT INTO estimated_durations ({col}, duration, root_account_id, created_at, updated_at) \
          VALUES ($1, $2::interval, $3, $4, $4)"
     ))
-    .bind(ref_id)
+    .bind(scope.stored(ref_id)?)
     .bind(duration_iso)
-    .bind(root_account_id)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -4511,34 +4608,34 @@ pub async fn update_assignment_title(
     now: NaiveDateTime,
 ) -> Result<(), crate::assignment_versions::VersionError> {
     use crate::assignment_versions as av;
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     let row: Option<Option<i64>> = sqlx::query_scalar(
-        "UPDATE public.assignments SET title = $2, updated_at = $3
+        "UPDATE assignments SET title = $2, updated_at = $3
          WHERE id = $1 AND title IS DISTINCT FROM $2 RETURNING assignment_group_id",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(title)
     .bind(now)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *scope.tx)
     .await?;
     if let Some(group) = row {
-        let mut attrs = av::load_row_attrs(&mut tx, "assignments", id).await?;
+        let mut attrs = av::load_row_attrs(&mut scope.tx, "assignments", id).await?;
         // ContentTag saves with update_all after it loaded the assignment.
         // Its in-memory copy still has the previous value when versioned.
         if let Some(value) = loaded_lock {
             use canvas_core::yaml::Value;
             attrs.set("could_be_locked", value.map_or(Value::Nil, Value::Bool));
         }
-        av::insert_version(&mut tx, id, &attrs.version_yaml(&["title"]), now).await?;
+        av::insert_version(&mut scope.tx, id, &attrs.version_yaml(&["title"]), now).await?;
         if let Some(group) = group {
-            sqlx::query("UPDATE public.assignment_groups SET updated_at = $2 WHERE id = $1")
+            sqlx::query("UPDATE assignment_groups SET updated_at = $2 WHERE id = $1")
                 .bind(group)
                 .bind(now)
-                .execute(&mut *tx)
+                .execute(&mut *scope.tx)
                 .await?;
         }
     }
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -4550,12 +4647,12 @@ pub async fn update_quiz_title(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let before = crate::quiz_versions::snapshot(pool, id).await?;
-    sqlx::query("UPDATE public.quizzes SET title = $2, updated_at = $3, last_assignment_id = COALESCE(assignment_id, last_assignment_id) WHERE id = $1")
-        .bind(id)
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?; let __r = sqlx::query("UPDATE quizzes SET title = $2, updated_at = $3, last_assignment_id = COALESCE(assignment_id, last_assignment_id) WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(title)
         .bind(now)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     let leading: &[&str] = if from_assignment {
         &[
             "assignment_id",
@@ -4581,15 +4678,21 @@ pub async fn update_discussion_topic_title(
     title: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.discussion_topics SET title = $2, edited_at = $3, updated_at = $3 WHERE id = $1",
+        "UPDATE discussion_topics SET title = $2, edited_at = $3, updated_at = $3 WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(title)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `ContentTag.update_for(asset)` title sync: updates all non-deleted tags pointing to
@@ -4602,24 +4705,28 @@ pub async fn sync_content_tags_title(
     title: &str,
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, content_id).await?;
     let ids: Vec<Option<i64>> = sqlx::query_scalar(
-        "UPDATE public.content_tags \
+        "UPDATE content_tags \
          SET title = $3, updated_at = $4, \
              workflow_state = CASE WHEN content_type = 'Assignment' THEN COALESCE( \
                  (SELECT CASE a.workflow_state WHEN 'published' THEN 'active' WHEN 'unpublished' THEN 'unpublished' END \
-                    FROM public.assignments a WHERE a.id = $2), workflow_state) ELSE workflow_state END \
+                    FROM assignments a WHERE a.id = $2), workflow_state) ELSE workflow_state END \
          WHERE content_type = $1 AND content_id = $2 \
            AND workflow_state <> 'deleted' \
            AND COALESCE(tag_type, '') <> 'learning_outcome_association' \
          RETURNING context_module_id",
     )
     .bind(content_type)
-    .bind(content_id)
+    .bind(scope.stored(content_id)?)
     .bind(title)
     .bind(now)
-    .fetch_all(pool)
+    .fetch_all(&mut *scope.tx)
     .await?;
-    Ok(uniq_i64(ids.into_iter().flatten()))
+    let __res = uniq_i64(ids.into_iter().flatten());
+    let __res = scope.returned_slice(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn wiki_front_page_url(
@@ -4660,7 +4767,7 @@ pub async fn resolve_tag_position_conflicts(
     requested_position: i32,
 ) -> Result<(), sqlx::Error> {
     let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.content_tags \
+        "SELECT EXISTS(SELECT 1 FROM content_tags \
          WHERE context_module_id = $1 AND workflow_state <> 'deleted' AND position = $2)",
     )
     .bind(module_id)
@@ -4669,7 +4776,7 @@ pub async fn resolve_tag_position_conflicts(
     .await?;
     if exists {
         sqlx::query(
-            "UPDATE public.content_tags SET position = position + 1 \
+            "UPDATE content_tags SET position = position + 1 \
              WHERE context_module_id = $1 AND workflow_state <> 'deleted' AND position >= $2",
         )
         .bind(module_id)
@@ -4700,7 +4807,7 @@ pub async fn insert_module_tag_conn(
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.content_tags \
+        "INSERT INTO content_tags \
            (content_id, content_type, context_id, context_type, title, url, created_at, updated_at, \
             comments, tag_type, context_module_id, position, indent, context_code, workflow_state, \
             new_tab, root_account_id, associated_asset_id, associated_asset_type) \
@@ -4737,7 +4844,7 @@ pub async fn mark_could_be_locked_conn(
         return Ok(());
     }
     sqlx::query(&format!(
-        "UPDATE public.{table} SET could_be_locked = TRUE WHERE id = ANY($1)"
+        "UPDATE {table} SET could_be_locked = TRUE WHERE id = ANY($1)"
     ))
     .bind(ids)
     .execute(conn)
@@ -4753,7 +4860,7 @@ pub async fn touch_context_modules_conn(
     if ids.is_empty() {
         return Ok(());
     }
-    sqlx::query("UPDATE public.context_modules SET updated_at = $2 WHERE id = ANY($1)")
+    sqlx::query("UPDATE context_modules SET updated_at = $2 WHERE id = ANY($1)")
         .bind(ids)
         .bind(now)
         .execute(conn)
@@ -4775,7 +4882,7 @@ pub async fn tag_insert_at(
     match cur_pos {
         Some(cp) if target_pos < cp => {
             sqlx::query(
-                "UPDATE public.content_tags SET position = position + 1 \
+                "UPDATE content_tags SET position = position + 1 \
                  WHERE context_module_id = $1 AND workflow_state <> 'deleted' \
                    AND position >= $2 AND position <= $3",
             )
@@ -4787,7 +4894,7 @@ pub async fn tag_insert_at(
         }
         Some(cp) => {
             sqlx::query(
-                "UPDATE public.content_tags SET position = position - 1 \
+                "UPDATE content_tags SET position = position - 1 \
                  WHERE context_module_id = $1 AND workflow_state <> 'deleted' \
                    AND position >= $2 AND position <= $3",
             )
@@ -4799,7 +4906,7 @@ pub async fn tag_insert_at(
         }
         None => {
             sqlx::query(
-                "UPDATE public.content_tags SET position = position + 1 \
+                "UPDATE content_tags SET position = position + 1 \
                  WHERE context_module_id = $1 AND workflow_state <> 'deleted' \
                    AND position >= $2",
             )
@@ -4809,7 +4916,7 @@ pub async fn tag_insert_at(
             .await?;
         }
     }
-    sqlx::query("UPDATE public.content_tags SET position = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE content_tags SET position = $2, updated_at = $3 WHERE id = $1")
         .bind(tag_id)
         .bind(target_pos)
         .bind(now)
@@ -4829,14 +4936,14 @@ pub async fn tag_remove_from_list(
         return Ok(());
     };
     sqlx::query(
-        "UPDATE public.content_tags SET position = position - 1 \
+        "UPDATE content_tags SET position = position - 1 \
          WHERE context_module_id = $1 AND workflow_state <> 'deleted' AND position > $2",
     )
     .bind(module_id)
     .bind(cp)
     .execute(&mut *conn)
     .await?;
-    sqlx::query("UPDATE public.content_tags SET position = NULL, updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE content_tags SET position = NULL, updated_at = $2 WHERE id = $1")
         .bind(tag_id)
         .bind(now)
         .execute(conn)
@@ -4913,7 +5020,7 @@ pub async fn update_content_tag_full(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.content_tags \
+        "UPDATE content_tags \
          SET title = $2, url = $3, indent = $4, new_tab = $5, context_module_id = $6, \
              workflow_state = $7, updated_at = $8 \
          WHERE id = $1",
@@ -4946,9 +5053,9 @@ pub async fn sync_wiki_assignment(
 
     let mut tx = conn.begin().await?;
     let state_changed: Option<bool> = sqlx::query_scalar(
-        "WITH old AS (SELECT id, workflow_state FROM public.assignments
+        "WITH old AS (SELECT id, workflow_state FROM assignments
           WHERE id = $1 AND context_type = 'Course' AND context_id = $2 FOR UPDATE)
-         UPDATE public.assignments a SET title = $3, workflow_state = $4, submission_types = 'wiki_page', updated_at = $5
+         UPDATE assignments a SET title = $3, workflow_state = $4, submission_types = 'wiki_page', updated_at = $5
          FROM old WHERE a.id = old.id
            AND (a.title, a.workflow_state, a.submission_types) IS DISTINCT FROM ($3, $4, 'wiki_page')
          RETURNING old.workflow_state IS DISTINCT FROM $4",
@@ -5007,7 +5114,7 @@ pub async fn update_assignment_workflow_state_conn(
     use sqlx::Connection;
     let mut tx = conn.begin().await?;
     let ids: Vec<i64> = sqlx::query_scalar(
-        "UPDATE public.assignments SET workflow_state = $2, updated_at = $3
+        "UPDATE assignments SET workflow_state = $2, updated_at = $3
           WHERE (id = $1 OR parent_assignment_id = $1) AND workflow_state <> $2
             AND context_type = 'Course' AND context_id = $4 AND workflow_state <> 'deleted'
           RETURNING id",
@@ -5025,8 +5132,8 @@ pub async fn update_assignment_workflow_state_conn(
     }
     if !ids.is_empty() {
         sqlx::query(
-            "UPDATE public.assignment_groups SET updated_at = $2 WHERE id IN
-                     (SELECT assignment_group_id FROM public.assignments WHERE id = ANY($1))",
+            "UPDATE assignment_groups SET updated_at = $2 WHERE id IN
+                     (SELECT assignment_group_id FROM assignments WHERE id = ANY($1))",
         )
         .bind(&ids)
         .bind(now)
@@ -5047,7 +5154,7 @@ pub async fn publish_attachment(
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
     let infer: Option<bool> = sqlx::query_scalar(
-        "UPDATE public.attachments SET locked = $2, updated_at = $3
+        "UPDATE attachments SET locked = $2, updated_at = $3
           WHERE id = $1 AND context_type = 'Course' AND context_id = $4
           RETURNING encoding IS NULL AND COALESCE(content_type LIKE '%text%', false)",
     )
@@ -5068,7 +5175,7 @@ pub async fn publish_topic(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.discussion_topics
+        "UPDATE discussion_topics
             SET workflow_state = CASE WHEN NOT $2 THEN 'unpublished'
                                       WHEN delayed_post_at > $3 THEN 'post_delayed' ELSE 'active' END,
                 last_reply_at = CASE WHEN $2 THEN $3 ELSE last_reply_at END,
@@ -5096,7 +5203,7 @@ pub async fn publish_classic_quiz(
     let mut tx = conn.begin().await?;
     if let Some((yaml, points, count)) = data {
         sqlx::query(
-            "UPDATE public.quizzes SET workflow_state = 'available', published_at = $2,
+            "UPDATE quizzes SET workflow_state = 'available', published_at = $2,
                     updated_at = $2, quiz_data = $3, points_possible = $4, question_count = $5,
                     unpublished_question_count = $5, last_assignment_id = COALESCE(assignment_id, last_assignment_id)
               WHERE id = $1 AND context_type = 'Course' AND context_id = $6",
@@ -5111,7 +5218,7 @@ pub async fn publish_classic_quiz(
         .await?;
     } else {
         sqlx::query(
-            "UPDATE public.quizzes SET workflow_state = 'unpublished', updated_at = $2,
+            "UPDATE quizzes SET workflow_state = 'unpublished', updated_at = $2,
                     last_assignment_id = COALESCE(assignment_id, last_assignment_id)
               WHERE id = $1 AND context_type = 'Course' AND context_id = $3",
         )
@@ -5137,7 +5244,7 @@ pub async fn sync_content_tags_workflow_state_conn(
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, sqlx::Error> {
     let ids: Vec<Option<i64>> = sqlx::query_scalar(
-        "UPDATE public.content_tags SET workflow_state = $4, updated_at = $5 \
+        "UPDATE content_tags SET workflow_state = $4, updated_at = $5 \
          WHERE content_type = $1 AND content_id = $2 AND id <> $3 \
            AND workflow_state <> 'deleted' AND workflow_state <> $4 \
          RETURNING context_module_id",
@@ -5166,7 +5273,7 @@ pub async fn module_insert_at(
     match cur_pos {
         Some(cp) if target_pos < cp => {
             sqlx::query(
-                "UPDATE public.context_modules SET position = position + 1 \
+                "UPDATE context_modules SET position = position + 1 \
                  WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' \
                    AND position >= $2 AND position <= $3",
             )
@@ -5178,7 +5285,7 @@ pub async fn module_insert_at(
         }
         Some(cp) => {
             sqlx::query(
-                "UPDATE public.context_modules SET position = position - 1 \
+                "UPDATE context_modules SET position = position - 1 \
                  WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' \
                    AND position >= $2 AND position <= $3",
             )
@@ -5190,7 +5297,7 @@ pub async fn module_insert_at(
         }
         None => {
             sqlx::query(
-                "UPDATE public.context_modules SET position = position + 1 \
+                "UPDATE context_modules SET position = position + 1 \
                  WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' \
                    AND position >= $2",
             )
@@ -5200,7 +5307,7 @@ pub async fn module_insert_at(
             .await?;
         }
     }
-    sqlx::query("UPDATE public.context_modules SET position = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE context_modules SET position = $2, updated_at = $3 WHERE id = $1")
         .bind(module_id)
         .bind(target_pos)
         .bind(now)
@@ -5241,7 +5348,7 @@ pub async fn update_context_module_settings_conn(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.context_modules \
+        "UPDATE context_modules \
          SET name = $2, unlock_at = $3, require_sequential_progress = $4, \
              prerequisites = $5, completion_requirements = $6, completion_events = $7, \
              requirement_count = $8, updated_at = $9 \
@@ -5992,7 +6099,7 @@ pub async fn insert_conditional_release_rule(
     now: NaiveDateTime,
 ) -> Result<ConditionalReleaseRuleRow, sqlx::Error> {
     sqlx::query_as(
-        "INSERT INTO public.conditional_release_rules
+        "INSERT INTO conditional_release_rules
            (course_id, trigger_assignment_id, root_account_id, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $4)
          RETURNING id, course_id, trigger_assignment_id, created_at, updated_at",
@@ -6012,7 +6119,7 @@ pub async fn update_conditional_release_rule_trigger(
     now: NaiveDateTime,
 ) -> Result<ConditionalReleaseRuleRow, sqlx::Error> {
     sqlx::query_as(
-        "UPDATE public.conditional_release_rules
+        "UPDATE conditional_release_rules
          SET trigger_assignment_id = $2, updated_at = $3
          WHERE id = $1
          RETURNING id, course_id, trigger_assignment_id, created_at, updated_at",
@@ -6034,7 +6141,7 @@ pub async fn insert_scoring_range(
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.conditional_release_scoring_ranges
+        "INSERT INTO conditional_release_scoring_ranges
            (rule_id, lower_bound, upper_bound, position, root_account_id, created_at, updated_at)
          VALUES ($1, $2::float8::numeric, $3::float8::numeric, $4, $5, $6, $6)
          RETURNING id",
@@ -6058,7 +6165,7 @@ pub async fn update_scoring_range(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.conditional_release_scoring_ranges
+        "UPDATE conditional_release_scoring_ranges
          SET lower_bound = $2::float8::numeric, upper_bound = $3::float8::numeric,
              position = $4, updated_at = $5
          WHERE id = $1",
@@ -6080,7 +6187,7 @@ pub async fn soft_delete_scoring_ranges_except(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let del_ranges: Vec<i64> = sqlx::query_scalar(
-        "UPDATE public.conditional_release_scoring_ranges
+        "UPDATE conditional_release_scoring_ranges
          SET deleted_at = $3, updated_at = $3
          WHERE rule_id = $1 AND deleted_at IS NULL AND NOT (id = ANY($2))
          RETURNING id",
@@ -6092,7 +6199,7 @@ pub async fn soft_delete_scoring_ranges_except(
     .await?;
     if !del_ranges.is_empty() {
         let del_sets: Vec<i64> = sqlx::query_scalar(
-            "UPDATE public.conditional_release_assignment_sets
+            "UPDATE conditional_release_assignment_sets
              SET deleted_at = $2, updated_at = $2
              WHERE scoring_range_id = ANY($1) AND deleted_at IS NULL
              RETURNING id",
@@ -6103,7 +6210,7 @@ pub async fn soft_delete_scoring_ranges_except(
         .await?;
         if !del_sets.is_empty() {
             sqlx::query(
-                "UPDATE public.conditional_release_assignment_set_associations
+                "UPDATE conditional_release_assignment_set_associations
                  SET deleted_at = $2, updated_at = $2
                  WHERE assignment_set_id = ANY($1) AND deleted_at IS NULL",
             )
@@ -6124,7 +6231,7 @@ pub async fn insert_assignment_set(
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.conditional_release_assignment_sets
+        "INSERT INTO conditional_release_assignment_sets
            (scoring_range_id, position, root_account_id, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $4)
          RETURNING id",
@@ -6144,7 +6251,7 @@ pub async fn update_assignment_set_position(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.conditional_release_assignment_sets
+        "UPDATE conditional_release_assignment_sets
          SET position = $2, updated_at = $3
          WHERE id = $1",
     )
@@ -6163,7 +6270,7 @@ pub async fn soft_delete_assignment_sets_except(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let del_sets: Vec<i64> = sqlx::query_scalar(
-        "UPDATE public.conditional_release_assignment_sets
+        "UPDATE conditional_release_assignment_sets
          SET deleted_at = $3, updated_at = $3
          WHERE scoring_range_id = $1 AND deleted_at IS NULL AND NOT (id = ANY($2))
          RETURNING id",
@@ -6175,7 +6282,7 @@ pub async fn soft_delete_assignment_sets_except(
     .await?;
     if !del_sets.is_empty() {
         sqlx::query(
-            "UPDATE public.conditional_release_assignment_set_associations
+            "UPDATE conditional_release_assignment_set_associations
              SET deleted_at = $2, updated_at = $2
              WHERE assignment_set_id = ANY($1) AND deleted_at IS NULL",
         )
@@ -6196,7 +6303,7 @@ pub async fn insert_assignment_set_assoc(
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.conditional_release_assignment_set_associations
+        "INSERT INTO conditional_release_assignment_set_associations
            (assignment_set_id, assignment_id, position, root_account_id, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $5)
          RETURNING id",
@@ -6218,7 +6325,7 @@ pub async fn update_assignment_set_assoc(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.conditional_release_assignment_set_associations
+        "UPDATE conditional_release_assignment_set_associations
          SET assignment_id = $2, position = $3, updated_at = $4
          WHERE id = $1",
     )
@@ -6238,7 +6345,7 @@ pub async fn soft_delete_assignment_set_assocs_except(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.conditional_release_assignment_set_associations
+        "UPDATE conditional_release_assignment_set_associations
          SET deleted_at = $3, updated_at = $3
          WHERE assignment_set_id = $1 AND deleted_at IS NULL AND NOT (id = ANY($2))",
     )
@@ -6486,7 +6593,7 @@ pub async fn update_module_position_and_prereqs_conn(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.context_modules
+        "UPDATE context_modules
          SET position = $2, prerequisites = $3, updated_at = $4
          WHERE id = $1",
     )
@@ -6506,8 +6613,10 @@ pub async fn update_progression_requirements_outdated(
     incomplete_requirements: &str,
     now: NaiveDateTime,
 ) -> Result<ProgressionRow, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, prog_id).await?;
+    let mut __res: ProgressionRow = {
     sqlx::query_as(
-        "UPDATE public.context_module_progressions
+        "UPDATE context_module_progressions
          SET requirements_met = $2,
              incomplete_requirements = $3,
              current = FALSE,
@@ -6518,12 +6627,20 @@ pub async fn update_progression_requirements_outdated(
                    created_at, updated_at, collapsed, current_position, completed_at,
                    current, lock_version, evaluated_at, incomplete_requirements, root_account_id",
     )
-    .bind(prog_id)
+    .bind(scope.stored(prog_id)?)
     .bind(requirements_met)
     .bind(incomplete_requirements)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(&mut *scope.tx)
     .await
+
+    }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.context_module_id = scope.returned_opt(__res.context_module_id)?;
+    __res.user_id = scope.returned_opt(__res.user_id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn upsert_planner_override_completion(
@@ -6534,21 +6651,27 @@ pub async fn upsert_planner_override_completion(
     complete: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
     sqlx::query(
-        "INSERT INTO public.planner_overrides
+        "INSERT INTO planner_overrides
            (user_id, plannable_id, plannable_type, workflow_state, marked_complete, dismissed, created_at, updated_at)
          VALUES ($1, $2, $3, 'active', $4, $4, $5, $5)
          ON CONFLICT (plannable_type, plannable_id, user_id)
          DO UPDATE SET marked_complete = $4, dismissed = $4, updated_at = $5",
     )
-    .bind(user_id)
-    .bind(plannable_id)
+    .bind(scope.stored(user_id)?)
+    .bind(scope.stored(plannable_id)?)
     .bind(plannable_type)
     .bind(complete)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `course.course_paces.published.exists?`
@@ -6565,12 +6688,18 @@ pub async fn course_has_published_paces(pool: &PgPool, course_id: i64) -> Result
 
 /// `content_tags.link_settings` (jsonb) for a just-inserted tag.
 pub async fn set_tag_link_settings(pool: &PgPool, tag_id: i64, json: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.content_tags SET link_settings = $2::jsonb WHERE id = $1")
-        .bind(tag_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, tag_id).await?;
+    let __res = {
+    sqlx::query("UPDATE content_tags SET link_settings = $2::jsonb WHERE id = $1")
+        .bind(scope.stored(tag_id)?)
         .bind(json)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `course.assignments.where(id:)`: `(id, points_possible, workflow_state)`, any state.
@@ -6615,7 +6744,7 @@ pub async fn set_tag_link_settings_conn(
     tag_id: i64,
     json: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.content_tags SET link_settings = $2::jsonb WHERE id = $1")
+    sqlx::query("UPDATE content_tags SET link_settings = $2::jsonb WHERE id = $1")
         .bind(tag_id)
         .bind(json)
         .execute(conn)
@@ -6629,7 +6758,7 @@ pub async fn set_tag_content_id_conn(
     tag_id: i64,
     content_id: i64,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.content_tags SET content_id = $2 WHERE id = $1")
+    sqlx::query("UPDATE content_tags SET content_id = $2 WHERE id = $1")
         .bind(tag_id)
         .bind(content_id)
         .execute(conn)
@@ -6747,17 +6876,19 @@ pub async fn upsert_module_override_students(
     student_ids: &[i64],
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, module_id).await?;
     sqlx::query(
-        "INSERT INTO public.assignment_override_students
+        "INSERT INTO assignment_override_students
            (assignment_override_id, context_module_id, user_id, workflow_state, created_at, updated_at)
          SELECT $1, $2, u, 'active', $4, $4 FROM unnest($3::bigint[]) AS u",
     )
-    .bind(override_id)
-    .bind(module_id)
-    .bind(student_ids)
+    .bind(scope.stored(override_id)?)
+    .bind(scope.stored(module_id)?)
+    .bind(scope.stored_slice(student_ids)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -6887,22 +7018,26 @@ pub async fn pr_parent_fields(pool: &PgPool, id: i64) -> Result<Option<PrParentF
 }
 
 pub async fn set_assignment_peer_review_count(pool: &PgPool, id: i64, count: Option<i32>) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.assignments SET peer_review_count = $2 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE assignments SET peer_review_count = $2 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(count)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
 /// `new_peer_review_sub.duplicate_of = original; save!`.
 pub async fn set_assignment_duplicate_of(pool: &PgPool, id: i64, of: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.assignments SET duplicate_of_id = $2, updated_at = $3 WHERE id = $1")
-        .bind(id)
-        .bind(of)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE assignments SET duplicate_of_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(id)?)
+        .bind(scope.stored(of)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -6964,19 +7099,21 @@ pub async fn insert_attachment_associations(
     if attachment_ids.is_empty() {
         return Ok(());
     }
-    sqlx::query(
-        "INSERT INTO public.attachment_associations
+
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;    sqlx::query(
+        "INSERT INTO attachment_associations
            (attachment_id, context_id, context_type, root_account_id, user_id, created_at, updated_at)
          SELECT a, $2, $1, $5, $4, $6, $6 FROM unnest($3::bigint[]) AS a",
     )
     .bind(context_type)
-    .bind(context_id)
-    .bind(attachment_ids)
-    .bind(user_id)
-    .bind(root_account_id)
+    .bind(scope.stored(context_id)?)
+    .bind(scope.stored_slice(attachment_ids)?)
+    .bind(scope.stored(user_id)?)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -7001,11 +7138,13 @@ pub async fn latest_version(pool: &PgPool, versionable_type: &str, id: i64) -> R
 }
 
 pub async fn set_version_yaml(pool: &PgPool, version_id: i64, yaml: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.versions SET yaml = $2 WHERE id = $1")
-        .bind(version_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, version_id).await?;
+    sqlx::query("UPDATE versions SET yaml = $2 WHERE id = $1")
+        .bind(scope.stored(version_id)?)
         .bind(yaml)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -7038,26 +7177,30 @@ pub async fn copy_estimated_duration(
         "assignment_id" | "wiki_page_id" => column,
         _ => return Ok(()),
     };
-    sqlx::query(&format!(
-        "INSERT INTO public.estimated_durations ({col}, duration, root_account_id, created_at, updated_at)
-         SELECT $2, duration, $3, $4, $4 FROM public.estimated_durations WHERE {col} = $1 LIMIT 1"
+
+    let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?;    sqlx::query(&format!(
+        "INSERT INTO estimated_durations ({col}, duration, root_account_id, created_at, updated_at)
+         SELECT $2, duration, $3, $4, $4 FROM estimated_durations WHERE {col} = $1 LIMIT 1"
     ))
-    .bind(src_id)
-    .bind(new_id)
-    .bind(root_account_id)
+    .bind(scope.stored(src_id)?)
+    .bind(scope.stored(new_id)?)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
 /// `result.assignment = copy` on a new topic: `assignment_id` and `old_assignment_id`.
 pub async fn link_topic_assignment(pool: &PgPool, topic_id: i64, assignment_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.discussion_topics SET assignment_id = $2, old_assignment_id = $2 WHERE id = $1")
-        .bind(topic_id)
-        .bind(assignment_id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
+    sqlx::query("UPDATE discussion_topics SET assignment_id = $2, old_assignment_id = $2 WHERE id = $1")
+        .bind(scope.stored(topic_id)?)
+        .bind(scope.stored(assignment_id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -7127,10 +7270,12 @@ pub async fn cr_affected_tags(
 /// ContextModuleProgression#mark_as_outdated! uses update_all, including
 /// when current is already false. Reload the optimistic lock for evaluate.
 pub async fn cr_mark_outdated(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.context_module_progressions SET current = FALSE, lock_version = COALESCE(lock_version, 0) + 1 WHERE id = $1")
-        .bind(id)
-        .execute(pool)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE context_module_progressions SET current = FALSE, lock_version = COALESCE(lock_version, 0) + 1 WHERE id = $1")
+        .bind(scope.stored(id)?)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -7155,31 +7300,31 @@ pub async fn cr_record_actions(
     previous: &[i64],
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, student).await?;
     for (action, sets) in [("assign", selected), ("unassign", previous)] {
         for &set in sets {
             sqlx::query(
                 "WITH touched AS (
-                   UPDATE public.conditional_release_assignment_set_actions SET updated_at = $4
+                   UPDATE conditional_release_assignment_set_actions SET updated_at = $4
                     WHERE assignment_set_id = $1 AND actor_id = $5 AND student_id = $2
                       AND action = $3 AND source = $6 AND deleted_at IS NULL RETURNING id
-                 ) INSERT INTO public.conditional_release_assignment_set_actions
+                 ) INSERT INTO conditional_release_assignment_set_actions
                        (assignment_set_id, actor_id, student_id, action, source, root_account_id, created_at, updated_at)
                    SELECT id, $5, $2, $3, $6, root_account_id, $4, $4
-                     FROM public.conditional_release_assignment_sets
+                     FROM conditional_release_assignment_sets
                     WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM touched)",
             )
             .bind(set)
-            .bind(student)
+            .bind(scope.stored(student)?)
             .bind(action)
             .bind(now)
-            .bind(actor)
+            .bind(scope.stored(actor)?)
             .bind(source)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
         }
     }
-    tx.commit().await
+    scope.tx.commit().await
 }
 
 /// ContextModule#duplicate_content_tag_base_model. Copy the fields Rails

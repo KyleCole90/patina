@@ -130,17 +130,17 @@ pub async fn ensure_default(
     .await?
     .ok_or(sqlx::Error::RowNotFound)?;
 
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::shards::begin_write(pool).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(73829105)")
         .execute(&mut *tx)
         .await?;
     let existing_id: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT value FROM public.settings WHERE name = 'User-Generated_developer_key_id'",
+        "SELECT value FROM settings WHERE name = 'User-Generated_developer_key_id'",
     )
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(id) = existing_id.flatten().and_then(|s| s.trim().parse::<i64>().ok())
-        && sqlx::query_scalar::<_, i64>("SELECT id FROM public.developer_keys WHERE id = $1")
+        && sqlx::query_scalar::<_, i64>("SELECT id FROM developer_keys WHERE id = $1")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?
@@ -151,7 +151,7 @@ pub async fn ensure_default(
     }
 
     let key_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.developer_keys (
+        "INSERT INTO developer_keys (
             api_key, created_at, updated_at, name, workflow_state,
             auto_expire_tokens, redirect_uris, access_token_count, visible,
             require_scopes, test_cluster_only, internal_service, is_lti_key,
@@ -172,7 +172,7 @@ pub async fn ensure_default(
     .await?;
 
     sqlx::query(
-        "INSERT INTO public.developer_key_account_bindings (
+        "INSERT INTO developer_key_account_bindings (
             account_id, developer_key_id, workflow_state, created_at, updated_at, root_account_id
          ) VALUES ($1, $2, 'on', $3, $3, $1)",
     )
@@ -182,11 +182,11 @@ pub async fn ensure_default(
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query("DELETE FROM public.settings WHERE name = 'User-Generated_developer_key_id'")
+    sqlx::query("DELETE FROM settings WHERE name = 'User-Generated_developer_key_id'")
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "INSERT INTO public.settings (name, value, created_at, updated_at, secret)
+        "INSERT INTO settings (name, value, created_at, updated_at, secret)
          VALUES ('User-Generated_developer_key_id', $1, $2, $2, false)",
     )
     .bind(key_id.to_string())

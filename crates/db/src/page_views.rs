@@ -110,8 +110,9 @@ pub struct NewPageView<'a> {
 }
 
 pub async fn insert(pool: &PgPool, pv: &NewPageView<'_>) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, pv.account_id).await?;
     sqlx::query(
-        "INSERT INTO public.page_views
+        "INSERT INTO page_views
          (request_id, session_id, user_id, real_user_id, account_id, developer_key_id,
           url, context_type, context_id, controller, action, interaction_seconds,
           user_request, render_time, user_agent, http_method, remote_ip,
@@ -121,13 +122,13 @@ pub async fn insert(pool: &PgPool, pv: &NewPageView<'_>) -> Result<(), sqlx::Err
     )
     .bind(pv.request_id)
     .bind(pv.session_id)
-    .bind(pv.user_id)
-    .bind(pv.real_user_id)
-    .bind(pv.account_id)
-    .bind(pv.developer_key_id)
+    .bind(scope.stored(pv.user_id)?)
+    .bind(scope.stored_opt(pv.real_user_id)?)
+    .bind(scope.stored(pv.account_id)?)
+    .bind(scope.stored_opt(pv.developer_key_id)?)
     .bind(pv.url)
     .bind(pv.context_type)
-    .bind(pv.context_id)
+    .bind(scope.stored_opt(pv.context_id)?)
     .bind(pv.controller)
     .bind(pv.action)
     .bind(pv.user_request)
@@ -136,10 +137,11 @@ pub async fn insert(pool: &PgPool, pv: &NewPageView<'_>) -> Result<(), sqlx::Err
     .bind(pv.http_method)
     .bind(pv.remote_ip)
     .bind(pv.now)
-    .bind(pv.asset_user_access_id)
+    .bind(scope.stored_opt(pv.asset_user_access_id)?)
     .bind(pv.participated)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -158,10 +160,10 @@ pub async fn user_profile_id(pool: &PgPool, user_id: i64) -> Result<i64, sqlx::E
     if let Some(id) = existing_user_profile_id(pool, user_id).await? {
         return Ok(id);
     }
-    sqlx::query_scalar("INSERT INTO public.user_profiles (user_id) VALUES ($1) RETURNING id")
-        .bind(user_id)
-        .fetch_one(pool)
-        .await
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query_scalar("INSERT INTO user_profiles (user_id) VALUES ($1) RETURNING id")
+        .bind(scope.stored(user_id)?)
+        .fetch_one(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; Ok(__r) }
 }
 
 /// The row `find_for_update` loads.
@@ -205,8 +207,10 @@ pub async fn update_interaction(
     context: Option<(&str, i64)>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.page_views SET interaction_seconds = LEAST($2, 600.0), updated_at = $3, \
+        "UPDATE page_views SET interaction_seconds = LEAST($2, 600.0), updated_at = $3, \
          account_id = $4, developer_key_id = $5, \
          context_type = COALESCE($6, context_type), context_id = COALESCE($7, context_id) \
          WHERE request_id = $1",
@@ -214,13 +218,17 @@ pub async fn update_interaction(
     .bind(request_id)
     .bind(interaction_seconds)
     .bind(now)
-    .bind(account_id)
-    .bind(developer_key_id)
+    .bind(scope.stored(account_id)?)
+    .bind(scope.stored_opt(developer_key_id)?)
     .bind(context.map(|c| c.0))
     .bind(context.map(|c| c.1))
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `LoggingFilter.filter_uri(url)[0, 255]` (`lib/logging_filter.rb`).

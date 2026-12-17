@@ -595,8 +595,8 @@ pub async fn restore_auth_provider(
     .fetch_one(pool)
     .await
     .unwrap_or(1);
-    sqlx::query_as(
-        "UPDATE public.authentication_providers
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?; let __r = sqlx::query_as(
+        "UPDATE authentication_providers
          SET workflow_state = 'active', position = $3, updated_at = $4
          WHERE id = $1 AND account_id = $2
          RETURNING id, account_id, auth_type, workflow_state, position, auth_port, auth_host, auth_base,
@@ -606,12 +606,12 @@ pub async fn restore_auth_provider(
                    jit_provisioning, metadata_uri, settings::text AS settings, internal_ca,
                    verify_tls_cert_opt_in, created_at, updated_at",
     )
-    .bind(ap_id)
-    .bind(account_id)
+    .bind(scope.stored(ap_id)?)
+    .bind(scope.stored(account_id)?)
     .bind(next_pos)
     .bind(now)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *scope.tx)
+    .await?; scope.tx.commit().await?; Ok(__r) }
 }
 
 pub async fn active_account_domain_hosts(pool: &PgPool, root_id: i64) -> Vec<String> {

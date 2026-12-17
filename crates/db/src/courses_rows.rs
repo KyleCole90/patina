@@ -641,17 +641,23 @@ pub async fn update_course_tab_configuration(
     tab_configuration: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.courses
+        "UPDATE courses
          SET tab_configuration = $2, updated_at = $3
          WHERE id = $1",
     )
-    .bind(course_id)
+    .bind(scope.stored(course_id)?)
     .bind(tab_configuration)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 // ============================================================================
@@ -677,7 +683,7 @@ pub async fn save_course_settings(
     u: &CourseSettingsUpdate,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.courses
+        "UPDATE courses
          SET allow_student_forum_attachments = $2,
              allow_student_organized_groups = $3,
              show_announcements_on_home_page = $4,
@@ -712,7 +718,7 @@ pub async fn save_course_settings_yaml_only(
     settings_yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.courses SET settings = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE courses SET settings = $2, updated_at = $3 WHERE id = $1")
         .bind(course_id)
         .bind(settings_yaml)
         .bind(now)
@@ -743,7 +749,7 @@ pub async fn insert_course_audit_record(
 ) -> Result<bool, sqlx::Error> {
     let table = auditors::ensure_course_audit_partition(conn, r.created_at).await?;
     sqlx::query(&format!(
-        "INSERT INTO public.{table}
+        "INSERT INTO {table}
             (uuid, account_id, course_id, data, event_source, event_type, request_id, user_id, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
     ))
@@ -767,7 +773,7 @@ pub async fn touch_user(
     user_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
         .bind(user_id)
         .bind(now)
         .execute(conn)
@@ -843,7 +849,7 @@ pub async fn update_course_workflow_state(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.courses
+        "UPDATE courses
          SET workflow_state = $2, deleted_at = $3, updated_at = $4
          WHERE id = $1",
     )
@@ -863,7 +869,7 @@ pub async fn upsert_course_post_policy(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.post_policies
+        "SELECT id FROM post_policies
          WHERE course_id = $1 AND assignment_id IS NULL
          ORDER BY id ASC LIMIT 1",
     )
@@ -873,7 +879,7 @@ pub async fn upsert_course_post_policy(
 
     if let Some(id) = existing {
         sqlx::query(
-            "UPDATE public.post_policies SET post_manually = $2, updated_at = $3 WHERE id = $1",
+            "UPDATE post_policies SET post_manually = $2, updated_at = $3 WHERE id = $1",
         )
         .bind(id)
         .bind(post_manually)
@@ -883,7 +889,7 @@ pub async fn upsert_course_post_policy(
         .map(drop)
     } else {
         sqlx::query(
-            "INSERT INTO public.post_policies (course_id, assignment_id, post_manually, created_at, updated_at)
+            "INSERT INTO post_policies (course_id, assignment_id, post_manually, created_at, updated_at)
              VALUES ($1, NULL, $2, $3, $3)",
         )
         .bind(course_id)
@@ -950,7 +956,7 @@ pub async fn update_course_full(
     f: &CourseUpdateFields,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.courses
+        "UPDATE courses
          SET name = $2, course_code = $3, account_id = $4, root_account_id = $5,
              enrollment_term_id = $6, workflow_state = $7, grading_standard_id = $8,
              grade_passback_setting = $9, allow_student_forum_attachments = $10,
@@ -1068,7 +1074,7 @@ pub async fn touch_course_public_content(
         "quizzes",
     ] {
         sqlx::query(&format!(
-            "UPDATE public.{table} SET updated_at = $2 WHERE context_type = 'Course' AND context_id = $1"
+            "UPDATE {table} SET updated_at = $2 WHERE context_type = 'Course' AND context_id = $1"
         ))
         .bind(course_id)
         .bind(now)
@@ -1076,12 +1082,12 @@ pub async fn touch_course_public_content(
         .await?;
     }
     if let Some(wid) = wiki_id {
-        sqlx::query("UPDATE public.wikis SET updated_at = $2 WHERE id = $1")
+        sqlx::query("UPDATE wikis SET updated_at = $2 WHERE id = $1")
             .bind(wid)
             .bind(now)
             .execute(&mut *conn)
             .await?;
-        sqlx::query("UPDATE public.wiki_pages SET updated_at = $2 WHERE wiki_id = $1")
+        sqlx::query("UPDATE wiki_pages SET updated_at = $2 WHERE wiki_id = $1")
             .bind(wid)
             .bind(now)
             .execute(&mut *conn)
@@ -1376,7 +1382,7 @@ pub async fn update_course_syllabus_body(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.courses SET syllabus_body = $2, updated_at = $3 WHERE id = $1",
+        "UPDATE courses SET syllabus_body = $2, updated_at = $3 WHERE id = $1",
     )
     .bind(course_id)
     .bind(syllabus_body)
@@ -1593,7 +1599,7 @@ pub async fn upsert_syllabus_a11y_scan(
 ) -> Result<SyllabusA11yScanRow, sqlx::Error> {
     let wf_state = if published { "published" } else { "unpublished" };
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.accessibility_resource_scans
+        "SELECT id FROM accessibility_resource_scans
          WHERE course_id = $1 AND is_syllabus = true
          ORDER BY id ASC LIMIT 1",
     )
@@ -1603,7 +1609,7 @@ pub async fn upsert_syllabus_a11y_scan(
 
     if let Some(id) = existing {
         sqlx::query_as(
-            "UPDATE public.accessibility_resource_scans
+            "UPDATE accessibility_resource_scans
              SET workflow_state = 'in_progress',
                  resource_name = 'Course Syllabus',
                  resource_workflow_state = $2,
@@ -1622,7 +1628,7 @@ pub async fn upsert_syllabus_a11y_scan(
         .await
     } else {
         sqlx::query_as(
-            "INSERT INTO public.accessibility_resource_scans
+            "INSERT INTO accessibility_resource_scans
                 (root_account_id, course_id, is_syllabus, workflow_state, resource_name,
                  resource_workflow_state, resource_updated_at, issue_count, created_at, updated_at)
              VALUES ($1, $2, true, 'in_progress', 'Course Syllabus', $3, $4, 0, $5, $5)
@@ -1648,7 +1654,7 @@ pub async fn finish_syllabus_a11y_scan(
     now: NaiveDateTime,
 ) -> Result<SyllabusA11yScanRow, sqlx::Error> {
     sqlx::query_as(
-        "UPDATE public.accessibility_resource_scans
+        "UPDATE accessibility_resource_scans
          SET workflow_state = $2, issue_count = $3, error_message = $4, updated_at = $5
          WHERE id = $1
          RETURNING id, course_id, workflow_state, resource_name,
@@ -1668,7 +1674,7 @@ pub async fn delete_syllabus_rescannable_issues(
     scan_id: i64,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "DELETE FROM public.accessibility_issues
+        "DELETE FROM accessibility_issues
          WHERE accessibility_resource_scan_id = $1
            AND workflow_state IN ('active', 'remediated')",
     )
@@ -1703,7 +1709,7 @@ pub async fn insert_syllabus_a11y_issue(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO public.accessibility_issues
+        "INSERT INTO accessibility_issues
             (accessibility_resource_scan_id, course_id, root_account_id,
              rule_type, node_path, metadata, workflow_state, created_at, updated_at, is_syllabus)
          VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'active', $7, $7, TRUE)",
@@ -1806,8 +1812,8 @@ pub async fn log_course_asset_access(
         .await?;
 
         if let Some((id, view_score)) = existing {
-            sqlx::query(
-                "UPDATE public.asset_user_accesses
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+                "UPDATE asset_user_accesses
                  SET view_score = $2, last_access = $3, updated_at = $3,
                      membership_type = COALESCE(membership_type, $4)
                  WHERE id = $1",
@@ -1816,12 +1822,12 @@ pub async fn log_course_asset_access(
             .bind(view_score.unwrap_or(0.0) + 1.0)
             .bind(now)
             .bind(membership_type)
-            .execute(pool)
-            .await
+            .execute(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; Ok(__r) }
             .map(|_| crate::asset_access::record(id, false))
         } else {
-            sqlx::query_scalar::<_, i64>(
-                "INSERT INTO public.asset_user_accesses
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query_scalar::<_, i64>(
+                "INSERT INTO asset_user_accesses
                     (asset_code, asset_group_code, user_id, context_id, context_type,
                      last_access, created_at, updated_at, asset_category, view_score,
                      action_level, display_name, membership_type, root_account_id)
@@ -1829,15 +1835,15 @@ pub async fn log_course_asset_access(
             )
             .bind(asset_code)
             .bind(asset_group_code)
-            .bind(user_id)
-            .bind(course_id)
+            .bind(scope.stored(user_id)?)
+            .bind(scope.stored(course_id)?)
             .bind(now)
             .bind(asset_category)
             .bind(crate::asset_access::display_name(asset_code, display_name))
             .bind(membership_type)
-            .bind(root_account_id)
-            .fetch_one(pool)
-            .await
+            .bind(scope.stored(root_account_id)?)
+            .fetch_one(&mut *scope.tx)
+            .await?; scope.tx.commit().await?; Ok(__r) }
             .map(|id| crate::asset_access::record(id, false))
         }
     })
@@ -2225,7 +2231,7 @@ pub async fn upsert_queued_syllabus_a11y_scan(
 ) -> Result<SyllabusA11yScanRow, sqlx::Error> {
     let wf_state = if published { "published" } else { "unpublished" };
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.accessibility_resource_scans
+        "SELECT id FROM accessibility_resource_scans
          WHERE course_id = $1 AND is_syllabus = true
          ORDER BY id ASC LIMIT 1",
     )
@@ -2235,7 +2241,7 @@ pub async fn upsert_queued_syllabus_a11y_scan(
 
     if let Some(id) = existing {
         sqlx::query_as(
-            "UPDATE public.accessibility_resource_scans
+            "UPDATE accessibility_resource_scans
              SET workflow_state = 'queued',
                  resource_name = 'Course Syllabus',
                  resource_workflow_state = $2,
@@ -2255,7 +2261,7 @@ pub async fn upsert_queued_syllabus_a11y_scan(
         .await
     } else {
         sqlx::query_as(
-            "INSERT INTO public.accessibility_resource_scans
+            "INSERT INTO accessibility_resource_scans
                 (root_account_id, course_id, is_syllabus, workflow_state, resource_name,
                  resource_workflow_state, resource_updated_at, issue_count, created_at, updated_at)
              VALUES ($1, $2, true, 'queued', 'Course Syllabus', $3, $4, 0, $5, $5)
@@ -2278,7 +2284,7 @@ pub async fn reset_progress_queued(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.progresses
+        "UPDATE progresses
          SET results = NULL, workflow_state = 'queued', completion = 0.0, updated_at = $2
          WHERE id = $1",
     )
@@ -2294,7 +2300,7 @@ pub async fn set_progress_completion(
     progress_id: i64,
     completion: f64,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.progresses SET completion = $2 WHERE id = $1")
+    sqlx::query("UPDATE progresses SET completion = $2 WHERE id = $1")
         .bind(progress_id)
         .bind(completion)
         .execute(conn)
@@ -2310,7 +2316,7 @@ pub async fn set_progress_user_and_job(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.progresses
+        "UPDATE progresses
          SET user_id = $2, delayed_job_id = $3, updated_at = $4
          WHERE id = $1",
     )
@@ -2825,7 +2831,7 @@ pub async fn set_course_workflow_state(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.courses
+        "UPDATE courses
          SET workflow_state = $2, updated_at = $3
          WHERE id = $1",
     )
@@ -3913,7 +3919,7 @@ pub async fn lock_course_announcements(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.discussion_topics
+        "UPDATE discussion_topics
          SET locked = true, updated_at = $2
          WHERE context_type = 'Course' AND context_id = $1
            AND type = 'Announcement' AND workflow_state <> 'deleted'
@@ -4046,13 +4052,13 @@ pub async fn delete_course_in_tx(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     if destroy {
-        sqlx::query("DELETE FROM public.gradebook_filters WHERE course_id = $1")
+        sqlx::query("DELETE FROM gradebook_filters WHERE course_id = $1")
             .bind(course_id)
             .execute(&mut *conn)
             .await?;
     }
     sqlx::query(
-        "UPDATE public.lti_context_controls
+        "UPDATE lti_context_controls
          SET workflow_state = 'deleted_with_context', updated_at = $2
          WHERE course_id = $1 AND workflow_state = 'active'",
     )
@@ -4061,7 +4067,7 @@ pub async fn delete_course_in_tx(
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "UPDATE public.courses
+        "UPDATE courses
          SET workflow_state = 'deleted', sis_source_id = CASE WHEN $4 THEN NULL ELSE sis_source_id END,
              deleted_at = CASE WHEN $3 THEN $2 ELSE deleted_at END, updated_at = $2
          WHERE id = $1",
@@ -4083,7 +4089,7 @@ pub async fn conclude_course_in_tx(
 ) -> Result<(), sqlx::Error> {
     if let Some(gs_id) = grading_standard_id {
         sqlx::query(
-            "UPDATE public.courses
+            "UPDATE courses
              SET stuck_sis_fields = CASE WHEN conclude_at IS NULL THEN array_to_string(ARRAY(SELECT DISTINCT f COLLATE \"C\" FROM unnest(string_to_array(COALESCE(stuck_sis_fields, ''), ',') || ARRAY['conclude_at']) f WHERE f <> '' ORDER BY 1), ',') ELSE stuck_sis_fields END,
                  conclude_at = COALESCE(conclude_at, $3), workflow_state = 'completed', grading_standard_id = $2, updated_at = $3
              WHERE id = $1",
@@ -4096,7 +4102,7 @@ pub async fn conclude_course_in_tx(
         .map(drop)
     } else {
         sqlx::query(
-            "UPDATE public.courses
+            "UPDATE courses
              SET stuck_sis_fields = CASE WHEN conclude_at IS NULL THEN array_to_string(ARRAY(SELECT DISTINCT f COLLATE \"C\" FROM unnest(string_to_array(COALESCE(stuck_sis_fields, ''), ',') || ARRAY['conclude_at']) f WHERE f <> '' ORDER BY 1), ',') ELSE stuck_sis_fields END,
                  conclude_at = COALESCE(conclude_at, $2), workflow_state = 'completed', updated_at = $2
              WHERE id = $1",
@@ -4262,7 +4268,7 @@ pub async fn insert_course(
     c: &NewCourseRow,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.courses (
+        "INSERT INTO courses (
             name, course_code, account_id, root_account_id, enrollment_term_id,
             workflow_state, uuid, grading_standard_id, grade_passback_setting,
             allow_student_forum_attachments, allow_student_organized_groups,
@@ -4409,7 +4415,7 @@ pub async fn find_or_create_default_enrollment_term(
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     if let Some(id) = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.enrollment_terms
+        "SELECT id FROM enrollment_terms
          WHERE root_account_id = $1 AND workflow_state = 'active' AND name = 'Default Term'
          ORDER BY id ASC LIMIT 1",
     )
@@ -4420,7 +4426,7 @@ pub async fn find_or_create_default_enrollment_term(
         return Ok(id);
     }
     sqlx::query_scalar(
-        "INSERT INTO public.enrollment_terms
+        "INSERT INTO enrollment_terms
            (root_account_id, name, workflow_state, created_at, updated_at)
          VALUES ($1, 'Default Term', 'active', $2, $2)
          RETURNING id",
@@ -4442,7 +4448,7 @@ pub async fn insert_course_account_associations(
 ) -> Result<(), sqlx::Error> {
     if course_section_id.is_none() {
         sqlx::query(
-            "DELETE FROM public.course_account_associations
+            "DELETE FROM course_account_associations
              WHERE course_id = $1 AND course_section_id IS NULL",
         )
         .bind(course_id)
@@ -4452,7 +4458,7 @@ pub async fn insert_course_account_associations(
     for (idx, &account_id) in chain_ids.iter().enumerate() {
         let depth = idx as i32;
         sqlx::query(
-            "INSERT INTO public.course_account_associations
+            "INSERT INTO course_account_associations
                (course_id, account_id, depth, course_section_id, root_account_id, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $6)
              ON CONFLICT (course_id, course_section_id, account_id) DO UPDATE
@@ -4479,7 +4485,7 @@ pub async fn ensure_default_assignment_group(
 ) -> Result<(), sqlx::Error> {
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.assignment_groups
+            SELECT 1 FROM assignment_groups
             WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'available'
         )",
     )
@@ -4488,7 +4494,7 @@ pub async fn ensure_default_assignment_group(
     .await?;
     if !exists {
         sqlx::query(
-            "INSERT INTO public.assignment_groups
+            "INSERT INTO assignment_groups
                (name, default_assignment_name, group_weight, context_code, context_id, context_type, workflow_state, position, root_account_id, created_at, updated_at)
              VALUES ('Assignments', 'Assignment', 0, 'course_' || $1, $1, 'Course', 'available', 1, $2, $3, $3)",
         )
@@ -4509,7 +4515,7 @@ pub async fn upsert_course_post_policy_with_root(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.post_policies
+        "SELECT id FROM post_policies
          WHERE course_id = $1 AND assignment_id IS NULL
          ORDER BY id ASC LIMIT 1",
     )
@@ -4517,7 +4523,7 @@ pub async fn upsert_course_post_policy_with_root(
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(id) = existing {
-        sqlx::query("UPDATE public.post_policies SET post_manually = $2, updated_at = $3 WHERE id = $1")
+        sqlx::query("UPDATE post_policies SET post_manually = $2, updated_at = $3 WHERE id = $1")
             .bind(id)
             .bind(post_manually)
             .bind(now)
@@ -4526,7 +4532,7 @@ pub async fn upsert_course_post_policy_with_root(
             .map(drop)
     } else {
         sqlx::query(
-            "INSERT INTO public.post_policies (course_id, assignment_id, post_manually, root_account_id, created_at, updated_at)
+            "INSERT INTO post_policies (course_id, assignment_id, post_manually, root_account_id, created_at, updated_at)
              VALUES ($1, NULL, $2, $3, $4, $4)",
         )
         .bind(course_id)
@@ -4547,7 +4553,7 @@ pub async fn find_or_create_default_section(
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     if let Some(id) = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.course_sections
+        "SELECT id FROM course_sections
          WHERE course_id = $1 AND default_section = TRUE AND workflow_state <> 'deleted'
          ORDER BY id ASC LIMIT 1",
     )
@@ -4558,7 +4564,7 @@ pub async fn find_or_create_default_section(
         return Ok(id);
     }
     sqlx::query_scalar(
-        "INSERT INTO public.course_sections
+        "INSERT INTO course_sections
            (course_id, root_account_id, name, default_section, workflow_state, stuck_sis_fields, created_at, updated_at)
          VALUES ($1, $2, $3, TRUE, 'active', 'course_id,name', $4, $4)
          RETURNING id",
@@ -4592,7 +4598,7 @@ pub async fn built_in_role_id(
 
 /// `courses.stuck_sis_fields`, written as `set_sis_stickiness` stores it.
 pub async fn set_course_stuck_sis_fields(conn: &mut PgConnection, course_id: i64, stuck: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.courses SET stuck_sis_fields = $2 WHERE id = $1")
+    sqlx::query("UPDATE courses SET stuck_sis_fields = $2 WHERE id = $1")
         .bind(course_id)
         .bind(stuck)
         .execute(conn)
@@ -4602,7 +4608,7 @@ pub async fn set_course_stuck_sis_fields(conn: &mut PgConnection, course_id: i64
 
 /// One more `EnrollmentState#save` on an enrollment's state row.
 pub async fn bump_enrollment_state_lock_version(conn: &mut PgConnection, enrollment_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.enrollment_states SET lock_version = COALESCE(lock_version, 0) + 1 WHERE enrollment_id = $1")
+    sqlx::query("UPDATE enrollment_states SET lock_version = COALESCE(lock_version, 0) + 1 WHERE enrollment_id = $1")
         .bind(enrollment_id)
         .execute(conn)
         .await
@@ -4621,7 +4627,7 @@ pub async fn enroll_teacher_in_new_course(
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     let eid: i64 = sqlx::query_scalar(
-        "INSERT INTO public.enrollments
+        "INSERT INTO enrollments
            (user_id, course_id, type, uuid, workflow_state, course_section_id, root_account_id,
             role_id, limit_privileges_to_course_section, created_at, updated_at)
          VALUES ($1, $2, 'TeacherEnrollment', $3, 'active', $4, $5, $6, FALSE, $7, $7)
@@ -4638,13 +4644,13 @@ pub async fn enroll_teacher_in_new_course(
     .await?;
 
     sqlx::query(
-        "INSERT INTO public.enrollment_states
+        "INSERT INTO enrollment_states
            (enrollment_id, state, state_is_current, state_started_at, state_valid_until,
             restricted_access, access_is_current, lock_version, updated_at, root_account_id)
          VALUES ($1, 'active', TRUE, NULL, NULL, FALSE, TRUE, 0, $2, $3)
          ON CONFLICT (enrollment_id) DO UPDATE
            SET state = 'active', state_is_current = TRUE, restricted_access = FALSE,
-               access_is_current = TRUE, lock_version = public.enrollment_states.lock_version + 1,
+               access_is_current = TRUE, lock_version = enrollment_states.lock_version + 1,
                updated_at = EXCLUDED.updated_at",
     )
     .bind(eid)
@@ -4656,11 +4662,11 @@ pub async fn enroll_teacher_in_new_course(
     for (idx, &account_id) in chain_ids.iter().enumerate() {
         let depth = idx as i32;
         sqlx::query(
-            "INSERT INTO public.user_account_associations
+            "INSERT INTO user_account_associations
                (user_id, account_id, depth, root_account_id, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $5)
              ON CONFLICT (user_id, account_id) DO UPDATE
-               SET depth = LEAST(public.user_account_associations.depth, EXCLUDED.depth),
+               SET depth = LEAST(user_account_associations.depth, EXCLUDED.depth),
                    updated_at = EXCLUDED.updated_at",
         )
         .bind(user_id)
@@ -4684,7 +4690,7 @@ pub async fn update_course_homeroom_sync_dates(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.courses
+        "UPDATE courses
          SET restrict_enrollments_to_course_dates = $2,
              start_at = $3,
              conclude_at = $4,
@@ -4716,9 +4722,9 @@ pub async fn invalidate_course_enrollment_states_of(
     kind: Option<&str>,
 ) -> Result<u64, sqlx::Error> {
     sqlx::query(
-        "UPDATE public.enrollment_states
+        "UPDATE enrollment_states
          SET lock_version = COALESCE(lock_version, 0) + 1, state_is_current = FALSE
-         WHERE enrollment_id IN (SELECT id FROM public.enrollments
+         WHERE enrollment_id IN (SELECT id FROM enrollments
                                  WHERE course_id = $1 AND workflow_state <> 'deleted' AND ($2::text IS NULL OR type = $2))
            AND state IN ('pending_invited', 'pending_active', 'invited', 'active', 'completed', 'inactive')",
     )
@@ -4737,9 +4743,9 @@ pub async fn invalidate_course_enrollment_access(
     states: &[&str],
 ) -> Result<u64, sqlx::Error> {
     sqlx::query(
-        "UPDATE public.enrollment_states
+        "UPDATE enrollment_states
          SET lock_version = COALESCE(lock_version, 0) + 1, access_is_current = FALSE
-         WHERE enrollment_id IN (SELECT id FROM public.enrollments
+         WHERE enrollment_id IN (SELECT id FROM enrollments
                                  WHERE course_id = $1 AND workflow_state <> 'deleted'
                                    AND type IN ('StudentEnrollment', 'ObserverEnrollment'))
            AND state = ANY($2)",
@@ -4817,7 +4823,7 @@ pub async fn save_recalculated_enrollment_state(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.enrollment_states
+        "UPDATE enrollment_states
          SET state = $2, state_is_current = TRUE, state_started_at = $3, state_valid_until = $4,
              restricted_access = $5, access_is_current = $6,
              lock_version = COALESCE(lock_version, 0) + 1, updated_at = $7
@@ -4836,7 +4842,7 @@ pub async fn save_recalculated_enrollment_state(
 }
 
 pub async fn touch_users(conn: &mut PgConnection, user_ids: &[i64], now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = ANY($1)")
+    sqlx::query("UPDATE users SET updated_at = $2 WHERE id = ANY($1)")
         .bind(user_ids)
         .bind(now)
         .execute(conn)
@@ -4860,20 +4866,26 @@ pub async fn course_enrollment_state_precheck(pool: &PgPool, course_id: i64) -> 
 /// `Enrollment.where(course_id:).touch_all` plus
 /// `User.touch_and_clear_cache_keys(user_ids, :enrollments)`.
 pub async fn touch_course_enrollments_and_users(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.enrollments SET updated_at = $2 WHERE course_id = $1")
-        .bind(course_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    let __res = {
+    sqlx::query("UPDATE enrollments SET updated_at = $2 WHERE course_id = $1")
+        .bind(scope.stored(course_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
     sqlx::query(
-        "UPDATE public.users SET updated_at = $2
-         WHERE id IN (SELECT DISTINCT user_id FROM public.enrollments WHERE course_id = $1)",
+        "UPDATE users SET updated_at = $2
+         WHERE id IN (SELECT DISTINCT user_id FROM enrollments WHERE course_id = $1)",
     )
-    .bind(course_id)
+    .bind(scope.stored(course_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 // ---------------------------------------------------------------------------
@@ -5229,7 +5241,7 @@ pub async fn insert_blueprint_template(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO public.master_courses_master_templates
+        "INSERT INTO master_courses_master_templates
            (course_id, full_course, workflow_state, created_at, updated_at, default_restrictions,
             use_default_restrictions_by_type, default_restrictions_by_type, root_account_id)
          VALUES ($1, TRUE, 'active', $6, $6, $2, $3, $4, $5)",
@@ -5256,7 +5268,7 @@ pub async fn update_blueprint_template(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.master_courses_master_templates
+        "UPDATE master_courses_master_templates
          SET workflow_state = $2, default_restrictions = $3, use_default_restrictions_by_type = $4,
              default_restrictions_by_type = $5, updated_at = $6
          WHERE id = $1",
@@ -5336,7 +5348,7 @@ pub async fn course_version_row(conn: &mut PgConnection, course_id: i64) -> Resu
 /// `versions.create(yaml:)` for a course, then `clean_old_versions(keep)`.
 pub async fn insert_course_version(conn: &mut PgConnection, course_id: i64, yaml: &str, keep: i32, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     let max: Option<i32> = sqlx::query_scalar(
-        "SELECT MAX(number) FROM public.versions WHERE versionable_type = 'Course' AND versionable_id = $1",
+        "SELECT MAX(number) FROM versions WHERE versionable_type = 'Course' AND versionable_id = $1",
     )
     .bind(course_id)
     .fetch_one(&mut *conn)
@@ -5344,7 +5356,7 @@ pub async fn insert_course_version(conn: &mut PgConnection, course_id: i64, yaml
     let next = max.unwrap_or(0) + 1;
     sqlx::query(
         &format!(
-        "INSERT INTO public.{table} (versionable_id, versionable_type, number, yaml, created_at)
+        "INSERT INTO {table} (versionable_id, versionable_type, number, yaml, created_at)
          VALUES ($1, 'Course', $2, $3, $4)",
         table = crate::assignment_versions::versions_table(course_id),
     ),
@@ -5355,7 +5367,7 @@ pub async fn insert_course_version(conn: &mut PgConnection, course_id: i64, yaml
     .bind(now)
     .execute(&mut *conn)
     .await?;
-    sqlx::query("DELETE FROM public.versions WHERE versionable_type = 'Course' AND versionable_id = $1 AND number <= $2")
+    sqlx::query("DELETE FROM versions WHERE versionable_type = 'Course' AND versionable_id = $1 AND number <= $2")
         .bind(course_id)
         .bind(next - keep)
         .execute(conn)
@@ -5459,15 +5471,21 @@ pub async fn course_as_json_row(pool: &PgPool, course_id: i64) -> Result<Option<
 /// `update_enrolled_users` on `complete`: active/invited enrollments become
 /// completed (the matching state update finds none after this, so none runs).
 pub async fn complete_course_enrollments(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    let __res = {
     sqlx::query(
-        "UPDATE public.enrollments SET workflow_state = 'completed', completed_at = $2
+        "UPDATE enrollments SET workflow_state = 'completed', completed_at = $2
          WHERE course_id = $1 AND workflow_state IN ('active', 'invited')",
     )
-    .bind(course_id)
+    .bind(scope.stored(course_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await
     .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `update_enrolled_users` on `complete`:
@@ -5478,7 +5496,7 @@ pub async fn delete_current_appointment_participants(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.calendar_events SET workflow_state = 'deleted'
+        "UPDATE calendar_events SET workflow_state = 'deleted'
          WHERE effective_context_code = 'course_' || $1::text AND workflow_state = 'locked'
            AND parent_calendar_event_id IS NOT NULL AND end_at >= $2",
     )
@@ -5496,7 +5514,7 @@ pub async fn update_course_syllabus_and_settings(
     settings: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.courses SET syllabus_body = $2, settings = $3, updated_at = $4 WHERE id = $1")
+    sqlx::query("UPDATE courses SET syllabus_body = $2, settings = $3, updated_at = $4 WHERE id = $1")
         .bind(course_id)
         .bind(syllabus_body)
         .bind(settings)
@@ -5591,7 +5609,7 @@ pub async fn enroll_users_users(pool: &PgPool, ids: &[i64]) -> Result<Vec<Enroll
 
 /// `e.sis_pseudonym_id = nil` on a reused enrollment.
 pub async fn clear_enrollment_sis_pseudonym(conn: &mut PgConnection, enrollment_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.enrollments SET sis_pseudonym_id = NULL WHERE id = $1")
+    sqlx::query("UPDATE enrollments SET sis_pseudonym_id = NULL WHERE id = $1")
         .bind(enrollment_id)
         .execute(conn)
         .await
@@ -5604,8 +5622,8 @@ pub async fn touch_observers_of(conn: &mut PgConnection, user_ids: &[i64], now: 
         return Ok(());
     }
     sqlx::query(
-        "UPDATE public.users SET updated_at = $2
-         WHERE id IN (SELECT observer_id FROM public.user_observers WHERE user_id = ANY($1))",
+        "UPDATE users SET updated_at = $2
+         WHERE id IN (SELECT observer_id FROM user_observers WHERE user_id = ANY($1))",
     )
     .bind(user_ids)
     .bind(now)
@@ -5627,12 +5645,18 @@ pub async fn user_has_active_pseudonym_in(pool: &PgPool, user_id: i64, account_i
 
 /// `user.initial_enrollment_type = ...` on a user `UserList#users` created.
 pub async fn set_initial_enrollment_type(pool: &PgPool, user_id: i64, kind: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET initial_enrollment_type = $2 WHERE id = $1")
-        .bind(user_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let __res = {
+    sqlx::query("UPDATE users SET initial_enrollment_type = $2 WHERE id = $1")
+        .bind(scope.stored(user_id)?)
         .bind(kind)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// The enrollment `Course#enroll_user` reuses with
@@ -5912,12 +5936,12 @@ async fn reconcile_associations(
 /// matches nothing, as in Rails. Returns the enrollments' user ids.
 pub async fn delete_course_enrollments(conn: &mut PgConnection, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     let user_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.enrollments WHERE course_id = $1 AND workflow_state <> 'deleted' ORDER BY user_id",
+        "SELECT DISTINCT user_id FROM enrollments WHERE course_id = $1 AND workflow_state <> 'deleted' ORDER BY user_id",
     )
     .bind(course_id)
     .fetch_all(&mut *conn)
     .await?;
-    sqlx::query("UPDATE public.enrollments SET workflow_state = 'deleted', archived_at = NULL WHERE course_id = $1 AND workflow_state <> 'deleted'")
+    sqlx::query("UPDATE enrollments SET workflow_state = 'deleted', archived_at = NULL WHERE course_id = $1 AND workflow_state <> 'deleted'")
         .bind(course_id)
         .execute(&mut *conn)
         .await?;
@@ -6178,14 +6202,14 @@ pub async fn reset_course_content(
         Option<String>, Option<i64>, Option<String>, Option<String>, Option<bool>, Option<String>,
     ) = sqlx::query_as(
         "SELECT sis_source_id, sis_batch_id, integration_id, self_enrollment_code, self_enrollment, uuid
-         FROM public.courses WHERE id = $1 FOR UPDATE",
+         FROM courses WHERE id = $1 FOR UPDATE",
     )
     .bind(old_id)
     .fetch_one(&mut *conn)
     .await?;
     // first `save!`: frees the unique columns for the new course
     sqlx::query(
-        "UPDATE public.courses SET self_enrollment_code = NULL, self_enrollment = false,
+        "UPDATE courses SET self_enrollment_code = NULL, self_enrollment = false,
            sis_source_id = NULL, sis_batch_id = NULL, integration_id = NULL,
            uuid = CASE WHEN $2 THEN uuid ELSE $3 END, updated_at = $4,
            name = $5, course_code = $6, settings = COALESCE($7, settings),
@@ -6205,12 +6229,12 @@ pub async fn reset_course_content(
     let new_uuid = if reset_uuid { Some(fresh_uuid.to_string()) } else { old_uuid };
     let list = copied.join(", ");
     let new_id: i64 = sqlx::query_scalar(&format!(
-        "INSERT INTO public.courses ({list}, sis_source_id, sis_batch_id, integration_id,
+        "INSERT INTO courses ({list}, sis_source_id, sis_batch_id, integration_id,
             self_enrollment_code, self_enrollment, uuid, workflow_state, default_view,
             allow_student_wiki_edits, created_at, updated_at, settings, horizon_course, career_learning_library_only)
          SELECT {list}, $2, $3, $4, $5, $6, $7, $8, 'modules',
             COALESCE('students' = ANY(string_to_array(default_wiki_editing_roles, ',')), false), $9, $9, COALESCE($10, settings), $11, $12
-         FROM public.courses WHERE id = $1
+         FROM courses WHERE id = $1
          RETURNING id"
     ))
     .bind(old_id)
@@ -6230,23 +6254,23 @@ pub async fn reset_course_content(
     // after_create `set_default_post_policy`, then `update_account_associations`
     upsert_course_post_policy_with_root(conn, new_id, root_account_id, false, now).await?;
     insert_course_account_associations(conn, new_id, None, root_account_id, chain_ids, now).await?;
-    sqlx::query("UPDATE public.course_sections SET course_id = $2 WHERE course_id = $1")
+    sqlx::query("UPDATE course_sections SET course_id = $2 WHERE course_id = $1")
         .bind(old_id)
         .bind(new_id)
         .execute(&mut *conn)
         .await?;
-    sqlx::query("UPDATE public.enrollments SET course_id = $2, updated_at = $3 WHERE course_id = $1")
+    sqlx::query("UPDATE enrollments SET course_id = $2, updated_at = $3 WHERE course_id = $1")
         .bind(old_id)
         .bind(new_id)
         .bind(now)
         .execute(&mut *conn)
         .await?;
-    let user_ids: Vec<i64> = sqlx::query_scalar("SELECT DISTINCT user_id FROM public.enrollments WHERE course_id = $1 ORDER BY user_id")
+    let user_ids: Vec<i64> = sqlx::query_scalar("SELECT DISTINCT user_id FROM enrollments WHERE course_id = $1 ORDER BY user_id")
         .bind(new_id)
         .fetch_all(&mut *conn)
         .await?;
     sqlx::query(
-        "UPDATE public.favorites SET context_id = $2, updated_at = $3
+        "UPDATE favorites SET context_id = $2, updated_at = $3
          WHERE context_type = 'Course' AND context_id = $1 AND user_id = ANY($4)",
     )
     .bind(old_id)
@@ -6258,7 +6282,7 @@ pub async fn reset_course_content(
     // the last `save!` runs outside `process_as_sis`: `set_sis_stickiness`
     // sticks the changed `workflow_state`, rewriting the list sorted
     sqlx::query(
-        "UPDATE public.courses SET replacement_course_id = $2, workflow_state = 'deleted', updated_at = $3,
+        "UPDATE courses SET replacement_course_id = $2, workflow_state = 'deleted', updated_at = $3,
            stuck_sis_fields = CASE
              WHEN 'workflow_state' = ANY(string_to_array(COALESCE(stuck_sis_fields, ''), ',')) THEN stuck_sis_fields
              ELSE (SELECT string_agg(f, ',' ORDER BY f COLLATE \"C\")
@@ -6272,7 +6296,7 @@ pub async fn reset_course_content(
         .bind(now)
         .execute(&mut *conn)
         .await?;
-    sqlx::query("UPDATE public.profiles SET context_id = $2 WHERE context_type = 'Course' AND context_id = $1")
+    sqlx::query("UPDATE profiles SET context_id = $2 WHERE context_type = 'Course' AND context_id = $1")
         .bind(old_id)
         .bind(new_id)
         .execute(&mut *conn)
@@ -6323,7 +6347,7 @@ pub async fn set_concluded_assignments_grading_standard(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.assignments SET grading_standard_id = 0, updated_at = $2
+        "UPDATE assignments SET grading_standard_id = 0, updated_at = $2
          WHERE context_id = $1 AND context_type = 'Course'
            AND grading_type IN ('letter_grade', 'gpa_scale') AND grading_standard_id IS NULL",
     )
@@ -6337,80 +6361,81 @@ pub async fn set_concluded_assignments_grading_standard(
 /// CoursesController#reset_test_student removes the fake student's
 /// submission history, including versions and grade audit records.
 pub async fn reset_test_student_destroy(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Result<Vec<i64>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let submissions: Vec<i64> = sqlx::query_scalar("SELECT id FROM public.submissions WHERE user_id = $1")
-        .bind(user_id).fetch_all(&mut *tx).await?;
-    sqlx::query("DELETE FROM public.assessment_requests WHERE user_id = $1")
-        .bind(user_id).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM public.moderated_grading_selections WHERE student_id = $1")
-        .bind(user_id).execute(&mut *tx).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let submissions: Vec<i64> = sqlx::query_scalar("SELECT id FROM submissions WHERE user_id = $1")
+        .bind(scope.stored(user_id)?).fetch_all(&mut *scope.tx).await?;
+    sqlx::query("DELETE FROM assessment_requests WHERE user_id = $1")
+        .bind(scope.stored(user_id)?).execute(&mut *scope.tx).await?;
+    sqlx::query("DELETE FROM moderated_grading_selections WHERE student_id = $1")
+        .bind(scope.stored(user_id)?).execute(&mut *scope.tx).await?;
     if !submissions.is_empty() {
-        sqlx::query("DELETE FROM public.submission_comments WHERE provisional_grade_id IN
-                     (SELECT id FROM public.moderated_grading_provisional_grades WHERE submission_id = ANY($1))")
-            .bind(&submissions).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM submission_comments WHERE provisional_grade_id IN
+                     (SELECT id FROM moderated_grading_provisional_grades WHERE submission_id = ANY($1))")
+            .bind(&submissions).execute(&mut *scope.tx).await?;
         for table in [
             "auto_grade_results", "moderated_grading_provisional_grades", "originality_reports",
             "anonymous_or_moderation_events", "submission_comments", "submission_drafts",
             "lti_results", "auditor_grade_change_records",
         ] {
-            sqlx::query(&format!("DELETE FROM public.{table} WHERE submission_id = ANY($1)"))
-                .bind(&submissions).execute(&mut *tx).await?;
+            sqlx::query(&format!("DELETE FROM {table} WHERE submission_id = ANY($1)"))
+                .bind(&submissions).execute(&mut *scope.tx).await?;
         }
         sqlx::query("WITH removed AS (
-                         DELETE FROM public.stream_items WHERE asset_type = 'Submission' AND asset_id = ANY($1) RETURNING id
-                     ) DELETE FROM public.stream_item_instances WHERE stream_item_id IN (SELECT id FROM removed)")
-            .bind(&submissions).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM public.versions WHERE versionable_type = 'Submission' AND versionable_id = ANY($1)")
-            .bind(&submissions).execute(&mut *tx).await?;
+                         DELETE FROM stream_items WHERE asset_type = 'Submission' AND asset_id = ANY($1) RETURNING id
+                     ) DELETE FROM stream_item_instances WHERE stream_item_id IN (SELECT id FROM removed)")
+            .bind(&submissions).execute(&mut *scope.tx).await?;
+        sqlx::query("DELETE FROM versions WHERE versionable_type = 'Submission' AND versionable_id = ANY($1)")
+            .bind(&submissions).execute(&mut *scope.tx).await?;
     }
-    sqlx::query("DELETE FROM public.quiz_submission_events WHERE quiz_submission_id IN
-                 (SELECT id FROM public.quiz_submissions WHERE user_id = $1)")
-        .bind(user_id).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM public.quiz_submissions WHERE user_id = $1").bind(user_id).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM public.learning_outcome_results WHERE user_id = $1").bind(user_id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM quiz_submission_events WHERE quiz_submission_id IN
+                 (SELECT id FROM quiz_submissions WHERE user_id = $1)")
+        .bind(scope.stored(user_id)?).execute(&mut *scope.tx).await?;
+    sqlx::query("DELETE FROM quiz_submissions WHERE user_id = $1").bind(scope.stored(user_id)?).execute(&mut *scope.tx).await?;
+    sqlx::query("DELETE FROM learning_outcome_results WHERE user_id = $1").bind(scope.stored(user_id)?).execute(&mut *scope.tx).await?;
     // Enrollment#destroy recomputes scores for sections still enrolled.
     let enrollments: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT id, course_id FROM public.enrollments WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
-    ).bind(user_id).fetch_all(&mut *tx).await?;
+        "SELECT id, course_id FROM enrollments WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
+    ).bind(scope.stored(user_id)?).fetch_all(&mut *scope.tx).await?;
     for (i, &(id, course)) in enrollments.iter().enumerate() {
-        crate::enrollments_store::soft_delete_enrollment_scores(&mut tx, id, now).await?;
+        crate::enrollments_store::soft_delete_enrollment_scores(&mut scope.tx, id, now).await?;
         let remaining: Vec<_> = enrollments[i+1..].iter()
             .filter_map(|&(other, cid)| (cid == course).then_some(other)).collect();
         if !remaining.is_empty() {
-            crate::grade_calculator::recompute_remaining(pool, &mut tx, user_id, course, &remaining, now).await?;
+            crate::grade_calculator::recompute_remaining(pool, &mut scope.tx, user_id, course, &remaining, now).await?;
         }
     }
-    crate::users_destroy_rows::delete_all_user_associations(&mut tx, user_id).await?;
-    crate::users_destroy_rows::delete_gradebook_filters(&mut tx, user_id).await?;
-    sqlx::query("UPDATE public.enrollments SET workflow_state = 'deleted', updated_at = $2 WHERE user_id = $1")
-        .bind(user_id)
+    crate::users_destroy_rows::delete_all_user_associations(&mut scope.tx, user_id).await?;
+    crate::users_destroy_rows::delete_gradebook_filters(&mut scope.tx, user_id).await?;
+    sqlx::query("UPDATE enrollments SET workflow_state = 'deleted', updated_at = $2 WHERE user_id = $1")
+        .bind(scope.stored(user_id)?)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
     sqlx::query(
-        "UPDATE public.enrollment_states SET state = 'deleted', state_is_current = true, state_started_at = NULL,
+        "UPDATE enrollment_states SET state = 'deleted', state_is_current = true, state_started_at = NULL,
            state_valid_until = NULL, lock_version = lock_version + 1, updated_at = $2
-         WHERE enrollment_id IN (SELECT id FROM public.enrollments WHERE user_id = $1)",
+         WHERE enrollment_id IN (SELECT id FROM enrollments WHERE user_id = $1)",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
-    sqlx::query("DELETE FROM public.submissions WHERE user_id = $1").bind(user_id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM submissions WHERE user_id = $1").bind(scope.stored(user_id)?).execute(&mut *scope.tx).await?;
     let pseudonym_ids: Vec<i64> = sqlx::query_scalar(
-        "UPDATE public.pseudonyms SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 WHERE user_id = $1 AND workflow_state <> 'deleted' RETURNING id",
+        "UPDATE pseudonyms SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 WHERE user_id = $1 AND workflow_state <> 'deleted' RETURNING id",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(now)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *scope.tx)
     .await?;
-    sqlx::query("UPDATE public.users SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 WHERE id = $1")
-        .bind(user_id)
+    sqlx::query("UPDATE users SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(user_id)?)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
-    tx.commit().await?;
-    Ok(pseudonym_ids)
+    let __res = scope.returned_slice(pseudonym_ids)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `course.quiz_migration_alert_for_user(user_id)&.destroy` (`courses#dismiss_migration_limitation_msg`).
@@ -6429,10 +6454,10 @@ pub async fn delete_quiz_migration_alert(
     let Some(id) = id else {
         return Ok(false);
     };
-    sqlx::query("DELETE FROM public.quiz_migration_alerts WHERE id = $1")
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query("DELETE FROM quiz_migration_alerts WHERE id = $1")
         .bind(id)
-        .execute(pool)
-        .await?;
+        .execute(&mut *scope.tx)
+        .await?; scope.tx.commit().await?; __r };
     Ok(true)
 }
 
@@ -6518,13 +6543,20 @@ pub async fn begin_grade_publication(
     now: NaiveDateTime,
     student: Option<i64>,
 ) -> Result<Vec<i64>, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    let __res = {
     sqlx::query_scalar(
-        "UPDATE public.enrollments SET grade_publishing_status = 'pending',
+        "UPDATE enrollments SET grade_publishing_status = 'pending',
                 grade_publishing_message = NULL, last_publish_attempt_at = $2
          WHERE course_id = $1 AND type = 'StudentEnrollment' AND ($3::bigint IS NULL OR user_id = $3)
            AND workflow_state NOT IN ('rejected','completed','deleted','inactive')
          RETURNING id"
-    ).bind(course_id).bind(now).bind(student).fetch_all(pool).await
+    ).bind(scope.stored(course_id)?).bind(now).bind(scope.stored_opt(student)?).fetch_all(&mut *scope.tx).await
+
+    }?;
+    let __res = scope.returned_slice(__res)?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 pub async fn set_grade_publication_status(
@@ -6533,10 +6565,12 @@ pub async fn set_grade_publication_status(
     status: &str,
     message: Option<&str>,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_any(pool, ids).await?;
     sqlx::query(
-        "UPDATE public.enrollments SET grade_publishing_status = $2, grade_publishing_message = $3
+        "UPDATE enrollments SET grade_publishing_status = $2, grade_publishing_message = $3
          WHERE id = ANY($1)"
-    ).bind(ids).bind(status).bind(message).execute(pool).await.map(drop)
+    ).bind(scope.stored_slice(ids)?).bind(status).bind(message).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await
 }
 
 #[derive(FromRow)]
@@ -6625,18 +6659,20 @@ pub async fn set_user_enrollments_section_limit(
     limited: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
     sqlx::query(
-        "UPDATE public.enrollments
+        "UPDATE enrollments
          SET limit_privileges_to_course_section = $1, updated_at = $2
          WHERE course_id = $3 AND user_id = $4
            AND limit_privileges_to_course_section IS DISTINCT FROM $1",
     )
     .bind(limited)
     .bind(now)
-    .bind(course_id)
-    .bind(user_id)
-    .execute(pool)
+    .bind(scope.stored(course_id)?)
+    .bind(scope.stored(user_id)?)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -6730,17 +6766,19 @@ pub async fn insert_observer_pairing_code(
     expires_at: NaiveDateTime,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
     sqlx::query(
-        "INSERT INTO public.observer_pairing_codes
+        "INSERT INTO observer_pairing_codes
            (user_id, code, expires_at, workflow_state, created_at, updated_at)
          VALUES ($1, $2, $3, 'active', $4, $4)",
     )
-    .bind(user_id)
+    .bind(scope.stored(user_id)?)
     .bind(code)
     .bind(expires_at)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -6750,7 +6788,7 @@ pub async fn unconclude_course_in_tx(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.courses
+        "UPDATE courses
          SET workflow_state = 'available', updated_at = $1
          WHERE id = $2",
     )
@@ -6777,8 +6815,10 @@ pub async fn course_has_student(pool: &PgPool, course_id: i64, user_id: i64) -> 
 }
 
 pub async fn set_enrollment_associated_user(pool: &PgPool, eid: i64, student_id: Option<i64>, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.enrollments SET associated_user_id = $1, updated_at = $2 WHERE id = $3")
-        .bind(student_id).bind(now).bind(eid).execute(pool).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, eid).await?;
+    sqlx::query("UPDATE enrollments SET associated_user_id = $1, updated_at = $2 WHERE id = $3")
+        .bind(scope.stored_opt(student_id)?).bind(now).bind(scope.stored(eid)?).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -6812,8 +6852,10 @@ pub async fn course_has_section(pool: &PgPool, course_id: i64, section_id: i64) 
 }
 
 pub async fn update_enrollment_section(pool: &PgPool, eid: i64, section_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.enrollments SET course_section_id = $1, updated_at = $2 WHERE id = $3")
-        .bind(section_id).bind(now).bind(eid).execute(pool).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, eid).await?;
+    sqlx::query("UPDATE enrollments SET course_section_id = $1, updated_at = $2 WHERE id = $3")
+        .bind(scope.stored(section_id)?).bind(now).bind(scope.stored(eid)?).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -6891,13 +6933,13 @@ pub async fn fail_stuck_web_zip_export(
     progress_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.epub_exports SET workflow_state = 'failed', updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE epub_exports SET workflow_state = 'failed', updated_at = $2 WHERE id = $1")
         .bind(export_id)
         .bind(now)
         .execute(&mut *conn)
         .await?;
     if let Some(pid) = progress_id {
-        sqlx::query("UPDATE public.progresses SET workflow_state = 'failed', updated_at = $2 WHERE id = $1")
+        sqlx::query("UPDATE progresses SET workflow_state = 'failed', updated_at = $2 WHERE id = $1")
             .bind(pid)
             .bind(now)
             .execute(&mut *conn)
@@ -6914,7 +6956,7 @@ pub async fn create_web_zip_export(
     now: NaiveDateTime,
 ) -> Result<(i64, i64), sqlx::Error> {
     let export_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.epub_exports (course_id, user_id, workflow_state, type, created_at, updated_at)
+        "INSERT INTO epub_exports (course_id, user_id, workflow_state, type, created_at, updated_at)
          VALUES ($1, $2, 'created', 'WebZipExport', $3, $3)
          RETURNING id",
     )
@@ -6924,7 +6966,7 @@ pub async fn create_web_zip_export(
     .fetch_one(&mut *conn)
     .await?;
     let progress_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.progresses (context_id, context_type, tag, workflow_state, completion, created_at, updated_at)
+        "INSERT INTO progresses (context_id, context_type, tag, workflow_state, completion, created_at, updated_at)
          VALUES ($1, 'EpubExport', 'web_zip_export', 'queued', 0.0, $2, $2)
          RETURNING id",
     )
@@ -7048,7 +7090,7 @@ pub async fn set_course_horizon(
     horizon_course: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.courses SET horizon_course = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE courses SET horizon_course = $2, updated_at = $3 WHERE id = $1")
         .bind(course_id)
         .bind(horizon_course)
         .bind(now)
@@ -7238,12 +7280,18 @@ pub async fn course_pacing_overrides(pool: &PgPool, course_id: i64) -> Result<Ve
 
 /// `Folder#touch` (`touch_root_folder_if_necessary`).
 pub async fn touch_folder(pool: &PgPool, folder_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.folders SET updated_at = $2 WHERE id = $1")
-        .bind(folder_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, folder_id).await?;
+    let __res = {
+    sqlx::query("UPDATE folders SET updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(folder_id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await
         .map(drop)
+
+    }?;
+    scope.tx.commit().await?;
+    Ok(__res)
 }
 
 /// `Course#wiki` inside the update's transaction: the course's wiki, or a
@@ -7255,7 +7303,7 @@ pub async fn ensure_course_wiki_in_tx(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
-    if let Some(wid) = sqlx::query_scalar::<_, Option<i64>>("SELECT wiki_id FROM public.courses WHERE id = $1")
+    if let Some(wid) = sqlx::query_scalar::<_, Option<i64>>("SELECT wiki_id FROM courses WHERE id = $1")
         .bind(course_id)
         .fetch_one(&mut *conn)
         .await?
@@ -7265,7 +7313,7 @@ pub async fn ensure_course_wiki_in_tx(
     // CanvasTextHelper.truncate_text(context.name, max_length: 200, ellipsis: "")
     let title = format!("{} Wiki", course_name.chars().take(200).collect::<String>());
     let wid: i64 = sqlx::query_scalar(
-        "INSERT INTO public.wikis (title, has_no_front_page, root_account_id, created_at, updated_at)
+        "INSERT INTO wikis (title, has_no_front_page, root_account_id, created_at, updated_at)
          VALUES ($1, true, $2, $3, $3) RETURNING id",
     )
     .bind(&title)
@@ -7273,7 +7321,7 @@ pub async fn ensure_course_wiki_in_tx(
     .bind(now)
     .fetch_one(&mut *conn)
     .await?;
-    sqlx::query("UPDATE public.courses SET wiki_id = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE courses SET wiki_id = $2, updated_at = $3 WHERE id = $1")
         .bind(course_id)
         .bind(wid)
         .bind(now)
@@ -7324,7 +7372,7 @@ pub async fn insert_course_nav_link(
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO public.nav_menu_links
+        "INSERT INTO nav_menu_links
             (course_id, root_account_id, label, url, course_nav, account_nav, user_nav, workflow_state, created_at, updated_at)
          VALUES ($1, $2, $3, $4, TRUE, FALSE, FALSE, 'active', $5, $5) RETURNING id",
     )
@@ -7339,7 +7387,7 @@ pub async fn insert_course_nav_link(
 
 /// `NavMenuLink.where(id:).destroy_all` (soft delete).
 pub async fn delete_nav_links(conn: &mut PgConnection, ids: &[i64], now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.nav_menu_links SET workflow_state = 'deleted', updated_at = $2 WHERE id = ANY($1)")
+    sqlx::query("UPDATE nav_menu_links SET workflow_state = 'deleted', updated_at = $2 WHERE id = ANY($1)")
         .bind(ids)
         .bind(now)
         .execute(conn)
@@ -7386,13 +7434,13 @@ pub async fn resave_wiki_page_roles(
     if page_ids.is_empty() {
         return Ok(());
     }
-    sqlx::query("UPDATE public.wiki_pages SET editing_roles = $2, revised_at = COALESCE(revised_at, $3), updated_at = $3 WHERE id = ANY($1)")
+    sqlx::query("UPDATE wiki_pages SET editing_roles = $2, revised_at = COALESCE(revised_at, $3), updated_at = $3 WHERE id = ANY($1)")
         .bind(page_ids)
         .bind(roles)
         .bind(now)
         .execute(&mut *conn)
         .await?;
-    sqlx::query("UPDATE public.wikis SET updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE wikis SET updated_at = $2 WHERE id = $1")
         .bind(wiki_id)
         .bind(now)
         .execute(&mut *conn)
@@ -7438,20 +7486,20 @@ pub async fn move_course_accounts(
         prefix.push_str(&format!("c{course}."));
         prefix
     };
-    sqlx::query("UPDATE public.lti_context_controls SET path = replace(path, $1, $2) WHERE strpos(path, $1) > 0")
+    sqlx::query("UPDATE lti_context_controls SET path = replace(path, $1, $2) WHERE strpos(path, $1) > 0")
         .bind(path(old_chain)).bind(path(chain)).execute(&mut *conn).await?;
-    sqlx::query("UPDATE public.course_sections SET root_account_id = $2 WHERE course_id = $1 AND root_account_id <> $2")
+    sqlx::query("UPDATE course_sections SET root_account_id = $2 WHERE course_id = $1 AND root_account_id <> $2")
         .bind(course).bind(root).execute(&mut *conn).await?;
-    sqlx::query("UPDATE public.enrollments SET root_account_id = $2 WHERE course_id = $1 AND root_account_id <> $2")
+    sqlx::query("UPDATE enrollments SET root_account_id = $2 WHERE course_id = $1 AND root_account_id <> $2")
         .bind(course).bind(root).execute(&mut *conn).await?;
     for &(old, new) in roles {
-        sqlx::query("UPDATE public.enrollments SET role_id = $3, updated_at = $4
+        sqlx::query("UPDATE enrollments SET role_id = $3, updated_at = $4
                      WHERE course_id = $1 AND role_id = $2 AND workflow_state <> 'deleted'")
             .bind(course).bind(old).bind(new).bind(now).execute(&mut *conn).await?;
     }
     let sections: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
-        "SELECT s.id, c.account_id FROM public.course_sections s
-         LEFT JOIN public.courses c ON c.id = s.nonxlist_course_id
+        "SELECT s.id, c.account_id FROM course_sections s
+         LEFT JOIN courses c ON c.id = s.nonxlist_course_id
          WHERE s.course_id = $1 AND s.workflow_state = 'active' UNION ALL SELECT NULL, NULL",
     ).bind(course).fetch_all(&mut *conn).await?;
     let mut keep = Vec::new();
@@ -7460,8 +7508,8 @@ pub async fn move_course_accounts(
         if let Some(account) = original {
             let ancestors: Vec<(i64,i32)> = sqlx::query_as(
                 "WITH RECURSIVE a AS (
-                    SELECT id, parent_account_id, 0 AS depth FROM public.accounts WHERE id = $1
-                    UNION ALL SELECT p.id, p.parent_account_id, a.depth + 1 FROM public.accounts p
+                    SELECT id, parent_account_id, 0 AS depth FROM accounts WHERE id = $1
+                    UNION ALL SELECT p.id, p.parent_account_id, a.depth + 1 FROM accounts p
                     JOIN a ON a.parent_account_id = p.id WHERE a.depth < 32
                  ) SELECT id, depth FROM a",
             ).bind(account).fetch_all(&mut *conn).await?;
@@ -7476,10 +7524,10 @@ pub async fn move_course_accounts(
         for (account, depth) in depths {
             let id: i64 = sqlx::query_scalar(
                 "WITH changed AS (
-                    UPDATE public.course_account_associations SET depth = $4
+                    UPDATE course_account_associations SET depth = $4
                     WHERE course_id = $1 AND course_section_id IS NOT DISTINCT FROM $2 AND account_id = $3 RETURNING id
                  ), added AS (
-                    INSERT INTO public.course_account_associations
+                    INSERT INTO course_account_associations
                       (course_id, course_section_id, account_id, depth, root_account_id, created_at, updated_at)
                     SELECT $1, $2, $3, $4, $5, $6, $6 WHERE NOT EXISTS (SELECT FROM changed) RETURNING id
                  ) SELECT id FROM changed UNION ALL SELECT id FROM added",
@@ -7487,10 +7535,10 @@ pub async fn move_course_accounts(
             keep.push(id);
         }
     }
-    sqlx::query("DELETE FROM public.course_account_associations WHERE course_id = $1 AND NOT (id = ANY($2))")
+    sqlx::query("DELETE FROM course_account_associations WHERE course_id = $1 AND NOT (id = ANY($2))")
         .bind(course).bind(&keep).execute(&mut *conn).await?;
     sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.enrollments WHERE course_id = $1
+        "SELECT DISTINCT user_id FROM enrollments WHERE course_id = $1
          AND workflow_state <> 'deleted' AND type <> 'StudentViewEnrollment' ORDER BY user_id",
     ).bind(course).fetch_all(conn).await
 }
@@ -7500,28 +7548,31 @@ pub async fn move_course_accounts(
 pub async fn release_mastery_paths(
     pool: &PgPool, course: i64, now: NaiveDateTime,
 ) -> Result<(Vec<i64>, Vec<i64>), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let mut assignments: Vec<i64> = sqlx::query_scalar(
-        "UPDATE public.assignments a SET only_visible_to_overrides = false, updated_at = $2
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course).await?;
+    let local_course = scope.stored(course)?;
+    let assignments: Vec<i64> = sqlx::query_scalar(
+        "UPDATE assignments a SET only_visible_to_overrides = false, updated_at = $2
          WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
            AND only_visible_to_overrides AND (
              (submission_types <> 'wiki_page' AND EXISTS (
-               SELECT FROM public.assignment_overrides o WHERE o.assignment_id = a.id
+               SELECT FROM assignment_overrides o WHERE o.assignment_id = a.id
                  AND o.set_type = 'Noop' AND o.set_id = 1 AND o.workflow_state = 'active'))
              OR (submission_types = 'wiki_page' AND EXISTS (
-               SELECT FROM public.wiki_pages p WHERE p.assignment_id = a.id AND p.context_id = $1
+               SELECT FROM wiki_pages p WHERE p.assignment_id = a.id AND p.context_id = $1
                  AND p.context_type = 'Course' AND p.workflow_state <> 'deleted')))
          RETURNING a.id",
-    ).bind(course).bind(now).fetch_all(&mut *tx).await?;
-    let mut quizzes: Vec<i64> = sqlx::query_scalar(
-        "UPDATE public.quizzes q SET only_visible_to_overrides = false, updated_at = $2
+    ).bind(local_course).bind(now).fetch_all(&mut *scope.tx).await?;
+    let quizzes: Vec<i64> = sqlx::query_scalar(
+        "UPDATE quizzes q SET only_visible_to_overrides = false, updated_at = $2
          WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
            AND only_visible_to_overrides AND EXISTS (
-             SELECT FROM public.assignment_overrides o WHERE o.quiz_id = q.id AND o.assignment_id IS NULL
+             SELECT FROM assignment_overrides o WHERE o.quiz_id = q.id AND o.assignment_id IS NULL
                AND o.set_type = 'Noop' AND o.set_id = 1 AND o.workflow_state = 'active')
          RETURNING q.id",
-    ).bind(course).bind(now).fetch_all(&mut *tx).await?;
-    tx.commit().await?;
+    ).bind(local_course).bind(now).fetch_all(&mut *scope.tx).await?;
+    let mut assignments = scope.returned_slice(assignments)?;
+    let mut quizzes = scope.returned_slice(quizzes)?;
+    scope.tx.commit().await?;
     assignments.sort_unstable();
     quizzes.sort_unstable();
     Ok((assignments, quizzes))

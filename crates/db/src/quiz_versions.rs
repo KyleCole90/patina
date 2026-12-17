@@ -26,13 +26,15 @@ pub async fn snapshot(pool: &PgPool, quiz_id: i64) -> Result<RowAttrs, sqlx::Err
 /// `set_defaults`' `self.last_assignment_id = assignment_id_was if
 /// assignment_id_was`, which every save of a loaded quiz runs.
 pub async fn set_last_assignment_id(pool: &PgPool, before: &RowAttrs) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, before.id).await?;
     if let Some(canvas_core::yaml::Value::Int(was)) = before.get("assignment_id") {
-        sqlx::query("UPDATE public.quizzes SET last_assignment_id = $2 WHERE id = $1")
-            .bind(before.id)
+        sqlx::query("UPDATE quizzes SET last_assignment_id = $2 WHERE id = $1")
+            .bind(scope.stored(before.id)?)
             .bind(*was)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
     }
+    scope.tx.commit().await?;
     Ok(())
 }
 
