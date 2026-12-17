@@ -15,7 +15,7 @@ use hyper_util::rt::TokioExecutor;
 
 use crate::AppState;
 
-mod static_files;
+pub mod static_files;
 
 #[derive(Clone)]
 pub struct Upstream {
@@ -59,9 +59,6 @@ pub async fn unmatched(State(app): State<AppState>, req: Request) -> Response {
     // remainder is not a Rails route.
     if path.starts_with("/api/respondus/soap") {
         return crate::routes::respondus::soap_endpoint(State(app), req).await;
-    }
-    if let Some(res) = static_files::serve(req.method(), path, req.headers()).await {
-        return res;
     }
     // Journey squeezes repeated slashes and removes the trailing slash.
     if path.len() > 1 && (path.ends_with('/') || path.contains("//")) {

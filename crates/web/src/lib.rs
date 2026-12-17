@@ -21,5 +21,6 @@ pub fn app(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state(state.clone(), session_sync::layer))
         .layer(axum::middleware::from_fn_with_state(state.clone(), throttle::layer))
         .layer(axum::middleware::from_fn_with_state(state.clone(), request_context::layer))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), proxy::static_files::layer))
         .with_state(state)
 }
