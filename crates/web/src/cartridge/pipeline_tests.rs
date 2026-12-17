@@ -1258,3 +1258,352 @@ async fn cc_worker_delayed_jobs_parity_on_same_db_copy() {
         panic!("CCWorker same-DB gate diffs ({}):\n{}", diffs.len(), diffs.join("\n"));
     }
 }
+
+#[tokio::test]
+#[ignore = "requires canvas_test_14_rust cloned from w4_smart_search_gate.rb + w28-bedrock-14"]
+async fn smart_search_copy_embeddings_parity_on_same_db_copy() {
+    let bedrock_url = std::env::var("AWS_ENDPOINT_URL_BEDROCK_RUNTIME")
+        .expect("AWS_ENDPOINT_URL_BEDROCK_RUNTIME must point to local double");
+    assert!(
+        bedrock_url.starts_with("http://127.0.0.1:") || bedrock_url.starts_with("http://localhost:"),
+        "refusing non-local AWS_ENDPOINT_URL_BEDROCK_RUNTIME={bedrock_url}"
+    );
+    let meta_path = std::env::var("SS_GATE_META")
+        .unwrap_or_else(|_| "/scratch/wave28/jobs-courses-4/ss_gate_meta.json".into());
+    let rails_path = std::env::var("SS_GATE_RAILS")
+        .unwrap_or_else(|_| "/scratch/wave28/jobs-courses-4/ss_gate_rails.json".into());
+    let meta: V = serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    let rails: V = serde_json::from_str(&std::fs::read_to_string(&rails_path).unwrap()).unwrap();
+
+    static SS_HANDLERS: std::sync::OnceLock<Vec<canvas_jobs::registry::WebHandlers>> =
+        std::sync::OnceLock::new();
+    canvas_jobs::registry::register_web(SS_HANDLERS.get_or_init(|| {
+        vec![
+            canvas_jobs::registry::WebHandlers {
+                tags: TAGS,
+                perform: |env, call| Box::pin(perform(env, call)),
+                on_permanent_failure: |env, call, err| Box::pin(on_permanent_failure(env, call, err)),
+            },
+            canvas_jobs::registry::WebHandlers {
+                tags: crate::job_handlers::misc::TAGS,
+                perform: |env, call| Box::pin(crate::job_handlers::misc::perform(env, call)),
+                on_permanent_failure: |env, call, err| {
+                    Box::pin(crate::job_handlers::misc::on_permanent_failure(env, call, err))
+                },
+            },
+        ]
+    }));
+
+    let pool = test_pool().await;
+    let canvas_root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
+    let ff_dir = std::path::PathBuf::from(&canvas_root).join("config/feature_flags");
+    let flags = canvas_flags::Registry::load(&[ff_dir.as_path()], canvas_flags::Environment::Test)
+        .expect("load feature_flags registry");
+    let now = chrono::Utc::now().naive_utc();
+    let env = Env {
+        pool: &pool,
+        flags: &flags,
+        local: true,
+        now: &|| now,
+    };
+
+    // Reset local Bedrock double counters before draining phase 1 (copy_embeddings only)
+    let _ = canvas_web_core::canvas_http::post_with_headers(
+        &format!("{}/_reset", bedrock_url.trim_end_matches('/')),
+        &[],
+        &[],
+    )
+    .await;
+
+    let drained = canvas_jobs::worker::drain(&env, "rust-smart-search-gate")
+        .await
+        .expect("drain delayed_jobs");
+    let expected_drained = meta["expected_initial_jobs"].as_u64().unwrap() as usize;
+    assert!(
+        drained >= expected_drained,
+        "expected >= {expected_drained} drained jobs, got {drained}"
+    );
+    let failed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.failed_jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(failed, 0, "expected 0 failed_jobs rows");
+
+    let stats_resp = canvas_web_core::canvas_http::get_with_headers(
+        &format!("{}/_stats", bedrock_url.trim_end_matches('/')),
+        &[],
+    )
+    .await
+    .expect("fetch bedrock stats");
+    let stats_json: V = serde_json::from_slice(&stats_resp.body).unwrap();
+    let bedrock_calls = stats_json["count"].as_i64().unwrap_or(-1);
+    let exp_bedrock_calls = rails["bedrock_calls"].as_i64().unwrap_or(-2);
+    println!("SMART_SEARCH bedrock_calls: rust={bedrock_calls} rails={exp_bedrock_calls}");
+
+    let mut diffs = Vec::new();
+    if bedrock_calls != exp_bedrock_calls {
+        diffs.push(format!(
+            "bedrock_calls: exp={exp_bedrock_calls} got={bedrock_calls}"
+        ));
+    }
+
+    for (label, info) in meta["courses"].as_object().unwrap() {
+        let cid = info["course_id"].as_i64().unwrap();
+        let exp = &rails["courses"][label];
+
+        let asgn_embs: Vec<(String, i32, i64, String)> = sqlx::query_as(
+            "SELECT a.title, e.version, e.root_account_id, e.embedding::text
+             FROM assignment_embeddings e
+             JOIN assignments a ON a.id = e.assignment_id
+             WHERE a.context_type = 'Course' AND a.context_id = $1 AND a.workflow_state <> 'deleted'
+             ORDER BY a.title, e.version, e.embedding::text",
+        )
+        .bind(cid)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+
+        let disc_embs: Vec<(String, Option<String>, i32, i64, String)> = sqlx::query_as(
+            "SELECT d.title, d.type, e.version, e.root_account_id, e.embedding::text
+             FROM discussion_topic_embeddings e
+             JOIN discussion_topics d ON d.id = e.discussion_topic_id
+             WHERE d.context_type = 'Course' AND d.context_id = $1 AND d.workflow_state <> 'deleted'
+             ORDER BY d.type NULLS FIRST, d.title, e.version, e.embedding::text",
+        )
+        .bind(cid)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+
+        let wiki_embs: Vec<(String, i32, i64, String)> = sqlx::query_as(
+            "SELECT w.title, e.version, e.root_account_id, e.embedding::text
+             FROM wiki_page_embeddings e
+             JOIN wiki_pages w ON w.id = e.wiki_page_id
+             WHERE w.context_type = 'Course' AND w.context_id = $1 AND w.workflow_state <> 'deleted'
+             ORDER BY w.title, e.version, e.embedding::text",
+        )
+        .bind(cid)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+
+        let got = json!({
+            "assignment_embeddings": asgn_embs,
+            "discussion_topic_embeddings": disc_embs,
+            "wiki_page_embeddings": wiki_embs,
+        });
+        println!(
+            "SMART_SEARCH {label}: asgn={} disc={} wiki={}",
+            asgn_embs.len(),
+            disc_embs.len(),
+            wiki_embs.len()
+        );
+        if got != *exp {
+            diffs.push(format!("{label}:\n  EXP: {exp}\n  GOT: {got}"));
+        }
+    }
+
+    if !diffs.is_empty() {
+        panic!("SmartSearch parity gate diffs ({}):\n{}", diffs.len(), diffs.join("\n"));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires canvas_test_14_rust cloned from w4_instfs_gate.rb + w28-instfs-14"]
+async fn instfs_attachment_storage_parity_on_same_db_copy() {
+    let instfs_url = std::env::var("INSTFS_LOCAL_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:19214".into());
+    assert!(
+        instfs_url.starts_with("http://127.0.0.1:") || instfs_url.starts_with("http://localhost:"),
+        "refusing non-local INSTFS_LOCAL_URL={instfs_url}"
+    );
+    let meta_path = std::env::var("INSTFS_GATE_META")
+        .unwrap_or_else(|_| "/scratch/wave28/jobs-courses-4/instfs_gate_meta.json".into());
+    let rails_path = std::env::var("INSTFS_GATE_RAILS")
+        .unwrap_or_else(|_| "/scratch/wave28/jobs-courses-4/instfs_gate_rails.json".into());
+    let meta: V = serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    let rails: V = serde_json::from_str(&std::fs::read_to_string(&rails_path).unwrap()).unwrap();
+
+    static INSTFS_HANDLERS: std::sync::OnceLock<Vec<canvas_jobs::registry::WebHandlers>> =
+        std::sync::OnceLock::new();
+    canvas_jobs::registry::register_web(INSTFS_HANDLERS.get_or_init(|| {
+        vec![canvas_jobs::registry::WebHandlers {
+            tags: TAGS,
+            perform: |env, call| Box::pin(perform(env, call)),
+            on_permanent_failure: |env, call, err| Box::pin(on_permanent_failure(env, call, err)),
+        }]
+    }));
+
+    let pool = test_pool().await;
+    let flags = canvas_flags::Registry::load(&[], canvas_flags::Environment::Ci).unwrap();
+    let now = chrono::Utc::now().naive_utc();
+    let env = Env {
+        pool: &pool,
+        flags: &flags,
+        local: true,
+        now: &|| now,
+    };
+
+    // Verify instfs_enabled is active
+    let (host, secret) = fs::instfs_enabled(&pool, true)
+        .await
+        .expect("instfs_enabled query")
+        .expect("expected instfs_enabled=Some in InstFS gate");
+    assert!(
+        host.starts_with("http://127.0.0.1:") || host.starts_with("http://localhost:"),
+        "refusing non-local instfs app_host={host}"
+    );
+
+    let drained = canvas_jobs::worker::drain(&env, "rust-instfs-gate")
+        .await
+        .expect("drain InstFS delayed_jobs");
+    let expected_jobs = meta["expected_jobs"].as_u64().unwrap() as usize;
+    assert_eq!(drained, expected_jobs, "expected {expected_jobs} drained jobs");
+    let failed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.failed_jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(failed, 0, "expected 0 failed_jobs rows");
+
+    let store = fs::LocalStore::from_env(true).unwrap();
+    let mut diffs = Vec::new();
+
+    // 1. Exported ContentExport attachment stored in InstFS
+    let export_id = meta["export_id"].as_i64().unwrap();
+    let (exp_state, exp_att_id): (String, Option<i64>) = sqlx::query_as(
+        "SELECT workflow_state, attachment_id FROM content_exports WHERE id=$1",
+    )
+    .bind(export_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    if exp_state != "exported" {
+        diffs.push(format!("export state: exp=exported got={exp_state}"));
+    }
+    let exp_att = files::attachment_by_id(&pool, exp_att_id.expect("export attachment_id"))
+        .await
+        .unwrap()
+        .expect("export attachment row");
+    assert!(
+        exp_att.instfs_uuid.as_deref().is_some_and(|u| !u.is_empty()),
+        "export attachment must have instfs_uuid"
+    );
+    let exp_bytes = store.read_attachment(&pool, &exp_att, now).await.expect("read export from InstFS");
+    assert_eq!(exp_att.md5.as_deref(), Some(fs::sha512_hex(&exp_bytes).as_str()), "export md5 must be SHA-512");
+    assert_eq!(exp_att.workflow_state.as_deref(), Some("processed"));
+    {
+        let mut za = ZipArchive::new(Cursor::new(&exp_bytes)).expect("valid export imscc zip");
+        assert!(za.by_name("imsmanifest.xml").is_ok(), "export imscc must contain imsmanifest.xml");
+    }
+
+    // 2. CCWorker import reading InstFS-hosted .imscc and storing course files in InstFS
+    let cc_cm_id = meta["cc_cm_id"].as_i64().unwrap();
+    let cc_course_id = meta["cc_course_id"].as_i64().unwrap();
+    let cc_state: String = sqlx::query_scalar("SELECT workflow_state FROM content_migrations WHERE id=$1")
+        .bind(cc_cm_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    if cc_state != rails["cc_state"].as_str().unwrap() {
+        diffs.push(format!("cc_state: exp={} got={cc_state}", rails["cc_state"]));
+    }
+    let cc_atts = sqlx::query_as::<_, files::AttachmentRow>(
+        "SELECT * FROM attachments WHERE context_type='Course' AND context_id=$1 AND file_state<>'deleted' ORDER BY display_name",
+    )
+    .bind(cc_course_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut cc_summary = Vec::new();
+    for att in &cc_atts {
+        assert!(
+            att.instfs_uuid.as_deref().is_some_and(|u| !u.is_empty()),
+            "imported course attachment {} missing instfs_uuid",
+            att.id
+        );
+        let b = store.read_attachment(&pool, att, now).await.expect("read imported att from InstFS");
+        assert_eq!(att.md5.as_deref(), Some(fs::sha512_hex(&b).as_str()), "imported att md5 must be SHA-512");
+        cc_summary.push(json!({
+            "display_name": att.display_name,
+            "size": b.len(),
+            "sha512": fs::sha512_hex(&b),
+            "has_instfs_uuid": att.instfs_uuid.is_some(),
+        }));
+    }
+    if json!(cc_summary) != rails["cc_attachments"] {
+        diffs.push(format!(
+            "cc_attachments:\n  EXP: {}\n  GOT: {}",
+            rails["cc_attachments"],
+            json!(cc_summary)
+        ));
+    }
+
+    // 3. CourseCopyWorker copying InstFS-hosted attachments preserves instfs_uuid + readability
+    let copy_cm_id = meta["copy_cm_id"].as_i64().unwrap();
+    let copy_course_id = meta["copy_course_id"].as_i64().unwrap();
+    let copy_state: String = sqlx::query_scalar("SELECT workflow_state FROM content_migrations WHERE id=$1")
+        .bind(copy_cm_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    if copy_state != rails["copy_state"].as_str().unwrap() {
+        diffs.push(format!("copy_state: exp={} got={copy_state}", rails["copy_state"]));
+    }
+    let copy_atts = sqlx::query_as::<_, files::AttachmentRow>(
+        "SELECT * FROM attachments WHERE context_type='Course' AND context_id=$1 AND file_state<>'deleted' ORDER BY display_name",
+    )
+    .bind(copy_course_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut copy_summary = Vec::new();
+    for att in &copy_atts {
+        assert!(
+            att.instfs_uuid.as_deref().is_some_and(|u| !u.is_empty()),
+            "copied course attachment {} missing instfs_uuid",
+            att.id
+        );
+        let b = store.read_attachment(&pool, att, now).await.expect("read copied att from InstFS");
+        copy_summary.push(json!({
+            "display_name": att.display_name,
+            "size": b.len(),
+            "sha512": fs::sha512_hex(&b),
+            "has_instfs_uuid": att.instfs_uuid.is_some(),
+            "instfs_uuid_matches_source": att.instfs_uuid.as_deref() == meta["source_instfs_uuid"].as_str(),
+        }));
+    }
+    if json!(copy_summary) != rails["copy_attachments"] {
+        diffs.push(format!(
+            "copy_attachments:\n  EXP: {}\n  GOT: {}",
+            rails["copy_attachments"],
+            json!(copy_summary)
+        ));
+    }
+
+    // 4. Verify instfs_duplicate_file against local double produces a distinct UUID with identical bytes
+    let src_uuid = exp_att.instfs_uuid.as_deref().unwrap();
+    let dup_uuid = fs::instfs_duplicate_file(&host, &secret, src_uuid, now)
+        .await
+        .expect("instfs_duplicate_file");
+    assert_ne!(dup_uuid, src_uuid);
+    let mut dup_att = exp_att.clone();
+    dup_att.instfs_uuid = Some(dup_uuid);
+    let dup_bytes = fs::instfs_read_attachment(&dup_att, true, now)
+        .await
+        .expect("read duplicated InstFS file");
+    assert_eq!(dup_bytes, exp_bytes);
+
+    let stats_resp = canvas_web_core::canvas_http::get_with_headers(
+        &format!("{}/_stats", instfs_url.trim_end_matches('/')),
+        &[],
+    )
+    .await
+    .expect("fetch instfs stats");
+    println!("INSTFS stats: {}", String::from_utf8_lossy(&stats_resp.body));
+    let stats_json: V = serde_json::from_slice(&stats_resp.body).unwrap();
+    assert_eq!(stats_json["auth_failures"].as_i64(), Some(0), "expected 0 JWT auth failures");
+
+    if !diffs.is_empty() {
+        panic!("InstFS parity gate diffs ({}):\n{}", diffs.len(), diffs.join("\n"));
+    }
+}

@@ -5,7 +5,7 @@ use canvas_jobs::registry::{Call, WebHandlers, register_web};
 mod courses;
 mod grading;
 mod messaging;
-mod misc;
+pub(crate) mod misc;
 mod live;
 mod periodic;
 mod microsoft_sync;

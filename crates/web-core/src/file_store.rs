@@ -67,6 +67,7 @@ pub struct LocalStore {
     bucket: Option<s3::Bucket>,
     root: PathBuf,
     path_prefix: String,
+    test_mode: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -143,7 +144,7 @@ impl LocalStore {
             "s3" => Some(s3::Bucket::load(&root, env_name, test_mode)?),
             _ => return Err(Fallback::raised("ArgumentError", format!("Unknown storage backend {storage}"))),
         };
-        Ok(LocalStore { root, path_prefix, bucket })
+        Ok(LocalStore { root, path_prefix, bucket, test_mode })
     }
 
     /// `AttachmentFu::Backends::FileSystemBackend#partitioned_path`:
@@ -224,6 +225,12 @@ impl LocalStore {
         } else {
             att.clone()
         };
+        if target.instfs_uuid.is_some() {
+            return instfs_read_attachment(&target, self.test_mode, now).await;
+        }
+        if att.instfs_uuid.is_some() {
+            return instfs_read_attachment(att, self.test_mode, now).await;
+        }
         if let Some((bucket, key)) = self.s3_object(&target) {
             return bucket.get_bytes(&key, now).await;
         }
@@ -255,6 +262,237 @@ impl LocalStore {
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing attachment filename"))?;
         self.write(att.id, name, bytes).map(|_| ())
     }
+
+    /// Store attachment content via InstFS (`InstFS.direct_upload`) when the
+    /// `inst_fs` plugin is enabled and credentials are configured, falling back
+    /// to S3 or local disk storage otherwise (`Attachments::Storage.store_for_attachment`).
+    pub async fn store_attachment(
+        &self,
+        pool: &canvas_db::PgPool,
+        att: &AttachmentRow,
+        bytes: &[u8],
+        now: NaiveDateTime,
+    ) -> std::io::Result<Option<String>> {
+        if let Some((host, secret)) = instfs_enabled(pool, self.test_mode).await? {
+            let file_name = att
+                .display_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(att.filename.as_deref())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("attachment");
+            let ct = att
+                .content_type
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("application/octet-stream");
+            let uuid = instfs_direct_upload(&host, &secret, file_name, ct, bytes, now, self.test_mode).await?;
+            let digest = sha512_hex(bytes);
+            fdb::mark_attachment_instfs_uploaded(pool, att.id, &uuid, &digest, bytes.len() as i64, now)
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            return Ok(Some(uuid));
+        }
+        self.write_attachment(att, bytes, now).await?;
+        Ok(None)
+    }
+}
+
+pub fn sha512_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha512};
+    let digest = Sha512::digest(bytes);
+    let mut out = String::with_capacity(128);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Returns `(app_host, decoded_jwt_secret)` only when BOTH `app_host` and `secret`
+/// are explicitly present in `Rails.application.credentials.inst_fs`.
+pub fn instfs_credentials(test_mode: bool) -> std::io::Result<Option<(String, Vec<u8>)>> {
+    use base64::Engine;
+    let creds = crate::vault::credential("inst_fs", test_mode)
+        .map_err(|e| std::io::Error::other(e.0))?;
+    let Some(c) = creds else {
+        return Ok(None);
+    };
+    let host = c["app_host"].as_str().unwrap_or_default().trim();
+    let raw_secret = c["secret"]
+        .as_str()
+        .and_then(|s| s.split_whitespace().next())
+        .unwrap_or_default();
+    if host.is_empty() || raw_secret.is_empty() {
+        return Ok(None);
+    }
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(raw_secret)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(raw_secret))
+        .map_err(|e| std::io::Error::other(format!("invalid inst_fs secret: {e}")))?;
+    if key.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((host.trim_end_matches('/').to_string(), key)))
+}
+
+/// Exact port of `InstFS.enabled?`: plugin enabled in `plugin_settings` AND
+/// `app_host` + `secret` present in `inst_fs` credentials.
+pub async fn instfs_enabled(
+    pool: &canvas_db::PgPool,
+    test_mode: bool,
+) -> std::io::Result<Option<(String, Vec<u8>)>> {
+    let Some((host, secret)) = instfs_credentials(test_mode)? else {
+        return Ok(None);
+    };
+    let enabled = fdb::instfs_plugin_enabled(pool)
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    if enabled {
+        Ok(Some((host, secret)))
+    } else {
+        Ok(None)
+    }
+}
+
+pub async fn instfs_read_attachment(
+    att: &AttachmentRow,
+    test_mode: bool,
+    now: NaiveDateTime,
+) -> std::io::Result<Vec<u8>> {
+    let uuid = att
+        .instfs_uuid
+        .as_deref()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing instfs_uuid"))?;
+    let url = crate::routes::files::safe_domain::instfs_url(
+        test_mode,
+        att,
+        uuid,
+        crate::routes::files::safe_domain::InstFsRequest::File { download: true },
+        now.and_utc().timestamp(),
+        300,
+        "",
+        None,
+        None,
+        None,
+        None,
+    )
+    .map_err(|e| std::io::Error::other(e.0))?;
+    let resp = crate::canvas_http::get_with_headers(&url, &[])
+        .await
+        .map_err(|e| std::io::Error::other(format!("InstFS GET failed: {e:?}")))?;
+    if resp.status != 200 {
+        return Err(std::io::Error::other(format!(
+            "InstFS GET returned status {} for {uuid}",
+            resp.status
+        )));
+    }
+    Ok(resp.body)
+}
+
+pub async fn instfs_direct_upload(
+    host: &str,
+    secret: &[u8],
+    file_name: &str,
+    content_type: &str,
+    bytes: &[u8],
+    now: NaiveDateTime,
+    test_mode: bool,
+) -> std::io::Result<String> {
+    let now_unix = now.and_utc().timestamp();
+    let claims = serde_json::json!({
+        "iat": now_unix,
+        "user_id": serde_json::Value::Null,
+        "host": "canvas",
+        "resource": "/files",
+        "filesize": bytes.len(),
+        "exp": now_unix + 600,
+    });
+    let token = crate::routes::files::safe_domain::sign_hs512(&claims, secret);
+    let url = format!("{}/files?token={token}", host.trim_end_matches('/'));
+    let boundary = format!("----CanvasInstFs{}", crate::page::uuid_v4().replace('-', ""));
+    let safe_fname = file_name.replace(['"', '\r', '\n'], "_");
+    let mut body = Vec::with_capacity(bytes.len() + 256);
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"{safe_fname}\"; filename=\"{safe_fname}\"\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(format!("Content-Type: {content_type}\r\n\r\n").as_bytes());
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let ct_header = format!("multipart/form-data; boundary={boundary}");
+
+    let max_tries = if test_mode { 2 } else { 3 };
+    let mut last_status = 0u16;
+    let mut last_body = String::new();
+    for attempt in 0..max_tries {
+        let resp = crate::canvas_http::post_with_headers(
+            &url,
+            &[("Content-Type", ct_header.as_str())],
+            &body,
+        )
+        .await
+        .map_err(|e| std::io::Error::other(format!("InstFS upload error: {e:?}")))?;
+        if resp.status == 201 {
+            let parsed: serde_json::Value = serde_json::from_slice(&resp.body)
+                .map_err(|e| std::io::Error::other(format!("InstFS invalid JSON: {e}")))?;
+            if let Some(uuid) = parsed.get("instfs_uuid").and_then(|v| v.as_str()) {
+                return Ok(uuid.to_string());
+            }
+            return Err(std::io::Error::other(
+                "upload succeeded, but response did not contain an \"instfs_uuid\" key",
+            ));
+        }
+        last_status = resp.status;
+        last_body = String::from_utf8_lossy(&resp.body).into_owned();
+        if resp.status >= 500 && attempt + 1 < max_tries {
+            if !test_mode {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            continue;
+        }
+        break;
+    }
+    Err(std::io::Error::other(format!(
+        "received code \"{last_status}\" from service, with message \"{last_body}\""
+    )))
+}
+
+pub async fn instfs_duplicate_file(
+    host: &str,
+    secret: &[u8],
+    instfs_uuid: &str,
+    now: NaiveDateTime,
+) -> std::io::Result<String> {
+    let now_unix = now.and_utc().timestamp();
+    let resource = format!("/files/{instfs_uuid}/duplicate");
+    let claims = serde_json::json!({
+        "iat": now_unix,
+        "resource": resource,
+        "exp": now_unix + 300,
+    });
+    let token = crate::routes::files::safe_domain::sign_hs512(&claims, secret);
+    let url = format!("{}{resource}?token={token}", host.trim_end_matches('/'));
+    let resp = crate::canvas_http::post_with_headers(&url, &[], &[])
+        .await
+        .map_err(|e| std::io::Error::other(format!("InstFS duplicate error: {e:?}")))?;
+    if resp.status == 201 {
+        let parsed: serde_json::Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| std::io::Error::other(format!("InstFS invalid JSON: {e}")))?;
+        if let Some(id) = parsed.get("id").and_then(|v| v.as_str()) {
+            return Ok(id.to_string());
+        }
+        return Err(std::io::Error::other(
+            "duplication succeeded, but response did not contain an \"id\" key",
+        ));
+    }
+    Err(std::io::Error::other(format!(
+        "received code \"{}\" from service, with message \"{}\"",
+        resp.status,
+        String::from_utf8_lossy(&resp.body)
+    )))
 }
 
 /// AttachmentFu#uploaded_data= gives replacement content a fresh name,

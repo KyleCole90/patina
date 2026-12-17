@@ -286,12 +286,17 @@ async fn save(
     )
     .await?;
     if let Some(root_id) = find_existing_for_md5(env, store, &row).await? {
-        sqlx::query("UPDATE attachments SET root_attachment_id=$2 WHERE id=$1")
+        sqlx::query(
+            "UPDATE attachments a
+             SET root_attachment_id=$2, instfs_uuid=COALESCE(a.instfs_uuid, r.instfs_uuid)
+             FROM attachments r
+             WHERE a.id=$1 AND r.id=$2",
+        )
             .bind(row.id)
             .bind(root_id)
             .execute(env.pool)
             .await?;
-    } else if let Err(error) = store.write_attachment(&row, bytes, env.now()).await {
+    } else if let Err(error) = store.store_attachment(env.pool, &row, bytes, env.now()).await {
         sqlx::query("DELETE FROM attachments WHERE id=$1")
             .bind(row.id)
             .execute(env.pool)

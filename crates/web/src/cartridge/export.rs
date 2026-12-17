@@ -286,7 +286,7 @@ async fn save_export_attachment(
         None,
     )
     .await?;
-    if let Err(e) = store.write_attachment(&row, bytes, env.now()).await {
+    if let Err(e) = store.store_attachment(env.pool, &row, bytes, env.now()).await {
         let _ = sqlx::query("DELETE FROM attachments WHERE id=$1")
             .bind(row.id)
             .execute(env.pool)

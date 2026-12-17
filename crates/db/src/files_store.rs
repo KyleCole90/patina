@@ -334,6 +334,44 @@ pub async fn canvadocs_plugin_enabled(pool: &PgPool) -> Result<bool, sqlx::Error
     Ok(val.unwrap_or(false))
 }
 
+/// `PluginSetting.settings_for_plugin(:inst_fs)` enabled check for `InstFS.enabled?`.
+pub async fn instfs_plugin_enabled(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    let val: Option<bool> = sqlx::query_scalar(
+        "SELECT NOT COALESCE(disabled, false)
+         FROM plugin_settings
+         WHERE name = 'inst_fs'
+         LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(val.unwrap_or(false))
+}
+
+/// Persist InstFS direct-upload metadata (`Attachments::Storage.store_for_attachment`).
+pub async fn mark_attachment_instfs_uploaded(
+    pool: &PgPool,
+    id: i64,
+    instfs_uuid: &str,
+    digest: &str,
+    size: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE attachments
+         SET instfs_uuid = $2, md5 = $3, size = $4,
+             workflow_state = 'processed', updated_at = $5
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(instfs_uuid)
+    .bind(digest)
+    .bind(size)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Folder IDs among `ids` where `folder.for_submissions? || folder.for_student_annotation_documents?`.
 pub async fn canvadoc_submission_folder_ids(
     pool: &PgPool,

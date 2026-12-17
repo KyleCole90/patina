@@ -274,7 +274,7 @@ async fn generate(env: &Env<'_>, report: i64, pid: i64) -> Result<i64, JobError>
         None,
     )
     .await?;
-    if let Err(error) = store.write_attachment(&row, &bytes, env.now()).await {
+    if let Err(error) = store.store_attachment(env.pool, &row, &bytes, env.now()).await {
         sqlx::query("DELETE FROM attachments WHERE id=$1")
             .bind(row.id)
             .execute(env.pool)

@@ -331,7 +331,7 @@ async fn store_cm_attachment(
     )
     .await?;
     store
-        .write_attachment(&row, bytes, now)
+        .store_attachment(pool, &row, bytes, now)
         .await
         .map_err(|e| JobError::new(e.to_string()))?;
     Ok(row.id)
@@ -898,6 +898,7 @@ pub async fn perform_course_copy_worker(
             set_cm_progress(env.pool, cm.id, pid, 20.0, now).await?;
 
             perform_import_content(env, cm.id, job_id).await?;
+            copy_smart_search_embeddings(env, cm.id).await?;
 
             sqlx::query(
                 "UPDATE content_migrations
@@ -1094,7 +1095,8 @@ async fn copy_course_attachments(
         if let Some(eid) = existing {
             sqlx::query(
                 "UPDATE attachments
-                 SET folder_id=$2, display_name=$3, locked=$4, lock_at=$5, unlock_at=$6, updated_at=$7
+                 SET folder_id=$2, display_name=$3, locked=$4, lock_at=$5, unlock_at=$6,
+                     instfs_uuid=COALESCE($7, instfs_uuid), updated_at=$8
                  WHERE id=$1",
             )
             .bind(eid)
@@ -1103,12 +1105,13 @@ async fn copy_course_attachments(
             .bind(att.locked)
             .bind(att.lock_at)
             .bind(att.unlock_at)
+            .bind(&att.instfs_uuid)
             .bind(now)
             .execute(pool)
             .await?;
         } else {
             let fname = att.filename.as_deref().unwrap_or("file");
-            let new_row = files::insert_attachment_at_position(
+            let mut new_row = files::insert_attachment_at_position(
                 pool,
                 &files::NewAttachment {
                     context_type: "Course",
@@ -1134,21 +1137,27 @@ async fn copy_course_attachments(
             .await?;
             sqlx::query(
                 "UPDATE attachments
-                 SET root_attachment_id=$2, migration_id=$3, lock_at=$4, unlock_at=$5, updated_at=$6
+                 SET root_attachment_id=$2, migration_id=$3, instfs_uuid=$4,
+                     lock_at=$5, unlock_at=$6, updated_at=$7
                  WHERE id=$1",
             )
             .bind(new_row.id)
             .bind(root_att_id)
             .bind(&mig_key)
+            .bind(&att.instfs_uuid)
             .bind(att.lock_at)
             .bind(att.unlock_at)
             .bind(now)
             .execute(pool)
             .await?;
-            // Ensure bytes exist if not deduped via root_attachment_id
-            if store.read_attachment(pool, &new_row, now).await.is_err() {
+            new_row.root_attachment_id = Some(root_att_id);
+            new_row.instfs_uuid = att.instfs_uuid.clone();
+            // Ensure bytes exist if not deduped via root_attachment_id / instfs_uuid
+            if new_row.instfs_uuid.is_none()
+                && store.read_attachment(pool, &new_row, now).await.is_err()
+            {
                 if let Ok(bytes) = store.read_attachment(pool, &att, now).await {
-                    let _ = store.write_attachment(&new_row, &bytes, now).await;
+                    let _ = store.store_attachment(pool, &new_row, &bytes, now).await;
                 }
             }
         }
@@ -1386,6 +1395,7 @@ async fn run_import_content_inner(
     }
 
     if for_master_course {
+        copy_smart_search_embeddings(env, cm.id).await?;
         if is_truthy(settings.get("publish_after_completion")) {
             sqlx::query(
                 "UPDATE courses SET workflow_state='available', updated_at=$2
@@ -1402,6 +1412,7 @@ async fn run_import_content_inner(
     }
 
     if context_type == "Course" {
+        enqueue_smart_search_embeddings_if_needed(env, &cm, &state).await?;
         sqlx::query("UPDATE courses SET updated_at=$2 WHERE id=$1")
             .bind(cm.context_id)
             .bind(now)
@@ -2080,7 +2091,7 @@ async fn import_files(
             state.attachments.retain(|_, v| *v != eid);
             if let Some(row) = files::attachment_by_id(pool, eid).await? {
                 store
-                    .write_attachment(&row, bytes, state.now)
+                    .store_attachment(pool, &row, bytes, state.now)
                     .await
                     .map_err(|e| JobError::new(e.to_string()))?;
             }
@@ -2121,7 +2132,7 @@ async fn import_files(
             .execute(pool)
             .await?;
             store
-                .write_attachment(&row, bytes, state.now)
+                .store_attachment(pool, &row, bytes, state.now)
                 .await
                 .map_err(|e| JobError::new(e.to_string()))?;
             row.id
@@ -5284,4 +5295,404 @@ fn slugify_url(title: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+// =========================================================================
+// 6. `SmartSearch.copy_embeddings` + `SmartSearchable` post-import hooks
+// =========================================================================
+
+const SMART_SEARCH_EMBEDDING_VERSION: i32 = 2;
+
+async fn course_search_embedding_version(pool: &PgPool, course_id: i64) -> Result<Option<i32>, JobError> {
+    let settings_raw: Option<String> = sqlx::query_scalar(
+        "SELECT settings FROM courses WHERE id = $1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    let Some(raw) = settings_raw.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let Ok(val) = canvas_core::yaml::decode(raw) else {
+        return Ok(None);
+    };
+    let pairs = match val {
+        canvas_core::yaml::Value::Hash(p)
+        | canvas_core::yaml::Value::HashWithIndifferentAccess(p) => p,
+        _ => return Ok(None),
+    };
+    for (k, v) in pairs {
+        if matches!(k, canvas_core::yaml::Value::Symbol(ref s) | canvas_core::yaml::Value::Str(ref s) if s == "search_embedding_version")
+        {
+            if let canvas_core::yaml::Value::Int(n) = v {
+                return Ok(Some(n as i32));
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn smart_search_available_for_course(
+    env: &Env<'_>,
+    course_id: i64,
+    root_account_id: Option<i64>,
+) -> Result<bool, JobError> {
+    let flags = canvas_flags::Env {
+        pool: env.pool,
+        registry: env.flags,
+        local: env.local,
+        site_admin_id: canvas_db::accounts::special(env.pool, "site_admin")
+            .await?
+            .map(|a| a.id),
+        domain_root_account_id: root_account_id,
+    };
+    let Some(target) = canvas_flags::Target::load(
+        &flags,
+        canvas_db::feature_flags::ContextRef::Course(course_id),
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    if !flags.feature_enabled(&target, "smart_search").await? {
+        return Ok(false);
+    }
+    match canvas_web_core::routes::discussions::llm_summary::load_bedrock_creds(env.local).await {
+        Ok(canvas_web_core::routes::discussions::llm_summary::CredsLookup::Present(c)) => Ok(c.set),
+        _ => Ok(false),
+    }
+}
+
+async fn migration_use_global_identifiers(
+    pool: &PgPool,
+    cm_id: i64,
+    source_course_id: Option<i64>,
+) -> Result<bool, JobError> {
+    let ce_global: Option<bool> = sqlx::query_scalar(
+        "SELECT global_identifiers FROM content_exports
+         WHERE content_migration_id = $1
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(cm_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    if let Some(g) = ce_global {
+        return Ok(g);
+    }
+    let Some(src_id) = source_course_id else {
+        return Ok(false);
+    };
+    let has_local: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM content_exports
+            WHERE context_type = 'Course' AND context_id = $1
+              AND export_type IN ('common_cartridge', 'course_copy', 'master_course_copy', 'qti', 'quizzes2')
+              AND global_identifiers = false
+        )",
+    )
+    .bind(src_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(!has_local)
+}
+
+fn parse_imported_id_list(val: &V) -> Vec<i64> {
+    match val {
+        V::String(s) => s
+            .split(',')
+            .filter_map(|p| p.trim().parse::<i64>().ok())
+            .filter(|id| *id > 0)
+            .collect(),
+        V::Array(arr) => arr.iter().filter_map(V::as_i64).filter(|id| *id > 0).collect(),
+        V::Number(n) => n.as_i64().filter(|id| *id > 0).into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Exact port of `SmartSearch.copy_embeddings(content_migration)` (`lib/smart_search.rb:237-275`)
+/// and `ContentMigration#imported_asset_id_map` (`app/models/content_migration.rb:1601-1644`).
+pub async fn copy_smart_search_embeddings(env: &Env<'_>, cm_id: i64) -> Result<(), JobError> {
+    let Some(cm) = mdb::content_migration_by_id(env.pool, cm_id).await? else {
+        return Ok(());
+    };
+    let for_course_copy = matches!(
+        cm.migration_type.as_deref(),
+        Some("course_copy_importer" | "master_course_import")
+    );
+    if cm.workflow_state != "imported"
+        || !for_course_copy
+        || cm.context_type.as_deref() != Some("Course")
+    {
+        return Ok(());
+    }
+    let Some(source_course_id) = cm.source_course_id else {
+        return Ok(());
+    };
+    if course_search_embedding_version(env.pool, source_course_id).await?
+        != Some(SMART_SEARCH_EMBEDDING_VERSION)
+    {
+        return Ok(());
+    }
+    let dest_root_account_id: i64 = sqlx::query_scalar(
+        "SELECT root_account_id FROM courses WHERE id = $1",
+    )
+    .bind(cm.context_id)
+    .fetch_optional(env.pool)
+    .await?
+    .or(cm.root_account_id)
+    .unwrap_or(1);
+    if !smart_search_available_for_course(env, cm.context_id, Some(dest_root_account_id)).await? {
+        return Ok(());
+    }
+
+    let settings = parse_settings_json(cm.migration_settings.as_deref());
+    let Some(imported_assets) = settings.get("imported_assets").and_then(V::as_object) else {
+        return Ok(());
+    };
+
+    let master_template_id: Option<i64> =
+        if cm.migration_type.as_deref() == Some("master_course_import") {
+            if let Some(sub_id) = cm.child_subscription_id {
+                sqlx::query_scalar(
+                    "SELECT master_template_id FROM master_courses_child_subscriptions WHERE id = $1",
+                )
+                .bind(sub_id)
+                .fetch_optional(env.pool)
+                .await?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    let global_ids = master_template_id.is_some()
+        || migration_use_global_identifiers(env.pool, cm.id, Some(source_course_id)).await?;
+    let global_base = canvas_web_core::session_sync::global_base(env.pool)
+        .await
+        .unwrap_or(0);
+    let now = env.now();
+
+    let specs: &[(&str, &str, &str, &str, &str, &str)] = &[
+        (
+            "Assignment",
+            "assignments",
+            "",
+            "assignment",
+            "assignment_embeddings",
+            "assignment_id",
+        ),
+        (
+            "DiscussionTopic",
+            "discussion_topics",
+            "AND type IS NULL",
+            "discussion_topic",
+            "discussion_topic_embeddings",
+            "discussion_topic_id",
+        ),
+        (
+            "Announcement",
+            "discussion_topics",
+            "AND type = 'Announcement'",
+            "discussion_topic",
+            "discussion_topic_embeddings",
+            "discussion_topic_id",
+        ),
+        (
+            "WikiPage",
+            "wiki_pages",
+            "",
+            "wiki_page",
+            "wiki_page_embeddings",
+            "wiki_page_id",
+        ),
+    ];
+
+    for &(asset_type, table, extra_where, prefix, emb_table, fk) in specs {
+        let Some(raw_ids) = imported_assets.get(asset_type) else {
+            continue;
+        };
+        let dest_ids = parse_imported_id_list(raw_ids);
+        if dest_ids.is_empty() {
+            continue;
+        }
+        let table_exists: bool =
+            sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+                .bind(emb_table)
+                .fetch_one(env.pool)
+                .await?;
+        if !table_exists {
+            continue;
+        }
+
+        let dest_sql = format!(
+            "SELECT migration_id, id FROM {table}
+             WHERE context_type = 'Course' AND context_id = $1
+               AND id = ANY($2) AND migration_id IS NOT NULL {extra_where}"
+        );
+        let dest_rows: Vec<(String, i64)> = sqlx::query_as(&dest_sql)
+            .bind(cm.context_id)
+            .bind(&dest_ids)
+            .fetch_all(env.pool)
+            .await?;
+        if dest_rows.is_empty() {
+            continue;
+        }
+        let mig_to_dest: HashMap<String, i64> = dest_rows.into_iter().collect();
+
+        let mut src_to_dest: Vec<(i64, i64)> = Vec::new();
+        if let Some(tmpl_id) = master_template_id {
+            let mig_keys: Vec<String> = mig_to_dest.keys().cloned().collect();
+            let tag_rows: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT content_id, migration_id FROM master_courses_master_content_tags
+                 WHERE master_template_id = $1 AND migration_id = ANY($2)",
+            )
+            .bind(tmpl_id)
+            .bind(&mig_keys)
+            .fetch_all(env.pool)
+            .await?;
+            for (src_id, mig_id) in tag_rows {
+                if let Some(&dest_id) = mig_to_dest.get(&mig_id) {
+                    src_to_dest.push((src_id, dest_id));
+                }
+            }
+        } else {
+            let src_sql = format!(
+                "SELECT id FROM {table}
+                 WHERE context_type = 'Course' AND context_id = $1 {extra_where}"
+            );
+            let src_ids: Vec<i64> = sqlx::query_scalar(&src_sql)
+                .bind(source_course_id)
+                .fetch_all(env.pool)
+                .await?;
+            for src_id in src_ids {
+                let local_key = super::manifest::key(&format!("{prefix}_{src_id}"), "", global_ids);
+                let dest_id = mig_to_dest.get(&local_key).copied().or_else(|| {
+                    if global_ids && global_base > 0 {
+                        let global_key = super::manifest::key(
+                            &format!("{prefix}_{}", global_base + src_id),
+                            "",
+                            true,
+                        );
+                        mig_to_dest.get(&global_key).copied()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(did) = dest_id {
+                    src_to_dest.push((src_id, did));
+                }
+            }
+        }
+
+        if src_to_dest.is_empty() {
+            continue;
+        }
+
+        let mapped_dest_ids: Vec<i64> = src_to_dest.iter().map(|(_, d)| *d).collect();
+        let del_sql = format!(
+            "DELETE FROM {emb_table} WHERE version = $1 AND {fk} = ANY($2)"
+        );
+        sqlx::query(&del_sql)
+            .bind(SMART_SEARCH_EMBEDDING_VERSION)
+            .bind(&mapped_dest_ids)
+            .execute(env.pool)
+            .await?;
+
+        let ins_sql = format!(
+            "INSERT INTO {emb_table} (embedding, {fk}, version, root_account_id, created_at, updated_at)
+             SELECT embedding, $2, $3, $4, $5, $5
+             FROM {emb_table}
+             WHERE version = $3 AND {fk} = $1
+             ORDER BY id ASC"
+        );
+        for (src_id, dest_id) in src_to_dest {
+            sqlx::query(&ins_sql)
+                .bind(src_id)
+                .bind(dest_id)
+                .bind(SMART_SEARCH_EMBEDDING_VERSION)
+                .bind(dest_root_account_id)
+                .bind(now)
+                .execute(env.pool)
+                .await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Mirrors `SmartSearchable#after_save :generate_embeddings` (`lib/smart_searchable.rb:47,68-86`)
+/// when importing into a course with `smart_search` enabled and no up-to-date source embeddings
+/// to copy (`MasterCourses::Restrictor#mark_as_importing!` sets `skip_embeddings = true` only
+/// when `cm.for_course_copy? && SmartSearch.up_to_date?(cm.source_course)`).
+async fn enqueue_smart_search_embeddings_if_needed(
+    env: &Env<'_>,
+    cm: &Migration,
+    state: &ImportState,
+) -> Result<(), JobError> {
+    let for_course_copy = matches!(
+        cm.migration_type.as_deref(),
+        Some("course_copy_importer" | "master_course_import")
+    );
+    if for_course_copy {
+        if let Some(src_id) = cm.source_course_id {
+            if course_search_embedding_version(env.pool, src_id).await?
+                == Some(SMART_SEARCH_EMBEDDING_VERSION)
+                && smart_search_available_for_course(env, src_id, Some(state.root_account_id))
+                    .await?
+            {
+                return Ok(());
+            }
+        }
+    }
+    if !smart_search_available_for_course(env, cm.context_id, Some(state.root_account_id)).await? {
+        return Ok(());
+    }
+
+    let shard_id = canvas_jobs::ruby::shard_id_from_default(
+        canvas_db::default_shard_id(env.pool).await.unwrap_or(0),
+    );
+    let opts = canvas_jobs::ruby::RubyOptions {
+        priority: canvas_jobs::queue::priority::LOW,
+        shard_id,
+        ..Default::default()
+    };
+    let mut conn = env.pool.acquire().await?;
+    let now = env.now();
+
+    for (class_name, table) in [
+        ("Assignment", "assignments"),
+        ("DiscussionTopic", "discussion_topics"),
+        ("Announcement", "discussion_topics"),
+        ("WikiPage", "wiki_pages"),
+    ] {
+        let Some(ids) = state.imported_assets.get(class_name) else {
+            continue;
+        };
+        if ids.is_empty() {
+            continue;
+        }
+        let active_sql = format!(
+            "SELECT id FROM {table} WHERE id = ANY($1) AND workflow_state <> 'deleted' ORDER BY id ASC"
+        );
+        let active_ids: Vec<i64> = sqlx::query_scalar(&active_sql)
+            .bind(ids)
+            .fetch_all(env.pool)
+            .await?;
+        for id in active_ids {
+            let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+                canvas_jobs::ruby::PerformableMethod::on_record(
+                    class_name,
+                    id,
+                    "generate_embeddings",
+                )
+                .sender(canvas_jobs::ruby::Sender::Bypass),
+            );
+            canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+                .await
+                .map_err(|e| JobError::new(format!("enqueue generate_embeddings: {e:?}")))?;
+        }
+    }
+    Ok(())
 }
