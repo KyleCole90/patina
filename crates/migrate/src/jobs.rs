@@ -383,11 +383,11 @@ async fn brand_caches(db: &mut PgConnection, digest: &str) -> Result<()> {
         }
     }
     let accounts:Vec<i64>=query_scalar("SELECT id FROM accounts WHERE brand_config_md5=ANY($1) UNION SELECT account_id FROM shared_brand_configs WHERE account_id IS NOT NULL AND brand_config_md5=ANY($1)").bind(keys).fetch_all(&mut *db).await?;
-    let base = shard(db).await? * 10_000_000_000_000;
+    let shard_id = shard(db).await?;
     for account in accounts {
         crate::invalidate(&format!(
             "{{cache_register/accounts/{}}}/brand_config",
-            base + account
+            canvas_db::shards::global_id(shard_id, account)
         ))?;
     }
     Ok(())

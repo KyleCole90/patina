@@ -124,7 +124,7 @@ fn total_to_json(t: &ComputedTotal) -> Value {
 fn groups_to_json(groups: &[ComputedGroupSum], default_shard: i64) -> Value {
     let mut m = Map::new();
     for g in groups {
-        let global_id = default_shard * canvas_core::id::IDS_PER_SHARD + g.id;
+        let global_id = canvas_db::shards::global_id(default_shard, g.id);
         let mut gm = Map::new();
         gm.insert("id".into(), json!(g.id));
         gm.insert("global_id".into(), json!(global_id));

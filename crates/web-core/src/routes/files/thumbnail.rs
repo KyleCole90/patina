@@ -47,7 +47,7 @@ pub async fn create(
     let pool = ctx.app.db.default_pool();
     if !ctx.app.test_mode {
         let shard = canvas_db::default_shard_id(pool).await?;
-        let id = shard * 10_000_000_000_000 + att.id;
+        let id = canvas_db::shards::global_id(shard, att.id);
         let job = RubyJob::PerformableMethod(
             PerformableMethod::on_record("Attachment", att.id, "create_thumbnail_size")
                 .args(vec![RubyValue::Symbol("thumb".into())]),

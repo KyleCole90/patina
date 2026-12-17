@@ -177,8 +177,8 @@ pub async fn update(
                 FROM jsonb_populate_record(NULL::lti_tool_configurations,$1::text::jsonb) v WHERE c.id=$2")
                 .bind(config.to_string()).bind(id).execute(&mut *db).await?;
             if !merge {
-                let base = jobs::shard(db).await? * 10_000_000_000_000;
-                report.push_str(&format!("{}\n", base + id));
+                let shard = jobs::shard(db).await?;
+                report.push_str(&format!("{}\n", canvas_db::shards::global_id(shard, id)));
                 if let Some(key) = config["developer_key_id"].as_i64() {
                     let account: Option<i64> =
                         sqlx::query_scalar("SELECT account_id FROM developer_keys WHERE id=$1")
@@ -188,7 +188,7 @@ pub async fn update(
                     if let Some(account) = account {
                         let (job, opts) = ruby::developer_key_manage_external_tools(
                             key,
-                            Some(base + account),
+                            Some(canvas_db::shards::global_id(shard, account)),
                             "update_tools_on_active_shard!",
                             account,
                             chrono::Utc::now().timestamp(),
@@ -247,7 +247,7 @@ pub async fn inherit(
     if copies.is_empty() {
         return Ok(());
     }
-    let base = jobs::shard(db).await? * 10_000_000_000_000;
+    let shard = jobs::shard(db).await?;
     let mut report = String::new();
     for group in copies.chunk_by(|a, b| forced && a.0 == b.0) {
         let mut changes = Vec::new();
@@ -265,7 +265,11 @@ pub async fn inherit(
                 )
                 .await?;
             }
-            changes.push([copy + base, template + base, account + base]);
+            changes.push([
+                canvas_db::shards::global_id(shard, copy),
+                canvas_db::shards::global_id(shard, template),
+                canvas_db::shards::global_id(shard, account),
+            ]);
         }
         if forced {
             report.push_str(&format!("{changes:?}\n"));

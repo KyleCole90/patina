@@ -55,7 +55,7 @@ pub async fn run(db: &mut PgConnection, local: bool) -> Result<()> {
         return Ok(());
     }
     let columns:Vec<String>=query_scalar("SELECT attname::text FROM pg_attribute WHERE attrelid='submissions'::regclass AND attnum>0 AND NOT attisdropped ORDER BY attnum").fetch_all(&mut *db).await?;
-    let base = jobs::shard(db).await? * 10_000_000_000_000;
+    let shard = jobs::shard(db).await?;
     let sender = if local {
         Sender::SelfObject
     } else {
@@ -88,7 +88,7 @@ pub async fn run(db: &mut PgConnection, local: bool) -> Result<()> {
                     .sender(sender)
                     .arg(R::Symbol("admins".into())),
                 RubyOptions {
-                    singleton: Some(format!("course_clear_cache_{}_admins", base + course)),
+                    singleton: Some(format!("course_clear_cache_{}_admins", canvas_db::shards::global_id(shard, course))),
                     run_at: Some(Utc::now().naive_utc() + TimeDelta::seconds(15)),
                     ..Default::default()
                 },
@@ -98,14 +98,14 @@ pub async fn run(db: &mut PgConnection, local: bool) -> Result<()> {
                 db,
                 Method::on_record("Submission", id, "context_module_action").sender(sender),
                 RubyOptions {
-                    singleton: Some(format!("submission_context_module_action_{}", base + id)),
+                    singleton: Some(format!("submission_context_module_action_{}", canvas_db::shards::global_id(shard, id))),
                     ..Default::default()
                 },
             )
             .await?;
             crate::invalidate(&format!(
                 "{{cache_register/users/{}}}/submissions",
-                base + user
+                canvas_db::shards::global_id(shard, user)
             ))?;
         }
     }

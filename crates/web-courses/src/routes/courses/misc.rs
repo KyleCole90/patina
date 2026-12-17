@@ -1784,9 +1784,7 @@ async fn syllabus_a11y_scan_action(
         )
         .await?;
 
-        let global = |local: i64| {
-            if default_shard == 0 { local } else { default_shard * 10_000_000_000_000 + local }
-        };
+        let global = |local: i64| canvas_db::shards::global_id(default_shard, local);
         let account_gid = global(course.account_id);
         let course_gid = global(course.id);
 

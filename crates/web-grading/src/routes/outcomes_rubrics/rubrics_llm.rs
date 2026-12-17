@@ -282,8 +282,7 @@ async fn llm_criteria_inner(call: Call, raw_course_id: String) -> Outcome {
     let now = call.ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = shard_id_from_default(default_shard);
-    let domain_root_gid =
-        default_shard * 10_000_000_000_000 + call.ctx.domain_root_account.id;
+    let domain_root_gid = canvas_db::shards::global_id(default_shard, call.ctx.domain_root_account.id);
 
     let mut conn = pool.acquire().await?;
     let progress = jprog::create(
@@ -439,8 +438,7 @@ async fn llm_regenerate_criteria_inner(call: Call, raw_course_id: String) -> Out
     let now = call.ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = shard_id_from_default(default_shard);
-    let domain_root_gid =
-        default_shard * 10_000_000_000_000 + call.ctx.domain_root_account.id;
+    let domain_root_gid = canvas_db::shards::global_id(default_shard, call.ctx.domain_root_account.id);
 
     let mut conn = pool.acquire().await?;
     let progress = jprog::create(

@@ -718,7 +718,7 @@ async fn grades_page(
                 no_grade_lbl.clone()
             };
             let cname = html_escape(e.course_name.as_deref().unwrap_or(""));
-            let dropdown_html = gp_opt.map(|gp| gp_dropdown(l, gp, shell.shard * 10_000_000_000_000 + e.id)).unwrap_or_default();
+            let dropdown_html = gp_opt.map(|gp| gp_dropdown(l, gp, canvas_db::shards::global_id(shell.shard, e.id))).unwrap_or_default();
             content.push_str(&format!(
                 "  <tr>\n    <td class=\"course\"><a href=\"/courses/{}/grades/{}\">{cname}</a></td>\n    <td class=\"percent\">\n      {grade_str}\n    </td>\n    <td style=\"display: none;\"><a href=\"#\" title=\"{send_msg_title}\" class=\"no-hover\"><img alt=\"{send_msg_alt}\" src=\"{email_img}\" /></a></td>\n    <td class=\"grading_period_dropdown\">{dropdown_html}    </td>\n  </tr>\n",
                 e.course_id, e.user_id
@@ -761,7 +761,7 @@ async fn grades_page(
                 Some(p) => format!("{who} ({})", crate::i18n::pronouns(l, &p)),
                 None => who,
             };
-            let dropdown_html = gp_opt.map(|gp| gp_dropdown(l, gp, shell.shard * 10_000_000_000_000 + e.id)).unwrap_or_default();
+            let dropdown_html = gp_opt.map(|gp| gp_dropdown(l, gp, canvas_db::shards::global_id(shell.shard, e.id))).unwrap_or_default();
             content.push_str(&format!(
                 "  <tr>\n    <td class=\"course\"><a href=\"/courses/{}/grades/{}\">{}, {}</a></td>\n    <td class=\"percent\">\n      {grade_str}\n    </td>\n    <td style=\"display: none;\"><a href=\"#\" title=\"{send_msg_title}\" class=\"no-hover\"><img alt=\"{send_msg_alt}\" src=\"{email_img}\" /></a></td>\n    <td class=\"grading_period_dropdown\">{dropdown_html}    </td>\n  </tr>\n",
                 e.course_id,

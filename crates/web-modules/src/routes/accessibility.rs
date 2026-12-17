@@ -340,7 +340,7 @@ async fn queue_course_scan(call: Call, x: Extra) -> Outcome {
         .map_err(Fallback::after_write)?
         .is_some();
     let shard = canvas_db::default_shard_id(pool).await?;
-    let global = shard * 10_000_000_000_000 + c.course;
+    let global = canvas_db::shards::global_id(shard, c.course);
     let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
     let progress = canvas_jobs::progress::create(&mut tx, SCAN_TAG, "Course", c.course, None, now()).await?;
     if use_ruby_job {

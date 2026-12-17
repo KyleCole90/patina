@@ -125,7 +125,7 @@ async fn index_page(mut req: Req, account_raw: String) -> Result<Response, Fallb
     env.insert("LTI_REGISTRATIONS_HISTORY".into(), on("lti_registrations_history"));
     env.insert("LTI_DR_REGISTRATIONS_UPDATE".into(), on("lti_dr_registrations_update"));
     env.insert("LTI_EDIT_JSON".into(), on("lti_edit_json"));
-    env.insert("ACCOUNT_GLOBAL_ID".into(), json!(shell.shard * canvas_core::id::IDS_PER_SHARD + account_id));
+    env.insert("ACCOUNT_GLOBAL_ID".into(), json!(canvas_db::shards::global_id(shell.shard, account_id)));
     env.insert("ACCOUNT_IS_SITE_ADMIN".into(), json!(account_id == shell.site_admin));
 
     let page = ctx.page(Page {

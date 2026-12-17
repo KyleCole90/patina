@@ -945,7 +945,7 @@ async fn bulk_update_action(call: Call, raw_course: String, lang: Option<String>
     }
 
     let default_shard = canvas_db::default_shard_id(pool).await?;
-    let gid = default_shard * canvas_core::id::IDS_PER_SHARD + course.id;
+    let gid = canvas_db::shards::global_id(default_shard, course.id);
     let mut conn = pool.acquire().await?;
     let progress = canvas_jobs::progress::create(
         &mut conn,
@@ -1101,7 +1101,7 @@ async fn accessibility_scan_action(
 
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
-    let to_gid = |id: i64| default_shard * 10_000_000_000_000 + id;
+    let to_gid = |id: i64| canvas_db::shards::global_id(default_shard, id);
     let published = asg.workflow_state == "published";
     let asg_updated_at = store::assignment_updated_at(pool, asg.id).await?;
 

@@ -2851,11 +2851,7 @@ pub async fn send_grade_notification(
     .await;
 
     let default_shard = canvas_db::default_shard_id(pool).await?;
-    let course_gid = if default_shard == 0 {
-        ev.course_id
-    } else {
-        default_shard * 10_000_000_000_000 + ev.course_id
-    };
+    let course_gid = canvas_db::shards::global_id(default_shard, ev.course_id);
     let override_sub_key = format!("course_{course_gid}");
 
     // Load per-recipient preferences (`send_observed_names_in_notifications`, `send_scores_in_emails`, override)

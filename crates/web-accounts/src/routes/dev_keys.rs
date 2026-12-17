@@ -763,7 +763,7 @@ async fn bind_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     if parsed_gid <= 0 {
         return e.render(ApiError::NotFound);
     }
-    let found_owned = owned.iter().any(|&id| (e.shard * canvas_core::id::IDS_PER_SHARD + id).to_string() == raw);
+    let found_owned = owned.iter().any(|&id| canvas_db::shards::global_id(e.shard, id).to_string() == raw);
     let Some(key) = store::find(e.pool, e.local_id(parsed_gid)).await? else {
         return e.render(ApiError::NotFound);
     };

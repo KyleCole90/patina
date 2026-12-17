@@ -402,7 +402,7 @@ async fn sync_action(call: Call, raw_course: String) -> Outcome {
 
     let shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = ruby_jobs::shard_id_from_default(shard);
-    let global_id = shard * 10_000_000_000_000 + grp.id;
+    let global_id = canvas_db::shards::global_id(shard, grp.id);
     let strand_name = format!("MicrosoftSync::StateMachineJob:MicrosoftSync::Group:{global_id}");
     let opts = ruby_jobs::RubyOptions {
         queue: ruby_jobs::CANVAS_QUEUE.into(),

@@ -183,7 +183,7 @@ pub async fn run(
                 .fetch_all(&mut *db)
                 .await?;
             for id in ids {
-                let user = crate::jobs::shard(db).await? * 10_000_000_000_000 + id;
+                let user = canvas_db::shards::global_id(crate::jobs::shard(db).await?, id);
                 crate::invalidate(&format!("{{cache_register/users/{user}}}/enrollments"))?;
             }
         }
@@ -195,13 +195,13 @@ pub async fn run(
             let mut ids:Vec<i64>=sqlx::query_scalar("UPDATE developer_keys SET public_jwk=NULL WHERE public_jwk='[]'::jsonb AND id BETWEEN $1 AND $2 RETURNING id").bind(bounds.0).bind(bounds.1).fetch_all(&mut *db).await?;
             if !ids.is_empty() {
                 ids.sort_unstable();
-                let base = crate::jobs::shard(db).await? * 10_000_000_000_000;
+                let shard = crate::jobs::shard(db).await?;
                 let mut report = String::new();
                 for batch in ids.chunks(1000) {
                     report.push_str(
                         &batch
                             .iter()
-                            .map(|id| (base + id).to_string())
+                            .map(|&id| canvas_db::shards::global_id(shard, id).to_string())
                             .collect::<Vec<_>>()
                             .join(","),
                     );

@@ -841,7 +841,7 @@ async fn quizzes2_build_assignment(
     );
     let payload = vec![
         (str_("resource_link_id"), opt_str(resource_link_id.as_deref())),
-        (str_("assignment_id"), RubyValue::Int(default_shard * canvas_core::id::IDS_PER_SHARD + asg_id)),
+        (str_("assignment_id"), RubyValue::Int(canvas_db::shards::global_id(default_shard, asg_id))),
         (str_("title"), opt_str(src.title.as_deref())),
         (str_("context_title"), opt_str(src.course_name.as_deref())),
         (str_("course_uuid"), opt_str(src.course_uuid.as_deref())),

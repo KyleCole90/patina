@@ -547,7 +547,7 @@ pub async fn load(
         if canvas_serializers::attachment::is_canvadocable(att.content_type.as_deref(), for_sub, iwork) {
             let key = call.ctx.app.encryption_keys.current().as_str();
             let shard = canvas_db::default_shard_id(pool).await?;
-            let user_gid = viewer.map(|v| shard * 10_000_000_000_000 + v);
+            let user_gid = viewer.map(|v| canvas_db::shards::global_id(shard, v));
             let mut entries = serde_json::Map::new();
             entries.insert("anonymous_instructor_annotations".into(), serde_json::Value::Null);
             entries.insert("enable_annotations".into(), serde_json::Value::Null);

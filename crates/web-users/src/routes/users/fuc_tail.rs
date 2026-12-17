@@ -107,7 +107,7 @@ async fn sync_microsoft_group(call: &Call, e: &canvas_db::enrollments_store::Enr
     }
     let now = call.ctx.clock.now_naive();
     let shard = canvas_db::default_shard_id(pool).await?;
-    let global = shard * 10_000_000_000_000 + group.id;
+    let global = canvas_db::shards::global_id(shard, group.id);
     let minutes = canvas_db::settings::get(pool, "microsoft_group_enrollments_partial_syncing_debounce_minutes")
         .await?.as_deref().unwrap_or("10").parse::<f64>().unwrap_or_default();
     let opts = ruby::RubyOptions {

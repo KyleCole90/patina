@@ -76,7 +76,7 @@ pub async fn global_id(pool: &canvas_db::PgPool, local_id: i64) -> Result<i64, F
         return Ok(local_id);
     }
     let shard = canvas_db::default_shard_id(pool).await?;
-    Ok(shard * 10_000_000_000_000 + local_id)
+    Ok(canvas_db::shards::global_id(shard, local_id))
 }
 
 pub fn json_f64(v: f64) -> Value {

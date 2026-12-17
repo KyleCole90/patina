@@ -1299,7 +1299,7 @@ fn canvadoc_preview_url(
     entries.insert("submission_id".into(), opt(opts.submission_id));
     entries.insert("access_token".into(), opt(opts.access_token));
     entries.insert("instfs_id".into(), opt(opts.instfs_id));
-    let user_gid = viewer.map(|v| arows.default_shard_id * 10_000_000_000_000 + v);
+    let user_gid = viewer.map(|v| canvas_db::shards::global_id(arows.default_shard_id, v));
     Ok(Some(canvadoc_session_url(entries, user_gid, a.id, key, None)))
 }
 

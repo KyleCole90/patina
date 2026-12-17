@@ -6082,7 +6082,7 @@ async fn file_preview_action(call: &Call, kind: &'static str, raw_cid: &str, raw
         if canvas_serializers::attachment::is_canvadocable(att.content_type.as_deref(), for_sub, iwork) {
             let key = call.ctx.app.encryption_keys.current().as_str();
             let shard = canvas_db::default_shard_id(pool).await?;
-            let user_gid = user_id.map(|u| shard * 10_000_000_000_000 + u);
+            let user_gid = user_id.map(|u| canvas_db::shards::global_id(shard, u));
             Some(canvas_serializers::attachment::canvadoc_session_url(
                 serde_json::Map::new(),
                 user_gid,
@@ -6147,11 +6147,10 @@ async fn file_preview_action(call: &Call, kind: &'static str, raw_cid: &str, raw
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     if let Some(uid) = user_id {
-        let global_user = canvas_db::default_shard_id(pool)
+        let shard = canvas_db::default_shard_id(pool)
             .await
-            .map_err(Fallback::after_write)?
-            * 10_000_000_000_000
-            + uid;
+            .map_err(Fallback::after_write)?;
+        let global_user = canvas_db::shards::global_id(shard, uid);
         h.insert("x-canvas-user-id", HeaderValue::from(global_user));
     }
     Ok(Preview::Done(res))

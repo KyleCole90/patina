@@ -739,14 +739,13 @@ async fn refresh_legacy_statistics(
         return canvas_db::score_statistics::update(pool, course, now).await.map_err(Fallback::after_write);
     }
     let shard = canvas_db::default_shard_id(pool).await?;
-    let base = shard * 10_000_000_000_000;
     let delay = 10 + getrandom::u32().unwrap_or_default() % 121;
     let job = RubyJob::PerformableMethod(
         PerformableMethod::on_class("ScoreStatisticsGenerator", "update_score_statistics").arg(RubyValue::Int(course)),
     );
     let opts = RubyOptions {
-        singleton: Some(format!("ScoreStatisticsGenerator:{}", base + course)),
-        strand: Strand::N("ScoreStatisticsGenerator".into(), Some((base + root).to_string())),
+        singleton: Some(format!("ScoreStatisticsGenerator:{}", canvas_db::shards::global_id(shard, course))),
+        strand: Strand::N("ScoreStatisticsGenerator".into(), Some(canvas_db::shards::global_id(shard, root).to_string())),
         run_at: Some(now + chrono::Duration::seconds(i64::from(delay))),
         on_conflict: Some(OnConflict::Patient),
         shard_id: ruby::shard_id_from_default(shard),

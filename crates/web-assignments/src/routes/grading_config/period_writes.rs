@@ -20,7 +20,7 @@ use crate::routes::calendar::tz::CalTz;
 use crate::api::{ApiError, Call, Fallback, Param};
 
 fn global_id(shard: i64, local_id: i64) -> i64 {
-    shard * 10_000_000_000_000 + local_id
+    canvas_db::shards::global_id(shard, local_id)
 }
 
 /// The recomputes one write triggers. Every one goes through

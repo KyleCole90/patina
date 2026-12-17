@@ -1013,7 +1013,7 @@ impl Shell {
     }
 
     pub fn global_id(&self, id: i64) -> i64 {
-        self.shard * 10_000_000_000_000 + id
+        canvas_db::shards::global_id(self.shard, id)
     }
 
     /// `User#roles(@domain_root_account)`.

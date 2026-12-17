@@ -240,7 +240,7 @@ pub async fn queue_conditional_release_handler(
     }
     let now = ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;
-    let gid = |id: i64| if default_shard == 0 { id } else { default_shard * 10_000_000_000_000 + id };
+    let gid = |id: i64| canvas_db::shards::global_id(default_shard, id);
     let settings = canvas_db::outcomes_rubrics_rows::plugin_settings_by_name(pool,"conditional_release_tuning")
         .await?.and_then(|(raw,_)|raw).filter(|raw|!raw.trim().is_empty())
         .map(|raw|crate::api::raised::yaml(&raw)).transpose()?;
@@ -332,7 +332,7 @@ pub async fn evaluate_after_change(ctx: ActionEnv<'_>, course: &CourseRow, cm: &
     }
     let pool = ctx.app.db.default_pool();
     let shard = canvas_db::default_shard_id(pool).await?;
-    let global = |id| shard * canvas_core::id::IDS_PER_SHARD + id;
+    let global = |id| canvas_db::shards::global_id(shard, id);
     let job = RubyJob::PerformableMethod(PerformableMethod::on_record("ContextModule", cm.id, "evaluate_all_progressions"));
     let opts = RubyOptions {
         strand: canvas_jobs::queue::Strand::N("evaluate_module_progressions".into(), Some(global(course.id).to_string())),

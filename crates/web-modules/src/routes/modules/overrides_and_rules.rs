@@ -448,7 +448,7 @@ async fn overrides_bulk_update_action(
     let now = call.ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
-    let course_gid = default_shard * 10_000_000_000_000 + course.id;
+    let course_gid = canvas_db::shards::global_id(default_shard, course.id);
 
     struct ParsedOverride {
         id: Option<i64>,

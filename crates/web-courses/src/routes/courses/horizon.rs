@@ -189,16 +189,8 @@ pub async fn activate(
         .await
         .map_err(Fallback::after_write)?;
     if ingest {
-        let global_root = if default_shard == 0 {
-            course.root_account_id
-        } else {
-            default_shard * 10_000_000_000_000 + course.root_account_id
-        };
-        let global_course = if default_shard == 0 {
-            cid
-        } else {
-            default_shard * 10_000_000_000_000 + cid
-        };
+        let global_root = canvas_db::shards::global_id(default_shard, course.root_account_id);
+        let global_course = canvas_db::shards::global_id(default_shard, cid);
         let job = RubyJob::PerformableMethod(
             PerformableMethod::on_record("Course", cid, "ingest_horizon_content")
                 .sender(Sender::SelfObject),

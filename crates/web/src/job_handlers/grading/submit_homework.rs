@@ -1036,7 +1036,7 @@ pub(in crate::job_handlers) async fn run_after_attachment_saved(
     if !env.local {
         // Production: `delay_if_production(singleton: "attachment_thumbnail_#{global_id}_thumb").create_thumbnail_size(:thumb)`
         if let Ok(shard) = canvas_db::default_shard_id(pool).await {
-            let gid = shard * 10_000_000_000_000 + att.id;
+            let gid = canvas_db::shards::global_id(shard, att.id);
             let job = RubyJob::PerformableMethod(
                 PerformableMethod::on_record("Attachment", att.id, "create_thumbnail_size")
                     .arg(RubyValue::Symbol("thumb".into()))
@@ -1338,7 +1338,7 @@ fn resolve_content_type(
 
 async fn attachment_upload_status_cache_key(pool: &canvas_db::PgPool, att_id: i64) -> Option<String> {
     let shard_id = canvas_db::default_shard_id(pool).await.ok()?;
-    let global_id = shard_id * 10_000_000_000_000 + att_id;
+    let global_id = canvas_db::shards::global_id(shard_id, att_id);
     Some(format!("attachment_upload:{global_id}:status"))
 }
 

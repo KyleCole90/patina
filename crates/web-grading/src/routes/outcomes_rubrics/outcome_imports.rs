@@ -400,8 +400,8 @@ async fn create_dispatch(
         .await?;
 
         let default_shard = canvas_db::default_shard_id(pool).await?;
-        let import_gid = default_shard * 10_000_000_000_000 + import.id;
-        let root_gid = default_shard * 10_000_000_000_000 + root_account_id;
+        let import_gid = canvas_db::shards::global_id(default_shard, import.id);
+        let root_gid = canvas_db::shards::global_id(default_shard, root_account_id);
         let sanitized = file_store::sanitize_filename(&payload.raw_filename);
         let display_name = format!("outcome_upload_{import_gid}.csv");
         let uuid = file_store::generate_uuid();

@@ -1125,7 +1125,7 @@ pub async fn set_account_default(call: &Call, meta: &Meta, ctx: &Context) -> Out
         };
         let default_shard = canvas_db::default_shard_id(pool).await?;
         let shard_id = shard_id_from_default(default_shard);
-        let acct_gid = default_shard * 10_000_000_000_000 + acct.id;
+        let acct_gid = canvas_db::shards::global_id(default_shard, acct.id);
         let arg = match gs_id {
             Some(id) => RubyValue::Int(id),
             None => RubyValue::Nil,

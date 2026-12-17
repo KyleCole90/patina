@@ -38,7 +38,7 @@ pub async fn queue_assignment_scan(
 ) -> Result<store::AssignmentA11yScanRow, Fallback> {
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
-    let to_gid = |id: i64| default_shard * 10_000_000_000_000 + id;
+    let to_gid = |id: i64| canvas_db::shards::global_id(default_shard, id);
     let published = asg.workflow_state == "published";
     let asg_updated_at = store::assignment_updated_at(pool, asg.id).await?;
 

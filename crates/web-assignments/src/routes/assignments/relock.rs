@@ -34,7 +34,7 @@ pub(super) async fn apply(call: &Call, course_id: i64, mods: &[i64], student_ids
         let ds = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
         (canvas_jobs::ruby::shard_id_from_default(ds), ds)
     };
-    let to_gid = |id: i64| default_shard * 10_000_000_000_000 + id;
+    let to_gid = |id: i64| canvas_db::shards::global_id(default_shard, id);
     let mut relocked: Vec<i64> = Vec::new();
     let mut queue: Vec<i64> = mods.to_vec();
     queue.reverse();

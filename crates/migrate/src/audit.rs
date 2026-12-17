@@ -106,7 +106,7 @@ pub async fn write(
             strand: Strand::N("data_fixup_audit_cleanup".into(), None),
             singleton: Some(format!(
                 "data_fixup_audit_cleanup/{}",
-                shard * 10_000_000_000_000 + id
+                canvas_db::shards::global_id(shard, id)
             )),
             ..Default::default()
         };
@@ -192,7 +192,7 @@ pub fn forced_records(ids: &[i64]) -> (R, R) {
 }
 
 async fn queue_permissions(db: &mut PgConnection, id: i64) -> Result<()> {
-    let gid = jobs::shard(db).await? * 10_000_000_000_000 + id;
+    let gid = canvas_db::shards::global_id(jobs::shard(db).await?, id);
     jobs::send(
         db,
         Method::on_record("Folder", id, "clear_downstream_permissions"),

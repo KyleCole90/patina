@@ -338,7 +338,7 @@ pub async fn queue_chain_clear(db: &mut PgConnection, setting: &str) -> Result<(
         .bind(setting)
         .fetch_one(&mut *db)
         .await?;
-    let gid = jobs::shard(db).await? * 10_000_000_000_000 + id;
+    let gid = canvas_db::shards::global_id(jobs::shard(db).await?, id);
     let lsn: String = query_scalar("SELECT pg_current_wal_lsn()::text")
         .fetch_one(&mut *db)
         .await?;

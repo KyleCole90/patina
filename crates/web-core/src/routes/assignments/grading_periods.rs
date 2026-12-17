@@ -202,7 +202,7 @@ pub async fn recompute_period(app: &crate::AppState, course_id: i64, grading_per
     }
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = canvas_jobs::ruby::shard_id_from_default(default_shard);
-    let course_gid = default_shard * 10_000_000_000_000 + course_id;
+    let course_gid = canvas_db::shards::global_id(default_shard, course_id);
     let (job, opts) =
         canvas_jobs::ruby::course_recompute_student_scores(course_id, course_gid, None, grading_period_id, true, shard_id);
     let mut conn = pool.acquire().await?;

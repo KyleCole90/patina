@@ -321,7 +321,7 @@ async fn calendars_show_page(
         let mut unseen_auto: Vec<String> = Vec::new();
         for a in &all_acct_cals {
             if a.account_calendar_subscription_type == "auto" {
-                let gid = shell.shard * 10_000_000_000_000 + a.id;
+                let gid = canvas_db::shards::global_id(shell.shard, a.id);
                 if !viewed_auto_set.contains(&gid) && !viewed_auto_set.contains(&a.id) {
                     unseen_auto.push(format!("account_{}", a.id));
                 }
@@ -919,7 +919,7 @@ async fn calendars_show_page(
                 let k5_acct = p
                     .inherited_setting(AccountId(a.id), "enable_as_k5_account", false)
                     .0;
-                let gid = shell.shard * 10_000_000_000_000 + a.id;
+                let gid = canvas_db::shards::global_id(shell.shard, a.id);
                 let info = json!({
                     "name": a.name,
                     "asset_string": a_asset,
@@ -975,7 +975,7 @@ async fn calendars_show_page(
     let auto_sub_gids: Vec<YVal> = enabled_accts
         .iter()
         .filter(|a| a.account_calendar_subscription_type == "auto")
-        .map(|a| YVal::Int(shell.shard * 10_000_000_000_000 + a.id))
+        .map(|a| YVal::Int(canvas_db::shards::global_id(shell.shard, a.id)))
         .collect();
     set_user_pref(
         pool,

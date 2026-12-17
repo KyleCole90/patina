@@ -397,7 +397,7 @@ pub async fn save_proficiency(
             .map_err(Fallback::after_write)?;
     } else if mastery_scales_on {
         let default_shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
-        let prof_gid = default_shard * 10_000_000_000_000 + prof.id;
+        let prof_gid = canvas_db::shards::global_id(default_shard, prof.id);
         let shard_id = shard_id_from_default(default_shard);
         let job = RubyJob::PerformableMethod(PerformableMethod::on_record(
             "OutcomeProficiency",

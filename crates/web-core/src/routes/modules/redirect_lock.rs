@@ -81,13 +81,7 @@ pub async fn enqueue_touch_on_unlock(
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = canvas_jobs::ruby::shard_id_from_default(default_shard);
-    let gid = |id: i64| {
-        if default_shard == 0 {
-            id
-        } else {
-            default_shard * 10_000_000_000_000 + id
-        }
-    };
+    let gid = |id: i64| canvas_db::shards::global_id(default_shard, id);
     let now = call.ctx.clock.now_naive();
     let mut conn = pool.acquire().await?;
     for &(aid, unlock_at) in jobs {

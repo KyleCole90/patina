@@ -96,7 +96,7 @@ pub(super) async fn clear_file_session(State(app): State<AppState>, mut req: Req
             let shard = canvas_db::default_shard_id(call.ctx.app.db.default_pool()).await?;
             h.insert(
                 "x-canvas-user-id",
-                HeaderValue::from(shard * 10_000_000_000_000 + l.user.id),
+                HeaderValue::from(canvas_db::shards::global_id(shard, l.user.id)),
             );
         }
         if voided

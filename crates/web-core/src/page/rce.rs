@@ -831,14 +831,14 @@ pub async fn editor_buttons(
             None => String::new(),
             Some(d) => crate::user_content::sanitize(&redcarpet::render_html(d, " target=\"_blank\""))?,
         };
-        let global_tool_id = shard * 10_000_000_000_000 + tool.id;
+        let global_tool_id = canvas_db::shards::global_id(shard, tool.id);
         let favorite = match &favorite_ids {
             Some(ids) => ids.contains(&global_tool_id),
             None => tool.is_rce_favorite,
         };
         let on_by_default = tool
             .developer_key_id
-            .is_some_and(|dk| on_by_default_ids.contains(&(shard * 10_000_000_000_000 + dk)));
+            .is_some_and(|dk| on_by_default_ids.contains(&canvas_db::shards::global_id(shard, dk)));
         let url = ext_setting_str(&s, "editor_button", "url").or_else(|| tool.url.clone());
         let width = ext_setting_i64(&s, "editor_button", "selection_width").unwrap_or(800);
         let height = ext_setting_i64(&s, "editor_button", "selection_height").unwrap_or(400);

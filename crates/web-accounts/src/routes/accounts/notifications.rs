@@ -881,11 +881,7 @@ async fn enqueue_notification_jobs(
         return Ok(());
     }
     let default_shard = canvas_db::default_shard_id(pool).await?;
-    let global_id = if default_shard == 0 {
-        notif_id
-    } else {
-        default_shard * 10_000_000_000_000 + notif_id
-    };
+    let global_id = canvas_db::shards::global_id(default_shard, notif_id);
     let mut conn = pool.acquire().await.map_err(api::raised::db_err)?;
     if need_alert_job {
         let pm = PerformableMethod::on_record("AccountNotification", notif_id, "create_alert")

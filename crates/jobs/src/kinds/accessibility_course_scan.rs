@@ -541,7 +541,7 @@ async fn queue_user_courses(env: &Env<'_>, pid: i64, user: i64, root: i64) -> Re
         {
             continue;
         }
-        let global = shard * 10_000_000_000_000 + id;
+        let global = canvas_db::shards::global_id(shard, id);
         let task = progress::create(&mut tx, SCAN_TAG, "Course", id, None, env.now()).await?;
         let mut opts = ruby::progress_job_options(ruby::shard_id_from_default(shard));
         opts.strand = Strand::N(SCAN_TAG.into(), Some(global.to_string()));

@@ -347,7 +347,7 @@ pub(crate) async fn accessibility_scan(
     let now = call.ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
-    let to_gid = |id: i64| default_shard * 10_000_000_000_000 + id;
+    let to_gid = |id: i64| canvas_db::shards::global_id(default_shard, id);
 
     if queued {
         let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
@@ -684,7 +684,7 @@ pub(crate) async fn topic_accessibility_scan(
     let now = call.ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
-    let to_gid = |id: i64| default_shard * 10_000_000_000_000 + id;
+    let to_gid = |id: i64| canvas_db::shards::global_id(default_shard, id);
     let is_ann = topic.is_announcement();
     if queued {
         let scan = queue_topic_scan(pool, &topic, account_id, now, call.ctx.app.test_mode).await?;

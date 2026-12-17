@@ -22,7 +22,7 @@ pub fn header_method_override(req: &axum::extract::Request) -> Option<String> {
 }
 
 pub fn global_id(shard_id: i64, local_id: i64) -> i64 {
-    shard_id * 10_000_000_000_000 + local_id
+    canvas_db::shards::global_id(shard_id, local_id)
 }
 
 // ---------------------------------------------------------------------------

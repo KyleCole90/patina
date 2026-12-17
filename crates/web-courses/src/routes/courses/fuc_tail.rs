@@ -46,7 +46,7 @@ async fn start_scan_action(call: Call, raw_course: String, lang: Option<String>)
     }
     let now = call.ctx.clock.now_naive();
     let shard = canvas_db::default_shard_id(pool).await?;
-    let global = shard * 10_000_000_000_000 + course_id;
+    let global = canvas_db::shards::global_id(shard, course_id);
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     let progress = canvas_jobs::progress::create(&mut tx, SCAN_TAG, "Course", course_id, None, now).await?;
     let mut opts = canvas_jobs::ruby::progress_job_options(canvas_jobs::ruby::shard_id_from_default(shard));
@@ -279,7 +279,7 @@ async fn convert_embed(call: Call, course_id: i64) -> Outcome {
     let site = crate::site_admin::id(&call.ctx).await?;
     let high = super::settings::flag_enabled(&call, ContextRef::Account(site), "youtube_migration_high_priority").await?;
     let shard = canvas_db::default_shard_id(pool).await?;
-    let global = shard * canvas_core::id::IDS_PER_SHARD + course_id;
+    let global = canvas_db::shards::global_id(shard, course_id);
     let mut opts = ruby::progress_job_options(ruby::shard_id_from_default(shard));
     opts.strand = Strand::N(format!("youtube_embed_convert_{global}_{key}"), None);
     opts.priority = if high { canvas_jobs::queue::priority::HIGH } else { canvas_jobs::queue::priority::LOW };

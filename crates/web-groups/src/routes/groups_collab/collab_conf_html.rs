@@ -562,7 +562,7 @@ pub(crate) async fn render_collaborations_index(
                     let url = original.url.as_deref().or(original.domain.as_deref()).unwrap_or_default();
                     let tool = super::content_item::tool(pool, info.context_type, info.context_id, controls, url, Some(original.id)).await?;
                     if let Some(key) = tool.and_then(|t| t.developer_key_id) {
-                        client_id = Some(canvas_db::default_shard_id(pool).await? * 10_000_000_000_000 + key);
+                        client_id = Some(canvas_db::shards::global_id(canvas_db::default_shard_id(pool).await?, key));
                     }
                 }
                 let mut params = form_urlencoded::Serializer::new(String::new());

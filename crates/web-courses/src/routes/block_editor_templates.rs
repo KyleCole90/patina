@@ -233,7 +233,7 @@ fn template_json(row: &str, shard: Option<i64>) -> Result<Value, serde_json::Err
         }
     }
     if let Some(shard) = shard {
-        value["global_id"] = json!(shard * canvas_core::id::IDS_PER_SHARD + value["id"].as_i64().unwrap());
+        value["global_id"] = json!(canvas_db::shards::global_id(shard, value["id"].as_i64().unwrap()));
     }
     Ok(value)
 }

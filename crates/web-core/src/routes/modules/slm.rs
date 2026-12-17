@@ -67,7 +67,7 @@ impl Recompute {
         if !self.test_mode {
             let default_shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
             let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
-            let course_gid = default_shard * 10_000_000_000_000 + course_id;
+            let course_gid = canvas_db::shards::global_id(default_shard, course_id);
             let me = call.ctx.login.as_ref().map(|l| l.user.id);
             let (slm_job, slm_opts) = canvas_jobs::ruby::submission_lifecycle_manager_recompute_course(
                 course_id,

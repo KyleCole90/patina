@@ -1218,7 +1218,7 @@ fn masquerade_flash_redirect(call: &Call, headers: &axum::http::HeaderMap, conte
 /// `ApplicationController#set_response_headers`: `X-Canvas-User-Id` for a logged-in user.
 async fn with_user_id(mut res: Response, pool: &canvas_db::PgPool, me: Option<i64>) -> Outcome {
     if let Some(uid) = me {
-        let global = canvas_db::default_shard_id(pool).await? * 10_000_000_000_000 + uid;
+        let global = canvas_db::shards::global_id(canvas_db::default_shard_id(pool).await?, uid);
         res.headers_mut().insert("x-canvas-user-id", axum::http::HeaderValue::from(global));
     }
     Ok(res)

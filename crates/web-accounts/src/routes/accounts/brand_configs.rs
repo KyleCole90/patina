@@ -13,7 +13,6 @@ use crate::page::error_pages::ErrorAt;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
-use canvas_core::id::IDS_PER_SHARD;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::brand_configs_rows as bdb;
 use canvas_jobs::ruby::{self, RubyValue};
@@ -619,7 +618,7 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
             }
             let now = call.ctx.clock.now_naive();
             let shard = canvas_db::default_shard_id(pool).await?;
-            let root_gid = shard * IDS_PER_SHARD + account.resolved_root_account_id();
+            let root_gid = canvas_db::shards::global_id(shard, account.resolved_root_account_id());
             let tag = format!("brand_config_regenerate_for_{root_gid}");
             let mut conn = pool.acquire().await.map_err(crate::api::Fallback::after_write)?;
             let id = bdb::create_progress(&mut conn, account.id, "Account", me, &tag, Some("Regenerating themes..."), now).await?;
@@ -672,7 +671,7 @@ async fn load_session(call: &Call) -> Result<(SessionHash, Entries), Fallback> {
     let before = had_cookie.then(|| session.entries.clone());
     if let Some(login) = &call.ctx.login {
         let shard = canvas_db::default_shard_id(call.ctx.app.db.default_pool()).await?;
-        session.set_i64("user_id", shard * IDS_PER_SHARD + login.user.id);
+        session.set_i64("user_id", canvas_db::shards::global_id(shard, login.user.id));
     }
     Ok((session, before))
 }

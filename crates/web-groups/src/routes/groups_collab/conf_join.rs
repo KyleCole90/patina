@@ -374,7 +374,7 @@ async fn join(
                 let mut params: Vec<(&str, RubyValue)> = vec![
                     ("meetingID", str(key)),
                     ("name", str(row.title.clone())),
-                    ("voiceBridge", str(format!("{:020}", shell.shard * 10_000_000_000_000 + row.id))),
+                    ("voiceBridge", str(format!("{:020}", canvas_db::shards::global_id(shell.shard, row.id)))),
                     ("attendeePW", setting("user_key")),
                     ("moderatorPW", setting("admin_key")),
                     ("logoutURL", return_url),

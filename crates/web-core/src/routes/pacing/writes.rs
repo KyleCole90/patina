@@ -42,7 +42,7 @@ pub async fn run_publish_progress(
         RubyValue, Target, progress_job_options, progress_process_job, shard_id_from_default,
     };
 
-    let global_id = shard * 10_000_000_000_000 + pace_id;
+    let global_id = canvas_db::shards::global_id(shard, pace_id);
     let mut opts = progress_job_options(shard_id_from_default(shard));
     opts.run_at = Some(run_at);
     opts.singleton = Some(format!("course_pace_publish:{global_id}"));

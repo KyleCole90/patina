@@ -284,7 +284,7 @@ impl View<'_> {
             json.insert("account_name".into(), opt(self.account_row(account).name.clone()));
         }
         if has_i("global_id") {
-            let gid = self.rows.default_shard_id * 10_000_000_000_000 + id;
+            let gid = canvas_db::shards::global_id(self.rows.default_shard_id, id);
             json.insert("global_id".into(), gid.into());
         }
         if has_i("permissions") {

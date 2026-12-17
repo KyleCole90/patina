@@ -170,7 +170,7 @@ async fn relock_action(
     let now = call.ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
-    let to_gid = |id: i64| default_shard * 10_000_000_000_000 + id;
+    let to_gid = |id: i64| canvas_db::shards::global_id(default_shard, id);
 
     let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
     let mut inline_eval_mods: Vec<i64> = Vec::new();
@@ -685,7 +685,7 @@ pub(crate) async fn destroy_module_db(
     let resets = super::course_paces::deletion_plan(call, course, &paced_tags).await?;
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
-    let course_gid = default_shard * 10_000_000_000_000 + course.id;
+    let course_gid = canvas_db::shards::global_id(default_shard, course.id);
 
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     // ContextModule#destroy runs the inline callback before saving

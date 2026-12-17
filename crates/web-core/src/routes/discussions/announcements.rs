@@ -41,7 +41,7 @@ pub async fn queue_topic_scan(
     let root_account_id = topic.root_account_id;
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
-    let to_gid = |id: i64| default_shard * 10_000_000_000_000 + id;
+    let to_gid = |id: i64| canvas_db::shards::global_id(default_shard, id);
     let is_ann = topic.is_announcement();
     let class_name = if is_ann { "Announcement" } else { "DiscussionTopic" };
     let slug = if is_ann { "announcement" } else { "discussion_topic" };

@@ -62,7 +62,7 @@ pub(super) async fn reopen_scan_issues(call: &Call, c: &Checked<'_>, scan: &db::
     };
     let shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = ruby_jobs::shard_id_from_default(shard);
-    let global = |id: i64| shard * 10_000_000_000_000 + id;
+    let global = |id: i64| canvas_db::shards::global_id(shard, id);
     let acct_id = match &c.account.kind {
         canvas_flags::Kind::Account { account, .. } => account.id,
         _ => call.ctx.domain_root_account.id,
@@ -214,7 +214,7 @@ pub(super) async fn educator_course_scan_create(
         let now = call.ctx.clock.now_naive();
         let root_id = call.ctx.domain_root_account.id;
         let shard = canvas_db::default_shard_id(pool).await?;
-        let global = |id: i64| shard * 10_000_000_000_000 + id;
+        let global = |id: i64| canvas_db::shards::global_id(shard, id);
         let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
         let progress = canvas_jobs::progress::create(&mut *tx, USER_SCAN_TAG, "User", me, Some(me), now).await?;
         let mut opts = ruby_jobs::progress_job_options(ruby_jobs::shard_id_from_default(shard));

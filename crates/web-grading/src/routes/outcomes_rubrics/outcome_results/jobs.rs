@@ -61,7 +61,7 @@ async fn account(env: &Env<'_>, call: &Job) -> Result<(), JobError> {
                 .kwarg("outcome_id", R::Int(outcome))
                 .sender(if env.local { ruby::Sender::SelfObject } else { ruby::Sender::Bypass }),
             );
-            let global = shard * 10_000_000_000_000 + course;
+            let global = canvas_db::shards::global_id(shard, course);
             let now = env.now();
             let opts = RubyOptions {
                 priority: priority::LOW,

@@ -2353,8 +2353,8 @@ pub(crate) async fn accessibility_queue_scan(
     )
     .await?;
 
-    let acct_gid = default_shard * canvas_core::id::IDS_PER_SHARD + course.account_id;
-    let page_gid = default_shard * canvas_core::id::IDS_PER_SHARD + page.id;
+    let acct_gid = canvas_db::shards::global_id(default_shard, course.account_id);
+    let page_gid = canvas_db::shards::global_id(default_shard, page.id);
     let pm = canvas_jobs::ruby::PerformableMethod::on_object(
         "Accessibility::ResourceScannerService",
         vec![(

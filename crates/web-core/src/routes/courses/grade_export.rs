@@ -47,7 +47,7 @@ pub async fn publish(
     let wait = timeout > 0 && enabled(&config, "wait_for_success");
     let default = canvas_db::default_shard_id(pool).await?;
     let shard_id = ruby::shard_id_from_default(default);
-    let root = default * 10_000_000_000_000 + course.root_account_id;
+    let root = canvas_db::shards::global_id(default, course.root_account_id);
     let ids = db::begin_grade_publication(pool, course.id, now, student).await?;
     if env.local {
         let failure = send_grades(env, clock, course, publisher, student, root, &config, &ids, wait)

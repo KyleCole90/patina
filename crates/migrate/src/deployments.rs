@@ -158,7 +158,7 @@ pub async fn manage(db: &mut PgConnection, key: i64, args: &[R]) -> Result<()> {
              identity_hash=CASE WHEN EXISTS(SELECT FROM context_external_tools WHERE identity_hash=$2) THEN 'duplicate' ELSE $2 END
              FROM jsonb_populate_record(NULL::context_external_tools,$1::text::jsonb) v WHERE t.id=v.id")
              .bind(tool.to_string()).bind(hash).execute(&mut *db).await?;
-        let global = jobs::shard(db).await? * 10_000_000_000_000 + context_id;
+        let global = canvas_db::shards::global_id(jobs::shard(db).await?, context_id);
         let course = context == "Course";
         query(if course {
             "UPDATE courses SET updated_at=now() WHERE id=$1"

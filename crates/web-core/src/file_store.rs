@@ -2069,7 +2069,7 @@ pub fn doc_preview_canvadoc_url(
         return None;
     }
     let key = encryption_key?;
-    let user_gid = viewer.map(|v| arows.default_shard_id * 10_000_000_000_000 + v);
+    let user_gid = viewer.map(|v| canvas_db::shards::global_id(arows.default_shard_id, v));
     Some(canvas_serializers::attachment::canvadoc_session_url(
         serde_json::Map::new(),
         user_gid,

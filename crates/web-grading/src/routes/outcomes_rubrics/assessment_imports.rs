@@ -172,7 +172,7 @@ async fn create_action(call: Call, raw_course: String, raw_assignment: String, f
     let import = rdb::create_rubric_assessment_import(pool, root_account_id, user_id, aid, course_id, now).await?;
 
     let default_shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
-    let gid = |id: i64| default_shard * canvas_core::id::IDS_PER_SHARD + id;
+    let gid = |id: i64| canvas_db::shards::global_id(default_shard, id);
     let sanitized = file_store::sanitize_filename(&raw_name);
     let display_name = format!("rubric_assessment_upload_{}.csv", gid(import.id));
     let uuid = file_store::generate_uuid();

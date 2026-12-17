@@ -93,11 +93,11 @@ pub async fn masquerade_allowed_roots(call: &Call) -> Result<Option<Vec<i64>>, F
                 .collect()
         })
         .await?;
-    let base = canvas_db::default_shard_id(pool).await? * 10_000_000_000_000i64;
+    let default_shard = canvas_db::default_shard_id(pool).await?;
     let mut ids: Vec<i64> = Vec::with_capacity(allowed_local.len() * 2);
     for id in allowed_local {
         ids.push(id);
-        ids.push(base + id);
+        ids.push(canvas_db::shards::global_id(default_shard, id));
     }
     ids.sort_unstable();
     ids.dedup();
