@@ -718,6 +718,8 @@ async fn statistics_index_action(
         section_ids,
     };
     let (questions, submission_stats, multiple_attempts) = super::statistics::generate(pool, &stats).await?;
+    let course_param = canvas_core::id::GlobalId(course.id).to_param();
+    let quiz_param = canvas_core::id::GlobalId(quiz.id).to_param();
     // `show_speed_grader?`
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let speed_grader_url = match quiz.assignment_id {
@@ -725,17 +727,18 @@ async fn statistics_index_action(
             let mut perm = load_course_perm(&call, course.id, &[]).await?;
             let cp = eval_course_perms(&mut perm, &course, me).await?;
             if cp.manage_grades || cp.view_all_grades {
-                json!(format!("{}/courses/{}/gradebook/speed_grader?assignment_id={aid}", call.origin, course.id))
+                json!(format!("{}/courses/{course_param}/gradebook/speed_grader?assignment_id={aid}", call.origin))
             } else {
                 Value::Null
             }
         }
         _ => Value::Null,
     };
-    let base = format!("{}/courses/{}/quizzes/{}", call.origin, course.id, quiz.id);
+    // url helpers on records: Switchman's short `S~L` to_param
+    let base = format!("{}/courses/{course_param}/quizzes/{quiz_param}", call.origin);
     let mut m = Map::new();
     m.insert("id".into(), json!(student.id.to_string()));
-    m.insert("url".into(), json!(format!("{}/api/v1/courses/{}/quizzes/{}/statistics", call.origin, course.id, quiz.id)));
+    m.insert("url".into(), json!(format!("{}/api/v1/courses/{course_param}/quizzes/{quiz_param}/statistics", call.origin)));
     m.insert("html_url".into(), json!(format!("{base}/statistics")));
     m.insert("multiple_attempts_exist".into(), multiple_attempts);
     m.insert("generated_at".into(), fmt_time(Some(student.created_at.min(item.created_at))));
@@ -744,12 +747,12 @@ async fn statistics_index_action(
     m.insert("points_possible".into(), quiz.points_possible.map_or(Value::Null, |p| json!(p)));
     m.insert("anonymous_survey".into(), json!(quiz.is_survey() && quiz.anonymous_submissions));
     m.insert("speed_grader_url".into(), speed_grader_url);
-    m.insert("quiz_submissions_zip_url".into(), json!(format!("{base}/submissions?zip=1")));
+    m.insert("quiz_submissions_zip_url".into(), json!(format!("{}/courses/{course_param}/quizzes/{}/submissions?zip=1", call.origin, quiz.id)));
     m.insert("question_statistics".into(), questions);
     m.insert("submission_statistics".into(), submission_stats);
     m.insert(
         "links".into(),
-        json!({ "quiz": format!("{}/api/v1/courses/{}/quizzes/{}", call.origin, course.id, quiz.id) }),
+        json!({ "quiz": format!("{}/api/v1/courses/{course_param}/quizzes/{quiz_param}", call.origin) }),
     );
     let mut out = json!({ "quiz_statistics": [Value::Object(m)] });
     super::statistics::oj_floats(&mut out);

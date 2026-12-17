@@ -573,7 +573,7 @@ async fn page_views_index_action(call: Call, user_id_raw: String, html: bool) ->
         .clamp(1, PAGE_VIEWS_MAX_PER_PAGE);
     // `api_v1_user_page_views_url(url_options)`: the raw start/end that
     // parsed, which `Api.paginate` then repeats from the request's query
-    let mut base = format!("{}/api/v1/users/{target_id}/page_views", call.origin);
+    let mut base = format!("{}/api/v1/users/{}/page_views", call.origin, canvas_core::id::GlobalId(target_id).to_param());
     let url_opts: Vec<String> = [("end_time", end_time.is_some()), ("start_time", start_time.is_some())]
         .into_iter()
         .filter_map(|(k, parsed)| {

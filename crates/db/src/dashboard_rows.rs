@@ -1887,6 +1887,16 @@ pub struct StreamItemPageRow {
 /// The instance lives on the viewer's shard. Local foreign keys on a remote
 /// item have to be qualified before they can be used on the viewer's shard.
 /// Schema names come from pg_namespace and are quoted by PostgreSQL.
+/// The other shards `user_id`'s visible stream items live on: Switchman
+/// preloads each instance's item, and its asset, on the item's shard.
+pub async fn stream_item_shards(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    use canvas_core::id::IDS_PER_SHARD;
+    sqlx::query_scalar(
+        "SELECT DISTINCT stream_item_id / $2 FROM stream_item_instances
+          WHERE user_id = $1 AND NOT hidden AND stream_item_id >= $2",
+    ).bind(user_id).bind(IDS_PER_SHARD).fetch_all(pool).await
+}
+
 async fn stream_source(
     pool: &PgPool, user: i64, context: Option<(&str, i64)>, active: Option<&[i64]>,
 ) -> Result<String, sqlx::Error> {

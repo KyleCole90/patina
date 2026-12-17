@@ -1065,7 +1065,7 @@ async fn activity_stream_action(call: Call, raw_course: String, lang: Option<Str
         return Ok(unauthorized(&call));
     }
 
-    let base = format!("{}/api/v1/courses/{}/activity_stream", call.origin, course.id);
+    let base = format!("{}/api/v1/courses/{}/activity_stream", call.origin, canvas_core::id::GlobalId(course.id).to_param());
     crate::routes::dashboard::activity::render_activity_stream(
         &call,
         me,

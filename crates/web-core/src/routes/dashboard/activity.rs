@@ -174,12 +174,36 @@ pub fn submission_user_sql(raw: &crate::api::Param) -> Result<Option<(String, db
     })
 }
 
+/// `call` reading through views over the shards the user's stream items
+/// live on, when the request named none of them.
+pub async fn with_stream_item_shards(call: &Call, me: i64) -> Result<Option<Call>, Fallback> {
+    let app = &call.ctx.app;
+    let shards = db::stream_item_shards(app.db.default_pool(), me).await?;
+    let Some(dbs) = app.db.including(&shards).await? else {
+        return Ok(None);
+    };
+    let mut ctx = call.ctx.clone();
+    ctx.app = crate::AppState::new(crate::App { db: dbs, ..(**app).clone() });
+    Ok(Some(Call { ctx, params: call.params.clone(), enc: call.enc, origin: call.origin.clone() }))
+}
+
 pub async fn render_activity_stream(
     call: &Call,
     me: i64,
     context: Option<(&str, i64)>,
     paginate_base: &str,
 ) -> Outcome {
+    let scoped;
+    let call = match context {
+        None => match with_stream_item_shards(call, me).await? {
+            Some(c) => {
+                scoped = c;
+                &scoped
+            }
+            None => call,
+        },
+        Some(_) => call,
+    };
     let pool = call.ctx.app.db.default_pool();
     // the course and group endpoints pass only `contexts:`; the filters are
     // `UsersController#activity_stream`'s

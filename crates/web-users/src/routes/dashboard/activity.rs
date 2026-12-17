@@ -82,6 +82,8 @@ async fn user_stream_summary_action(call: Call) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
+    let scoped = with_stream_item_shards(&call, me).await?;
+    let call = scoped.as_ref().unwrap_or(&call);
     let pool = call.ctx.app.db.default_pool();
     let active_courses = if value_to_bool(&call.params, "only_active_courses") {
         Some(db::participating_course_ids(pool, me).await?)

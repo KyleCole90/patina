@@ -838,7 +838,8 @@ pub async fn insert_account_report(
     parameters_yaml: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<AccountReportRow, DbError> {
-    Ok(sqlx::query_as::<_, AccountReportRow>(
+    let mut tx = crate::shards::begin_translated(pool, account_id).await?;
+    let row = sqlx::query_as::<_, AccountReportRow>(
         "INSERT INTO account_reports \
          (account_id, user_id, report_type, parameters, workflow_state, progress, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, 'created', 0, $5, $5) \
@@ -851,8 +852,10 @@ pub async fn insert_account_report(
     .bind(report_type)
     .bind(parameters_yaml)
     .bind(now)
-    .fetch_one(pool)
-    .await?)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row)
 }
 
 pub async fn update_account_report_state(
@@ -861,7 +864,7 @@ pub async fn update_account_report_state(
     new_state: &str,
     now: NaiveDateTime,
 ) -> Result<AccountReportRow, DbError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::shards::begin_translated(pool, id).await?;
     let row = sqlx::query_as::<_, AccountReportRow>(
         "UPDATE account_reports SET workflow_state = $2, updated_at = $3 \
          WHERE id = $1 \

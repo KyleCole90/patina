@@ -896,10 +896,12 @@ pub async fn statistics_graph(
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.to_ascii_lowercase().contains("text/csv"));
-    api::serve(app, req, move |call| {
+    let xhr = page::error_pages::is_xhr(req.headers());
+    let res = api::serve(app, req, move |call| {
         statistics_graph_action(call, account_id, raw_attr, accept_csv, lang)
     })
-    .await
+    .await;
+    crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res)
 }
 
 fn report_value_over_time(data: &Value, key: &str, now_ts: i64) -> Vec<(i64, Value)> {

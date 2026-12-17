@@ -414,7 +414,7 @@ impl View<'_> {
         // `course_url(course, host: HostUrl.context_host(course, request.host_with_port))`
         if has_i("html_url") {
             let origin = self.rows.context_origin.as_deref().ok_or(ProjectionError::Missing("course_json html_url"))?;
-            json.insert("html_url".into(), format!("{origin}/courses/{}", c.id).into());
+            json.insert("html_url".into(), format!("{origin}/courses/{}", canvas_core::id::GlobalId(c.id).to_param()).into());
         }
         let zone = match &c.time_zone {
             Some(z) => z.clone(),
