@@ -472,8 +472,9 @@ async fn reports_create_inner(
     .await?;
 
     let default_shard = canvas_db::default_shard_id(pool).await?;
-    let mut pm =
-        PerformableMethod::on_record("AccountReport", created.id, "run_report_without_delay");
+    let mut pm = PerformableMethod::on_record("AccountReport", created.id, "run_report")
+        .kwarg("synchronous", rjob::RubyValue::Bool(true))
+        .sender(rjob::Sender::Other);
     pm.permanent_fail_cb = Some("mark_as_errored".into());
     let opts = RubyOptions {
         priority: priority::LOW,
