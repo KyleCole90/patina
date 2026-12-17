@@ -395,6 +395,8 @@ async fn resolve(
     for child in field.children.iter().filter(|c| applies(c, kind)) {
         let value = match child.name.as_str() {
             "__typename" => json!(kind),
+            // PeerReviewSubAssignment inherits AssignmentType's global_id_field.
+            "id" if kind == "PeerReviewSubAssignment" => json!(helpers::encode_relay_id("Assignment", id)),
             "id" if kind == "MediaObject" => json!(helpers::encode_relay_id(kind, &raw)),
             "id" => json!(helpers::encode_relay_id(kind, id)),
             "_id" if kind == "MediaObject" => json!(raw),

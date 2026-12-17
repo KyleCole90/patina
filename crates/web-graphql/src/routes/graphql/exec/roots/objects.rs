@@ -15,6 +15,13 @@ pub(super) fn supported(kind: &str, field: &Sel) -> bool {
     }
     if field.sub {
         return match (kind, field.name.as_str()) {
+            ("ModuleItem", "module") => {
+                field.children.iter().all(|c| super::supported("Module", c))
+            }
+            ("PeerReviewSubAssignment", "parentAssignment") => field
+                .children
+                .iter()
+                .all(|c| !c.sub && super::supported("Assignment", c)),
             ("InstitutionalTag", "category") => field
                 .children
                 .iter()
@@ -29,6 +36,43 @@ pub(super) fn supported(kind: &str, field: &Sel) -> bool {
     }
     let name = field.name.as_str();
     match kind {
+        "ModuleItem" => matches!(
+            name,
+            "createdAt"
+                | "updatedAt"
+                | "url"
+                | "indent"
+                | "newTab"
+                | "published"
+                | "title"
+                | "position"
+                | "moduleItemUrl"
+        ),
+        "Module" => matches!(
+            name,
+            "createdAt"
+                | "updatedAt"
+                | "name"
+                | "unlockAt"
+                | "position"
+                | "requireSequentialProgress"
+                | "requirementCount"
+                | "published"
+        ),
+        "Assignment" | "PeerReviewSubAssignment" => matches!(
+            name,
+            "name"
+                | "position"
+                | "pointsPossible"
+                | "createdAt"
+                | "updatedAt"
+                | "state"
+                | "published"
+                | "courseId"
+                | "assignmentGroupId"
+                | "parentAssignmentId"
+                | "htmlUrl"
+        ),
         "Term" => matches!(name, "name" | "startAt" | "endAt" | "sisId" | "sisTermId"),
         "AssignmentGroup" => matches!(
             name,
@@ -88,6 +132,49 @@ pub(super) async fn attributes(
             .any(|c| c.name == name && super::applies(c, kind))
     };
     match kind {
+        "ModuleItem" => {
+            let Some(tag) = canvas_db::modules_rows::content_tags_by_ids(pool, &[id])
+                .await
+                .map_err(db_err)?
+                .pop()
+            else {
+                return Ok(Value::Null);
+            };
+            let mut attrs = json!({
+                "title":tag.title, "published":tag.active(), "indent":tag.indent, "newTab":tag.new_tab,
+                "position":tag.position, "moduleItemUrl":tag.url,
+                "url":format!("{}/courses/{}/modules/items/{id}", req.call.origin,tag.context_id),
+                "createdAt":helpers::iso8601(tag.created_at), "updatedAt":helpers::iso8601(tag.updated_at)
+            });
+            if selected("module")
+                && let Some(mid) = tag.context_module_id
+            {
+                attrs["module"] = module_attributes(req, mid).await?;
+            }
+            Ok(attrs)
+        }
+        "Module" => module_attributes(req, id).await,
+        "Assignment" | "PeerReviewSubAssignment" => {
+            use canvas_db::serializer_assignment_rows;
+            let Some(row) = serializer_assignment_rows::assignments(pool, &[id])
+                .await
+                .map_err(db_err)?
+                .pop()
+            else {
+                return Ok(Value::Null);
+            };
+            let mut attrs = assignment_attributes(req, kind, &row);
+            if selected("parentAssignment")
+                && let Some(parent) = row.parent_assignment_id
+                && let Some(parent) = serializer_assignment_rows::assignments(pool, &[parent])
+                    .await
+                    .map_err(db_err)?
+                    .pop()
+            {
+                attrs["parentAssignment"] = assignment_attributes(req, "Assignment", &parent);
+            }
+            Ok(attrs)
+        }
         "Term" => {
             let Some(root) = graphql_rows::node_context(pool, kind, id)
                 .await
@@ -247,4 +334,43 @@ async fn folder(req: &GqlRequest, id: i64) -> Result<Value, Fallback> {
        "rootFolder":row.parent_folder_id.is_none(),"currentlyLocked":locked,"canUpload":upload,
        "createdAt":helpers::opt_iso8601(row.created_at),"updatedAt":helpers::opt_iso8601(row.updated_at)}),
     )
+}
+
+async fn module_attributes(req: &GqlRequest, id: i64) -> Result<Value, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(m) = canvas_db::modules_rows::context_modules_by_ids(pool, &[id])
+        .await
+        .map_err(db_err)?
+        .pop()
+    else {
+        return Ok(Value::Null);
+    };
+    Ok(json!({
+        "__typename":"Module", "id":helpers::encode_relay_id("Module",id), "_id":id.to_string(),
+        "name":m.name, "position":m.position, "published":m.active(),
+        "createdAt":helpers::iso8601(m.created_at), "updatedAt":helpers::iso8601(m.updated_at),
+        "unlockAt":m.unlock_at.map(helpers::iso8601),
+        "requireSequentialProgress":m.require_sequential_progress, "requirementCount":m.requirement_count
+    }))
+}
+
+pub(super) fn assignment_attributes(
+    req: &GqlRequest,
+    kind: &str,
+    a: &canvas_db::serializer_assignment_rows::Assignment,
+) -> Value {
+    let target = if kind == "PeerReviewSubAssignment" {
+        a.parent_assignment_id.unwrap_or(a.id)
+    } else {
+        a.id
+    };
+    json!({
+        "__typename":kind, "id":helpers::encode_relay_id("Assignment",a.id), "_id":a.id.to_string(),
+        "name":a.title, "position":a.position, "pointsPossible":a.points_possible,
+        "createdAt":a.created_at.map(helpers::iso8601), "updatedAt":a.updated_at.map(helpers::iso8601),
+        "state":a.workflow_state, "published":a.workflow_state=="published", "courseId":a.context_id.to_string(),
+        "assignmentGroupId":a.assignment_group_id.map(|id|id.to_string()),
+        "parentAssignmentId":a.parent_assignment_id.map(|id|id.to_string()),
+        "htmlUrl":format!("{}/courses/{}/assignments/{target}",req.call.origin,a.context_id)
+    })
 }
