@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.request
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -17,6 +18,7 @@ REDIS_DB = int(sys.argv[2])
 RAILS_CTR = sys.argv[3]
 RUST_URL = sys.argv[4]
 FILES_DIR = sys.argv[5]
+MAIL_DIR = sys.argv[6]
 
 FROZEN_ISO = "2026-12-17T12:00:00.000000Z"
 
@@ -33,6 +35,7 @@ CASES = [
     "copy_ssrf_blocked",
     "submit_success",
     "submit_failure",
+    "submit_failure_no_email",
 ]
 
 TS_PREFIX_RE = re.compile(r"^\d+_\d+__")
@@ -107,11 +110,35 @@ def seed_case(case_name):
     raise RuntimeError(f"seed {case_name} produced no JSON:\n{proc.stdout}\n{proc.stderr}")
 
 
-def run_rails_job(_job_id, delivery_method=None):
-    dm_setup = f"ActionMailer::Base.delivery_method = :{delivery_method}\n" if delivery_method else ""
+def clear_mail():
+    for name in os.listdir(MAIL_DIR):
+        os.remove(os.path.join(MAIL_DIR, name))
+
+
+MAIL_VOLATILE = [
+    (re.compile(rb"^Date: .*$", re.M), b"Date: <date>"),
+    (re.compile(rb"^Message-ID: .*$", re.M | re.I), b"Message-ID: <id>"),
+    (re.compile(rb"--==_mimepart_[0-9a-f_]+"), b"--<boundary>"),
+    (re.compile(rb'boundary="?[^";\r\n]+"?'), b'boundary="<boundary>"'),
+]
+
+
+def collect_mail():
+    """The SMTP fake's messages, in send order, minus random headers."""
+    time.sleep(0.5)
+    out = []
+    for name in sorted(os.listdir(MAIL_DIR)):
+        data = open(os.path.join(MAIL_DIR, name), "rb").read()
+        for pat, rep in MAIL_VOLATILE:
+            data = pat.sub(rep, data)
+        out.append(data)
+    return out
+
+
+def run_rails_job(_job_id):
     rb = f"""
 require "delayed/testing"
-{dm_setup}Timecop.freeze(Time.iso8601("{FROZEN_ISO}")) do
+Timecop.freeze(Time.iso8601("{FROZEN_ISO}")) do
   Delayed::Testing.drain
 end
 """
@@ -125,7 +152,7 @@ end
         capture_output=True,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"rails run_job {job_id} failed:\n{proc.stdout}\n{proc.stderr}")
+        raise RuntimeError(f"rails run_job {_job_id} failed:\n{proc.stdout}\n{proc.stderr}")
 
 
 def run_rust_jobs():
@@ -172,13 +199,17 @@ def normalize_table(table, cols_str, rows):
                 if row.get(k) and row[k] != r"\N":
                     row[k] = row[k].split(".")[0]
         elif table == "error_reports":
-            # Filter out EmailWorker SMTP-refused reports (no local SMTP on port 25;
-            # EmailWorker itself belongs to jobs-messaging, not CopyWorker/SubmitWorker).
-            if row.get("category") in ("Errno::ECONNREFUSED", "Services::SubmitHomeworkService::EmailWorker"):
+            # inst-jobs' error callback reports every failed job with the
+            # BackgroundJob context; the Rust worker has no such hook yet
+            # (rust/docs/groups/w29-tail-fixes.md), so those rows are skipped.
+            if "process_type: BackgroundJob" in row.get("data", ""):
                 continue
             row["id"] = "<ID>"
             row["backtrace"] = "<BACKTRACE>"
-            row["data"] = "<DATA>"
+            if row.get("category") == "Services::SubmitHomeworkService::EmailWorker":
+                row["data"] = re.sub(r"(hostname|pid): [^\\\n]*", r"\1: <X>", row["data"])
+            else:
+                row["data"] = "<DATA>"
             for k in ("created_at", "updated_at"):
                 if row.get(k) and row[k] != r"\N":
                     row[k] = row[k].split(".")[0]
@@ -193,9 +224,9 @@ def normalize_table(table, cols_str, rows):
             # Normalize YAML whitespace differences in handler (e.g. quotes / line wrapping)
             if row.get("handler"):
                 row["handler"] = re.sub(r"\s+", " ", row["handler"]).strip()
-            if table == "failed_jobs" and row.get("tag") == "Services::SubmitHomeworkService::EmailWorker#perform":
-                # Both Rails and Rust fail on unconnected localhost:25 SMTP; verify tag & handler strictly
-                row["last_error"] = "<SMTP_REFUSED>"
+            if row.get("last_error"):
+                # Ruby appends its backtrace after the message
+                row["last_error"] = row["last_error"].split("\\n")[0]
         elif table.startswith("versions"):
             row["id"] = "<ID>"
             for k in ("created_at", "updated_at"):
@@ -265,12 +296,14 @@ def main():
         meta = seed_case(case)
         snap = gate_db.snapshot(DB)
         f_snap = snapshot_files()
+        clear_mail()
 
         # Run Rails
-        dm = "test" if case == "submit_failure_no_email" else None
-        run_rails_job(meta["job_id"], delivery_method=dm)
+        run_rails_job(meta["job_id"])
         rails_snap = gate_db.snapshot(DB)
         rails_files = snapshot_files()
+        rails_mail = collect_mail()
+        clear_mail()
 
         # Restore identical DB + files + Redis
         gate_db.restore(DB, snap, REDIS_DB)
@@ -280,8 +313,18 @@ def main():
         res = run_rust_jobs()
         rust_snap = gate_db.snapshot(DB)
         rust_files = snapshot_files()
+        rust_mail = collect_mail()
 
         diffs = diff_case(case, rails_snap, rust_snap, rails_files, rust_files)
+        if rails_mail != rust_mail:
+            diffs.append(f"  mail differs: rails={len(rails_mail)} rust={len(rust_mail)}")
+            for i, (r, u) in enumerate(zip(rails_mail, rust_mail)):
+                if r != u:
+                    diffs.append(f"    mail[{i}] rails:\n{r.decode(errors='replace')}\n    rust:\n{u.decode(errors='replace')}")
+            for extra in rails_mail[len(rust_mail):] + rust_mail[len(rails_mail):]:
+                diffs.append(f"    unmatched:\n{extra.decode(errors='replace')}")
+        elif rails_mail:
+            print(f"  {case}: {len(rails_mail)} identical email(s)")
         if not diffs and res.get("ran", 0) >= 1:
             print(f"PASS {case} (ran={res.get('ran')})")
             passed += 1
