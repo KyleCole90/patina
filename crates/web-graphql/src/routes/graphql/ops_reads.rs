@@ -1819,7 +1819,7 @@ async fn node_id_arg(req: &GqlRequest, doc: &str, raw: &str, ty: &str, key: &str
 }
 
 /// `allowed_extensions` (`serialize :allowed_extensions, type: Array`).
-fn allowed_extensions(raw: Option<&str>) -> Result<Value, Fallback> {
+pub(super) fn allowed_extensions(raw: Option<&str>) -> Result<Value, Fallback> {
     let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(Value::Array(vec![]));
     };
@@ -2403,6 +2403,104 @@ fn media_object_json(mo: &rdb::MediaObjectBasicRow, tracks: &[rdb::MediaTrackBas
     )
 }
 
+pub(super) async fn draft_json(
+    req: &GqlRequest,
+    a: &rdb::StudentAsgRow,
+    submission: i64,
+    target_attempt: i32,
+) -> Result<Value, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let origin = req.call.origin.as_str();
+    Ok(match rdb::submission_draft_for_attempt(pool, submission, target_attempt)
+            .await
+            .map_err(db_err)?
+        {
+            Some((d, draft_att_ids, cet)) => {
+                let dfiles: HashMap<i64, rdb::SubFileRow> =
+                    rdb::student_submission_files(pool, &draft_att_ids)
+                        .await
+                        .map_err(db_err)?
+                        .into_iter()
+                        .map(|f| (f.id, f))
+                        .collect();
+                let draft_atts: Vec<Value> = draft_att_ids
+                    .iter()
+                    .filter_map(|id| dfiles.get(id))
+                    .map(|f| {
+                        let mut file=submission_file_json(f, origin, false, true);
+                        file["filename"]=str_val(f.filename.as_deref());
+                        file["contentType"]=str_val(f.content_type.as_deref());
+                        file
+                    })
+                    .collect();
+                let et_val = match cet {
+                    Some((tid, desc, name, settings)) => {
+                        let icon_url = settings
+                            .as_deref()
+                            .and_then(|s| yaml::decode(s).ok())
+                            .and_then(|v| v.get("icon_url").and_then(|u| u.as_str().map(str::to_string)));
+                        let set_obj = obj(vec![("iconUrl", str_val(icon_url.as_deref()))], "ExternalToolSettings");
+                        obj(
+                            vec![
+                                ("_id", Value::String(tid.to_string())),
+                                ("description", str_val(desc.as_deref())),
+                                ("name", str_val(name.as_deref())),
+                                ("settings", set_obj),
+                            ],
+                            "ExternalTool",
+                        )
+                    }
+                    None => Value::Null,
+                };
+                let draft_mo = match d.media_object_id.as_deref().filter(|m| !m.is_empty()) {
+                    Some(mid) => match rdb::media_object_with_tracks(pool, mid).await.map_err(db_err)? {
+                        Some((mo, tracks)) => media_object_json(&mo, &tracks),
+                        None => Value::Null,
+                    },
+                    None => Value::Null,
+                };
+                let has_body = d.body.as_deref().is_some_and(|b| !b.trim().is_empty());
+                let valid = |url: &str| matches!(crate::ruby_uri::validate_url(url), crate::ruby_uri::Checked::Valid(_));
+                let has_url = d.url.as_deref().is_some_and(valid);
+                let has_media = d.media_object_id.as_deref().is_some_and(|m| !m.is_empty());
+                let has_upload = !draft_atts.is_empty();
+                let has_lti = d.lti_launch_url.as_deref().is_some_and(valid);
+                let annotation = canvas_db::graphql_rows::drafts::has_annotation(pool, submission).await.map_err(db_err)?;
+                let meets_any = a.submission_types.as_deref().unwrap_or_default().split(',').any(|kind| match kind {
+                    "media_recording"=>has_media,
+                    "online_text_entry"=>has_body,
+                    "online_upload"=>has_upload || has_lti,
+                    "online_url"=>has_url,
+                    "student_annotation"=>annotation,
+                    _=>false,
+                });
+                obj(
+                    vec![
+                        ("_id", Value::String(d.id.to_string())),
+                        ("submissionAttempt", serde_json::json!(target_attempt)),
+                        ("activeSubmissionType", str_val(d.active_submission_type.as_deref())),
+                        ("attachments", Value::Array(draft_atts)),
+                        ("body", str_val(d.body.as_deref())),
+                        ("externalTool", et_val),
+                        ("ltiLaunchUrl", str_val(d.lti_launch_url.as_deref())),
+                        ("mediaObject", draft_mo),
+                        ("meetsMediaRecordingCriteria", Value::Bool(has_media)),
+                        ("meetsAssignmentCriteria", Value::Bool(meets_any)),
+                        ("meetsBasicLtiLaunchCriteria", Value::Bool(has_lti)),
+                        ("meetsTextEntryCriteria", Value::Bool(has_body)),
+                        ("meetsUploadCriteria", Value::Bool(has_upload)),
+                        ("meetsUrlCriteria", Value::Bool(has_url)),
+                        ("meetsStudentAnnotationCriteria", Value::Bool(annotation)),
+                        ("resourceLinkLookupUuid", str_val(d.resource_link_lookup_uuid.as_deref())),
+                        ("url", str_val(d.url.as_deref())),
+                    ],
+                    "SubmissionDraft",
+                )
+            }
+            None => Value::Null,
+        })
+}
+
 /// Shared SubmissionInterface fields. The caller applies user_can_read_grade?
 /// to the current row or to the particular historical attempt.
 pub(super) async fn student_submission_json(
@@ -2620,96 +2718,7 @@ pub(super) async fn student_submission_json(
     };
 
     let draft_val = if s.has_drafts && s.user_id == me {
-        let target_attempt = attempt + 1;
-        match rdb::submission_draft_for_attempt(pool, s.id, target_attempt)
-            .await
-            .map_err(db_err)?
-        {
-            Some((d, draft_att_ids, cet)) => {
-                let dfiles: HashMap<i64, rdb::SubFileRow> =
-                    rdb::student_submission_files(pool, &draft_att_ids)
-                        .await
-                        .map_err(db_err)?
-                        .into_iter()
-                        .map(|f| (f.id, f))
-                        .collect();
-                let draft_atts: Vec<Value> = draft_att_ids
-                    .iter()
-                    .filter_map(|id| dfiles.get(id))
-                    .map(|f| {
-                        let mime = canvas_serializers::attachment::mime_class(f.content_type.as_deref());
-                        let thumb = f
-                            .thumbnail_uuid
-                            .as_deref()
-                            .map(|u| Value::String(format!("{origin}/images/thumbnails/{}/{u}", f.id)))
-                            .unwrap_or(Value::Null);
-                        obj(
-                            vec![
-                                ("_id", Value::String(f.id.to_string())),
-                                ("displayName", str_val(f.display_name.as_deref())),
-                                ("mimeClass", Value::String(mime.into())),
-                                ("thumbnailUrl", thumb),
-                            ],
-                            "File",
-                        )
-                    })
-                    .collect();
-                let et_val = match cet {
-                    Some((tid, desc, name, settings)) => {
-                        let icon_url = settings
-                            .as_deref()
-                            .and_then(|s| yaml::decode(s).ok())
-                            .and_then(|v| v.get("icon_url").and_then(|u| u.as_str().map(str::to_string)));
-                        let set_obj = obj(vec![("iconUrl", str_val(icon_url.as_deref()))], "ExternalToolSettings");
-                        obj(
-                            vec![
-                                ("_id", Value::String(tid.to_string())),
-                                ("description", str_val(desc.as_deref())),
-                                ("name", str_val(name.as_deref())),
-                                ("settings", set_obj),
-                            ],
-                            "ExternalTool",
-                        )
-                    }
-                    None => Value::Null,
-                };
-                let draft_mo = match d.media_object_id.as_deref().filter(|m| !m.is_empty()) {
-                    Some(mid) => match rdb::media_object_with_tracks(pool, mid).await.map_err(db_err)? {
-                        Some((mo, tracks)) => media_object_json(&mo, &tracks),
-                        None => Value::Null,
-                    },
-                    None => Value::Null,
-                };
-                let has_body = d.body.as_deref().is_some_and(|b| !b.trim().is_empty());
-                let has_url = d.url.as_deref().is_some_and(|u| !u.trim().is_empty());
-                let has_media = d.media_object_id.as_deref().is_some_and(|m| !m.is_empty());
-                let has_upload = !draft_atts.is_empty();
-                let has_lti = d.context_external_tool_id.is_some() || d.lti_launch_url.is_some();
-                let meets_any = has_body || has_url || has_media || has_upload || has_lti;
-                obj(
-                    vec![
-                        ("_id", Value::String(d.id.to_string())),
-                        ("activeSubmissionType", str_val(d.active_submission_type.as_deref())),
-                        ("attachments", Value::Array(draft_atts)),
-                        ("body", str_val(d.body.as_deref())),
-                        ("externalTool", et_val),
-                        ("ltiLaunchUrl", str_val(d.lti_launch_url.as_deref())),
-                        ("mediaObject", draft_mo),
-                        ("meetsMediaRecordingCriteria", Value::Bool(has_media)),
-                        ("meetsAssignmentCriteria", Value::Bool(meets_any)),
-                        ("meetsBasicLtiLaunchCriteria", Value::Bool(has_lti)),
-                        ("meetsTextEntryCriteria", Value::Bool(has_body)),
-                        ("meetsUploadCriteria", Value::Bool(has_upload)),
-                        ("meetsUrlCriteria", Value::Bool(has_url)),
-                        ("meetsStudentAnnotationCriteria", Value::Bool(false)),
-                        ("resourceLinkLookupUuid", str_val(d.resource_link_lookup_uuid.as_deref())),
-                        ("url", str_val(d.url.as_deref())),
-                    ],
-                    "SubmissionDraft",
-                )
-            }
-            None => Value::Null,
-        }
+        draft_json(req, a, s.id, attempt + 1).await?
     } else {
         Value::Null
     };

@@ -1,6 +1,7 @@
 //! Preferences and read-state mutations for inbox and grade summary clients.
 mod comments;
 mod completion;
+mod create_draft;
 mod create_module;
 mod feedback;
 mod messages;
@@ -159,6 +160,7 @@ fn shape(field: &Sel) -> bool {
                             )
                         })
                 }
+                "submissionDraft" => create_draft::supported(c),
                 "submission" | "discussionEntry" => c.sub,
                 "submissions" => {
                     shape(c)
@@ -291,6 +293,14 @@ fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
         "updateSubmissionStudentEnteredScore" => (
             "UpdateSubmissionStudentEnteredScoreInput!",
             &[("submissionId", "ID!"), ("enteredScore", "Float!")],
+        ),
+        "createSubmissionDraft" => (
+            "CreateSubmissionDraftInput!",
+            &[
+                ("activeSubmissionType","DraftableSubmissionType!"), ("attempt","Int"), ("body","String"),
+                ("externalToolId","ID"), ("fileIds","[ID!]"), ("ltiLaunchUrl","String"), ("mediaId","ID"),
+                ("resourceLinkLookupUuid","String"), ("submissionId","ID!"), ("url","String"),
+            ],
         ),
         "submitAutoGradeFeedback" => (
             "SubmitAutoGradeFeedbackInput!",
@@ -497,6 +507,11 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
         }
         "deleteSubmissionComment" | "postDraftSubmissionComment" => {
             if let Err(response) = comments::apply(req, field, &input, &mut payload).await {
+                return response;
+            }
+        }
+        "createSubmissionDraft" => {
+            if let Err(response) = create_draft::apply(req, op, field, input, &mut payload).await {
                 return response;
             }
         }
@@ -782,6 +797,11 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
                 json!("Mutation")
             } else {
                 let mut value = settings::select(f, &payload);
+                if !payload["submissionDraft"].is_null() {
+                    for draft in f.children.iter().filter(|c| c.name=="submissionDraft") {
+                        create_draft::project_body(req, op, draft, &payload["submissionDraft"], &mut value[&draft.key]);
+                    }
+                }
                 if let Some(scale) = &saved_scale {
                     for item in f
                         .children
