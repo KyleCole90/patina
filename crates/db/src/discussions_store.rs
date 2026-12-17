@@ -1795,6 +1795,15 @@ pub async fn upsert_topic_participant(
     u: &TopicParticipantUpsert<'_>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
+    save_topic_participant(&mut tx, u, false).await?;
+    tx.commit().await
+}
+
+async fn save_topic_participant(
+    conn: &mut sqlx::PgConnection,
+    u: &TopicParticipantUpsert<'_>,
+    skip_unchanged_count: bool,
+) -> Result<(), sqlx::Error> {
     let existing: Option<(i64, i32, String, Option<bool>)> = sqlx::query_as(
         "SELECT id, unread_entry_count, workflow_state, subscribed \
          FROM discussion_topic_participants \
@@ -1802,10 +1811,13 @@ pub async fn upsert_topic_participant(
     )
     .bind(u.topic_id)
     .bind(u.user_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await?;
 
     if let Some((id, mut count, mut state, mut sub)) = existing {
+        if skip_unchanged_count && u.new_count == Some(count) {
+            return Ok(());
+        }
         if let Some(ns) = u.new_state {
             state = ns.to_string();
         }
@@ -1831,7 +1843,7 @@ pub async fn upsert_topic_participant(
         .bind(sub)
         .bind(u.now)
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     } else {
         let state = u.new_state.unwrap_or("unread");
@@ -1855,11 +1867,54 @@ pub async fn upsert_topic_participant(
         .bind(u.root_account_id)
         .bind(u.now)
         .bind(u.summary_enabled)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     }
-    tx.commit().await?;
     Ok(())
+}
+
+/// DiscussionEntryParticipant.upsert_for_root_entry_and_descendants and
+/// DiscussionTopic.update_or_create_participant share the mutation transaction.
+/// Count all read participants, including entries deleted since they were read.
+pub async fn mark_thread(
+    pool: &PgPool,
+    root_entry_id: i64,
+    read: bool,
+    mut u: TopicParticipantUpsert<'_>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO discussion_entry_participants
+             (discussion_entry_id, user_id, root_account_id, workflow_state, read_at, forced_read_state)
+         SELECT id, $2, $3, $4, $5, TRUE FROM discussion_entries
+         WHERE (id = $1 OR root_entry_id = $1) AND workflow_state <> 'deleted'
+         ORDER BY id
+         ON CONFLICT (discussion_entry_id, user_id) DO UPDATE
+         SET forced_read_state = TRUE, workflow_state = EXCLUDED.workflow_state, read_at = EXCLUDED.read_at
+         WHERE (discussion_entry_participants.forced_read_state, discussion_entry_participants.workflow_state,
+                discussion_entry_participants.read_at) IS DISTINCT FROM (TRUE, EXCLUDED.workflow_state, EXCLUDED.read_at)",
+    )
+    .bind(root_entry_id)
+    .bind(u.user_id)
+    .bind(u.root_account_id)
+    .bind(if read { "read" } else { "unread" })
+    .bind(read.then_some(u.now))
+    .execute(&mut *tx)
+    .await?;
+    let count: i32 = sqlx::query_scalar(
+        "SELECT (COUNT(*) FILTER (WHERE e.workflow_state <> 'deleted') - COUNT(p.id))::integer
+         FROM discussion_entries e
+         LEFT JOIN discussion_entry_participants p
+           ON p.discussion_entry_id = e.id AND p.user_id = $2 AND p.workflow_state = 'read'
+         WHERE e.discussion_topic_id = $1",
+    )
+    .bind(u.topic_id)
+    .bind(u.user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    u.new_count = Some(count);
+    save_topic_participant(&mut tx, &u, true).await?;
+    tx.commit().await
 }
 
 /// Upserts one `discussion_entry_participants` row for `mark_entry_read` / `mark_entry_unread`.
