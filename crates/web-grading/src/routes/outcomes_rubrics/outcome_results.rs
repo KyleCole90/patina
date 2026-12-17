@@ -6,6 +6,9 @@
 //! - `GET  /api/v1/courses/{course_id}/outcomes/{outcome_id}/contributing_scores`
 //! - `POST /api/v1/courses/{course_id}/assign_outcome_order`
 
+mod jobs;
+pub use jobs::rollup_job;
+
 use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
@@ -835,9 +838,7 @@ async fn service_results(
 }
 
 async fn fetch_service_results(call: &Call, setup: &Setup) -> Result<Vec<LearningOutcomeResultRow>, Fallback> {
-    use super::outcomes_service as os;
     let pool = call.ctx.app.db.default_pool();
-    let course = setup.course.id;
     let mut assignments = setup.service_assignments.clone();
     if !setup.can_view_all_grades {
         let [user] = setup.users.as_slice() else { return Ok(vec![]) };
@@ -848,18 +849,35 @@ async fn fetch_service_results(call: &Call, setup: &Setup) -> Result<Vec<Learnin
     if assignments.is_empty() {
         return Ok(vec![]);
     }
-    let Some(provision) = os::Provision::for_account(pool, setup.course.root_account_id).await? else {
+    service_rows(pool, &setup.course, &setup.all_users, &setup.outcomes, &assignments,
+        setup.scale_opts.as_ref(), call.ctx.clock.now_naive(), call.ctx.app.test_mode).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn service_rows(
+    pool: &canvas_db::PgPool,
+    context: &CourseRow,
+    students: &[StudentRow],
+    outcomes: &[LearningOutcomeRow],
+    assignments: &[db::QuizLtiAssignment],
+    scale: Option<&MasteryScaleOpts>,
+    now: NaiveDateTime,
+    test_mode: bool,
+) -> Result<Vec<LearningOutcomeResultRow>, Fallback> {
+    use super::outcomes_service as os;
+    let course = context.id;
+    let Some(provision) = os::Provision::for_account(pool, context.root_account_id).await? else {
         return Ok(vec![]);
     };
     let client = os::Client {
         provision: &provision,
         context_id: course,
-        now: call.ctx.clock.now_naive(),
-        test_mode: call.ctx.app.test_mode,
+        now,
+        test_mode,
     };
     let aids = assignments.iter().map(|a| a.id.to_string()).collect::<Vec<_>>().join(",");
-    let oids = setup.outcomes.iter().map(|o| o.id.to_string()).collect::<Vec<_>>().join(",");
-    let uuids = setup.all_users.iter().filter_map(|u| u.uuid.as_deref()).collect::<Vec<_>>().join(",");
+    let oids = outcomes.iter().map(|o| o.id.to_string()).collect::<Vec<_>>().join(",");
+    let uuids = students.iter().filter_map(|u| u.uuid.as_deref()).collect::<Vec<_>>().join(",");
     let Some(results) = os::lmgb_results(&client, &aids, &oids, &uuids).await? else {
         return Ok(vec![]);
     };
@@ -867,8 +885,8 @@ async fn fetch_service_results(call: &Call, setup: &Setup) -> Result<Vec<Learnin
         return Ok(vec![]);
     }
     let duplicates: HashSet<_> = db::rubric_result_keys(pool, course).await?.into_iter().collect();
-    let users: HashMap<_, _> = setup.all_users.iter().filter_map(|u| Some((u.uuid.as_deref()?, u))).collect();
-    let outcomes: HashMap<_, _> = setup.outcomes.iter().map(|o| (o.id, o)).collect();
+    let users: HashMap<_, _> = students.iter().filter_map(|u| Some((u.uuid.as_deref()?, u))).collect();
+    let outcomes: HashMap<_, _> = outcomes.iter().map(|o| (o.id, o)).collect();
     let assignments: HashMap<_, _> = assignments.iter().map(|a| (a.id, a)).collect();
 
     // OutcomesServiceAuthoritativeResultsHelper computes percent and mastery
@@ -889,7 +907,7 @@ async fn fetch_service_results(call: &Call, setup: &Setup) -> Result<Vec<Learnin
         if duplicates.contains(&(uuid.to_owned(), oid, aid)) {
             continue;
         }
-        let (points, mastery) = if let Some(prof) = setup.scale_opts.as_ref().and_then(|s| s.proficiency.as_ref()) {
+        let (points, mastery) = if let Some(prof) = scale.and_then(|s| s.proficiency.as_ref()) {
             (prof.points_possible(), prof.mastery_points())
         } else {
             let criterion = OutcomeCriterion::from_yaml(outcome.data.as_deref())?;

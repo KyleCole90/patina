@@ -1334,6 +1334,7 @@ async fn unlink(
 
 async fn copy_outcome_group_recursive(
     pool: &canvas_db::PgPool,
+    conn: &mut sqlx::PgConnection,
     target: &LearningOutcomeGroupRow,
     source: &LearningOutcomeGroupRow,
     ctx: &ContextObj,
@@ -1341,7 +1342,7 @@ async fn copy_outcome_group_recursive(
     now: chrono::NaiveDateTime,
 ) -> Result<LearningOutcomeGroupRow, Fallback> {
     let copy = writes::create_outcome_group(
-        pool,
+        &mut *conn,
         ctx.context_pair(),
         Some(target.id),
         &source.title,
@@ -1354,14 +1355,15 @@ async fn copy_outcome_group_recursive(
 
     let child_groups = db::child_outcome_groups(pool, source.id).await?;
     for cg in child_groups {
-        Box::pin(copy_outcome_group_recursive(pool, &copy, &cg, ctx, root_acct, now)).await?;
+        Box::pin(copy_outcome_group_recursive(pool, conn, &copy, &cg, ctx, root_acct, now)).await?;
     }
 
     let child_links = db::child_outcome_links(pool, source.id).await?;
+    let mut linked = HashSet::new();
     for link in child_links {
         let Some(oid) = link.content_id else { continue };
         let Some(outcome) = db::find_active_outcome(pool, oid).await? else { continue };
-        if db::find_active_outcome_link(pool, copy.id, oid).await?.is_none() {
+        if linked.insert(oid) {
             let (lct, lcid, lcode, lroot) = match ctx.context_pair() {
                 Some((ct, cid)) => (
                     ct,
@@ -1377,7 +1379,7 @@ async fn copy_outcome_group_recursive(
                 ),
             };
             writes::create_outcome_link(
-                pool,
+                &mut *conn,
                 copy.id,
                 outcome.id,
                 &outcome.short_description,
@@ -1515,9 +1517,11 @@ async fn import_group(
         other => other.root_account_id(call.ctx.domain_root_account.id),
     };
     let now = call.ctx.clock.now_naive();
-    let copy = copy_outcome_group_recursive(pool, &target_group, &source_group, &ctx, root_acct, now)
+    let mut tx = pool.begin().await?;
+    let copy = copy_outcome_group_recursive(pool, &mut tx, &target_group, &source_group, &ctx, root_acct, now)
         .await?;
-    writes::touch_outcome_group_chain(pool, target_group.id, now).await?;
+    writes::touch_outcome_group_chain_on(&mut tx, target_group.id, now).await?;
+    tx.commit().await?;
     Ok(call.json(outcome_group_json(&copy, Some(&target_group), true, false)))
 }
 
@@ -1616,4 +1620,96 @@ async fn account_chain(call: Call, scope: ScopeKind, raw_ctx_id: String) -> Outc
         res.headers_mut().insert(header::LINK, v);
     }
     Ok(res)
+}
+
+/// OutcomeGroupsApiController.add_outcome_group_async.
+pub async fn import_group_job(
+    env: &canvas_jobs::worker::Env<'_>,
+    call: &canvas_jobs::registry::Call,
+) -> Result<(), canvas_jobs::worker::JobError> {
+    use canvas_core::yaml::{self, RubyValue as R};
+    use canvas_jobs::worker::JobError;
+    let [
+        R::ActiveRecord {
+            class: p,
+            id: progress,
+        },
+        R::ActiveRecord {
+            class: t,
+            id: target,
+        },
+        R::ActiveRecord {
+            class: s,
+            id: source,
+        },
+        R::Str(path),
+    ] = call.args.as_slice()
+    else {
+        return Err(JobError::new("Invalid outcome group import"));
+    };
+    if p != "Progress" || t != "LearningOutcomeGroup" || s != t {
+        return Err(JobError::new("Invalid outcome group records"));
+    }
+    let pool = env.pool;
+    let now = env.now();
+    let target = db::find_active_outcome_group_any(pool, *target)
+        .await?
+        .ok_or_else(|| JobError::not_found(t))?;
+    let source = db::find_active_outcome_group_any(pool, *source)
+        .await?
+        .ok_or_else(|| JobError::not_found(s))?;
+    let ctx = match (target.context_type.as_deref(), target.context_id) {
+        (Some("Course"), Some(id)) => ContextObj::Course(
+            db::find_course(pool, id)
+                .await?
+                .ok_or_else(|| JobError::not_found("Course"))?,
+        ),
+        (Some("Account"), Some(id)) => ContextObj::Account(
+            db::find_account(pool, id)
+                .await?
+                .ok_or_else(|| JobError::not_found("Account"))?,
+        ),
+        (None, None) => ContextObj::Global,
+        _ => return Err(JobError::new("Invalid group context")),
+    };
+    let mut tx = pool.begin().await?;
+    let copy = copy_outcome_group_recursive(
+        pool,
+        &mut tx,
+        &target,
+        &source,
+        &ctx,
+        ctx.root_account_id(0),
+        now,
+    )
+    .await
+    .map_err(|e| JobError::new(e.0))?;
+    writes::touch_outcome_group_chain_on(&mut tx, target.id, now).await?;
+    match ctx {
+        ContextObj::Course(course) => {
+            sqlx::query("UPDATE public.courses SET updated_at=$2 WHERE id=$1")
+                .bind(course.id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+        }
+        ContextObj::Account(account) => {
+            sqlx::query("UPDATE public.accounts SET updated_at=$2 WHERE id=$1")
+                .bind(account.id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+        }
+        ContextObj::Global => {}
+    }
+    let results = yaml::encode_ruby(&R::Hash(vec![
+        (R::Symbol("outcome_group_id".into()), R::Int(copy.id)),
+        (
+            R::Symbol("outcome_group_url".into()),
+            R::Str(format!("{path}/{}", copy.id)),
+        ),
+    ]));
+    canvas_jobs::progress::set_results(&mut tx, *progress, &results, now).await?;
+    tx.commit().await?;
+    Ok(())
 }

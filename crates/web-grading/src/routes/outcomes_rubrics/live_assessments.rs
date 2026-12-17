@@ -414,70 +414,97 @@ async fn create_results(
                     .await
                     .map_err(Fallback::after_write)?;
             } else {
-                for &uid in &grouped_order {
-                    let user_results =
-                        db::list_live_assessment_results(pool, assessment.id, Some(uid)).await?;
-                    if user_results.is_empty() {
-                        continue;
-                    }
-                    let possible = user_results.len() as f64;
-                    let score = user_results.iter().filter(|r| r.passed).count() as f64;
-                    let max_assessed = user_results
-                        .iter()
-                        .map(|r| r.assessed_at)
-                        .max()
-                        .unwrap_or_else(|| now.into());
-                    let sub_id = writes::upsert_live_assessment_submission(
-                        pool,
-                        assessment.id,
-                        uid,
-                        possible,
-                        score,
-                        max_assessed,
-                        now,
-                    )
-                    .await?;
-                    let (uname, uuuid) = writes::user_name_and_uuid(pool, uid)
-                        .await?
-                        .unwrap_or((None, None));
-                    let title = format!("{}, {}", uname.as_deref().unwrap_or(""), assessment.title);
-                    let percent = score / possible;
-                    for &(tag_id, outcome_id, mastery_score, ref lo_data) in &alignments {
-                        let mastery = mastery_score.map(|ms| percent >= ms);
-                        let (mut out_possible, mut out_score) = (possible, score);
-                        // write-safety: an error here is ignored, never a fallback
-                        if let Ok(Some(crit)) = OutcomeCriterion::stored(lo_data.as_deref()) {
-                            if let Some(pp) = crit.points_possible {
-                                out_possible = pp;
-                                out_score = percent * pp;
-                            }
-                        }
-                        writes::upsert_live_assessment_outcome_result(
-                            pool,
-                            &LiveAssessmentOutcomeResult {
-                                content_tag_id: tag_id,
-                                learning_outcome_id: outcome_id,
-                                user_id: uid,
-                                user_uuid: uuuid.as_deref(),
-                                title: &title,
-                                course_id: course.id,
-                                root_account_id: course.root_account_id,
-                                assessment_id: assessment.id,
-                                submission_id: sub_id,
-                                assessed_at: max_assessed,
-                                score: out_score,
-                                possible: out_possible,
-                                percent,
-                                mastery,
-                                now,
-                            },
-                        )
-                        .await?;
-                    }
-                }
+                generate_submissions(pool, &assessment, course.root_account_id, &grouped_order, &alignments, now).await?;
             }
         }
     }
 
     Ok(call.json(serialize_results(&saved)))
+}
+
+pub async fn generate_submissions(
+    pool: &canvas_db::PgPool,
+    assessment: &LiveAssessmentRow,
+    root_account_id: i64,
+    users: &[i64],
+    alignments: &[(i64, i64, Option<f64>, Option<String>)],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if alignments.is_empty() {
+        return Ok(());
+    }
+    for &uid in users {
+        let user_results =
+            db::list_live_assessment_results(pool, assessment.id, Some(uid)).await?;
+        if user_results.is_empty() {
+            continue;
+        }
+        let possible = user_results.len() as f64;
+        let score = user_results.iter().filter(|r| r.passed).count() as f64;
+        let max_assessed = user_results
+            .iter()
+            .map(|r| r.assessed_at)
+            .max()
+            .unwrap_or_else(|| now.into());
+        let sub_id = writes::upsert_live_assessment_submission(
+            pool,
+            assessment.id,
+            uid,
+            possible,
+            score,
+            max_assessed,
+            now,
+        )
+        .await?;
+        let (uname, uuuid) = writes::user_name_and_uuid(pool, uid)
+            .await?
+            .unwrap_or((None, None));
+        let title = format!("{}, {}", uname.as_deref().unwrap_or(""), assessment.title);
+        let percent = score / possible;
+        for &(tag_id, outcome_id, mastery_score, ref lo_data) in alignments {
+            let mastery = mastery_score.map(|ms| percent >= ms);
+            let (mut out_possible, mut out_score) = (possible, score);
+            // write-safety: an error here is ignored, never a fallback
+            if let Ok(Some(crit)) = OutcomeCriterion::stored(lo_data.as_deref()) {
+                if let Some(pp) = crit.points_possible {
+                    out_possible = pp;
+                    out_score = percent * pp;
+                }
+            }
+            // LearningOutcomeResult#infer_defaults rescales the percentage
+            // after the assessment has mapped the points to the rubric.
+            // LearningOutcome#rubric_criterion supplies a five-point
+            // scale with mastery at three when no criterion was persisted.
+            let (pp, mp) = if lo_data.is_none() {
+                (Some(5.0), Some(3.0))
+            } else {
+                crate::routes::speedgrader::parse_outcome_scoring(lo_data.as_deref())
+            };
+            let percent = crate::routes::speedgrader::calculate_outcome_percent(
+                Some(out_score), Some(out_possible), mastery_score, pp, mp, None,
+            ).unwrap_or(percent);
+            writes::upsert_live_assessment_outcome_result(
+                pool,
+                &LiveAssessmentOutcomeResult {
+                    content_tag_id: tag_id,
+                    learning_outcome_id: outcome_id,
+                    user_id: uid,
+                    user_uuid: uuuid.as_deref(),
+                    title: &title,
+                    course_id: assessment.context_id,
+                    root_account_id: root_account_id,
+                    assessment_id: assessment.id,
+                    submission_id: sub_id,
+                    assessed_at: max_assessed,
+                    score: out_score,
+                    possible: out_possible,
+                    percent,
+                    mastery,
+                    now,
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
