@@ -5357,17 +5357,17 @@ pub async fn effective_due_date_rows(
     };
     let sql = format!(
         "WITH models AS (
-            SELECT * FROM public.assignments
+            SELECT * FROM assignments
             WHERE id = ANY($1)
               AND workflow_state <> 'deleted'
               AND context_id = $2 AND context_type = 'Course'
         ),
-        assignment_overrides AS (
+        direct_assignment_overrides AS (
             SELECT o.id, o.assignment_id, o.set_type, o.set_id, o.due_at_overridden,
                    CASE WHEN o.due_at_overridden IS TRUE THEN o.due_at ELSE a.due_at END AS due_at,
                    o.unassign_item
             FROM models a
-            INNER JOIN public.assignment_overrides o ON o.assignment_id = a.id
+            INNER JOIN assignment_overrides o ON o.assignment_id = a.id
             WHERE o.workflow_state = 'active'
         ),
         tags AS (
@@ -5379,20 +5379,20 @@ pub async fn effective_due_date_rows(
                    wt.context_module_id AS wiki_context_module_id,
                    w.assignment_id AS wiki_assignment_id
             FROM models a
-            LEFT JOIN public.content_tags t ON t.content_id = a.id AND t.content_type = 'Assignment'
-            LEFT JOIN public.quizzes q ON q.assignment_id = a.id
-            LEFT JOIN public.content_tags qt ON qt.content_id = q.id AND qt.content_type = 'Quizzes::Quiz'
-            LEFT JOIN public.discussion_topics d ON d.assignment_id = a.id
-            LEFT JOIN public.content_tags dt ON dt.content_id = d.id AND dt.content_type = 'DiscussionTopic'
-            LEFT JOIN public.wiki_pages w ON w.assignment_id = a.id
-            LEFT JOIN public.content_tags wt ON wt.content_id = w.id AND wt.content_type = 'WikiPage'
+            LEFT JOIN content_tags t ON t.content_id = a.id AND t.content_type = 'Assignment'
+            LEFT JOIN quizzes q ON q.assignment_id = a.id
+            LEFT JOIN content_tags qt ON qt.content_id = q.id AND qt.content_type = 'Quizzes::Quiz'
+            LEFT JOIN discussion_topics d ON d.assignment_id = a.id
+            LEFT JOIN content_tags dt ON dt.content_id = d.id AND dt.content_type = 'DiscussionTopic'
+            LEFT JOIN wiki_pages w ON w.assignment_id = a.id
+            LEFT JOIN content_tags wt ON wt.content_id = w.id AND wt.content_type = 'WikiPage'
             WHERE COALESCE(t.tag_type, qt.tag_type, dt.tag_type, wt.tag_type) = 'context_module'
               AND COALESCE(t.workflow_state, qt.workflow_state, dt.workflow_state, wt.workflow_state) <> 'deleted'
         ),
         modules AS (
             SELECT a.id AS item_assignment_id, m.id
             FROM models a, tags t
-            INNER JOIN public.context_modules m ON m.id = COALESCE(t.context_module_id, t.quiz_context_module_id, t.discussion_context_module_id, t.wiki_context_module_id)
+            INNER JOIN context_modules m ON m.id = COALESCE(t.context_module_id, t.quiz_context_module_id, t.discussion_context_module_id, t.wiki_context_module_id)
             WHERE m.workflow_state <> 'deleted'
               AND a.id = COALESCE(t.content_id, t.quiz_assignment_id, t.discussion_assignment_id, t.wiki_assignment_id)
         ),
@@ -5400,13 +5400,13 @@ pub async fn effective_due_date_rows(
             SELECT o.id, a.id AS assignment_id, o.set_type, o.set_id, FALSE AS due_at_overridden,
                    a.due_at, o.unassign_item
             FROM models a, tags t, modules m
-            INNER JOIN public.assignment_overrides o ON o.context_module_id = m.id
+            INNER JOIN assignment_overrides o ON o.context_module_id = m.id
             WHERE o.workflow_state = 'active'
               AND m.id = COALESCE(t.context_module_id, t.quiz_context_module_id, t.discussion_context_module_id, t.wiki_context_module_id)
               AND a.id = COALESCE(t.content_id, t.quiz_assignment_id, t.discussion_assignment_id, t.wiki_assignment_id)
         ),
         overrides AS (
-            SELECT * FROM assignment_overrides
+            SELECT * FROM direct_assignment_overrides
             UNION ALL
             SELECT * FROM module_overrides
         ),
@@ -5416,7 +5416,7 @@ pub async fn effective_due_date_rows(
                    o.due_at, o.set_type AS override_type, o.due_at_overridden,
                    o.unassign_item, 1 AS priority
             FROM overrides o
-            INNER JOIN public.assignment_override_students os ON os.assignment_override_id = o.id
+            INNER JOIN assignment_override_students os ON os.assignment_override_id = o.id
               AND os.workflow_state = 'active'
             WHERE o.set_type = 'ADHOC' AND os.user_id = ANY($3)
         ),
@@ -5426,8 +5426,8 @@ pub async fn effective_due_date_rows(
                    o.due_at, o.set_type AS override_type, o.due_at_overridden,
                    o.unassign_item, 2 AS priority
             FROM overrides o
-            INNER JOIN public.groups g ON g.id = o.set_id
-            INNER JOIN public.group_memberships gm ON gm.group_id = g.id
+            INNER JOIN groups g ON g.id = o.set_id
+            INNER JOIN group_memberships gm ON gm.group_id = g.id
             WHERE o.set_type = 'Group' AND g.workflow_state <> 'deleted'
               AND gm.workflow_state = 'accepted' AND gm.user_id = ANY($3)
         ),
@@ -5437,8 +5437,8 @@ pub async fn effective_due_date_rows(
                    o.due_at, o.set_type AS override_type, o.due_at_overridden,
                    o.unassign_item, 2 AS priority
             FROM overrides o
-            INNER JOIN public.course_sections s ON s.id = o.set_id
-            INNER JOIN public.enrollments e ON e.course_section_id = s.id
+            INNER JOIN course_sections s ON s.id = o.set_id
+            INNER JOIN enrollments e ON e.course_section_id = s.id
             WHERE o.set_type = 'CourseSection' AND s.workflow_state <> 'deleted'
               AND e.workflow_state NOT IN ('rejected', 'deleted')
               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
@@ -5450,7 +5450,7 @@ pub async fn effective_due_date_rows(
                    o.due_at, o.set_type AS override_type, o.due_at_overridden,
                    o.unassign_item, 2 AS priority
             FROM overrides o
-            INNER JOIN public.enrollments e ON e.course_id = o.set_id
+            INNER JOIN enrollments e ON e.course_id = o.set_id
             WHERE o.set_type = 'Course'
               AND e.workflow_state NOT IN ('rejected', 'deleted')
               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
@@ -5462,7 +5462,7 @@ pub async fn effective_due_date_rows(
                    a.due_at, 'Everyone Else'::varchar AS override_type, FALSE AS due_at_overridden,
                    FALSE AS unassign_item, 3 AS priority
             FROM models a
-            INNER JOIN public.enrollments e ON e.course_id = a.context_id
+            INNER JOIN enrollments e ON e.course_id = a.context_id
             WHERE e.workflow_state NOT IN ('rejected', 'deleted')
               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
               AND e.user_id = ANY($3)
@@ -5471,7 +5471,7 @@ pub async fn effective_due_date_rows(
                     SELECT 1 FROM modules m WHERE m.item_assignment_id = a.id AND m.id IS NOT NULL
                   ) OR EXISTS (
                     SELECT 1 FROM tags t, modules m
-                    LEFT JOIN public.assignment_overrides o ON o.context_module_id = m.id AND o.workflow_state = 'active'
+                    LEFT JOIN assignment_overrides o ON o.context_module_id = m.id AND o.workflow_state = 'active'
                     WHERE o.context_module_id IS NULL
                       AND a.id = COALESCE(t.content_id, t.quiz_assignment_id, t.discussion_assignment_id, t.wiki_assignment_id)
                       AND m.id = COALESCE(t.context_module_id, t.quiz_context_module_id, t.discussion_context_module_id, t.wiki_context_module_id)
@@ -5517,10 +5517,10 @@ pub async fn effective_due_date_rows(
                 gpg.course_id,
                 gpg.account_id
             FROM models a
-            INNER JOIN public.courses c ON c.id = a.context_id
-            INNER JOIN public.enrollment_terms term ON c.enrollment_term_id = term.id
-            LEFT OUTER JOIN public.grading_period_groups gpg ON gpg.course_id = c.id OR gpg.id = term.grading_period_group_id
-            LEFT OUTER JOIN public.grading_periods gp ON gp.grading_period_group_id = gpg.id
+            INNER JOIN courses c ON c.id = a.context_id
+            INNER JOIN enrollment_terms term ON c.enrollment_term_id = term.id
+            LEFT OUTER JOIN grading_period_groups gpg ON gpg.course_id = c.id OR gpg.id = term.grading_period_group_id
+            LEFT OUTER JOIN grading_periods gp ON gp.grading_period_group_id = gpg.id
             WHERE gpg.workflow_state = 'active' AND gp.workflow_state = 'active'
         ),
         applied_grading_periods AS (
@@ -5674,7 +5674,7 @@ pub(crate) async fn recompute_slm(
         "SELECT user_id,
                 COUNT(NULLIF(workflow_state NOT IN ('rejected', 'deleted'), FALSE)) AS accepted_count,
                 COUNT(NULLIF(workflow_state IN ('completed'), FALSE)) AS prior_count
-         FROM public.enrollments
+         FROM enrollments
          WHERE course_id = $1
            AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
            AND ($2::int8[] IS NULL OR user_id = ANY($2))
@@ -5718,7 +5718,7 @@ pub(crate) async fn recompute_slm(
         let assigned = assigned_by_asg.get(&aid);
         if assigned.is_none_or(HashSet::is_empty) && prior_ids.is_empty() {
             sqlx::query(
-                "UPDATE public.submissions
+                "UPDATE submissions
                  SET workflow_state = 'deleted', updated_at = $2
                  WHERE assignment_id = $1 AND workflow_state <> 'deleted'
                    AND ($3::int8[] IS NULL OR user_id = ANY($3))",
@@ -5736,7 +5736,7 @@ pub(crate) async fn recompute_slm(
                 .collect();
             if !deletable.is_empty() {
                 sqlx::query(
-                    "UPDATE public.submissions
+                    "UPDATE submissions
                      SET workflow_state = 'deleted', updated_at = $3
                      WHERE assignment_id = $1 AND user_id = ANY($2) AND workflow_state <> 'deleted'",
                 )
@@ -5751,7 +5751,7 @@ pub(crate) async fn recompute_slm(
 
     if !deleted_ids.is_empty() {
         sqlx::query(
-            "UPDATE public.submissions
+            "UPDATE submissions
              SET workflow_state = 'deleted', updated_at = $3
              WHERE assignment_id = ANY($1) AND user_id = ANY($2) AND workflow_state <> 'deleted'",
         )
@@ -5768,8 +5768,8 @@ pub(crate) async fn recompute_slm(
 
     let quiz_lti_ids: HashSet<i64> = sqlx::query_scalar::<_, i64>(
         "SELECT DISTINCT ct.context_id
-         FROM public.content_tags ct
-         INNER JOIN public.context_external_tools cet
+         FROM content_tags ct
+         INNER JOIN context_external_tools cet
            ON ct.content_type = 'ContextExternalTool' AND cet.id = ct.content_id
          WHERE ct.context_type = 'Assignment'
            AND ct.context_id = ANY($1)
@@ -5784,7 +5784,7 @@ pub(crate) async fn recompute_slm(
 
     let existing_anon_rows: Vec<(i64, String)> = sqlx::query_as(
         "SELECT assignment_id, anonymous_id
-         FROM public.submissions
+         FROM submissions
          WHERE assignment_id = ANY($1) AND anonymous_id IS NOT NULL",
     )
     .bind(assignment_ids)
@@ -5799,7 +5799,7 @@ pub(crate) async fn recompute_slm(
     let mut existing_sub_subs: HashSet<(i64, i64)> = HashSet::new();
     if create_sub_assignment_submissions {
         let cp_parents: Vec<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.assignments
+            "SELECT id FROM assignments
              WHERE id = ANY($1)
                AND type = 'Assignment'
                AND COALESCE(has_sub_assignments, FALSE) = TRUE
@@ -5810,7 +5810,7 @@ pub(crate) async fn recompute_slm(
         .await?;
         if !cp_parents.is_empty() {
             let sub_rows: Vec<(i64, i64)> = sqlx::query_as(
-                "SELECT parent_assignment_id, id FROM public.assignments
+                "SELECT parent_assignment_id, id FROM assignments
                  WHERE parent_assignment_id = ANY($1)
                    AND type = 'SubAssignment'
                    AND workflow_state <> 'deleted'",
@@ -5823,8 +5823,8 @@ pub(crate) async fn recompute_slm(
             }
             let sub_sub_rows: Vec<(i64, i64)> = sqlx::query_as(
                 "SELECT DISTINCT sa.parent_assignment_id, s.user_id
-                 FROM public.submissions s
-                 INNER JOIN public.assignments sa ON sa.id = s.assignment_id
+                 FROM submissions s
+                 INNER JOIN assignments sa ON sa.id = s.assignment_id
                  WHERE sa.parent_assignment_id = ANY($1)
                    AND sa.type = 'SubAssignment'
                    AND sa.workflow_state <> 'deleted'
@@ -5873,13 +5873,13 @@ pub(crate) async fn recompute_slm(
     let mut tx = pool.begin().await?;
     for (aid, student_id, due_at, grading_period_id, anon, is_qlti) in &values {
         sqlx::query(
-            "UPDATE public.submissions
+            "UPDATE submissions
              SET cached_due_date = $3,
                  grading_period_id = $4,
                  workflow_state = COALESCE(NULLIF(workflow_state, 'deleted'), (
                    CASE
                      WHEN submission_type = 'online_quiz' AND quiz_submission_id IS NOT NULL AND EXISTS (
-                       SELECT 1 FROM public.quiz_submissions qs
+                       SELECT 1 FROM quiz_submissions qs
                        WHERE quiz_submission_id = qs.id AND qs.workflow_state = 'pending_review'
                      ) THEN 'pending_review'
                      WHEN grade IS NOT NULL OR excused IS TRUE THEN 'graded'
@@ -5910,13 +5910,13 @@ pub(crate) async fn recompute_slm(
         .await?;
 
         sqlx::query(
-            "INSERT INTO public.submissions
+            "INSERT INTO submissions
                (assignment_id, user_id, workflow_state, created_at, updated_at, course_id,
                 cached_due_date, grading_period_id, anonymous_id, cached_quiz_lti, root_account_id)
              SELECT $1, $2, 'unsubmitted', now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC',
                     $7, $3, $4, $5, $6, $8
              WHERE NOT EXISTS (
-               SELECT 1 FROM public.submissions WHERE assignment_id = $1 AND user_id = $2
+               SELECT 1 FROM submissions WHERE assignment_id = $1 AND user_id = $2
              )",
         )
         .bind(*aid)
@@ -5934,7 +5934,7 @@ pub(crate) async fn recompute_slm(
 
     // `admin_visible_student_enrollments`: no rejected, completed or deleted ones
     let visible_students: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.enrollments
+        "SELECT DISTINCT user_id FROM enrollments
          WHERE course_id = $1
            AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
            AND workflow_state NOT IN ('rejected', 'completed', 'deleted')

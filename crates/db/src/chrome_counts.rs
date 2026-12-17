@@ -31,9 +31,9 @@ pub async fn fake_student_facts(
     user_id: i64,
 ) -> Result<(Option<String>, bool), sqlx::Error> {
     sqlx::query_as(
-        "SELECT preferences, EXISTS (SELECT 1 FROM public.enrollments
+        "SELECT preferences, EXISTS (SELECT 1 FROM enrollments
            WHERE user_id = u.id AND type = 'StudentViewEnrollment')
-         FROM public.users u WHERE id = $1",
+         FROM users u WHERE id = $1",
     )
     .bind(user_id)
     .fetch_one(pool)

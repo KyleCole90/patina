@@ -35,9 +35,19 @@ pub async fn enqueue(call: &Call, job: PerformableMethod, max_attempts: i32) -> 
 
 pub async fn enqueue_at(pool: &canvas_db::PgPool, now: chrono::NaiveDateTime, job: PerformableMethod, max_attempts: i32) -> Result<(), Fallback> {
     let default_shard_id = canvas_db::default_shard_id(pool).await?;
+    enqueue_on_shard(pool, now, job, max_attempts, default_shard_id).await
+}
+
+pub async fn enqueue_on_shard(
+    pool: &canvas_db::PgPool,
+    now: chrono::NaiveDateTime,
+    job: PerformableMethod,
+    max_attempts: i32,
+    shard: i64,
+) -> Result<(), Fallback> {
     let opts = RubyOptions {
         max_attempts,
-        shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
+        shard_id: canvas_jobs::ruby::shard_id_from_default(shard),
         ..RubyOptions::default()
     };
     let mut conn = canvas_db::shards::job_transaction(pool).await.map_err(Fallback::after_write)?;

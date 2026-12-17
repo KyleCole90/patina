@@ -114,7 +114,7 @@ pub async fn plan_invitation(
     enrollment_id: i64,
     now: NaiveDateTime,
 ) -> Result<Option<store::InvitationAcceptance>, Fallback> {
-    let course = store::course_by_id(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let course = store::scoped_course(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let e = store::enrollment_in_course(pool, course_id, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let sec = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
@@ -196,7 +196,7 @@ pub async fn reject_invited_enrollment(
     enrollment_id: i64,
     now: NaiveDateTime,
 ) -> Result<bool, Fallback> {
-    let course = store::course_by_id(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let course = store::scoped_course(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let e = store::enrollment_in_course(pool, course_id, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let sec = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;

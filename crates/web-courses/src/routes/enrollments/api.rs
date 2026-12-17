@@ -1708,6 +1708,21 @@ async fn parse_opt_dt(call: &Call, param: Option<&Param>) -> Result<Option<crate
     }
 }
 
+async fn enrollment_course(call: &Call, raw: &str) -> Result<Result<CourseRow, Response>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    if let Some(id) = canvas_core::id::GlobalId::parse(raw)
+        && id.shard() != 0
+    {
+        let Some(id) = canvas_db::shards::relative_id(pool, id.0).await? else {
+            return Ok(Err(call.error(ApiError::NotFound)));
+        };
+        return Ok(store::scoped_course(pool, id).await?
+            .filter(|c| c.workflow_state != "deleted")
+            .ok_or_else(|| call.error(ApiError::NotFound)));
+    }
+    api_find_course(call, raw).await
+}
+
 pub async fn create(
     call: Call,
     raw_course: Option<String>,
@@ -1724,7 +1739,7 @@ pub async fn create(
             Ok(s) => s,
             Err(res) => return Ok(res),
         };
-        let Some(c) = store::course_by_id(pool, sec.course_id).await? else {
+        let Some(c) = store::scoped_course(pool, sec.course_id).await? else {
             return Ok(call.error(ApiError::NotFound));
         };
         if c.workflow_state == "deleted" {
@@ -1733,7 +1748,7 @@ pub async fn create(
         (c, Some(sec))
     } else {
         let rc = raw_course.as_deref().unwrap_or("");
-        let c = match api_find_course(&call, rc).await? {
+        let c = match enrollment_course(&call, rc).await? {
             Ok(c) => c,
             Err(res) => return Ok(res),
         };
@@ -1871,6 +1886,8 @@ pub async fn create(
     // `user.can_be_enrolled_in_course?(@context)`
     let has_pseudo = store::user_has_pseudonym_in_account(pool, target_user.id, course.root_account_id).await?;
     let can_enroll = has_pseudo
+        || (canvas_core::id::GlobalId(course.id).shard() != canvas_core::id::GlobalId(target_user.id).shard()
+            && store::has_home_login(pool, target_user.id).await?)
         || (target_user.workflow_state == "creation_pending"
             && store::user_has_enrollment_in_course(pool, target_user.id, course.id).await?);
     if !can_enroll {
@@ -1941,12 +1958,25 @@ pub async fn create(
         }
     }
 
+    let active = canvas_db::shards::ActiveShard::for_parent(call.ctx.app.db.login_pool(), course.id).await?;
+    let local_course = active.stored(course.id)?;
+    let owner = if active.id == 0 {
+        course.clone()
+    } else {
+        store::scoped_course(&active.pool, local_course).await?.ok_or(Fallback::NOT_FOUND)?
+    };
     let sec = match section {
         Some(s) => s,
         None => match store::default_section(pool, course.id).await? {
             Some(s) => s,
             // write-safety: default section; Rails' rerun finds it
-            None => store::create_default_section(pool, &course, now).await?,
+            None => {
+                let mut section = store::create_default_section(&active.pool, &owner, now).await?;
+                section.id = active.returned(section.id)?;
+                section.course_id = course.id;
+                section.root_account_id = course.root_account_id;
+                section
+            }
         },
     };
 
@@ -2001,15 +2031,21 @@ pub async fn create(
     let term_overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
     let chain = store::account_chain_ids(pool, course.account_id).await?;
 
-    let mut tx = pool.begin().await?;
+    let user = active.stored(target_user.id)?;
+    let local_section = active.stored(sec.id)?;
+    let local_role = active.stored(role.id)?;
+    let associated = associated_user_id.map(|id| active.stored(id)).transpose()?;
+    let source = temp_source.map(|id| active.stored(id)).transpose()?;
+    let pairing = temp_pairing.map(|id| active.stored(id)).transpose()?;
+    let mut tx = active.pool.begin().await?;
     let existing = store::find_existing_enrollment(
         &mut *tx,
-        course.id,
-        sec.id,
-        target_user.id,
+        local_course,
+        local_section,
+        user,
         &resolved_type,
-        role.id,
-        associated_user_id,
+        local_role,
+        associated,
     )
     .await?;
 
@@ -2042,6 +2078,10 @@ pub async fn create(
         };
         broadcast.plan(&call.ctx, &save).await?;
     }
+    for uid in [Some(target_user.id), associated_user_id, temp_source].into_iter().flatten() {
+        store::ensure_user_shadow(pool, &mut tx, uid, active.stored(uid)?, active.id).await?;
+    }
+    let mut changed = true;
     let (enrollment_id, final_wf_state) = if let Some(ex) = existing {
         let mut wf = ex.workflow_state.clone();
         let mut sec_id = ex.course_section_id;
@@ -2052,50 +2092,56 @@ pub async fn create(
             }
             let needs_change = matches!(ex.workflow_state.as_str(), "completed" | "rejected" | "deleted")
                 || ex.workflow_state != state;
-            if sec_id != sec.id && (needs_change || ex.course_id != course.id) {
-                sec_id = sec.id;
+            if sec_id != local_section && (needs_change || ex.course_id != local_course) {
+                sec_id = local_section;
             }
             if needs_change && wf != state {
                 wf = state.clone();
             }
         }
-        store::update_enrollment_reused(
-            &mut *tx,
-            ex.id,
-            course.id,
-            sec_id,
-            &wf,
-            limit_priv,
-            self_enrolled,
-            start_at,
-            end_at,
-            temp_source,
-            temp_pairing,
-            clear_sis,
-            now,
-        )
-        .await?;
+        changed = ex.workflow_state != wf || ex.course_section_id != sec_id || ex.course_id != local_course
+            || ex.limit_privileges_to_course_section != limit_priv || ex.self_enrolled != self_enrolled
+            || ex.start_at != start_at || ex.end_at != end_at || ex.temporary_enrollment_source_user_id != source
+            || ex.temporary_enrollment_pairing_id != pairing || clear_sis;
+        if changed {
+            store::update_enrollment_reused(
+                &mut *tx,
+                ex.id,
+                local_course,
+                sec_id,
+                &wf,
+                limit_priv,
+                self_enrolled,
+                start_at,
+                end_at,
+                source,
+                pairing,
+                clear_sis,
+                now,
+            )
+            .await?;
+        }
         (ex.id, wf)
     } else {
         let uuid = random_uuid();
         let eid = store::insert_enrollment(
             &mut *tx,
             &NewEnrollment {
-                user_id: target_user.id,
-                course_id: course.id,
+                user_id: user,
+                course_id: local_course,
                 kind: &resolved_type,
                 uuid: &uuid,
                 workflow_state: &state,
-                course_section_id: sec.id,
-                root_account_id: course.root_account_id,
-                role_id: role.id,
-                associated_user_id,
+                course_section_id: local_section,
+                root_account_id: owner.root_account_id,
+                role_id: local_role,
+                associated_user_id: associated,
                 self_enrolled,
                 limit_privileges_to_course_section: limit_priv,
                 start_at,
                 end_at,
-                temporary_enrollment_source_user_id: temp_source,
-                temporary_enrollment_pairing_id: temp_pairing,
+                temporary_enrollment_source_user_id: source,
+                temporary_enrollment_pairing_id: pairing,
             },
             now,
         )
@@ -2115,18 +2161,24 @@ pub async fn create(
         now,
     );
     // a new enrollment's create callback saves a blank state row first
-    for _ in 0..if was.is_none() { 2 } else { 1 } {
-        store::upsert_enrollment_state(&mut *tx, enrollment_id, course.root_account_id, &es_state, es_start, es_until, false, now)
+    for _ in 0..if was.is_none() { 2 } else { usize::from(changed) } {
+        store::upsert_enrollment_state(&mut *tx, enrollment_id, owner.root_account_id, &es_state, es_start, es_until, false, now)
             .await?;
     }
 
     if course.workflow_state == "created" && is_admin_type {
-        store::claim_course(&mut *tx, course.id, now).await?;
+        store::claim_course(&mut *tx, local_course, now).await?;
     }
-    store::ensure_user_account_associations(&mut *tx, target_user.id, &chain, course.root_account_id, now).await?;
-    store::touch_user(&mut *tx, target_user.id, now).await?;
-    if let Some(aid) = associated_user_id {
-        store::touch_user(&mut *tx, aid, now).await?;
+    let gained = if active.id == 0 {
+        store::ensure_user_account_associations(&mut tx, user, &chain, owner.root_account_id, now).await?;
+        0
+    } else {
+        canvas_db::courses_rows::sync_user_account_associations(&mut tx, user, false, now).await?
+    };
+    for uid in [Some(user), associated].into_iter().flatten() {
+        if canvas_core::id::GlobalId(uid).shard() == 0 {
+            store::touch_user(&mut tx, uid, now).await?;
+        }
     }
     // `StudentEnrollment#restore_submissions_and_scores` (after_save; its
     // `delay_if_production` runs inline, as on the test server)
@@ -2134,11 +2186,18 @@ pub async fn create(
         && final_wf_state == "completed"
         && matches!(resolved_type.as_str(), "StudentEnrollment" | "StudentViewEnrollment")
     {
-        store::restore_submissions_and_scores(&mut *tx, course.id, target_user.id, enrollment_id).await?;
+        store::restore_submissions_and_scores(&mut *tx, local_course, user, enrollment_id).await?;
     }
     tx.commit().await?;
-    // write-safety: after_enrollment_saved returns only AFTER_WRITE errors
-    super::callbacks::after_enrollment_saved(pool, &course, enrollment_id, was.as_deref(), now).await?;
+    for uid in [Some(user), associated].into_iter().flatten() {
+        if canvas_core::id::GlobalId(uid).shard() != 0 {
+            let home = active.returned(uid).map_err(Fallback::after_write)?;
+            store::touch_home_user(pool, home, now).await.map_err(Fallback::after_write)?;
+        }
+    }
+    crate::routes::users::sync_new_roots_on(pool, now, user, gained, active.id).await?;
+    super::callbacks::after_enrollment_saved(&active.pool, &owner, enrollment_id, was.as_deref(), now).await?;
+    let enrollment_id = active.returned(enrollment_id).map_err(Fallback::after_write)?;
     broadcast.send(&call.ctx, enrollment_id).await?;
 
     let mut list = render_enrollments_json(&call, &[enrollment_id], Some(course.id), &[], false, None).await.map_err(crate::api::Fallback::after_write)?;
@@ -2387,7 +2446,7 @@ pub async fn destroy(call: Call, raw_course: String, raw_id: String, lang: Optio
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
-    let course = match api_find_course(&call, &raw_course).await? {
+    let course = match enrollment_course(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
@@ -2426,7 +2485,7 @@ pub async fn accept(call: Call, raw_course: String, raw_id: String, lang: Option
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
-    let course = match api_find_course(&call, &raw_course).await? {
+    let course = match enrollment_course(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
@@ -2453,12 +2512,20 @@ pub async fn accept(call: Call, raw_course: String, raw_id: String, lang: Option
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "no current invitation"}))));
     }
     let now = call.ctx.clock.now_naive();
-    if !accept_invited_enrollment(pool, course.id, e.id, now).await? {
+    let owner = canvas_db::shards::ActiveShard::for_parent(call.ctx.app.db.login_pool(), course.id).await?;
+    let course_id = owner.stored(course.id)?;
+    let enrollment_id = owner.stored(e.id)?;
+    let user_id = owner.stored(e.user_id)?;
+    if !accept_invited_enrollment(&owner.pool, course_id, enrollment_id, now).await? {
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "no current invitation"}))));
+    }
+    if canvas_core::id::GlobalId(user_id).shard() != 0 {
+        store::touch_home_user(pool, e.user_id, now).await.map_err(Fallback::after_write)?;
     }
     // `Enrollment.recompute_final_score_in_singleton` (inline outside production)
     if e.kind == "StudentEnrollment" {
-        canvas_db::grade_calculator::recompute_final_score(pool, &[e.user_id], course.id, now, Default::default()).await?;
+        canvas_db::grade_calculator::recompute_final_score(&owner.pool, &[user_id], course_id, now, Default::default())
+            .await.map_err(Fallback::after_write)?;
     }
 
     Ok(call.json(json!({"success": true})))
@@ -2470,7 +2537,7 @@ pub async fn reject(call: Call, raw_course: String, raw_id: String, lang: Option
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
-    let course = match api_find_course(&call, &raw_course).await? {
+    let course = match enrollment_course(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
@@ -2510,7 +2577,7 @@ pub async fn reactivate(call: Call, raw_course: String, raw_id: String, lang: Op
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
-    let course = match api_find_course(&call, &raw_course).await? {
+    let course = match enrollment_course(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
@@ -2722,21 +2789,9 @@ pub async fn last_attended(call: Call, raw_course: String, raw_user: String) -> 
         return Ok(res);
     }
     let pool = call.ctx.app.db.default_pool();
-    let course = if let Some(id) = canvas_core::id::GlobalId::parse(&raw_course)
-        && id.shard() != 0
-    {
-        let Some(id) = canvas_db::shards::relative_id(pool, id.0).await? else {
-            return Ok(call.error(ApiError::NotFound));
-        };
-        let Some(course) = store::scoped_course(pool, id).await?.filter(|c| c.workflow_state != "deleted") else {
-            return Ok(call.error(ApiError::NotFound));
-        };
-        course
-    } else {
-        match api_find_course(&call, &raw_course).await? {
-            Ok(c) => c,
-            Err(res) => return Ok(res),
-        }
+    let course = match enrollment_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
     };
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let scope = GroupScope {

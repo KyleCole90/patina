@@ -5702,7 +5702,7 @@ pub async fn enrollment_side_effects_besides_assignments(
 /// `AbstractAssignment.active.where(context: course).pluck(:id)`
 pub async fn course_active_assignment_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT id FROM public.assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
+        "SELECT id FROM assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
     )
     .bind(course_id)
     .fetch_all(pool)
@@ -5784,7 +5784,7 @@ async fn reconcile_associations(
     ids.sort_unstable();
     ids.dedup();
     let users: Vec<(i64, String, Option<String>)> =
-        sqlx::query_as("SELECT id, workflow_state, preferences FROM public.users WHERE id = ANY($1)")
+        sqlx::query_as("SELECT id, workflow_state, preferences FROM users WHERE id = ANY($1)")
             .bind(&ids)
             .fetch_all(&mut *conn)
             .await?;
@@ -5794,25 +5794,25 @@ async fn reconcile_associations(
     // enrollments (through the section's course and its non-xlisted
     // course), active pseudonyms, active account users
     let mappings: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT e.user_id, c.account_id FROM public.courses c
-           JOIN public.course_sections cs ON cs.course_id = c.id
-           JOIN public.enrollments e ON e.course_section_id = cs.id
+        "SELECT e.user_id, c.account_id FROM courses c
+           JOIN course_sections cs ON cs.course_id = c.id
+           JOIN enrollments e ON e.course_section_id = cs.id
           WHERE e.user_id = ANY($1) AND e.workflow_state NOT IN ('deleted', 'rejected') AND e.type <> 'StudentViewEnrollment'
          UNION
-         SELECT e.user_id, c.account_id FROM public.courses c
-           JOIN public.course_sections cs ON cs.nonxlist_course_id = c.id
-           JOIN public.enrollments e ON e.course_section_id = cs.id
+         SELECT e.user_id, c.account_id FROM courses c
+           JOIN course_sections cs ON cs.nonxlist_course_id = c.id
+           JOIN enrollments e ON e.course_section_id = cs.id
           WHERE e.user_id = ANY($1) AND e.workflow_state NOT IN ('deleted', 'rejected') AND e.type <> 'StudentViewEnrollment'
          UNION
-         SELECT user_id, account_id FROM public.pseudonyms WHERE user_id = ANY($1) AND workflow_state <> 'deleted'
+         SELECT user_id, account_id FROM pseudonyms WHERE user_id = ANY($1) AND workflow_state <> 'deleted'
          UNION
-         SELECT user_id, account_id FROM public.account_users WHERE user_id = ANY($1) AND workflow_state <> 'deleted'",
+         SELECT user_id, account_id FROM account_users WHERE user_id = ANY($1) AND workflow_state <> 'deleted'",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await?;
     let current: Vec<(i64, i64, i64, i32)> =
-        sqlx::query_as("SELECT id, user_id, account_id, depth FROM public.user_account_associations WHERE user_id = ANY($1)")
+        sqlx::query_as("SELECT id, user_id, account_id, depth FROM user_account_associations WHERE user_id = ANY($1)")
             .bind(&ids)
             .fetch_all(&mut *conn)
             .await?;
@@ -5829,7 +5829,7 @@ async fn reconcile_associations(
                 let mut chain = vec![aid];
                 let mut cur = aid;
                 while let Some(parent) = sqlx::query_scalar::<_, Option<i64>>(
-                    "SELECT parent_account_id FROM public.accounts WHERE id = $1 AND root_account_id <> 0",
+                    "SELECT parent_account_id FROM accounts WHERE id = $1 AND root_account_id <> 0",
                 )
                 .bind(cur)
                 .fetch_optional(&mut *conn)
@@ -5869,8 +5869,8 @@ async fn reconcile_associations(
             }
             let Some((now, _)) = insert else { return Ok(None) };
             let root = sqlx::query_scalar::<_, i64>(
-                "INSERT INTO public.user_account_associations (user_id, account_id, root_account_id, depth, created_at, updated_at)
-                 SELECT $1, id, COALESCE(NULLIF(root_account_id, 0), id), $3, $4, $4 FROM public.accounts WHERE id = $2
+                "INSERT INTO user_account_associations (user_id, account_id, root_account_id, depth, created_at, updated_at)
+                 SELECT $1, id, COALESCE(NULLIF(root_account_id, 0), id), $3, $4, $4 FROM accounts WHERE id = $2
                  ON CONFLICT (user_id, account_id) DO NOTHING RETURNING root_account_id",
             )
             .bind(uid)
@@ -5885,20 +5885,20 @@ async fn reconcile_associations(
             if root == Some(aid) {
                 gained_roots += 1;
             } else if root.is_none() {
-                sqlx::query("UPDATE public.user_account_associations SET depth = $3 WHERE user_id = $1 AND account_id = $2 AND depth > $3")
+                sqlx::query("UPDATE user_account_associations SET depth = $3 WHERE user_id = $1 AND account_id = $2 AND depth > $3")
                     .bind(uid).bind(aid).bind(depth).execute(&mut *conn).await?;
             }
         }
     }
     for (id, d) in depth_updates {
-        sqlx::query("UPDATE public.user_account_associations SET depth = $2 WHERE id = $1")
+        sqlx::query("UPDATE user_account_associations SET depth = $2 WHERE id = $1")
             .bind(id)
             .bind(d)
             .execute(&mut *conn)
             .await?;
     }
     if !to_delete.is_empty() {
-        sqlx::query("DELETE FROM public.user_account_associations WHERE id = ANY($1)")
+        sqlx::query("DELETE FROM user_account_associations WHERE id = ANY($1)")
             .bind(&to_delete)
             .execute(&mut *conn)
             .await?;

@@ -13,6 +13,7 @@ use crate::DbConfig;
 #[derive(Clone)]
 pub struct Shards {
     pool: PgPool,
+    login: PgPool,
     // Bound the cache even when requests name arbitrary sets of shards.
     last: Arc<Mutex<Option<Selection>>>,
 }
@@ -33,11 +34,20 @@ impl Shards {
     }
 
     pub fn from_default_pool(pool: PgPool) -> Shards {
-        Shards { pool, last: Arc::default() }
+        Shards { login: pool.clone(), pool, last: Arc::default() }
     }
 
     pub fn default_pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// The original login connection pool, without temporary request views.
+    pub fn login_pool(&self) -> &PgPool {
+        &self.login
+    }
+
+    fn with_views(&self, pool: PgPool) -> Self {
+        Self { pool, login: self.login.clone(), last: Arc::default() }
     }
 
     /// Build a read scope including the requested schemas and the default
@@ -74,7 +84,7 @@ impl Shards {
         if let Some(cached) = last.as_ref()
             && cached.default == default && cached.schemas == schemas
         {
-            return Ok(Some(Self::from_default_pool(cached.pool.clone())));
+            return Ok(Some(self.with_views(cached.pool.clone())));
         }
         let selected: Vec<i64> = schemas.iter().map(|s| s.0).collect();
         let names: Vec<String> = schemas.iter().map(|s| s.1.clone()).collect();
@@ -102,7 +112,7 @@ impl Shards {
             })
             .connect_lazy_with((*self.pool.connect_options()).clone());
         *last = Some(Selection { default, schemas, pool: pool.clone() });
-        Ok(Some(Self::from_default_pool(pool)))
+        Ok(Some(self.with_views(pool)))
     }
 }
 
@@ -281,10 +291,7 @@ fn server_pool(pool: &PgPool, server: Option<&str>) -> Result<PgPool, sqlx::Erro
     Ok(remote)
 }
 
-/// Resolve the registry on the login server *before* starting a transaction.
-/// Explicitly put pg_temp last so request projection views cannot hide
-/// writable tables, and never fall through to public for a missing schema.
-async fn transaction(pool: &PgPool, id: Option<i64>, read_only: bool) -> Result<Transaction, sqlx::Error> {
+async fn destination(pool: &PgPool, id: Option<i64>) -> Result<(PgPool, String), sqlx::Error> {
     let (server, schema): (Option<String>, String) = match id {
         Some(id) => sqlx::query_as(
             r#"SELECT CASE WHEN NOT s."default" AND s.database_server_id IS DISTINCT FROM d.database_server_id
@@ -297,7 +304,60 @@ async fn transaction(pool: &PgPool, id: Option<i64>, read_only: bool) -> Result<
             .fetch_one(pool).await?,
         None => (None, "public".into()),
     };
-    let mut tx = server_pool(pool, server.as_deref())?.begin().await?;
+    Ok((server_pool(pool, server.as_deref())?, schema))
+}
+
+/// A course save spans multiple transactions. Keep the callbacks on the
+/// same server and schema, with IDs relative to that database.
+pub struct ActiveShard {
+    pub pool: PgPool,
+    pub id: i64,
+    login: i64,
+}
+
+impl ActiveShard {
+    pub async fn for_parent(pool: &PgPool, parent: i64) -> Result<Self, sqlx::Error> {
+        let id = GlobalId(parent).shard();
+        if id == 0 {
+            return Ok(Self { pool: pool.clone(), id, login: 0 });
+        }
+        let login = default_shard_id(pool).await?;
+        if login == 0 {
+            return Err(sqlx::Error::RowNotFound);
+        }
+        let (server, schema) = destination(pool, Some(id)).await?;
+        let pool = if schema == "public" {
+            server
+        } else {
+            PgPoolOptions::new().max_connections(4).after_connect(move |conn, _| {
+                let schema = schema.clone();
+                Box::pin(async move {
+                    sqlx::query_scalar::<_, String>(
+                        "SELECT set_config('search_path', quote_ident(nspname) || ', pg_temp', false)
+                           FROM pg_namespace WHERE nspname::text = $1",
+                    ).bind(schema).fetch_one(conn).await?;
+                    Ok(())
+                })
+            }).connect_lazy_with((*server.connect_options()).clone())
+        };
+        Ok(Self { pool, id, login })
+    }
+
+    pub fn stored(&self, id: i64) -> Result<i64, sqlx::Error> {
+        relative_to(id, self.login, self.id)
+    }
+
+    pub fn returned(&self, id: i64) -> Result<i64, sqlx::Error> {
+        relative_to(id, self.id, self.login)
+    }
+}
+
+/// Resolve the registry on the login server *before* starting a transaction.
+/// Explicitly put pg_temp last so request projection views cannot hide
+/// writable tables, and never fall through to public for a missing schema.
+async fn transaction(pool: &PgPool, id: Option<i64>, read_only: bool) -> Result<Transaction, sqlx::Error> {
+    let (server, schema) = destination(pool, id).await?;
+    let mut tx = server.begin().await?;
     if read_only {
         sqlx::query("SET TRANSACTION READ ONLY").execute(&mut *tx).await?;
     }

@@ -42,3 +42,21 @@ seed files followed by the Rails and Rust origins. Use a fresh fixture
 for each run. Only the generated account UUID and its copy in the LTI GUID
 are normalized. The job's shard ID, serialized account key and singleton
 are compared as stored.
+
+## Enrollment HTTP callbacks
+
+Start from the two seeds above, before running oracle.rb or seeding
+attendance. Use a fresh remote course with no default section or student
+shadow and an enrollment sequence starting at 1. Run the same HTTP diff
+with `SHARD_ENROLLMENTS=active`, then `accept`, then `reject`, restoring
+both databases and their sequences before each run. The Rails container
+must be named w28-rails-<slot> and have the same database.yml as the seed.
+
+The open-source User model leaves shadow synchronization to the deployment.
+Without a shadow the Rails insert violates the enrollment user foreign key.
+The diff runs shadow.rb on Rails only, after taking the initial snapshots.
+Rust creates the missing row itself. The comparison covers the complete
+shadow, home user, default section, account associations, delayed job,
+enrollment, state, scores and metadata. It normalizes the generated
+enrollment UUID. Logged-out and unauthorized Rust requests must leave
+both databases unchanged.

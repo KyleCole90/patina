@@ -698,7 +698,7 @@ async fn load_shared_data(
 ) -> Result<Option<SharedData>, sqlx::Error> {
     let Some(course): Option<CourseCalcRow> = sqlx::query_as(
         "SELECT id, root_account_id, enrollment_term_id, group_weighting_scheme
-         FROM public.courses WHERE id = $1 AND workflow_state <> 'deleted'",
+         FROM courses WHERE id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(course_id)
     .fetch_optional(pool)
@@ -709,7 +709,7 @@ async fn load_shared_data(
 
     let groups: Vec<AssignmentGroupCalcRow> = sqlx::query_as(
         "SELECT id, group_weight, rules
-         FROM public.assignment_groups
+         FROM assignment_groups
          WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted'
          ORDER BY position ASC NULLS LAST, name COLLATE public.\"und-u-kn-true\" ASC NULLS LAST, id ASC",
     )
@@ -726,7 +726,7 @@ async fn load_shared_data(
         "SELECT id, assignment_group_id, points_possible,
                 COALESCE(omit_from_final_grade, false) AS omit_from_final_grade,
                 COALESCE(anonymous_grading, false) AS anonymous_grading
-         FROM public.assignments
+         FROM assignments
          WHERE context_id = $1 AND context_type = 'Course'
            AND type = 'Assignment'
            AND workflow_state = 'published'
@@ -748,8 +748,8 @@ async fn load_shared_data(
             // any active unposted submission for an active non-test StudentEnrollment.
             let unposted_anon: HashSet<i64> = sqlx::query_scalar::<_, i64>(
                 "SELECT DISTINCT s.assignment_id
-                 FROM public.submissions s
-                 INNER JOIN public.enrollments e
+                 FROM submissions s
+                 INNER JOIN enrollments e
                    ON e.user_id = s.user_id AND e.course_id = $2
                  WHERE s.assignment_id = ANY($1)
                    AND s.workflow_state <> 'deleted'
@@ -788,7 +788,7 @@ async fn load_batch_data<'a>(
 ) -> Result<Option<BatchData<'a>>, sqlx::Error> {
     let enrollments: Vec<EnrollmentCalcRow> = sqlx::query_as(
         "SELECT id, user_id, workflow_state
-         FROM public.enrollments
+         FROM enrollments
          WHERE course_id = $1 AND user_id = ANY($2) AND workflow_state <> 'deleted'
          ORDER BY id ASC",
     )
@@ -807,7 +807,7 @@ async fn load_batch_data<'a>(
     } else {
         sqlx::query_as(
             "SELECT id, user_id, assignment_id, score, student_entered_score, excused, workflow_state, posted_at
-             FROM public.submissions
+             FROM submissions
              WHERE user_id = ANY($1) AND assignment_id = ANY($2)
                AND workflow_state <> 'deleted'",
         )
@@ -844,7 +844,7 @@ async fn load_gp_scores_by_enrollment(
     let gp_ids: Vec<i64> = periods.iter().map(|p| p.id).collect();
     let rows: Vec<PeriodScoreRow> = sqlx::query_as(
         "SELECT enrollment_id, grading_period_id, current_score, final_score
-         FROM public.scores
+         FROM scores
          WHERE workflow_state = 'active'
            AND enrollment_id = ANY($1)
            AND grading_period_id = ANY($2)",
@@ -973,8 +973,8 @@ async fn load_grading_periods(
 ) -> Result<Vec<GradingPeriodCalcRow>, sqlx::Error> {
     let course_periods: Vec<GradingPeriodCalcRow> = sqlx::query_as(
         "SELECT gp.id, gp.weight, COALESCE(gpg.weighted, false) AS weighted_group
-         FROM public.grading_periods gp
-         INNER JOIN public.grading_period_groups gpg ON gpg.id = gp.grading_period_group_id
+         FROM grading_periods gp
+         INNER JOIN grading_period_groups gpg ON gpg.id = gp.grading_period_group_id
          WHERE gpg.course_id = $1 AND gp.workflow_state = 'active'
          ORDER BY gp.start_date ASC, gp.id ASC",
     )
@@ -987,9 +987,9 @@ async fn load_grading_periods(
 
     sqlx::query_as(
         "SELECT gp.id, gp.weight, COALESCE(gpg.weighted, false) AS weighted_group
-         FROM public.grading_periods gp
-         INNER JOIN public.grading_period_groups gpg ON gpg.id = gp.grading_period_group_id
-         INNER JOIN public.enrollment_terms et ON et.grading_period_group_id = gpg.id
+         FROM grading_periods gp
+         INNER JOIN grading_period_groups gpg ON gpg.id = gp.grading_period_group_id
+         INNER JOIN enrollment_terms et ON et.grading_period_group_id = gpg.id
          WHERE et.id = $1 AND gp.workflow_state = 'active'
          ORDER BY gp.start_date ASC, gp.id ASC",
     )
@@ -1016,17 +1016,17 @@ async fn load_effective_due_dates(
     };
     let sql = format!(
         "WITH models AS (
-            SELECT * FROM public.assignments
+            SELECT * FROM assignments
             WHERE id = ANY($1)
               AND workflow_state <> 'deleted'
               AND context_id = $2 AND context_type = 'Course'
         ),
-        assignment_overrides AS (
+        direct_assignment_overrides AS (
             SELECT o.id, o.assignment_id, o.set_type, o.set_id, o.due_at_overridden,
                    CASE WHEN o.due_at_overridden IS TRUE THEN o.due_at ELSE a.due_at END AS due_at,
                    o.unassign_item
             FROM models a
-            INNER JOIN public.assignment_overrides o ON o.assignment_id = a.id
+            INNER JOIN assignment_overrides o ON o.assignment_id = a.id
             WHERE o.workflow_state = 'active'
         ),
         tags AS (
@@ -1036,18 +1036,18 @@ async fn load_effective_due_dates(
                    dt.context_module_id AS discussion_context_module_id,
                    d.assignment_id AS discussion_assignment_id
             FROM models a
-            LEFT JOIN public.content_tags t ON t.content_id = a.id AND t.content_type = 'Assignment'
-            LEFT JOIN public.quizzes q ON q.assignment_id = a.id
-            LEFT JOIN public.content_tags qt ON qt.content_id = q.id AND qt.content_type = 'Quizzes::Quiz'
-            LEFT JOIN public.discussion_topics d ON d.assignment_id = a.id
-            LEFT JOIN public.content_tags dt ON dt.content_id = d.id AND dt.content_type = 'DiscussionTopic'
+            LEFT JOIN content_tags t ON t.content_id = a.id AND t.content_type = 'Assignment'
+            LEFT JOIN quizzes q ON q.assignment_id = a.id
+            LEFT JOIN content_tags qt ON qt.content_id = q.id AND qt.content_type = 'Quizzes::Quiz'
+            LEFT JOIN discussion_topics d ON d.assignment_id = a.id
+            LEFT JOIN content_tags dt ON dt.content_id = d.id AND dt.content_type = 'DiscussionTopic'
             WHERE COALESCE(t.tag_type, qt.tag_type, dt.tag_type) = 'context_module'
               AND COALESCE(t.workflow_state, qt.workflow_state, dt.workflow_state) <> 'deleted'
         ),
         modules AS (
             SELECT a.id AS item_assignment_id, m.id
             FROM models a, tags t
-            INNER JOIN public.context_modules m ON m.id = COALESCE(t.context_module_id, t.quiz_context_module_id, t.discussion_context_module_id)
+            INNER JOIN context_modules m ON m.id = COALESCE(t.context_module_id, t.quiz_context_module_id, t.discussion_context_module_id)
             WHERE m.workflow_state <> 'deleted'
               AND a.id = COALESCE(t.content_id, t.quiz_assignment_id, t.discussion_assignment_id)
         ),
@@ -1055,13 +1055,13 @@ async fn load_effective_due_dates(
             SELECT o.id, a.id AS assignment_id, o.set_type, o.set_id, FALSE AS due_at_overridden,
                    a.due_at, o.unassign_item
             FROM models a, tags t, modules m
-            INNER JOIN public.assignment_overrides o ON o.context_module_id = m.id
+            INNER JOIN assignment_overrides o ON o.context_module_id = m.id
             WHERE o.workflow_state = 'active'
               AND m.id = COALESCE(t.context_module_id, t.quiz_context_module_id, t.discussion_context_module_id)
               AND a.id = COALESCE(t.content_id, t.quiz_assignment_id, t.discussion_assignment_id)
         ),
         overrides AS (
-            SELECT * FROM assignment_overrides
+            SELECT * FROM direct_assignment_overrides
             UNION ALL
             SELECT * FROM module_overrides
         ),
@@ -1071,7 +1071,7 @@ async fn load_effective_due_dates(
                    o.due_at, o.set_type AS override_type, o.due_at_overridden,
                    o.unassign_item, 1 AS priority
             FROM overrides o
-            INNER JOIN public.assignment_override_students os ON os.assignment_override_id = o.id
+            INNER JOIN assignment_override_students os ON os.assignment_override_id = o.id
               AND os.workflow_state = 'active'
             WHERE o.set_type = 'ADHOC' AND os.user_id = ANY($3)
         ),
@@ -1081,8 +1081,8 @@ async fn load_effective_due_dates(
                    o.due_at, o.set_type AS override_type, o.due_at_overridden,
                    o.unassign_item, 2 AS priority
             FROM overrides o
-            INNER JOIN public.groups g ON g.id = o.set_id
-            INNER JOIN public.group_memberships gm ON gm.group_id = g.id
+            INNER JOIN groups g ON g.id = o.set_id
+            INNER JOIN group_memberships gm ON gm.group_id = g.id
             WHERE o.set_type = 'Group' AND g.workflow_state <> 'deleted'
               AND gm.workflow_state = 'accepted' AND gm.user_id = ANY($3)
         ),
@@ -1092,8 +1092,8 @@ async fn load_effective_due_dates(
                    o.due_at, o.set_type AS override_type, o.due_at_overridden,
                    o.unassign_item, 2 AS priority
             FROM overrides o
-            INNER JOIN public.course_sections s ON s.id = o.set_id
-            INNER JOIN public.enrollments e ON e.course_section_id = s.id
+            INNER JOIN course_sections s ON s.id = o.set_id
+            INNER JOIN enrollments e ON e.course_section_id = s.id
             WHERE o.set_type = 'CourseSection' AND s.workflow_state <> 'deleted'
               AND e.workflow_state NOT IN ('rejected', 'deleted')
               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
@@ -1105,7 +1105,7 @@ async fn load_effective_due_dates(
                    o.due_at, o.set_type AS override_type, o.due_at_overridden,
                    o.unassign_item, 2 AS priority
             FROM overrides o
-            INNER JOIN public.enrollments e ON e.course_id = o.set_id
+            INNER JOIN enrollments e ON e.course_id = o.set_id
             WHERE o.set_type = 'Course'
               AND e.workflow_state NOT IN ('rejected', 'deleted')
               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
@@ -1117,7 +1117,7 @@ async fn load_effective_due_dates(
                    a.due_at, 'Everyone Else'::varchar AS override_type, FALSE AS due_at_overridden,
                    FALSE AS unassign_item, 3 AS priority
             FROM models a
-            INNER JOIN public.enrollments e ON e.course_id = a.context_id
+            INNER JOIN enrollments e ON e.course_id = a.context_id
             WHERE e.workflow_state NOT IN ('rejected', 'deleted')
               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
               AND e.user_id = ANY($3)
@@ -1126,7 +1126,7 @@ async fn load_effective_due_dates(
                     SELECT 1 FROM modules m WHERE m.item_assignment_id = a.id AND m.id IS NOT NULL
                   ) OR EXISTS (
                     SELECT 1 FROM tags t, modules m
-                    LEFT JOIN public.assignment_overrides o ON o.context_module_id = m.id AND o.workflow_state = 'active'
+                    LEFT JOIN assignment_overrides o ON o.context_module_id = m.id AND o.workflow_state = 'active'
                     WHERE o.context_module_id IS NULL
                       AND a.id = COALESCE(t.content_id, t.quiz_assignment_id, t.discussion_assignment_id)
                       AND m.id = COALESCE(t.context_module_id, t.quiz_context_module_id, t.discussion_context_module_id)
@@ -1173,10 +1173,10 @@ async fn load_effective_due_dates(
                 gpg.course_id,
                 gpg.account_id
             FROM models a
-            INNER JOIN public.courses c ON c.id = a.context_id
-            INNER JOIN public.enrollment_terms term ON c.enrollment_term_id = term.id
-            LEFT OUTER JOIN public.grading_period_groups gpg ON gpg.course_id = c.id OR gpg.id = term.grading_period_group_id
-            LEFT OUTER JOIN public.grading_periods gp ON gp.grading_period_group_id = gpg.id
+            INNER JOIN courses c ON c.id = a.context_id
+            INNER JOIN enrollment_terms term ON c.enrollment_term_id = term.id
+            LEFT OUTER JOIN grading_period_groups gpg ON gpg.course_id = c.id OR gpg.id = term.grading_period_group_id
+            LEFT OUTER JOIN grading_periods gp ON gp.grading_period_group_id = gpg.id
             WHERE gpg.workflow_state = 'active' AND gp.workflow_state = 'active'
         ),
         applied_grading_periods AS (
@@ -1236,11 +1236,11 @@ fn compute_and_save_branch<'a>(
             // Soft-delete any stale grading period scores
             if shared.periods.is_empty() {
                 sqlx::query(
-                    "UPDATE public.scores SET workflow_state = 'deleted'
+                    "UPDATE scores SET workflow_state = 'deleted'
                      WHERE workflow_state = 'active'
                        AND grading_period_id IS NOT NULL
                        AND enrollment_id IN (
-                         SELECT id FROM public.enrollments
+                         SELECT id FROM enrollments
                          WHERE user_id = ANY($1) AND course_id = $2
                        )",
                 )
@@ -1251,12 +1251,12 @@ fn compute_and_save_branch<'a>(
             } else {
                 let gp_ids: Vec<i64> = shared.periods.iter().map(|p| p.id).collect();
                 sqlx::query(
-                    "UPDATE public.scores SET workflow_state = 'deleted'
+                    "UPDATE scores SET workflow_state = 'deleted'
                      WHERE workflow_state = 'active'
                        AND grading_period_id IS NOT NULL
                        AND NOT (grading_period_id = ANY($3))
                        AND enrollment_id IN (
-                         SELECT id FROM public.enrollments
+                         SELECT id FROM enrollments
                          WHERE user_id = ANY($1) AND course_id = $2
                        )",
                 )
@@ -1737,7 +1737,7 @@ async fn save_scores_in_tx(
     let is_course_score = grading_period_id.is_none();
 
     let sql = format!(
-        "INSERT INTO public.scores (
+        "INSERT INTO scores (
             enrollment_id, grading_period_id,
             {cs_col}, {fs_col}, {cp_col}, {fp_col},
             course_score, root_account_id, created_at, updated_at
@@ -1758,7 +1758,7 @@ async fn save_scores_in_tx(
                    (x->>4)::float8 AS fp
             FROM jsonb_array_elements($5::jsonb) x
          ) j
-         INNER JOIN public.enrollments e ON j.enrollment_id = e.id
+         INNER JOIN enrollments e ON j.enrollment_id = e.id
          ORDER BY e.id
          ON CONFLICT {conflict_target}
          DO UPDATE SET
@@ -1770,12 +1770,12 @@ async fn save_scores_in_tx(
             root_account_id = excluded.root_account_id,
             workflow_state = COALESCE(NULLIF(excluded.workflow_state, 'deleted'), 'active')
          WHERE
-            public.scores.{cs_col} IS DISTINCT FROM excluded.{cs_col}
-            OR public.scores.{fs_col} IS DISTINCT FROM excluded.{fs_col}
-            OR public.scores.{cp_col} IS DISTINCT FROM excluded.{cp_col}
-            OR public.scores.{fp_col} IS DISTINCT FROM excluded.{fp_col}
-            OR public.scores.root_account_id IS DISTINCT FROM excluded.root_account_id
-            OR public.scores.workflow_state IS DISTINCT FROM COALESCE(NULLIF(excluded.workflow_state, 'deleted'), 'active')"
+            scores.{cs_col} IS DISTINCT FROM excluded.{cs_col}
+            OR scores.{fs_col} IS DISTINCT FROM excluded.{fs_col}
+            OR scores.{cp_col} IS DISTINCT FROM excluded.{cp_col}
+            OR scores.{fp_col} IS DISTINCT FROM excluded.{fp_col}
+            OR scores.root_account_id IS DISTINCT FROM excluded.root_account_id
+            OR scores.workflow_state IS DISTINCT FROM COALESCE(NULLIF(excluded.workflow_state, 'deleted'), 'active')"
     );
     sqlx::query(&sql)
         .bind(grading_period_id)
@@ -1801,25 +1801,25 @@ async fn save_scores_in_tx(
         }
         for (eid, details) in meta_entries {
             let meta_sql = if grading_period_id.is_some() {
-                "INSERT INTO public.score_metadata (score_id, calculation_details, created_at, updated_at)
+                "INSERT INTO score_metadata (score_id, calculation_details, created_at, updated_at)
                  SELECT s.id, CAST($3 AS json), $4, $4
-                 FROM public.scores s
+                 FROM scores s
                  WHERE s.enrollment_id = $1 AND s.assignment_group_id IS NULL AND s.grading_period_id = $2
                  ON CONFLICT (score_id) DO UPDATE SET
                    calculation_details = excluded.calculation_details,
                    updated_at = excluded.updated_at
-                 WHERE public.score_metadata.calculation_details #>> '{current,dropped}' IS DISTINCT FROM excluded.calculation_details #>> '{current,dropped}'
-                    OR public.score_metadata.calculation_details #>> '{final,dropped}' IS DISTINCT FROM excluded.calculation_details #>> '{final,dropped}'"
+                 WHERE score_metadata.calculation_details #>> '{current,dropped}' IS DISTINCT FROM excluded.calculation_details #>> '{current,dropped}'
+                    OR score_metadata.calculation_details #>> '{final,dropped}' IS DISTINCT FROM excluded.calculation_details #>> '{final,dropped}'"
             } else {
-                "INSERT INTO public.score_metadata (score_id, calculation_details, created_at, updated_at)
+                "INSERT INTO score_metadata (score_id, calculation_details, created_at, updated_at)
                  SELECT s.id, CAST($3 AS json), $4, $4
-                 FROM public.scores s
+                 FROM scores s
                  WHERE s.enrollment_id = $1 AND s.assignment_group_id IS NULL AND s.course_score IS TRUE AND ($2::bigint IS NULL)
                  ON CONFLICT (score_id) DO UPDATE SET
                    calculation_details = excluded.calculation_details,
                    updated_at = excluded.updated_at
-                 WHERE public.score_metadata.calculation_details #>> '{current,dropped}' IS DISTINCT FROM excluded.calculation_details #>> '{current,dropped}'
-                    OR public.score_metadata.calculation_details #>> '{final,dropped}' IS DISTINCT FROM excluded.calculation_details #>> '{final,dropped}'"
+                 WHERE score_metadata.calculation_details #>> '{current,dropped}' IS DISTINCT FROM excluded.calculation_details #>> '{current,dropped}'
+                    OR score_metadata.calculation_details #>> '{final,dropped}' IS DISTINCT FROM excluded.calculation_details #>> '{final,dropped}'"
             };
             sqlx::query(meta_sql)
                 .bind(eid)
@@ -1875,7 +1875,7 @@ async fn save_scores_in_tx(
 
         if !ag_first {
             let ag_sql = format!(
-                "INSERT INTO public.scores (
+                "INSERT INTO scores (
                     enrollment_id, assignment_group_id,
                     {cs_col}, {fs_col}, {cp_col}, {fp_col},
                     course_score, root_account_id, created_at, updated_at
@@ -1907,12 +1907,12 @@ async fn save_scores_in_tx(
                     root_account_id = excluded.root_account_id,
                     workflow_state = COALESCE(NULLIF(excluded.workflow_state, 'deleted'), 'active')
                  WHERE
-                    public.scores.{cs_col} IS DISTINCT FROM excluded.{cs_col}
-                    OR public.scores.{fs_col} IS DISTINCT FROM excluded.{fs_col}
-                    OR public.scores.{cp_col} IS DISTINCT FROM excluded.{cp_col}
-                    OR public.scores.{fp_col} IS DISTINCT FROM excluded.{fp_col}
-                    OR public.scores.root_account_id IS DISTINCT FROM excluded.root_account_id
-                    OR public.scores.workflow_state IS DISTINCT FROM COALESCE(NULLIF(excluded.workflow_state, 'deleted'), 'active')"
+                    scores.{cs_col} IS DISTINCT FROM excluded.{cs_col}
+                    OR scores.{fs_col} IS DISTINCT FROM excluded.{fs_col}
+                    OR scores.{cp_col} IS DISTINCT FROM excluded.{cp_col}
+                    OR scores.{fp_col} IS DISTINCT FROM excluded.{fp_col}
+                    OR scores.root_account_id IS DISTINCT FROM excluded.root_account_id
+                    OR scores.workflow_state IS DISTINCT FROM COALESCE(NULLIF(excluded.workflow_state, 'deleted'), 'active')"
             );
             sqlx::query(&ag_sql)
                 .bind(shared.course.root_account_id)
@@ -1924,15 +1924,15 @@ async fn save_scores_in_tx(
             if ignore_muted {
                 for (eid, gid, details) in ag_meta {
                     sqlx::query(
-                        "INSERT INTO public.score_metadata (score_id, calculation_details, created_at, updated_at)
+                        "INSERT INTO score_metadata (score_id, calculation_details, created_at, updated_at)
                          SELECT s.id, CAST($3 AS json), $4, $4
-                         FROM public.scores s
+                         FROM scores s
                          WHERE s.enrollment_id = $1 AND s.assignment_group_id = $2
                          ON CONFLICT (score_id) DO UPDATE SET
                            calculation_details = excluded.calculation_details,
                            updated_at = excluded.updated_at
-                         WHERE public.score_metadata.calculation_details #>> '{current,dropped}' IS DISTINCT FROM excluded.calculation_details #>> '{current,dropped}'
-                            OR public.score_metadata.calculation_details #>> '{final,dropped}' IS DISTINCT FROM excluded.calculation_details #>> '{final,dropped}'",
+                         WHERE score_metadata.calculation_details #>> '{current,dropped}' IS DISTINCT FROM excluded.calculation_details #>> '{current,dropped}'
+                            OR score_metadata.calculation_details #>> '{final,dropped}' IS DISTINCT FROM excluded.calculation_details #>> '{final,dropped}'",
                     )
                     .bind(eid)
                     .bind(gid)

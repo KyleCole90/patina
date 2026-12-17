@@ -35,7 +35,23 @@ for actor in ("admin", "sub_admin", "teacher", None):
 
 remote_pg = os.environ.get("SHARD_POSTGRES")
 login_pg = gate_db.PG
-if remote_pg:
+enrollment_gate = os.environ.get("SHARD_ENROLLMENTS")
+if enrollment_gate:
+    assert remote_pg == f"w28-postgres-{slot}"
+    path = f"courses/{base + more['course']}/enrollments"
+    invitation = enrollment_gate in ("accept", "reject")
+    state = "invited" if invitation else "active"
+    create = path + f"?enrollment[user_id]={seed['s1']}&enrollment[enrollment_state]={state}"
+    cases = [(actor, create, "POST") for actor in (None, "admin", "sub_admin", "sub_admin")]
+    enrollment = f"{path}/{base + 1}"
+    if invitation:
+        task = "conclude" if enrollment_gate == "accept" else "delete"
+        cases.append(("s1", f"{enrollment}/{enrollment_gate}", "POST"))
+        cases.append(("sub_admin", f"{enrollment}?task={task}", "DELETE"))
+    else:
+        cases.append(("sub_admin", f"{enrollment}?task=deactivate", "DELETE"))
+        cases.append(("sub_admin", f"{enrollment}/reactivate", "PUT"))
+elif remote_pg:
     assert remote_pg == f"w28-postgres-{slot}"
     for actor in (None, "admin", "sub_admin"):
         cases.extend([
@@ -61,6 +77,14 @@ def snapshot():
     remote_dump = remote_snapshot().replace("COPY canvas_test_shard_1.", "COPY public.")
     rows = gate_db.tables(remote_dump)
     if remote_pg:
+        if enrollment_gate and "enrollments" in rows:
+            columns, enrollments = rows["enrollments"]
+            for i, row in enumerate(enrollments):
+                fields = row.split("\t")
+                uuid = columns.split(", ").index("uuid")
+                assert len(fields[uuid]) == 40
+                fields[uuid] = "<uuid>"
+                enrollments[i] = "\t".join(fields)
         columns, accounts = rows["accounts"]
         uuid = columns.split(", ").index("uuid")
         for index, row in enumerate(accounts):
@@ -84,7 +108,7 @@ def send(server, actor, path, method="GET"):
     body = r.read()
     try:
         body = json.loads(body)
-        if method == "POST" and r.status == 200:
+        if not enrollment_gate and method == "POST" and r.status == 200:
             assert len(body["uuid"]) == 40
             body["uuid"] = "<uuid>"
     except ValueError:
@@ -95,11 +119,20 @@ def send(server, actor, path, method="GET"):
 initial = gate_db.snapshot(db)
 remote_initial = remote_snapshot() if remote_pg else None
 before = snapshot()
+if enrollment_gate:
+    shadow = Path(__file__).resolve().parents[1] / "w28-gaps-shard/shadow.rb"
+    subprocess.run(["docker", "exec", "-i", "-e", "DISABLE_SPRING=1", f"w28-rails-{slot}",
+                    "bin/rails", "runner", "-"], input=shadow.read_bytes(), check=True)
 rails = [send(sys.argv[3], *case)[0] for case in cases]
 after = snapshot()
 if remote_pg:
     assert rails[-1][0] == 200 and rails[-1][2]["id"] // 10**13 == seed["shard1"]
-    assert before["remote_accounts"] != after["remote_accounts"]
+    if enrollment_gate:
+        assert [r[0] for r in rails] == [401, 403, 200, 200, 200, 200], rails
+        assert before["remote_users"] != after["remote_users"]
+        assert "remote_enrollments" not in before and "remote_enrollments" in after
+    else:
+        assert before["remote_accounts"] != after["remote_accounts"]
     gate_db.PG = remote_pg
     try:
         gate_db.restore(db, remote_initial)
@@ -113,6 +146,8 @@ gate_db.restore(db, initial, str(slot + 1))
 failed = 0
 for case, expected in zip(cases, rails):
     actual, headers = send(sys.argv[4], *case)
+    if enrollment_gate and expected[0] in (401, 403):
+        assert snapshot() == before, "Unauthorized enrollment changed database rows"
     server = served_by(headers)
     ok = expected == actual and server == "rust"
     print("PASS" if ok else "FAIL", *case, expected[0], actual[0], server)

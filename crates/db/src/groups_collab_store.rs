@@ -2741,8 +2741,8 @@ pub async fn list_context_conferences(
             "SELECT wc.id, wc.title, wc.conference_type, wc.conference_key, wc.context_id, wc.context_type, \
                     wc.user_id, wc.started_at, wc.description, wc.duration, wc.created_at, wc.updated_at, \
                     wc.ended_at, wc.start_at, wc.end_at, wc.type AS kind, wc.settings, wc.root_account_id \
-             FROM public.web_conferences wc \
-             INNER JOIN public.web_conference_participants wcp ON wcp.web_conference_id = wc.id \
+             FROM web_conferences wc \
+             INNER JOIN web_conference_participants wcp ON wcp.web_conference_id = wc.id \
              WHERE wc.context_type = $1 AND wc.context_id = $2 \
                AND wc.conference_type = ANY($3) AND wcp.user_id = $4 \
              ORDER BY wc.created_at DESC, wc.id DESC",
@@ -2758,7 +2758,7 @@ pub async fn list_context_conferences(
             "SELECT wc.id, wc.title, wc.conference_type, wc.conference_key, wc.context_id, wc.context_type, \
                     wc.user_id, wc.started_at, wc.description, wc.duration, wc.created_at, wc.updated_at, \
                     wc.ended_at, wc.start_at, wc.end_at, wc.type AS kind, wc.settings, wc.root_account_id \
-             FROM public.web_conferences wc \
+             FROM web_conferences wc \
              WHERE wc.context_type = $1 AND wc.context_id = $2 \
                AND wc.conference_type = ANY($3) \
              ORDER BY wc.created_at DESC, wc.id DESC",
@@ -3875,7 +3875,7 @@ pub async fn upsert_conference_participant(
     now: NaiveDateTime,
 ) -> Result<(), Error> {
     let updated = sqlx::query(
-        "UPDATE public.web_conference_participants SET participation_type = $3, updated_at = $4 \
+        "UPDATE web_conference_participants SET participation_type = $3, updated_at = $4 \
          WHERE web_conference_id = $1 AND user_id = $2 AND participation_type IS DISTINCT FROM $3",
     )
     .bind(conference_id)
@@ -3886,7 +3886,7 @@ pub async fn upsert_conference_participant(
     .await?
     .rows_affected();
     let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.web_conference_participants WHERE web_conference_id = $1 AND user_id = $2)",
+        "SELECT EXISTS(SELECT 1 FROM web_conference_participants WHERE web_conference_id = $1 AND user_id = $2)",
     )
     .bind(conference_id)
     .bind(user_id)
@@ -3894,7 +3894,7 @@ pub async fn upsert_conference_participant(
     .await?;
     if updated == 0 && !exists {
         sqlx::query(
-            "INSERT INTO public.web_conference_participants \
+            "INSERT INTO web_conference_participants \
              (user_id, web_conference_id, participation_type, created_at, updated_at, root_account_id) \
              VALUES ($1, $2, $3, $4, $4, $5)",
         )

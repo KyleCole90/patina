@@ -86,7 +86,30 @@ pub async fn transition(
     zone: &crate::routes::calendar::tz::CalTz,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
-    transition_with_due_dates(pool, course, e, event, zone, now, true).await
+    let owner = canvas_db::shards::ActiveShard::for_parent(pool, course.id).await?;
+    if owner.id == 0 {
+        return transition_with_due_dates(pool, course, e, event, zone, now, true).await;
+    }
+    let course = store::scoped_course(&owner.pool, owner.stored(course.id)?).await?.ok_or(Fallback::NOT_FOUND)?;
+    let row = store::enrollment_in_course(&owner.pool, course.id, owner.stored(e.id)?)
+        .await?.ok_or(Fallback::NOT_FOUND)?;
+    transition_with_due_dates(&owner.pool, &course, &row, event, zone, now, true).await?;
+    if canvas_core::id::GlobalId(row.user_id).shard() != 0 && row.workflow_state != event.to_state() {
+        store::touch_home_user(pool, e.user_id, now).await.map_err(Fallback::after_write)?;
+        if event == Event::Destroy {
+            // Non-incremental User#update_account_associations activates
+            // the primary user shard, never the course's user shadow.
+            let fake = crate::auth::is_fake_student(pool, e.user_id).await.map_err(Fallback::after_write)?;
+            let mut home = canvas_db::shards::WriteScope::for_parent(pool, e.user_id)
+                .await.map_err(Fallback::after_write)?;
+            let user = home.stored(e.user_id).map_err(Fallback::after_write)?;
+            let gained = canvas_db::courses_rows::sync_user_account_associations(&mut home.tx, user, fake, now)
+                .await.map_err(Fallback::after_write)?;
+            home.tx.commit().await.map_err(Fallback::after_write)?;
+            crate::routes::users::sync_new_roots_at(pool, now, user, gained).await?;
+        }
+    }
+    Ok(())
 }
 
 /// User#delete_enrollments suspends the per-enrollment due date callback
@@ -204,7 +227,7 @@ pub async fn transition_with_due_dates(
         if event == Event::Destroy && changed {
             store::soft_delete_enrollment_scores(&mut tx, e.id, now).await?;
         }
-        if changed {
+        if changed && canvas_core::id::GlobalId(e.user_id).shard() == 0 {
             store::touch_user(&mut tx, e.user_id, now).await?;
         }
         Ok::<_, canvas_db::Error>(())
@@ -212,7 +235,7 @@ pub async fn transition_with_due_dates(
     w.await.map_err(Fallback::after_write)?;
     let mut gained = 0;
     let mut observer_gains: Vec<(i64, usize)> = Vec::new();
-    if event == Event::Destroy && changed {
+    if event == Event::Destroy && changed && canvas_core::id::GlobalId(e.user_id).shard() == 0 {
         // `user.update_account_associations`
         gained = canvas_db::courses_rows::sync_user_account_associations(&mut tx, e.user_id, fake, now)
             .await

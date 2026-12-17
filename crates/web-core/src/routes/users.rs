@@ -65,11 +65,25 @@ pub async fn sync_new_roots(call: &Call, uid: i64, gained: usize) -> Result<(), 
 
 /// [`sync_new_roots`] outside a request.
 pub async fn sync_new_roots_at(pool: &canvas_db::PgPool, now: chrono::NaiveDateTime, uid: i64, gained: usize) -> Result<(), Fallback> {
+    if gained == 0 {
+        return Ok(());
+    }
+    let shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
+    sync_new_roots_on(pool, now, uid, gained, shard).await
+}
+
+pub async fn sync_new_roots_on(
+    pool: &canvas_db::PgPool,
+    now: chrono::NaiveDateTime,
+    uid: i64,
+    gained: usize,
+    shard: i64,
+) -> Result<(), Fallback> {
     if gained > 0 && canvas_db::settings::get(pool, "sync_root_account_ids_on_user_records")
         .await.map_err(Fallback::after_write)?.is_none_or(|v| v == "true")
     {
         for _ in 0..gained {
-            merge::enqueue_at(pool, now, merge::root_ids_job(uid), 5).await.map_err(Fallback::after_write)?;
+            merge::enqueue_on_shard(pool, now, merge::root_ids_job(uid), 5, shard).await.map_err(Fallback::after_write)?;
         }
     }
     Ok(())
