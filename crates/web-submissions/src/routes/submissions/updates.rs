@@ -3544,3 +3544,13 @@ async fn store_comment_file(
     }
     Ok(id)
 }
+
+/// Submission.process_bulk_update uses the same rubric criterion keys as the API.
+pub fn job_rubric_ratings(
+    raw: Option<&str>,
+    params: &indexmap::IndexMap<String, Param>,
+    extra_credit: bool,
+) -> Result<(Vec<canvas_core::yaml::RubyValue>, Option<f64>, bool, bool, bool), Fallback> {
+    let criteria = parse_api_rubric_criteria(raw)?;
+    Ok(build_api_rubric_ratings(&criteria, params, extra_credit))
+}

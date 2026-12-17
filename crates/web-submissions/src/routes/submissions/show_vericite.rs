@@ -45,7 +45,7 @@ fn get<'a>(h: &'a Yaml, key: &str) -> Option<&'a Yaml> {
     }
 }
 
-fn get_sym<'a>(h: &'a Yaml, key: &str) -> Option<&'a Yaml> {
+pub(super) fn get_sym<'a>(h: &'a Yaml, key: &str) -> Option<&'a Yaml> {
     match h {
         Yaml::Hash(e) => e
             .iter()
@@ -103,11 +103,11 @@ fn as_i64(v: &Yaml) -> Option<i64> {
     }
 }
 
-fn truthy(v: Option<&Yaml>) -> bool {
+pub(super) fn truthy(v: Option<&Yaml>) -> bool {
     !matches!(v, None | Some(Yaml::Nil) | Some(Yaml::Bool(false)))
 }
 
-fn stale(asset: &Yaml, now: i64) -> bool {
+pub(super) fn stale(asset: &Yaml, now: i64) -> bool {
     get_sym(asset, "similarity_score_time").and_then(as_i64).is_some_and(|t| now.saturating_sub(t) > 1200)
         && get_sym(asset, "similarity_score_check_time").and_then(as_i64).is_none_or(|t| now.saturating_sub(t) > 20)
 }

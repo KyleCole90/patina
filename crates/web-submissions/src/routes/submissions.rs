@@ -24,12 +24,14 @@ mod plagiarism;
 mod show_vericite;
 mod support_helpers;
 mod turnitin_repair;
+pub use turnitin_repair::plagiarism_jobs;
 mod what_if;
 pub(crate) mod previews;
 pub(crate) mod read_state;
 mod reads;
 pub(crate) mod turnitin_resubmit;
 mod updates;
+pub use updates::job_rubric_ratings;
 use std::collections::BTreeSet;
 
 use axum::Router;

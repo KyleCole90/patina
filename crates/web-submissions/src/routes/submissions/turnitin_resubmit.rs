@@ -13,7 +13,7 @@ use crate::api::{Call, Fallback};
 use crate::routes::lti::tool_finder::{self, Match};
 
 /// `Attachment::TURNITINABLE_MIME_TYPES`.
-const TURNITINABLE_MIME_TYPES: &[&str] = &[
+pub(super) const TURNITINABLE_MIME_TYPES: &[&str] = &[
     "application/msword",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "application/pdf",

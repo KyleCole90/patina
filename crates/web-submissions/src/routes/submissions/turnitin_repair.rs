@@ -51,7 +51,19 @@ impl Client {
         call: &Call,
         fid: &str,
         fcmd: &str,
+        params: Params,
+    ) -> Result<String, Fallback> {
+        self.send_as(call, fid, fcmd, params, None, None).await
+    }
+
+    async fn send_as(
+        &self,
+        call: &Call,
+        fid: &str,
+        fcmd: &str,
         mut params: Params,
+        student: Option<i64>,
+        upload: Option<(String, Vec<u8>)>,
     ) -> Result<String, Fallback> {
         let now = call.ctx.clock.now_naive();
         let pool = call.ctx.app.db.default_pool();
@@ -75,10 +87,35 @@ impl Client {
             ("uem", format!("{course}@null.instructure.example.com")),
             ("ufn", row.name.clone()),
             ("uln", "Course".into()),
-            ("cid", course),
+            ("cid", course.clone()),
             ("ctl", row.name.clone()),
         ]);
-        if fid != "2" {
+        if let Some(user) = student {
+            let (_, name) = canvas_db::submissions_rows::find_active_user_name(pool, user)
+                .await?
+                .ok_or(Fallback::NOT_FOUND)?;
+            let email = canvas_db::courses_rows::user_primary_email(pool, user)
+                .await?
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("user_{user}@null.instructure.example.com"));
+            let mut parts = name.trim().splitn(2, char::is_whitespace);
+            let first = parts.next().unwrap_or_default();
+            let last = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Student");
+            params.retain(|(k, _)| !matches!(*k, "utp" | "uid" | "uem" | "ufn" | "uln"));
+            params.extend([
+                ("utp", "1".into()),
+                ("tem", format!("{course}@null.instructure.example.com")),
+                ("uid", format!("{}_user_{user}", self.account)),
+                ("uem", email),
+                ("ufn", first.into()),
+                ("uln", last.into()),
+            ]);
+        }
+        if !matches!(fid, "2" | "3") {
             let assignment = row
                 .assignment_tii_id
                 .unwrap_or(crate::routes::speedgrader::common::global_id(pool, row.id).await?);
@@ -87,7 +124,7 @@ impl Client {
         }
         params.push(("md5", request_md5(&params, &self.secret)));
         let url = format!("https://{}/api.asp", self.host);
-        let response = if fid == "4" {
+        let response = if matches!(fid, "4" | "5") {
             let boundary = crate::routes::auth::crypto::random_hex(32);
             let ct = format!("multipart/form-data; boundary={boundary}");
             let mut body = String::new();
@@ -95,8 +132,15 @@ impl Client {
                 let value = cgi_escape_tii(&value).replace('+', "%20");
                 body.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n"));
             }
-            body.push_str(&format!("--{boundary}--\r\n"));
-            crate::canvas_http::post_with_headers(&url, &[("Content-Type", &ct)], body.as_bytes()).await
+            let mut body = body.into_bytes();
+            if let Some((name, bytes)) = upload {
+                let name = cgi_escape_tii(&name);
+                body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"pdata\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
+                body.extend(bytes);
+                body.extend_from_slice(b"\r\n");
+            }
+            body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+            crate::canvas_http::post_with_headers(&url, &[("Content-Type", &ct)], &body).await
         } else {
             let query: String = params.iter().map(|(k, v)| format!("&{k}={}", cgi_escape_tii(v))).collect();
             crate::canvas_http::get_with_headers(&format!("{url}?{query}"), &[]).await
@@ -328,44 +372,7 @@ pub(super) async fn check_status(call: &Call, row: &db::Repair) -> Result<(), Fa
             let Some(oid) = asset.get("object_id").and_then(Y::as_str) else {
                 continue;
             };
-            client.ensure_ids(call, ID_LEAD).await?;
-            let raw = client
-                .send(call, "6", "2", vec![("oid", oid.to_owned())])
-                .await?;
-            let doc = roxmltree::Document::parse(&raw).ok();
-            let score = |name: &str| {
-                doc.as_ref()?
-                    .descendants()
-                    .find(|n| n.has_tag_name(name))?
-                    .text()?
-                    .parse::<f64>()
-                    .ok()
-            };
-            let Some(similarity) = score("originalityscore") else {
-                retry = true;
-                continue;
-            };
-            put(asset, "similarity_score", Y::Float(similarity));
-            for (key, name) in [
-                ("web_overlap", "web_overlap"),
-                ("publication_overlap", "publication_overlap"),
-                ("student_overlap", "student_paper_overlap"),
-            ] {
-                put(asset, key, Y::Float(score(name).unwrap_or_default()));
-            }
-            let state = if similarity == 0.0 {
-                "none"
-            } else if similarity < 25.0 {
-                "acceptable"
-            } else if similarity < 50.0 {
-                "warning"
-            } else if similarity < 75.0 {
-                "problem"
-            } else {
-                "failure"
-            };
-            put(asset, "state", Y::Str(state.into()));
-            put(asset, "status", Y::Str("scored".into()));
+            retry |= !client.report(call, oid.to_owned(), asset).await?;
         }
     }
     if retry {
@@ -584,4 +591,49 @@ pub(super) async fn update_attachment(
         crate::file_store::enqueue_infer_encoding(&mut conn, attachment_id, shard, now).await?;
     }
     Ok(())
+}
+
+pub mod plagiarism_jobs;
+
+impl Client {
+    async fn report(&mut self, call: &Call, oid: String, asset: &mut Y) -> Result<bool, Fallback> {
+        self.ensure_ids(call, ID_LEAD).await?;
+        let raw = self
+            .send(call, "6", "2", vec![("oid", oid.to_owned())])
+            .await?;
+        let doc = roxmltree::Document::parse(&raw).ok();
+        let score = |name: &str| {
+            doc.as_ref()?
+                .descendants()
+                .find(|n| n.has_tag_name(name))?
+                .text()?
+                .parse::<f64>()
+                .ok()
+        };
+        let Some(similarity) = score("originalityscore") else {
+            return Ok(false);
+        };
+        put(asset, "similarity_score", Y::Float(similarity));
+        for (key, name) in [
+            ("web_overlap", "web_overlap"),
+            ("publication_overlap", "publication_overlap"),
+            ("student_overlap", "student_paper_overlap"),
+        ] {
+            put(asset, key, Y::Float(score(name).unwrap_or_default()));
+        }
+        let state = if similarity == 0.0 {
+            "none"
+        } else if similarity < 25.0 {
+            "acceptable"
+        } else if similarity < 50.0 {
+            "warning"
+        } else if similarity < 75.0 {
+            "problem"
+        } else {
+            "failure"
+        };
+        put(asset, "state", Y::Str(state.into()));
+        put(asset, "status", Y::Str("scored".into()));
+        Ok(true)
+    }
 }
