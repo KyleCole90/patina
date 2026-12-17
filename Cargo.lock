@@ -397,6 +397,7 @@ dependencies = [
 name = "canvas-serializers"
 version = "0.1.0"
 dependencies = [
+ "canvas-core",
  "canvas-db",
  "canvas-flags",
  "canvas-policy",
