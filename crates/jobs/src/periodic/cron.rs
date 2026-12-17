@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 #[derive(Debug)]
 pub(super) struct Cron {
+    seconds: u64,
     minutes: u64,
     hours: u64,
     days: u64,
@@ -54,11 +55,14 @@ impl Cron {
             line => line,
         };
         let fields: Vec<_> = line.split_whitespace().collect();
-        let [minute, hour, day, month, weekday] = fields.as_slice() else {
-            return None;
+        let (second, minute, hour, day, month, weekday) = match fields.as_slice() {
+            [minute, hour, day, month, weekday] => ("0", *minute, *hour, *day, *month, *weekday),
+            [second, minute, hour, day, month, weekday] => (*second, *minute, *hour, *day, *month, *weekday),
+            _ => return None,
         };
         let weekdays = mask(weekday, 0, 7, &["sun", "mon", "tue", "wed", "thu", "fri", "sat"])?;
         let cron = Self {
+            seconds: mask(second, 0, 59, &[])?,
             minutes: mask(minute, 0, 59, &[])?,
             hours: mask(hour, 0, 23, &[])?,
             days: mask(day, 1, 31, &[])?,
@@ -71,7 +75,7 @@ impl Cron {
                 ],
             )?,
             weekdays: weekdays | ((weekdays >> 7) & 1),
-            either_day: *day != "*" && *weekday != "*",
+            either_day: day != "*" && weekday != "*",
         };
         let lengths = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
         lengths
@@ -82,10 +86,14 @@ impl Cron {
     }
 
     pub(super) fn next(&self, now: NaiveDateTime) -> Option<NaiveDateTime> {
-        let mut t = now
-            .with_second(0)?
-            .with_nanosecond(0)?
-            .checked_add_signed(TimeDelta::minutes(1))?;
+        let mut t = if self.seconds == 1 {
+            now.with_second(0)?
+                .with_nanosecond(0)?
+                .checked_add_signed(TimeDelta::minutes(1))?
+        } else {
+            now.with_nanosecond(0)?
+                .checked_add_signed(TimeDelta::seconds(1))?
+        };
         // February 29 can be eight years apart across a century.
         while t.year() - now.year() <= 8 {
             let dom = self.days & (1 << t.day()) != 0;
@@ -94,9 +102,11 @@ impl Cron {
             if !day_matches || self.months & (1 << t.month()) == 0 {
                 t = t.date().succ_opt()?.and_hms_opt(0, 0, 0)?;
             } else if self.hours & (1 << t.hour()) == 0 {
-                t = t.with_minute(0)?.checked_add_signed(TimeDelta::hours(1))?;
+                t = t.with_minute(0)?.with_second(0)?.checked_add_signed(TimeDelta::hours(1))?;
             } else if self.minutes & (1 << t.minute()) == 0 {
-                t = t.checked_add_signed(TimeDelta::minutes(1))?;
+                t = t.with_second(0)?.checked_add_signed(TimeDelta::minutes(1))?;
+            } else if self.seconds & (1 << t.second()) == 0 {
+                t = t.checked_add_signed(TimeDelta::seconds(1))?;
             } else {
                 return Some(t);
             }
@@ -157,6 +167,9 @@ mod tests {
             ("0 0 * * 7", "2027-03-21T00:00:00"),
             ("0 0 * * SAT,SUN", "2027-03-20T00:00:00"),
             ("@daily", "2027-03-16T00:00:00"),
+            ("30 * * * * *", "2027-03-15T12:00:30"),
+            ("*/15 * * * * *", "2027-03-15T12:00:15"),
+            ("5 0 13 * * *", "2027-03-15T13:00:05"),
         ] {
             let config = format!("test:\n  MyJob: '{line}'\nproduction:\n  MyJob: '0 6 * * *'");
             let overrides = parse_overrides(&config, "test").unwrap();
