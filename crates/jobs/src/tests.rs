@@ -483,3 +483,207 @@ async fn drain_all_claims_and_fails_kernel_raise_and_unknown_handlers() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn unlock_orphaned_and_clear_locks_preserve_held_jobs() {
+    let t = T::new("orphan").await;
+    let flags = registry();
+    let clock = now();
+    let at = || clock;
+    let env = env(&t.pool, &flags, &at);
+
+    // 1. Dead worker job with max_attempts = 3 -> unlocked + backed off
+    let dead_retry = id(t.put(&test_job("dead_retry"), Options { max_attempts: 3, ..t.opts() }).await);
+    // 2. Dead worker job with max_attempts = 1 -> moved to failed_jobs
+    let dead_fail = id(t.put(&test_job("dead_fail"), Options { max_attempts: 1, ..t.opts() }).await);
+    // 3. Alive worker job -> untouched
+    let alive = id(t.put(&test_job("alive"), Options { max_attempts: 3, ..t.opts() }).await);
+    // 4. Held job -> untouched
+    let held = id(t.put(&test_job("held"), Options { max_attempts: 1, ..t.opts() }).await);
+
+    let host = format!("host-{}", t.name);
+    for (jid, owner) in [
+        (dead_retry, format!("{host}:99991")),
+        (dead_fail, format!("{host}:99992")),
+        (alive, format!("{host}:42424")),
+        (held, "on hold".to_string()),
+    ] {
+        sqlx::query("UPDATE delayed_jobs SET locked_by = $1, locked_at = $2 WHERE id = $3")
+            .bind(owner)
+            .bind(clock)
+            .bind(jid)
+            .execute(&t.pool)
+            .await
+            .unwrap();
+    }
+
+    let unlocked = queue::unlock_orphaned_jobs(&env, &host, None, |pid| pid == 42424)
+        .await
+        .unwrap();
+    assert_eq!(unlocked, 2);
+
+    let r1 = t.row(dead_retry).await.unwrap();
+    assert_eq!(r1.attempts, 1);
+    assert!(r1.locked_by.is_none() && r1.locked_at.is_none());
+    assert!(r1.run_at.unwrap() > clock);
+
+    assert!(t.row(dead_fail).await.is_none());
+    let failed_orig: i64 = sqlx::query_scalar("SELECT original_job_id FROM failed_jobs WHERE original_job_id = $1")
+        .bind(dead_fail)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(failed_orig, dead_fail);
+
+    assert_eq!(t.row(alive).await.unwrap().locked_by.as_deref(), Some(format!("{host}:42424").as_str()));
+    assert_eq!(t.row(held).await.unwrap().locked_by.as_deref(), Some("on hold"));
+
+    // clear_locks releases alive worker, never 'on hold'
+    assert_eq!(queue::clear_locks(&t.pool, &format!("{host}:42424")).await.unwrap(), 1);
+    assert_eq!(queue::clear_locks(&t.pool, "on hold").await.unwrap(), 0);
+    assert!(t.row(alive).await.unwrap().locked_by.is_none());
+    assert_eq!(t.row(held).await.unwrap().locked_by.as_deref(), Some("on hold"));
+}
+
+#[tokio::test]
+async fn abandoned_cleanup_uses_consul_live_workers_and_ignores_prefetch_and_held() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let t = T::new("abandoned").await;
+    let flags = registry();
+    let clock = now();
+    let at = || clock;
+    let env = env(&t.pool, &flags, &at);
+
+    let old = clock - TimeDelta::minutes(10);
+    let recent = clock - TimeDelta::minutes(1);
+
+    let abandoned = id(t.put(&test_job("abandoned"), Options { max_attempts: 3, ..t.opts() }).await);
+    let live_old = id(t.put(&test_job("live_old"), Options { max_attempts: 3, ..t.opts() }).await);
+    let dead_recent = id(t.put(&test_job("dead_recent"), Options { max_attempts: 3, ..t.opts() }).await);
+    let prefetched = id(t.put(&test_job("prefetched"), Options { max_attempts: 3, ..t.opts() }).await);
+    let held = id(t.put(&test_job("held"), Options { max_attempts: 3, ..t.opts() }).await);
+
+    let live_name = format!("live-{}", t.name);
+    let dead_name = format!("dead-{}", t.name);
+    for (jid, owner, locked_at) in [
+        (abandoned, dead_name.as_str(), old),
+        (live_old, live_name.as_str(), old),
+        (dead_recent, dead_name.as_str(), recent),
+        (prefetched, "prefetch:box", old),
+        (held, "on hold", old),
+    ] {
+        sqlx::query("UPDATE delayed_jobs SET locked_by = $1, locked_at = $2 WHERE id = $3")
+            .bind(owner)
+            .bind(locked_at)
+            .bind(jid)
+            .execute(&t.pool)
+            .await
+            .unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let resp_body = format!(r#"[{{"Service":{{"ID":"{live_name}"}}}}]"#);
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let cfg = crate::config::HealthCheckConfig::Consul(crate::config::ConsulHealthCheckConfig {
+        service_name: "canvas_jobs_test".into(),
+        url: Some(format!("http://{addr}")),
+        ..Default::default()
+    });
+    let count = crate::health_check::reschedule_abandoned_jobs(&env, &cfg).await.unwrap();
+    srv.await.unwrap();
+    assert!(count >= 1);
+
+    // Abandoned job was unlocked and attempt incremented
+    let r = t.row(abandoned).await.unwrap();
+    assert_eq!(r.attempts, 1);
+    assert!(r.locked_by.is_none());
+    // Live, recent, prefetched, and held jobs remain locked
+    assert_eq!(t.row(live_old).await.unwrap().locked_by.as_deref(), Some(live_name.as_str()));
+    assert_eq!(t.row(dead_recent).await.unwrap().locked_by.as_deref(), Some(dead_name.as_str()));
+    assert_eq!(t.row(prefetched).await.unwrap().locked_by.as_deref(), Some("prefetch:box"));
+    assert_eq!(t.row(held).await.unwrap().locked_by.as_deref(), Some("on hold"));
+
+    // Orphaned prefetch unlock clears old prefetch locks (> 4 * timeout)
+    let unlocked_pre = queue::unlock_orphaned_prefetched_jobs(&t.pool, 30.0, clock).await.unwrap();
+    assert!(unlocked_pre >= 1);
+    assert!(t.row(prefetched).await.unwrap().locked_by.is_none());
+}
+
+#[tokio::test]
+async fn ops_hold_unhold_list_counts_requeue_and_prefetch_claim() {
+    let t = T::new("ops").await;
+    let j1 = id(t.put(&test_job("o1"), t.opts()).await);
+    let j2 = id(t.put(&test_job("o2"), t.opts()).await);
+    let clock = now() + TimeDelta::seconds(1);
+
+    // Hold j1
+    assert_eq!(
+        queue::bulk_update(&t.pool, queue::BulkAction::Hold, Some(&[j1]), None, None, clock)
+            .await
+            .unwrap(),
+        1
+    );
+    let r1 = t.row(j1).await.unwrap();
+    assert_eq!(r1.locked_by.as_deref(), Some("on hold"));
+    assert_eq!(r1.attempts, 50);
+
+    // Count & list current jobs on queue
+    assert_eq!(queue::jobs_count(&t.pool, queue::JobFlavor::Current, Some(t.queue), clock).await.unwrap(), 2);
+    let listed = queue::list_jobs(&t.pool, queue::JobFlavor::Current, 10, 0, Some(t.queue), clock)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 2);
+
+    // Unhold j1
+    assert_eq!(
+        queue::bulk_update(&t.pool, queue::BulkAction::Unhold, Some(&[j1]), None, None, clock)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(t.row(j1).await.unwrap().locked_by.is_none());
+
+    // Prefetch claim: 1 worker + 1 prefetch
+    let claimed = queue::claim_batch(
+        &t.pool,
+        &["w1"],
+        t.queue,
+        priority::MIN,
+        priority::MAX,
+        clock,
+        false,
+        1,
+        Some("prefetch:testbox"),
+        None,
+        false,
+        20,
+    )
+    .await
+    .unwrap();
+    assert_eq!(claimed.len(), 2);
+    assert_eq!(claimed[0].0, "w1");
+    assert_eq!(claimed[1].0, "prefetch:testbox");
+    let prefetched_id = claimed[1].1.id;
+    assert!(queue::transfer_lock(&t.pool, prefetched_id, "prefetch:testbox", "w2", clock).await.unwrap());
+    assert_eq!(t.row(prefetched_id).await.unwrap().locked_by.as_deref(), Some("w2"));
+
+    // Fail prefetched job then requeue it
+    let failed_id = queue::fail(&t.pool, &t.row(prefetched_id).await.unwrap(), clock).await.unwrap();
+    let requeued_id = queue::requeue_failed(&t.pool, failed_id, clock).await.unwrap().unwrap();
+    assert!(t.row(requeued_id).await.unwrap().locked_by.is_none());
+    let _ = j2;
+}

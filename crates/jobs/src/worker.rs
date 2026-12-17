@@ -1,6 +1,7 @@
 //! Running jobs: `Delayed::Worker#perform` for one claimed row, the drain
 //! `run_jobs` uses, and the polling loop a worker process runs.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,6 +10,149 @@ use chrono::NaiveDateTime;
 
 use crate::job::Job;
 use crate::queue::{self, JobRow, RUST_QUEUE, priority};
+
+pub const SIGINT: i32 = 2;
+pub const SIGQUIT: i32 = 3;
+pub const SIGKILL: i32 = 9;
+pub const SIGTERM: i32 = 15;
+const ESRCH: i32 = 3;
+const RLIMIT_DATA: i32 = 2;
+
+#[repr(C)]
+struct Rlimit {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn getpagesize() -> i32;
+    fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
+}
+
+/// `Delayed::Util.process_running?(pid)` (supports negative `-pid` for process
+/// group checks used by `Delayed::Daemon#status` `:draining` detection).
+pub fn process_running(pid: i32) -> bool {
+    let rc = unsafe { kill(pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(ESRCH)
+}
+
+/// Send a POSIX signal to a PID (or negative process group).
+pub fn send_signal(pid: i32, sig: i32) -> std::io::Result<()> {
+    let rc = unsafe { kill(pid, sig) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// `Delayed::Worker#start`: apply `Process.setrlimit(:DATA, max, max * 2)`.
+/// Ignores `EINVAL` / OS rejection just like inst-jobs.
+pub fn apply_memory_rlimit(max_memory_usage: u64) {
+    if max_memory_usage == 0 {
+        return;
+    }
+    let lim = Rlimit {
+        rlim_cur: max_memory_usage,
+        rlim_max: max_memory_usage.saturating_mul(2),
+    };
+    let _ = unsafe { setrlimit(RLIMIT_DATA, &lim) };
+}
+
+/// `Delayed::Worker#sample_memory`: Linux `/proc/<pid>/statm` size in KiB
+/// (`pages * page_size / 1024`), matching inst-jobs 3.3.2 verbatim.
+pub fn sample_memory_kb() -> u64 {
+    let Ok(raw) = std::fs::read_to_string("/proc/self/statm") else {
+        return 0;
+    };
+    let pages: u64 = raw
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let page_size = unsafe { getpagesize() };
+    let page_size = if page_size > 0 { page_size as u64 } else { 4096 };
+    pages.saturating_mul(page_size) / 1024
+}
+
+/// System hostname matching Ruby `Socket.gethostname`.
+pub fn hostname() -> String {
+    if let Ok(h) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        let trimmed = h.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "X".into())
+}
+
+/// Shutdown/interruption signal state passed to an active worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptMode {
+    None,
+    /// `SIGQUIT`: finish the current job, clean up, then exit.
+    Graceful,
+    /// `SIGTERM`/`SIGINT`: cancel the in-flight job, reschedule it, clean up, exit.
+    Immediate,
+}
+
+/// Claim options for a configured worker pool.
+#[derive(Debug, Clone, Copy)]
+pub struct PoolClaimOptions {
+    pub min_priority: i32,
+    pub max_priority: i32,
+    pub select_random_from_batch: bool,
+    pub fetch_batch_size: usize,
+}
+
+impl Default for PoolClaimOptions {
+    fn default() -> Self {
+        Self {
+            min_priority: priority::MIN,
+            max_priority: priority::MAX,
+            select_random_from_batch: false,
+            fetch_batch_size: 20,
+        }
+    }
+}
+
+struct JobTmpDir {
+    dir: PathBuf,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl JobTmpDir {
+    fn enter(job_id: i64, worker_name: &str) -> Option<Self> {
+        let sanitized: String = worker_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '.' { c } else { '.' })
+            .collect();
+        let base = std::env::temp_dir();
+        let dir = base.join(format!("job-{job_id}-{sanitized}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok()?;
+        let prev = std::env::var_os("TMPDIR");
+        // Safety: dedicated single-threaded worker child process.
+        unsafe { std::env::set_var("TMPDIR", &dir) };
+        Some(Self { dir, prev })
+    }
+}
+
+impl Drop for JobTmpDir {
+    fn drop(&mut self) {
+        // Safety: dedicated single-threaded worker child process.
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var("TMPDIR", v),
+                None => std::env::remove_var("TMPDIR"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
 
 /// What a job runs against.
 pub struct Env<'a> {
@@ -202,10 +346,14 @@ impl crate::registry::Call {
 /// the failure as `handle_failed_job` and `reschedule` do.
 pub async fn perform(env: &Env<'_>, row: JobRow) -> Result<Outcome, sqlx::Error> {
     let registered = row.queue == crate::ruby::CANVAS_QUEUE;
-    perform_on(env, row, registered).await
+    perform_on_counted(env, row, registered).await.map(|(o, _)| o)
 }
 
-async fn perform_on(env: &Env<'_>, mut row: JobRow, registered: bool) -> Result<Outcome, sqlx::Error> {
+async fn perform_on_counted(
+    env: &Env<'_>,
+    mut row: JobRow,
+    registered: bool,
+) -> Result<(Outcome, usize), sqlx::Error> {
     let handler = row.handler.as_deref().unwrap_or_default();
     let job = Job::parse(handler);
     let tag = row.tag.as_deref().unwrap_or_default();
@@ -226,7 +374,7 @@ async fn perform_on(env: &Env<'_>, mut row: JobRow, registered: bool) -> Result<
         Some(sid) if !expired => canvas_db::shards::shard_pool(env.pool, sid).await?,
         _ => None,
     };
-    let result = if let Some(ref spool) = shard_override {
+    let result: Result<usize, JobError> = if let Some(ref spool) = shard_override {
         let shard_env = Env {
             pool: spool,
             flags: env.flags,
@@ -236,90 +384,99 @@ async fn perform_on(env: &Env<'_>, mut row: JobRow, registered: bool) -> Result<
         LOGIN_POOL
             .scope(env.pool.clone(), ACTIVE_SHARD.scope(row.shard_id, async {
                 match (&job, &call) {
-                    (_, Some(Ok(call))) => call.perform_with_progress(&shard_env).await,
+                    (_, Some(Ok(call))) => call.perform_with_progress(&shard_env).await.map(|()| 1),
                     (_, Some(Err(e))) => Err(JobError::new(e.message.clone())),
                     (_, None) if batch => crate::registry::batch::perform(&shard_env, &row).await,
                     (_, None) if periodic => {
                         crate::periodic::perform(&shard_env, row.id, tag, handler, row.shard_id)
                             .await
+                            .map(|()| 1)
                     }
                     (None, None) => Err(JobError::new("Job failed to load: not a Rust handler")),
-                    (Some(job), None) => job.perform(&shard_env).await,
+                    (Some(job), None) => job.perform(&shard_env).await.map(|()| 1),
                 }
             }))
             .await
     } else {
         match (&job, &call, expired) {
             (_, _, true) => Err(JobError::new(format!("job expired at {:?}", row.expires_at))),
-            (_, Some(Ok(call)), false) => call.perform_with_progress(env).await,
+            (_, Some(Ok(call)), false) => call.perform_with_progress(env).await.map(|()| 1),
             (_, Some(Err(e)), false) => Err(JobError::new(e.message.clone())),
             (_, None, false) if batch => crate::registry::batch::perform(env, &row).await,
             (_, None, false) if periodic => {
-                crate::periodic::perform(env, row.id, tag, handler, row.shard_id).await
+                crate::periodic::perform(env, row.id, tag, handler, row.shard_id)
+                    .await
+                    .map(|()| 1)
             }
             (None, None, false) => Err(JobError::new("Job failed to load: not a Rust handler")),
-            (Some(job), None, false) => job.perform(env).await,
+            (Some(job), None, false) => job.perform(env).await.map(|()| 1),
         }
     };
-    let Err(error) = result else {
-        queue::destroy(env.pool, row.id).await?;
-        return Ok(Outcome::Completed);
-    };
-    tracing::error!(job = row.id, tag = row.tag.as_deref().unwrap_or(""), "job failed: {}", error.message);
-    row.last_error = Some(error.message.clone());
-    row.attempts += 1;
-    let now = env.now();
-    let expired = row.expires_at.is_some_and(|t| now >= t);
-    if row.attempts < row.max_attempts.unwrap_or(1) && !expired {
-        queue::retry_later(env.pool, &row, now).await?;
-        return Ok(Outcome::Retrying);
-    }
-    if let Some(ref spool) = shard_override {
-        let shard_env = Env {
-            pool: spool,
-            flags: env.flags,
-            local: env.local,
-            now: env.now,
-        };
-        LOGIN_POOL
-            .scope(env.pool.clone(), ACTIVE_SHARD.scope(row.shard_id, async {
-                if let Some(job) = &job {
-                    job.on_permanent_failure(&shard_env, &error).await?;
-                } else if let Some(Ok(call)) = &call {
-                    if let Some(id) = call.progress_id() {
-                        let pid_shard = canvas_core::id::GlobalId(id).shard();
-                        let local_pid = if pid_shard == 0 { id } else { canvas_core::id::GlobalId(id).local() };
-                        if pid_shard > 0 {
-                            let mut scope = canvas_db::shards::WriteScope::for_shard(&shard_env.login_pool(), pid_shard).await?;
-                            crate::progress::set_message(&mut scope.tx, local_pid, "Unexpected error, ID: unknown", shard_env.now()).await?;
-                            crate::progress::fire(&mut scope.tx, local_pid, crate::progress::Event::Fail, shard_env.now()).await?;
-                            scope.tx.commit().await?;
-                        } else {
-                            let mut conn = shard_env.pool.acquire().await?;
-                            crate::progress::set_message(&mut conn, local_pid, "Unexpected error, ID: unknown", shard_env.now()).await?;
-                            crate::progress::fire(&mut conn, local_pid, crate::progress::Event::Fail, shard_env.now()).await?;
+    let count = match result {
+        Ok(c) => {
+            queue::destroy(env.pool, row.id).await?;
+            return Ok((Outcome::Completed, c));
+        }
+        Err(error) => {
+            tracing::error!(job = row.id, tag = row.tag.as_deref().unwrap_or(""), "job failed: {}", error.message);
+            row.last_error = Some(error.message.clone());
+            row.attempts += 1;
+            let now = env.now();
+            let expired = row.expires_at.is_some_and(|t| now >= t);
+            if row.attempts < row.max_attempts.unwrap_or(1) && !expired {
+                queue::retry_later(env.pool, &row, now).await?;
+                return Ok((Outcome::Retrying, 1));
+            }
+            if let Some(ref spool) = shard_override {
+                let shard_env = Env {
+                    pool: spool,
+                    flags: env.flags,
+                    local: env.local,
+                    now: env.now,
+                };
+                LOGIN_POOL
+                    .scope(env.pool.clone(), ACTIVE_SHARD.scope(row.shard_id, async {
+                        if let Some(job) = &job {
+                            job.on_permanent_failure(&shard_env, &error).await?;
+                        } else if let Some(Ok(call)) = &call {
+                            if let Some(id) = call.progress_id() {
+                                let pid_shard = canvas_core::id::GlobalId(id).shard();
+                                let local_pid = if pid_shard == 0 { id } else { canvas_core::id::GlobalId(id).local() };
+                                if pid_shard > 0 {
+                                    let mut scope = canvas_db::shards::WriteScope::for_shard(&shard_env.login_pool(), pid_shard).await?;
+                                    crate::progress::set_message(&mut scope.tx, local_pid, "Unexpected error, ID: unknown", shard_env.now()).await?;
+                                    crate::progress::fire(&mut scope.tx, local_pid, crate::progress::Event::Fail, shard_env.now()).await?;
+                                    scope.tx.commit().await?;
+                                } else {
+                                    let mut conn = shard_env.pool.acquire().await?;
+                                    crate::progress::set_message(&mut conn, local_pid, "Unexpected error, ID: unknown", shard_env.now()).await?;
+                                    crate::progress::fire(&mut conn, local_pid, crate::progress::Event::Fail, shard_env.now()).await?;
+                                }
+                            }
+                            call.on_permanent_failure(&shard_env, &error).await?;
                         }
-                    }
-                    call.on_permanent_failure(&shard_env, &error).await?;
+                        Ok::<_, sqlx::Error>(())
+                    }))
+                    .await?;
+            } else if let Some(job) = &job {
+                job.on_permanent_failure(env, &error).await?;
+            } else if let Some(Ok(call)) = &call {
+                if let Some(id) = call.progress_id() {
+                    let mut conn = env.pool.acquire().await?;
+                    crate::progress::set_message(&mut conn, id, "Unexpected error, ID: unknown", env.now()).await?;
+                    crate::progress::fire(&mut conn, id, crate::progress::Event::Fail, env.now()).await?;
                 }
-                Ok::<_, sqlx::Error>(())
-            }))
-            .await?;
-    } else if let Some(job) = &job {
-        job.on_permanent_failure(env, &error).await?;
-    } else if let Some(Ok(call)) = &call {
-        if let Some(id) = call.progress_id() {
-            let mut conn = env.pool.acquire().await?;
-            crate::progress::set_message(&mut conn, id, "Unexpected error, ID: unknown", env.now()).await?;
-            crate::progress::fire(&mut conn, id, crate::progress::Event::Fail, env.now()).await?;
+                call.on_permanent_failure(env, &error).await?;
+            }
+            if error.record_not_found {
+                queue::destroy(env.pool, row.id).await?;
+                return Ok((Outcome::Dropped, 1));
+            }
+            return queue::fail(env.pool, &row, now).await.map(|id| (Outcome::Failed(id), 1));
         }
-        call.on_permanent_failure(env, &error).await?;
-    }
-    if error.record_not_found {
-        queue::destroy(env.pool, row.id).await?;
-        return Ok(Outcome::Dropped);
-    }
-    queue::fail(env.pool, &row, now).await.map(Outcome::Failed)
+    };
+    #[allow(unreachable_code)]
+    Ok((Outcome::Completed, count))
 }
 
 /// `Delayed::Testing.drain` for Rust's queue: claim and run one job at a
@@ -431,7 +588,7 @@ async fn run_in_range_mode(
     let id = row.id;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     heartbeat.tick().await;
-    let work = perform_on(env, row, !matches!(mode, ClaimMode::RustNative));
+    let work = perform_on_counted(env, row, !matches!(mode, ClaimMode::RustNative));
     tokio::pin!(work);
     loop {
         tokio::select! {
@@ -441,6 +598,82 @@ async fn run_in_range_mode(
                 if let Err(e) = sqlx::query("UPDATE delayed_jobs SET locked_at=$1 WHERE id=$2 AND locked_by=$3")
                     .bind(env.now()).bind(id).bind(name).execute(env.pool).await {
                     tracing::warn!(job = id, "job heartbeat: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// Claim and execute at most one job in a configured pool with per-job TMPDIR
+/// isolation, heartbeat renewal, and `SIGTERM`/`SIGINT` immediate interruption
+/// (`reschedule("SystemExit")`). Returns `Ok(Some(count))` when a job ran
+/// (`count` = 1 or serial batch size) or `Ok(None)` when the queue was idle.
+pub async fn run_in_pool_interruptible(
+    env: &Env<'_>,
+    name: &str,
+    queue: &str,
+    opts: PoolClaimOptions,
+    interrupt: &mut tokio::sync::watch::Receiver<InterruptMode>,
+) -> Result<Option<usize>, sqlx::Error> {
+    let registered = queue != RUST_QUEUE;
+    let claimed = queue::claim_batch(
+        env.pool,
+        &[name],
+        queue,
+        opts.min_priority,
+        opts.max_priority,
+        env.now(),
+        registered,
+        0,
+        None,
+        None,
+        opts.select_random_from_batch,
+        opts.fetch_batch_size,
+    )
+    .await?;
+    let Some((_, row)) = claimed.into_iter().next() else {
+        return Ok(None);
+    };
+    let count = perform_claimed_interruptible(env, name, row, registered, interrupt).await?;
+    Ok(Some(count))
+}
+
+/// Execute an already-claimed row (used by both `in_process` and `parent_process`
+/// work queues) with TMPDIR isolation, heartbeat renewal, and immediate
+/// interruption rescheduling.
+pub async fn perform_claimed_interruptible(
+    env: &Env<'_>,
+    name: &str,
+    row: JobRow,
+    registered: bool,
+    interrupt: &mut tokio::sync::watch::Receiver<InterruptMode>,
+) -> Result<usize, sqlx::Error> {
+    let _tmpdir = JobTmpDir::enter(row.id, name);
+    let id = row.id;
+    let row_backup = row.clone();
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+    heartbeat.tick().await;
+    let work = perform_on_counted(env, row, registered);
+    tokio::pin!(work);
+    loop {
+        if *interrupt.borrow() == InterruptMode::Immediate {
+            drop(work);
+            let _ = queue::reschedule_row(env, &row_backup, Some("SystemExit")).await;
+            return Ok(1);
+        }
+        tokio::select! {
+            result = &mut work => return result.map(|(_, count)| count),
+            _ = heartbeat.tick() => {
+                if let Err(e) = sqlx::query("UPDATE delayed_jobs SET locked_at=$1 WHERE id=$2 AND locked_by=$3")
+                    .bind(env.now()).bind(id).bind(name).execute(env.pool).await {
+                    tracing::warn!(job = id, "job heartbeat: {e}");
+                }
+            }
+            changed = interrupt.changed() => {
+                if changed.is_ok() && *interrupt.borrow() == InterruptMode::Immediate {
+                    drop(work);
+                    let _ = queue::reschedule_row(env, &row_backup, Some("SystemExit")).await;
+                    return Ok(1);
                 }
             }
         }

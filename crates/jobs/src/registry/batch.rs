@@ -93,13 +93,14 @@ pub(crate) async fn eligible(pool: &PgPool, queue: &str, now: NaiveDateTime, tag
         .collect())
 }
 
-pub(crate) async fn perform(env: &Env<'_>, row: &JobRow) -> Result<(), JobError> {
+pub(crate) async fn perform(env: &Env<'_>, row: &JobRow) -> Result<usize, JobError> {
     let children = items(
         row.handler.as_deref().unwrap_or_default(),
         row.shard_id,
         &super::tags().collect::<Vec<_>>(),
     )
     .ok_or_else(|| JobError::new("Invalid serial batch"))?;
+    let count = children.len();
     for item in children {
         let now = env.now();
         let child: JobRow = sqlx::query_as("INSERT INTO delayed_jobs
@@ -110,7 +111,7 @@ pub(crate) async fn perform(env: &Env<'_>, row: &JobRow) -> Result<(), JobError>
             .bind(&row.locked_by).bind(now).bind(&row.source).fetch_one(env.pool).await?;
         Box::pin(worker::perform(env, child)).await?;
     }
-    Ok(())
+    Ok(count)
 }
 
 #[test]

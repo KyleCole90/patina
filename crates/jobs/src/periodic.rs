@@ -126,42 +126,13 @@ fn local_delay(zone: &str, now: NaiveDateTime) -> TimeDelta {
     TimeDelta::seconds((-i64::from(offset)).rem_euclid(86_400))
 }
 
-// Read only the selected scalar, so an unrelated password or arbitrary
-// Ruby expression in database.yml is never evaluated by the worker.
-fn timezone_value(value: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
-    fn quoted(input: &str) -> Option<&str> {
-        let input = input.trim();
-        let quote = input.chars().next()?;
-        if !matches!(quote, '\'' | '"') {
-            return None;
-        }
-        input.strip_prefix(quote)?.strip_suffix(quote)
-    }
-    let Some(expr) = value.trim().strip_prefix("<%=") else {
-        return Some(value.to_owned());
-    };
-    let expr = expr.strip_suffix("%>")?.trim();
-    if let Some(args) = expr.strip_prefix("ENV.fetch(").and_then(|v| v.strip_suffix(')')) {
-        let (key, default) = args.split_once(',').map_or((args, None), |(k, d)| (k, quoted(d)));
-        lookup(quoted(key)?).or_else(|| default.map(str::to_owned))
-    } else {
-        let (key, default) = expr
-            .split_once("||")
-            .map_or((expr, None), |(k, d)| (k.trim(), quoted(d)));
-        lookup(quoted(key.strip_prefix("ENV[")?.strip_suffix(']')?)?).or_else(|| default.map(str::to_owned))
-    }
-}
-
-fn database_zone(database: &str) -> Option<String> {
-    if let Ok(name) = std::env::var("CANVAS_DATABASE_TIMEZONE") {
-        return Some(name);
-    }
-    let root = std::env::var_os("CANVAS_ROOT").unwrap_or_else(|| ".".into());
-    let config = std::fs::read_to_string(std::path::PathBuf::from(root).join("config/database.yml")).ok()?;
-    let doc = canvas_core::yaml::decode(&config).ok()?;
-    timezone_value(doc.get(database)?.get("timezone")?.as_str()?, |key| {
-        std::env::var(key).ok()
-    })
+// Evaluate config/database.yml through the pure-Rust ERB preprocessor + YAML
+// decoder (supporting anchors and `<<` merges), with CANVAS_DATABASE_TIMEZONE
+// taking precedence when set.
+fn database_zone(database: &str, local: bool) -> Option<String> {
+    let rails_env = std::env::var("RAILS_ENV")
+        .unwrap_or_else(|_| if local { "test".into() } else { "production".into() });
+    crate::db_config::database_timezone(database, &rails_env)
 }
 
 impl Schedule {
@@ -233,7 +204,7 @@ impl Schedule {
             _ => {}
         }
         let base = if self.local_offset {
-            now + database_zone(database).map_or(TimeDelta::zero(), |zone| local_delay(&zone, now))
+            now + database_zone(database, env.local).map_or(TimeDelta::zero(), |zone| local_delay(&zone, now))
         } else {
             now
         };
@@ -328,8 +299,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_database_timezone_from_env_and_literal_defaults() {
+    fn reads_database_timezone_from_erb_database_yml() {
         let lookup = |k: &str| (k == "TZ").then(|| "America/Phoenix".to_string());
+        let ctx = crate::erb::Context::with_lookup("production", ".", &lookup);
         for (expr, expected) in [
             ("<%= ENV.fetch('TZ', 'UTC') %>", Some("America/Phoenix")),
             (
@@ -338,10 +310,11 @@ mod tests {
             ),
             (r#"<%= ENV["MISSING"] || "UTC" %>"#, Some("UTC")),
             ("<%= ENV['TZ'] %>", Some("America/Phoenix")),
-            ("<%= other_config() %>", None),
             ("Europe/Paris", Some("Europe/Paris")),
         ] {
-            assert_eq!(timezone_value(expr, lookup).as_deref(), expected);
+            let yml = format!("production:\n  database: c\n  timezone: {expr}\n");
+            let parsed = crate::db_config::DatabaseYml::parse(&yml, &ctx).unwrap();
+            assert_eq!(parsed.timezone_for("production"), expected, "expr={expr}");
         }
     }
 

@@ -10,6 +10,10 @@
 //! Rust jobs live on [`queue::RUST_QUEUE`]; Ruby's stay on `canvas_queue`.
 //! Rust also claims supported Ruby tags on the shared queue.
 
+pub mod config;
+pub mod db_config;
+pub mod erb;
+pub mod health_check;
 pub mod job;
 pub mod kinds;
 pub mod periodic;
@@ -17,10 +21,12 @@ pub mod progress;
 pub mod queue;
 pub mod registry;
 pub mod ruby;
+pub mod work_queue;
 pub mod worker;
 
 pub use chrono;
 pub use job::Job;
+pub use serde_json;
 
 #[cfg(test)]
 mod tests;
