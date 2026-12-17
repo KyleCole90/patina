@@ -511,7 +511,7 @@ fragment DiscussionEntryVersion on DiscussionEntryVersion {
 }
 "#;
 
-const DOC_ENTRY_PARTICIPANT_APOLLO: &str = r#"
+pub(super) const DOC_ENTRY_PARTICIPANT_APOLLO: &str = r#"
 mutation UpdateDiscussionEntryParticipant($discussionEntryId: ID!, $read: Boolean, $rating: RatingInputType, $forcedReadState: Boolean, $reportType: ReportType) {
   updateDiscussionEntryParticipant(
     input: {discussionEntryId: $discussionEntryId, read: $read, rating: $rating, forcedReadState: $forcedReadState, reportType: $reportType}
@@ -1379,7 +1379,7 @@ async fn default_topic_participant_subscribed(
 
 /// `DiscussionTopic#update_or_create_participant(current_user:, offset:)` plan:
 /// returns `(exists, default_subscribed)`.
-async fn topic_participant_plan(
+pub(super) async fn topic_participant_plan(
     req: &GqlRequest,
     topic: &gdisc::DiscussionTopicFullRow,
 ) -> Result<(bool, bool), Fallback> {
@@ -1474,7 +1474,7 @@ async fn apply_topic_offset(
 }
 
 /// Loads one entry and its topic (Rails serves deleted topics here too); `None` when no entry has the id.
-async fn load_entry_and_topic(
+pub(super) async fn load_entry_and_topic(
     req: &GqlRequest,
     entry_id: i64,
 ) -> Result<Option<(gdisc::DiscussionEntryFullRow, gdisc::DiscussionTopicFullRow)>, Fallback> {

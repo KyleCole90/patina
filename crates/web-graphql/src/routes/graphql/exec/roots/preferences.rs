@@ -1,5 +1,6 @@
 //! Preferences and read-state mutations for inbox and grade summary clients.
 mod score;
+mod thread;
 
 use super::super::super::{GqlRequest, Outcome, helpers, variable_errors};
 use super::{GValue, Map, Op, Sel, Value, settings};
@@ -77,7 +78,7 @@ fn shape(field: &Sel) -> bool {
                             )
                         })
                 }
-                "submission" => c.sub,
+                "submission" | "discussionEntry" => c.sub,
                 "submissions" => {
                     shape(c)
                         && c.children.iter().all(|s| {
@@ -201,6 +202,10 @@ fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
             "UpdateSubmissionStudentEnteredScoreInput!",
             &[("submissionId", "ID!"), ("enteredScore", "Float!")],
         ),
+        "updateDiscussionThreadReadState" => (
+            "UpdateDiscussionThreadReadStateInput!",
+            &[("discussionEntryId", "ID!"), ("read", "Boolean!")],
+        ),
         "updateRubricAssessmentReadState" => (
             "UpdateRubricAssessmentReadStateInput!",
             &[("submissionIds", "[ID!]!")],
@@ -300,6 +305,9 @@ pub(super) async fn execute(req: &GqlRequest, op: &Op) -> Option<Outcome> {
     }
     let field = field?;
     let input = prepare(op, &req.variables, field)?;
+    if field.name == "updateDiscussionThreadReadState" {
+        return thread::execute(req, op, field, input).await;
+    }
     if field.name == "updateSubmissionStudentEnteredScore" {
         return score::execute(req, op, field, input).await;
     }
