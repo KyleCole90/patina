@@ -79,6 +79,16 @@ impl Target<'_> {
                 env.now(),
             )
             .await?;
+            sqlx::query(
+                "UPDATE learning_outcomes \
+                 SET root_account_ids = array_append(root_account_ids, $2), updated_at = $3 \
+                 WHERE id = $1 AND root_account_ids IS NOT NULL AND NOT ($2 = ANY(root_account_ids))",
+            )
+            .bind(outcome)
+            .bind(self.root)
+            .bind(env.now())
+            .execute(pool)
+            .await?;
         }
         Ok(())
     }
