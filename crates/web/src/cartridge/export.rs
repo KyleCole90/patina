@@ -21,7 +21,7 @@ use canvas_web_core::{
     routes::{calendar::tz::CalTz, migrations as settings},
     stringex::to_url,
 };
-use chrono::{Datelike, NaiveDateTime, Timelike};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1088,6 +1088,11 @@ fn ims_dt(dt: Option<NaiveDateTime>) -> String {
         .unwrap_or_default()
 }
 
+fn ims_date(d: Option<NaiveDate>) -> String {
+    d.map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
 fn xml_tag(out: &mut String, indent: usize, name: &str, val: &str) {
     for _ in 0..indent {
         out.push(' ');
@@ -1147,6 +1152,8 @@ async fn export_course(
                 is_public, indexed, allow_student_wiki_edits, allow_student_forum_attachments,
                 allow_student_organized_groups, open_enrollment, allow_wiki_comments,
                 self_enrollment, restrict_enrollments_to_course_dates, time_zone,
+                show_public_context_messages, default_wiki_editing_roles, turnitin_comments,
+                show_announcements_on_home_page, home_page_announcement_limit,
                 settings, tab_configuration, wiki_id, homeroom_course
          FROM courses WHERE id = $1",
     )
@@ -1319,8 +1326,23 @@ async fn export_course(
             .insert(m.0, mk_key(&format!("context_module_{}", m.0), ""));
     }
 
-    let events: Vec<(i64, Option<String>, Option<String>, Option<NaiveDateTime>, Option<NaiveDateTime>, Option<String>, Option<String>, Option<bool>)> = sqlx::query_as(
-        "SELECT id, title, description, start_at, end_at, location_name, location_address, all_day
+    let events: Vec<(
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<NaiveDateTime>,
+        Option<NaiveDateTime>,
+        Option<String>,
+        Option<String>,
+        Option<bool>,
+        Option<NaiveDate>,
+        Option<String>,
+        Option<String>,
+        Option<bool>,
+        Option<bool>,
+    )> = sqlx::query_as(
+        "SELECT id, title, description, start_at, end_at, location_name, location_address, all_day,
+                all_day_date, rrule, series_uuid::text, series_head, blackout_date
          FROM calendar_events WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
     )
     .bind(course_id)
@@ -1381,8 +1403,24 @@ async fn export_course(
     .fetch_optional(env.pool)
     .await?;
 
-    let tools: Vec<(i64, String, Option<String>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, name, description, url, domain, workflow_state
+    let tools: Vec<(
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        bool,
+        Option<String>,
+        String,
+        Option<i64>,
+    )> = sqlx::query_as(
+        "SELECT id, name, description, url, domain, workflow_state,
+                consumer_key, shared_secret, settings, COALESCE(not_selectable, false),
+                tool_id, COALESCE(lti_version, '1.1'), developer_key_id
          FROM context_external_tools WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
     )
     .bind(course_id)
@@ -1406,11 +1444,133 @@ async fn export_course(
             xml_tag(&mut cs_xml, 2, "course_code", &course_code);
             xml_tag(&mut cs_xml, 2, "start_at", &ims_dt(course_row.get("start_at")));
             xml_tag(&mut cs_xml, 2, "conclude_at", &ims_dt(course_row.get("conclude_at")));
-            if let Some(dv) = course_row.get::<Option<String>, _>("default_view") {
-                xml_tag(&mut cs_xml, 2, "default_view", &dv);
+            if let Some(tc_raw) = course_row.get::<Option<String>, _>("tab_configuration") {
+                if let Ok(R::Array(tabs)) = canvas_core::yaml::decode_ruby(&tc_raw) {
+                    let mut tab_objs = Vec::new();
+                    for tab in tabs {
+                        if let Value::Object(mut obj) = super::importer::ruby_to_json(&tab) {
+                            if let Some(id_val) = obj.get("id").and_then(Value::as_str).map(String::from) {
+                                if let Some(rest) = id_val.strip_prefix("nav_menu_link_") {
+                                    if rest.parse::<i64>().is_ok() {
+                                        obj.insert(
+                                            "id".into(),
+                                            Value::String(format!(
+                                                "nav_menu_link_{}",
+                                                mk_key(&format!("nav_menu_link_{rest}"), "")
+                                            )),
+                                        );
+                                    }
+                                } else {
+                                    let tid = id_val.strip_prefix("context_external_tool_").unwrap_or(&id_val);
+                                    if tid.parse::<i64>().is_ok() {
+                                        obj.insert(
+                                            "id".into(),
+                                            Value::String(format!(
+                                                "context_external_tool_{}",
+                                                mk_key(&format!("context_external_tool_{tid}"), "")
+                                            )),
+                                        );
+                                    }
+                                }
+                            }
+                            if obj.contains_key("id") {
+                                tab_objs.push(Value::Object(obj));
+                            }
+                        }
+                    }
+                    if !tab_objs.is_empty() {
+                        if let Ok(tc_json) = serde_json::to_string(&tab_objs) {
+                            xml_tag(&mut cs_xml, 2, "tab_configuration", &tc_json);
+                        }
+                    }
+                }
             }
-            if let Some(lic) = course_row.get::<Option<String>, _>("license") {
-                xml_tag(&mut cs_xml, 2, "license", &lic);
+            for col in [
+                "default_view",
+                "license",
+                "locale",
+                "group_weighting_scheme",
+                "default_wiki_editing_roles",
+                "turnitin_comments",
+                "time_zone",
+            ] {
+                if let Some(v) = course_row.get::<Option<String>, _>(col).filter(|s| !s.is_empty()) {
+                    xml_tag(&mut cs_xml, 2, col, &v);
+                }
+            }
+            if let Some(sq) = course_row.get::<Option<i64>, _>("storage_quota") {
+                xml_tag(&mut cs_xml, 2, "storage_quota", &sq.to_string());
+            }
+            if let Some(lim) = course_row.get::<Option<i32>, _>("home_page_announcement_limit") {
+                xml_tag(&mut cs_xml, 2, "home_page_announcement_limit", &lim.to_string());
+            }
+            for col in [
+                "is_public",
+                "indexed",
+                "allow_student_wiki_edits",
+                "allow_student_forum_attachments",
+                "allow_student_organized_groups",
+                "open_enrollment",
+                "allow_wiki_comments",
+                "self_enrollment",
+                "restrict_enrollments_to_course_dates",
+                "show_public_context_messages",
+                "show_announcements_on_home_page",
+                "homeroom_course",
+            ] {
+                if let Some(b) = course_row.get::<Option<bool>, _>(col) {
+                    xml_tag(&mut cs_xml, 2, col, if b { "true" } else { "false" });
+                }
+            }
+            if let Some(raw_settings) = course_row.get::<Option<String>, _>("settings") {
+                let entries = settings::yaml_hash_entries(Some(&raw_settings));
+                let course_settings_json = super::importer::ruby_to_json(&R::Hash(entries));
+                if let Some(obj) = course_settings_json.as_object() {
+                    for k in [
+                        "is_public_to_auth_users",
+                        "public_syllabus",
+                        "public_syllabus_to_auth",
+                        "syllabus_course_summary",
+                        "allow_student_assignment_edits",
+                        "lock_all_announcements",
+                        "hide_final_grade",
+                        "filter_speed_grader_by_student_group",
+                        "hide_distribution_graphs",
+                        "allow_student_discussion_topics",
+                        "allow_student_discussion_editing",
+                        "allow_student_discussion_reporting",
+                        "allow_student_anonymous_discussion_topics",
+                        "usage_rights_required",
+                        "restrict_student_future_view",
+                        "restrict_student_past_view",
+                        "restrict_quantitative_data",
+                        "show_total_grade_as_points",
+                        "organize_epub_by_content_type",
+                        "enable_offline_web_export",
+                        "allow_final_grade_override",
+                        "enable_course_paces",
+                        "conditional_release",
+                        "hide_sections_on_course_users_page",
+                    ] {
+                        if let Some(Value::Bool(b)) = obj.get(k) {
+                            xml_tag(&mut cs_xml, 2, k, if *b { "true" } else { "false" });
+                        }
+                    }
+                    for k in [
+                        "course_color",
+                        "alt_name",
+                        "default_due_time",
+                        "image_url",
+                        "banner_image_url",
+                        "overridden_course_visibility",
+                    ] {
+                        if let Some(Value::String(s)) = obj.get(k) {
+                            if !s.is_empty() {
+                                xml_tag(&mut cs_xml, 2, k, s);
+                            }
+                        }
+                    }
+                }
             }
             if let Some(gsid) = course_row.get::<Option<i64>, _>("grading_standard_id") {
                 let gs_mig = mk_key(&format!("grading_standard_{gsid}"), "");
@@ -1891,11 +2051,67 @@ async fn export_course(
             settings_files.push("learning_outcomes.xml".into());
         }
 
+        // 7b. lti_context_controls.xml
+        let lti_controls: Vec<(i64, i64, bool)> = sqlx::query_as(
+            "SELECT c.id, c.deployment_id, COALESCE(c.available, false)
+             FROM lti_context_controls c
+             JOIN context_external_tools cet ON cet.id = c.deployment_id
+             WHERE c.course_id=$1
+               AND c.workflow_state NOT IN ('deleted', 'deleted_with_context')
+               AND cet.workflow_state<>'deleted'
+             ORDER BY c.id",
+        )
+        .bind(course_id)
+        .fetch_all(env.pool)
+        .await?;
+        let selected_controls: Vec<_> = lti_controls
+            .into_iter()
+            .filter(|(_, dep_id, _)| {
+                let dep_mig = mk_key(&format!("context_external_tool_{dep_id}"), "");
+                selection.export_object("context_external_tools", &dep_mig, false)
+            })
+            .collect();
+        if !selected_controls.is_empty() {
+            let mut lcc_xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<lti_context_controls xmlns=\"{CANVAS_NS}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"{CANVAS_NS} {XSD_URI}\">\n"
+            );
+            for (cid, dep_id, avail) in &selected_controls {
+                let cmig = mk_key(&format!("lti:context_control_{cid}"), "");
+                let dep_mig = mk_key(&format!("context_external_tool_{dep_id}"), "");
+                let _ = writeln!(
+                    lcc_xml,
+                    "  <lti_context_control identifier=\"{}\">",
+                    html_escape(&cmig)
+                );
+                xml_tag(&mut lcc_xml, 4, "available", if *avail { "true" } else { "false" });
+                xml_tag(&mut lcc_xml, 4, "deployment_migration_id", &dep_mig);
+                lcc_xml.push_str("  </lti_context_control>\n");
+            }
+            lcc_xml.push_str("</lti_context_controls>\n");
+            text_files.insert("course_settings/lti_context_controls.xml".into(), lcc_xml);
+            settings_files.push("lti_context_controls.xml".into());
+        }
+
         // 8. events.xml
         if !events.is_empty() {
             let mut ev_xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<events xmlns=\"{CANVAS_NS}\">\n");
             let mut any_ev = false;
-            for (eid, title, desc, sa, ea, loc, addr, all_day) in &events {
+            for (
+                eid,
+                title,
+                desc,
+                sa,
+                ea,
+                loc,
+                addr,
+                all_day,
+                all_day_date,
+                rrule,
+                series_uuid,
+                series_head,
+                blackout_date,
+            ) in &events
+            {
                 let emid = mk_key(&format!("calendar_event_{eid}"), "");
                 if !selection.export_object("calendar_events", &emid, false) {
                     continue;
@@ -1921,6 +2137,21 @@ async fn export_course(
                 }
                 if all_day.unwrap_or(false) {
                     xml_tag(&mut ev_xml, 4, "all_day", "true");
+                    if all_day_date.is_some() {
+                        xml_tag(&mut ev_xml, 4, "all_day_date", &ims_date(*all_day_date));
+                    }
+                }
+                if let Some(rr) = rrule.as_deref().filter(|s| !s.is_empty()) {
+                    xml_tag(&mut ev_xml, 4, "rrule", rr);
+                }
+                if let Some(su) = series_uuid.as_deref().filter(|s| !s.is_empty()) {
+                    xml_tag(&mut ev_xml, 4, "series_uuid", su);
+                }
+                if series_head.unwrap_or(false) {
+                    xml_tag(&mut ev_xml, 4, "series_head", "true");
+                }
+                if blackout_date.unwrap_or(false) {
+                    xml_tag(&mut ev_xml, 4, "blackout_date", "true");
                 }
                 ev_xml.push_str("  </event>\n");
             }
@@ -2384,19 +2615,155 @@ async fn export_course(
         }
 
         // 17. External tools (BLTI)
-        for (tool_id, name, desc, url, domain, ws) in &tools {
-            let bmid = mk_key(&format!("context_external_tool_{tool_id}"), "");
+        for (
+            tool_id_pk,
+            name,
+            desc,
+            url,
+            domain,
+            ws,
+            consumer_key,
+            shared_secret,
+            tool_settings_raw,
+            not_selectable,
+            tool_id,
+            lti_version,
+            developer_key_id,
+        ) in &tools
+        {
+            let bmid = mk_key(&format!("context_external_tool_{tool_id_pk}"), "");
             if !selection.export_object("context_external_tools", &bmid, false) {
                 continue;
             }
-            let bxml = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<cartridge_basiclti_link xmlns=\"http://www.imsglobal.org/xsd/imslticc_v1p0\" xmlns:blti=\"http://www.imsglobal.org/xsd/imsbasiclti_v1p0\" xmlns:lticm=\"http://www.imsglobal.org/xsd/imslticm_v1p0\">\n  <blti:title>{}</blti:title>\n  <blti:description>{}</blti:description>\n  <blti:launch_url>{}</blti:launch_url>\n  <blti:extensions platform=\"canvas.instructure.com\">\n    <lticm:property name=\"domain\">{}</lticm:property>\n    <lticm:property name=\"privacy_level\">{}</lticm:property>\n  </blti:extensions>\n</cartridge_basiclti_link>\n",
-                html_escape(name),
-                html_escape(desc.as_deref().unwrap_or("")),
-                html_escape(url.as_deref().unwrap_or("")),
-                html_escape(domain.as_deref().unwrap_or("")),
+            let mut bxml = String::from(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<cartridge_basiclti_link xmlns=\"http://www.imsglobal.org/xsd/imslticc_v1p0\" xmlns:blti=\"http://www.imsglobal.org/xsd/imsbasiclti_v1p0\" xmlns:lticm=\"http://www.imsglobal.org/xsd/imslticm_v1p0\">\n",
+            );
+            let _ = writeln!(bxml, "  <blti:title>{}</blti:title>", html_escape(name));
+            let _ = writeln!(
+                bxml,
+                "  <blti:description>{}</blti:description>",
+                html_escape(desc.as_deref().unwrap_or(""))
+            );
+            if let Some(u) = url.as_deref().filter(|s| !s.is_empty()) {
+                if u.contains("https://") {
+                    let _ = writeln!(
+                        bxml,
+                        "  <blti:secure_launch_url>{}</blti:secure_launch_url>",
+                        html_escape(u)
+                    );
+                } else {
+                    let _ = writeln!(bxml, "  <blti:launch_url>{}</blti:launch_url>", html_escape(u));
+                }
+            }
+            let settings_json = tool_settings_raw
+                .as_deref()
+                .map(|raw| super::importer::ruby_to_json(&R::Hash(settings::yaml_hash_entries(Some(raw)))));
+            if let Some(cf) = settings_json
+                .as_ref()
+                .and_then(|s| s.get("custom_fields"))
+                .and_then(Value::as_object)
+            {
+                if !cf.is_empty() {
+                    bxml.push_str("  <blti:custom>\n");
+                    for (k, v) in cf {
+                        let vs = match v {
+                            Value::String(s) => s.clone(),
+                            Value::Bool(b) => b.to_string(),
+                            Value::Number(n) => n.to_string(),
+                            _ => continue,
+                        };
+                        let _ = writeln!(
+                            bxml,
+                            "    <lticm:property name=\"{}\">{}</lticm:property>",
+                            html_escape(k),
+                            html_escape(&vs)
+                        );
+                    }
+                    bxml.push_str("  </blti:custom>\n");
+                }
+            }
+            bxml.push_str("  <blti:extensions platform=\"canvas.instructure.com\">\n");
+            if let Some(tid) = tool_id.as_deref().filter(|s| !s.is_empty()) {
+                let _ = writeln!(
+                    bxml,
+                    "    <lticm:property name=\"tool_id\">{}</lticm:property>",
+                    html_escape(tid)
+                );
+            }
+            let _ = writeln!(
+                bxml,
+                "    <lticm:property name=\"privacy_level\">{}</lticm:property>",
                 html_escape(ws.as_deref().unwrap_or("anonymous"))
             );
+            if let Some(d) = domain.as_deref().filter(|s| !s.is_empty()) {
+                let _ = writeln!(
+                    bxml,
+                    "    <lticm:property name=\"domain\">{}</lticm:property>",
+                    html_escape(d)
+                );
+            }
+            let _ = writeln!(
+                bxml,
+                "    <lticm:property name=\"lti_version\">{}</lticm:property>",
+                html_escape(lti_version)
+            );
+            if let Some(dk_id) = developer_key_id {
+                let _ = writeln!(
+                    bxml,
+                    "    <lticm:property name=\"client_id\">{dk_id}</lticm:property>"
+                );
+            }
+            if *not_selectable {
+                bxml.push_str("    <lticm:property name=\"not_selectable\">true</lticm:property>\n");
+            }
+            if for_course_copy {
+                let _ = writeln!(
+                    bxml,
+                    "    <lticm:property name=\"consumer_key\">{}</lticm:property>",
+                    html_escape(consumer_key)
+                );
+                let _ = writeln!(
+                    bxml,
+                    "    <lticm:property name=\"shared_secret\">{}</lticm:property>",
+                    html_escape(shared_secret)
+                );
+            }
+            if let Some(obj) = settings_json.as_ref().and_then(Value::as_object) {
+                for (k, v) in obj {
+                    if matches!(
+                        k.as_str(),
+                        "custom_fields" | "vendor_extensions" | "icon_url" | "client_id"
+                    ) {
+                        continue;
+                    }
+                    match v {
+                        Value::String(s) if !s.is_empty() => {
+                            let _ = writeln!(
+                                bxml,
+                                "    <lticm:property name=\"{}\">{}</lticm:property>",
+                                html_escape(k),
+                                html_escape(s)
+                            );
+                        }
+                        Value::Bool(b) => {
+                            let _ = writeln!(
+                                bxml,
+                                "    <lticm:property name=\"{}\">{b}</lticm:property>",
+                                html_escape(k)
+                            );
+                        }
+                        Value::Number(n) => {
+                            let _ = writeln!(
+                                bxml,
+                                "    <lticm:property name=\"{}\">{n}</lticm:property>",
+                                html_escape(k)
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            bxml.push_str("  </blti:extensions>\n</cartridge_basiclti_link>\n");
             let path = format!("{bmid}.xml");
             text_files.insert(path.clone(), bxml);
             resources.push(Resource {
@@ -2756,7 +3123,23 @@ async fn build_learning_outcomes_xml(
     .fetch_all(pool)
     .await?;
 
-    if linked_ids.is_empty() && course_outcome_ids.is_empty() {
+    let has_group_assoc: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM content_tags
+            WHERE context_type='Course' AND context_id=$1
+              AND tag_type='learning_outcome_association' AND content_type='LearningOutcome'
+              AND workflow_state<>'deleted'
+         ) OR EXISTS(
+            SELECT 1 FROM learning_outcome_groups
+            WHERE context_type='Course' AND context_id=$1
+              AND learning_outcome_group_id IS NOT NULL AND workflow_state='active'
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+
+    if linked_ids.is_empty() && course_outcome_ids.is_empty() && !has_group_assoc {
         return Ok(None);
     }
     let Some(root_gid) = root_group_id else {

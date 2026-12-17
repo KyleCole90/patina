@@ -1334,6 +1334,32 @@ async fn run_import_content_inner(
 
     let context_type = cm.context_type.as_deref().unwrap_or("Course");
     let mut state = ImportState::new(cm, settings, now);
+    if context_type == "Course" {
+        if let Some(ds_val) = settings.get("date_shift_options") {
+            let (dest_start, dest_end): (Option<NaiveDateTime>, Option<NaiveDateTime>) =
+                sqlx::query_as("SELECT start_at, conclude_at FROM courses WHERE id=$1")
+                    .bind(cm.context_id)
+                    .fetch_optional(env.pool)
+                    .await?
+                    .unwrap_or((None, None));
+            let (data_min, data_max) = collect_data_date_bounds(&data);
+            let src_start = data
+                .get("course")
+                .and_then(|c| c.get("start_at"))
+                .and_then(V::as_str)
+                .and_then(|s| parse_ts(Some(s)))
+                .map(|dt| dt.date());
+            let src_end = data
+                .get("course")
+                .and_then(|c| c.get("conclude_at"))
+                .and_then(V::as_str)
+                .and_then(|s| parse_ts(Some(s)))
+                .map(|dt| dt.date());
+            let course_start = dest_start.map(|d| d.date()).or(data_min).or(src_start);
+            let course_end = dest_end.map(|d| d.date()).or(data_max).or(src_end);
+            state.date_shift = DateShiftOptions::from_settings(ds_val, course_start, course_end);
+        }
+    }
 
     if context_type == "Account" {
         import_account_content(env.pool, &mut state, &data).await?;
@@ -1545,9 +1571,11 @@ struct ImportState {
     root_account_id: i64,
     user_id: Option<i64>,
     for_course_copy: bool,
+    canvas_import: bool,
     #[allow(dead_code)]
     for_master_course: bool,
     copy_options: V,
+    explicit_copy_options: Option<V>,
     date_shift: Option<DateShiftOptions>,
     insert_into_module_id: Option<i64>,
     move_to_assignment_group_id: Option<i64>,
@@ -1565,6 +1593,7 @@ struct ImportState {
     external_feeds: HashMap<String, i64>,
     grading_standards: HashMap<String, i64>,
     external_tools: HashMap<String, i64>,
+    nav_menu_links: HashMap<String, i64>,
     quizzes: HashMap<String, i64>,
     discussion_topics: HashMap<String, i64>,
     announcements: HashMap<String, i64>,
@@ -1590,8 +1619,42 @@ struct HtmlTarget {
     context_type: &'static str,
 }
 
+fn collect_data_date_bounds(data: &V) -> (Option<NaiveDate>, Option<NaiveDate>) {
+    let mut min_d: Option<NaiveDate> = None;
+    let mut max_d: Option<NaiveDate> = None;
+    let mut push = |raw: Option<&str>| {
+        if let Some(dt) = parse_ts(raw) {
+            let d = dt.date();
+            min_d = Some(min_d.map_or(d, |cur| cur.min(d)));
+            max_d = Some(max_d.map_or(d, |cur| cur.max(d)));
+        }
+    };
+    for e in data.get("calendar_events").and_then(V::as_array).into_iter().flatten() {
+        push(e.get("start_at").and_then(V::as_str));
+        push(e.get("end_at").and_then(V::as_str));
+        push(e.get("all_day_date").and_then(V::as_str));
+    }
+    for a in data.get("assignments").and_then(V::as_array).into_iter().flatten() {
+        push(a.get("due_at").and_then(V::as_str));
+    }
+    for m in data.get("modules").and_then(V::as_array).into_iter().flatten() {
+        push(m.get("unlock_at").and_then(V::as_str));
+    }
+    for q in data
+        .get("assessments")
+        .and_then(|a| a.get("assessments"))
+        .and_then(V::as_array)
+        .into_iter()
+        .flatten()
+    {
+        push(q.get("due_at").and_then(V::as_str));
+    }
+    (min_d, max_d)
+}
+
 impl ImportState {
     fn new(cm: &Migration, settings: &V, now: NaiveDateTime) -> Self {
+        let explicit_copy_options = settings.get("copy_options").cloned();
         let copy_options = settings
             .get("migration_ids_to_import")
             .and_then(|m| m.get("copy"))
@@ -1601,15 +1664,24 @@ impl ImportState {
         let date_shift = settings
             .get("date_shift_options")
             .and_then(|v| DateShiftOptions::from_settings(v, None, None));
+        let for_course_copy = cm.migration_type.as_deref() == Some("course_copy_importer");
+        let canvas_import = settings.get("worker_class").and_then(V::as_str)
+            == Some("CC::Importer::Canvas::Converter")
+            || matches!(
+                cm.migration_type.as_deref(),
+                Some("course_copy_importer" | "course_template_copy" | "master_course_import")
+            );
         Self {
             cm_id: cm.id,
             context_type: cm.context_type.clone().unwrap_or_else(|| "Course".into()),
             context_id: cm.context_id,
             root_account_id: cm.root_account_id.unwrap_or_default(),
             user_id: cm.user_id,
-            for_course_copy: cm.migration_type.as_deref() == Some("course_copy_importer"),
+            for_course_copy,
+            canvas_import,
             for_master_course: cm.child_subscription_id.is_some(),
             copy_options,
+            explicit_copy_options,
             date_shift,
             insert_into_module_id: settings.get("insert_into_module_id").and_then(V::as_i64),
             move_to_assignment_group_id: settings
@@ -1631,6 +1703,7 @@ impl ImportState {
             external_feeds: HashMap::new(),
             grading_standards: HashMap::new(),
             external_tools: HashMap::new(),
+            nav_menu_links: HashMap::new(),
             quizzes: HashMap::new(),
             discussion_topics: HashMap::new(),
             announcements: HashMap::new(),
@@ -1652,6 +1725,24 @@ impl ImportState {
             || is_truthy(self.copy_options.get("everything"))
     }
 
+    fn should_import_course_settings(&self) -> bool {
+        let opts = self.explicit_copy_options.as_ref().unwrap_or(&self.copy_options);
+        let everything = opts.is_null()
+            || opts.as_object().is_some_and(|m| m.is_empty())
+            || is_truthy(opts.get("everything"));
+        everything || is_truthy(opts.get("all_course_settings"))
+    }
+
+    fn should_import_syllabus(&self) -> bool {
+        let opts = self.explicit_copy_options.as_ref().unwrap_or(&self.copy_options);
+        let everything = opts.is_null()
+            || opts.as_object().is_some_and(|m| m.is_empty())
+            || is_truthy(opts.get("everything"));
+        everything
+            || is_truthy(opts.get("syllabus_body"))
+            || is_truthy(opts.get("all_syllabus_body"))
+    }
+
     fn import_object(&self, category: &str, mig_id: &str) -> bool {
         if self.import_everything() {
             return true;
@@ -1664,6 +1755,22 @@ impl ImportState {
             .get(category)
             .and_then(|c| c.get(mig_id))
             .is_some_and(|v| is_truthy(Some(v)))
+    }
+
+    fn select_object(&mut self, category: &str, mig_id: &str) {
+        if self.import_everything() || mig_id.is_empty() {
+            return;
+        }
+        if !self.copy_options.is_object() {
+            self.copy_options = json!({});
+        }
+        let root = self.copy_options.as_object_mut().unwrap();
+        let bucket = root
+            .entry(category.to_string())
+            .or_insert_with(|| json!({}));
+        if let Some(m) = bucket.as_object_mut() {
+            m.insert(mig_id.to_string(), json!("1"));
+        }
     }
 
     fn record_imported(&mut self, class_name: &str, id: i64) {
@@ -1680,6 +1787,66 @@ impl ImportState {
         match &self.date_shift {
             Some(opts) => opts.shift(ts),
             None => ts,
+        }
+    }
+
+    fn shift_date(&self, d: Option<NaiveDate>) -> Option<NaiveDate> {
+        let d = d?;
+        let Some(opts) = &self.date_shift else {
+            return Some(d);
+        };
+        opts.shift(d.and_hms_opt(0, 0, 0)).map(|dt| dt.date())
+    }
+}
+
+fn select_all_linked_module_items(data: &V, state: &mut ImportState) {
+    if state.import_everything() {
+        return;
+    }
+    let mods = data
+        .get("modules")
+        .and_then(V::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for m in &mods {
+        select_linked_module_items_rec(m, state, false);
+    }
+}
+
+fn select_linked_module_items_rec(m: &V, state: &mut ImportState, select_all: bool) {
+    let mig_id = m.get("migration_id").and_then(V::as_str).unwrap_or_default();
+    let is_selected = select_all
+        || (!mig_id.is_empty()
+            && (state.import_object("context_modules", mig_id)
+                || state.import_object("modules", mig_id)));
+    for item in m.get("items").and_then(V::as_array).into_iter().flatten() {
+        if item.get("type").and_then(V::as_str) == Some("submodule") {
+            select_linked_module_items_rec(item, state, is_selected);
+        } else if is_selected {
+            let raw_type = item
+                .get("linked_resource_type")
+                .or_else(|| item.get("type"))
+                .and_then(V::as_str)
+                .unwrap_or_default();
+            let link_id = item
+                .get("linked_resource_id")
+                .and_then(V::as_str)
+                .unwrap_or_default();
+            if link_id.is_empty() {
+                continue;
+            }
+            let table = match raw_type.to_ascii_uppercase().as_str() {
+                "WIKI_TYPE" | "WIKIPAGE" => Some("wiki_pages"),
+                "PAGE_TYPE" | "FILE_TYPE" | "ATTACHMENT" => Some("attachments"),
+                "ASSIGNMENT" | "PROJECT" => Some("assignments"),
+                "DISCUSSION" | "DISCUSSIONTOPIC" | "TOPIC" => Some("discussion_topics"),
+                "ASSESSMENT" | "QUIZ" | "QUIZZES::QUIZ" => Some("quizzes"),
+                "CONTEXTEXTERNALTOOL" => Some("context_external_tools"),
+                _ => None,
+            };
+            if let Some(tbl) = table {
+                state.select_object(tbl, link_id);
+            }
         }
     }
 }
@@ -1718,6 +1885,7 @@ async fn import_course_content(
 
     // 1. Files (`all_files.zip` + `file_map` metadata + hidden/locked folders)
     if !state.for_course_copy {
+        select_all_linked_module_items(data, state);
         import_files(pool, store, state, data, all_files_zip).await?;
         set_cm_progress(pool, state.cm_id, pid, 20.0, now).await?;
     } else {
@@ -1760,8 +1928,9 @@ async fn import_course_content(
     import_grading_standards(pool, state, data).await?;
     set_cm_progress(pool, state.cm_id, pid, 58.0, now).await?;
 
-    // 8. Context external tools
+    // 8. Context external tools & LTI context controls
     import_external_tools(pool, state, data).await?;
+    import_lti_context_controls(pool, state, data).await?;
     set_cm_progress(pool, state.cm_id, pid, 60.0, now).await?;
 
     // 9. Quizzes, quiz groups & quiz questions
@@ -1794,16 +1963,13 @@ async fn import_course_content(
     import_nav_menu_links(pool, state, data).await?;
 
     // 16. Course settings & late policy & syllabus
-    if state.import_everything() || is_truthy(state.copy_options.get("all_course_settings")) {
+    if state.should_import_course_settings() {
         import_course_settings(pool, state, data, wiki_id).await?;
         import_late_policy(pool, state, data).await?;
     }
     set_cm_progress(pool, state.cm_id, pid, 90.0, now).await?;
 
-    if state.import_everything()
-        || is_truthy(state.copy_options.get("syllabus_body"))
-        || is_truthy(state.copy_options.get("all_syllabus_body"))
-    {
+    if state.should_import_syllabus() {
         if let Some(syl) = data
             .get("course")
             .and_then(|c| c.get("syllabus_body"))
@@ -1822,6 +1988,28 @@ async fn import_course_content(
                 html: syl.to_string(),
                 context_type: "Course",
             });
+        }
+    }
+
+    if let Some(opts) = &state.date_shift {
+        if !opts.remove_dates {
+            let def_start = opts.new_start_date.and_then(|d| d.and_hms_opt(0, 0, 0));
+            let def_end = opts.new_end_date.and_then(|d| d.and_hms_opt(0, 0, 0));
+            if def_start.is_some() || def_end.is_some() {
+                sqlx::query(
+                    "UPDATE courses
+                     SET start_at = COALESCE(start_at, $2),
+                         conclude_at = COALESCE(conclude_at, $3),
+                         updated_at = $4
+                     WHERE id = $1",
+                )
+                .bind(course_id)
+                .bind(def_start)
+                .bind(def_end)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            }
         }
     }
 
@@ -3409,23 +3597,50 @@ async fn import_external_tools(
         let Some(mig_id) = t.get("migration_id").and_then(V::as_str) else {
             continue;
         };
-        if !state.import_object("context_external_tools", mig_id) {
+        if !state.import_object("context_external_tools", mig_id)
+            && !state.import_object("external_tools", mig_id)
+        {
             continue;
         }
         let name = t.get("title").and_then(V::as_str).unwrap_or("External Tool");
-        let url = t.get("url").and_then(V::as_str);
-        let domain = t.get("domain").and_then(V::as_str);
-        if url.is_none() && domain.is_none() {
+        let url = t.get("url").and_then(V::as_str).filter(|s| !s.is_empty());
+        let domain = t.get("domain").and_then(V::as_str).filter(|s| !s.is_empty());
+        let client_id: Option<i64> = t
+            .get("settings")
+            .and_then(|s| s.get("client_id"))
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            });
+        let lti_version = t
+            .get("lti_version")
+            .and_then(V::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| client_id.map(|_| "1.3"))
+            .unwrap_or("1.1");
+        if url.is_none() && domain.is_none() && client_id.is_none() && lti_version != "1.3" {
             continue;
         }
         let desc = t.get("description").and_then(V::as_str);
-        let consumer_key = t.get("consumer_key").and_then(V::as_str).unwrap_or("N/A");
-        let shared_secret = t.get("shared_secret").and_then(V::as_str).unwrap_or("N/A");
+        let consumer_key = t.get("consumer_key").and_then(V::as_str).unwrap_or("fake");
+        let shared_secret = t.get("shared_secret").and_then(V::as_str).unwrap_or("fake");
         let wf = t
             .get("privacy_level")
             .and_then(V::as_str)
-            .unwrap_or("anonymous");
+            .filter(|s| !s.is_empty())
+            .unwrap_or("name_only");
         let not_sel = is_truthy(t.get("not_selectable"));
+        let lti_registration_id: Option<i64> = if let Some(dk_id) = client_id {
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT lti_registration_id FROM developer_keys WHERE id=$1 LIMIT 1",
+            )
+            .bind(dk_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten()
+        } else {
+            None
+        };
         let settings_yaml = encode_ruby(&json_to_ruby(t.get("settings").unwrap_or(&json!({}))));
         let existing: Option<i64> = sqlx::query_scalar(
             "SELECT id FROM context_external_tools
@@ -3440,7 +3655,11 @@ async fn import_external_tools(
             sqlx::query(
                 "UPDATE context_external_tools
                  SET name=$2, description=$3, url=$4, domain=$5, settings=$6,
-                     not_selectable=$7, updated_at=$8
+                     not_selectable=$7, lti_version=$8,
+                     developer_key_id=COALESCE($9, developer_key_id),
+                     lti_registration_id=COALESCE($10, lti_registration_id),
+                     app_id=COALESCE($10, app_id),
+                     updated_at=$11
                  WHERE id=$1",
             )
             .bind(id)
@@ -3450,6 +3669,9 @@ async fn import_external_tools(
             .bind(domain)
             .bind(&settings_yaml)
             .bind(not_sel)
+            .bind(lti_version)
+            .bind(client_id)
+            .bind(lti_registration_id)
             .bind(state.now)
             .execute(pool)
             .await?;
@@ -3459,8 +3681,9 @@ async fn import_external_tools(
                 "INSERT INTO context_external_tools
                  (context_type, context_id, name, description, url, domain, consumer_key,
                   shared_secret, settings, workflow_state, migration_id, not_selectable,
-                  tool_id, lti_version, root_account_id, created_at, updated_at)
-                 VALUES ('Course', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)
+                  tool_id, lti_version, developer_key_id, lti_registration_id, app_id,
+                  root_account_id, created_at, updated_at)
+                 VALUES ('Course', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15, $16, $17, $17)
                  RETURNING id",
             )
             .bind(state.context_id)
@@ -3475,7 +3698,9 @@ async fn import_external_tools(
             .bind(mig_id)
             .bind(not_sel)
             .bind(t.get("tool_id").and_then(V::as_str))
-            .bind(t.get("lti_version").and_then(V::as_str).unwrap_or("1.1"))
+            .bind(lti_version)
+            .bind(client_id)
+            .bind(lti_registration_id)
             .bind(state.root_account_id)
             .bind(state.now)
             .fetch_one(pool)
@@ -3483,6 +3708,158 @@ async fn import_external_tools(
         };
         state.external_tools.insert(mig_id.to_string(), tid);
         state.record_imported("ContextExternalTool", tid);
+    }
+    Ok(())
+}
+
+async fn calculate_course_control_path(pool: &PgPool, course_id: i64) -> Result<String, JobError> {
+    let mut chain = Vec::new();
+    let mut cur: Option<i64> = sqlx::query_scalar("SELECT account_id FROM courses WHERE id=$1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await?;
+    let mut depth = 0;
+    while let Some(aid) = cur {
+        chain.push(aid);
+        depth += 1;
+        if depth > 32 {
+            break;
+        }
+        cur = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT parent_account_id FROM accounts WHERE id=$1",
+        )
+        .bind(aid)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+    }
+    chain.reverse();
+    let mut path = String::new();
+    for aid in chain {
+        path.push('a');
+        path.push_str(&aid.to_string());
+        path.push('.');
+    }
+    path.push('c');
+    path.push_str(&course_id.to_string());
+    path.push('.');
+    Ok(path)
+}
+
+async fn import_lti_context_controls(
+    pool: &PgPool,
+    state: &mut ImportState,
+    data: &V,
+) -> Result<(), JobError> {
+    let Some(controls) = data.get("lti_context_controls").and_then(V::as_array) else {
+        return Ok(());
+    };
+    if controls.is_empty() {
+        return Ok(());
+    }
+    let path = calculate_course_control_path(pool, state.context_id).await?;
+    for ctrl in controls {
+        let Some(dep_mig_id) = ctrl
+            .get("deployment_migration_id")
+            .and_then(V::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(available) = ctrl.get("available").and_then(V::as_bool) else {
+            continue;
+        };
+        if !state.import_object("context_external_tools", dep_mig_id)
+            && !state.import_object("external_tools", dep_mig_id)
+        {
+            continue;
+        }
+        let tool_row: Option<(i64, Option<i64>, Option<i64>)> = if let Some(&tid) =
+            state.external_tools.get(dep_mig_id)
+        {
+            sqlx::query_as(
+                "SELECT id, lti_registration_id, developer_key_id
+                 FROM context_external_tools
+                 WHERE id=$1 AND workflow_state<>'deleted'
+                 LIMIT 1",
+            )
+            .bind(tid)
+            .fetch_optional(pool)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT id, lti_registration_id, developer_key_id
+                 FROM context_external_tools
+                 WHERE context_type='Course' AND context_id=$1 AND migration_id=$2
+                   AND workflow_state<>'deleted'
+                 LIMIT 1",
+            )
+            .bind(state.context_id)
+            .bind(dep_mig_id)
+            .fetch_optional(pool)
+            .await?
+        };
+        let Some((deployment_id, tool_reg_id, dk_id)) = tool_row else {
+            continue;
+        };
+        let reg_id = match tool_reg_id {
+            Some(rid) => Some(rid),
+            None => match dk_id {
+                Some(dk) => sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT lti_registration_id FROM developer_keys WHERE id=$1 LIMIT 1",
+                )
+                .bind(dk)
+                .fetch_optional(pool)
+                .await?
+                .flatten(),
+                None => None,
+            },
+        };
+        let Some(registration_id) = reg_id else {
+            continue;
+        };
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM lti_context_controls
+             WHERE course_id=$1 AND deployment_id=$2
+             LIMIT 1",
+        )
+        .bind(state.context_id)
+        .bind(deployment_id)
+        .fetch_optional(pool)
+        .await?;
+        let cid = if let Some(id) = existing {
+            sqlx::query(
+                "UPDATE lti_context_controls
+                 SET available=$2, workflow_state='active', updated_by_id=$3, updated_at=$4
+                 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(available)
+            .bind(state.user_id)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            id
+        } else {
+            sqlx::query_scalar(
+                "INSERT INTO lti_context_controls
+                 (course_id, deployment_id, registration_id, app_id, available, workflow_state,
+                  created_by_id, updated_by_id, root_account_id, path, created_at, updated_at)
+                 VALUES ($1, $2, $3, $3, $4, 'active', $5, $5, $6, $7, $8, $8)
+                 RETURNING id",
+            )
+            .bind(state.context_id)
+            .bind(deployment_id)
+            .bind(registration_id)
+            .bind(available)
+            .bind(state.user_id)
+            .bind(state.root_account_id)
+            .bind(&path)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
+        };
+        state.record_imported("Lti::ContextControl", cid);
     }
     Ok(())
 }
@@ -3759,7 +4136,9 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
         .execute(pool)
         .await?;
 
-        // Create backing Assignment for graded quizzes (`quiz_type == "assignment"`) when not already provided in `data["assignments"]`
+        // Create backing Assignment for graded quizzes matching `Importers::QuizImporter` (lines 249, 301):
+        // always when `q["assignment"]` is embedded; otherwise only for non-Canvas imports when
+        // `quiz_type == "assignment"` and no top-level quiz assignment or `assignment_migration_id` exists.
         let has_top_level_quiz_asgn = data
             .get("assignments")
             .and_then(V::as_array)
@@ -3767,7 +4146,17 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
                 arr.iter()
                     .any(|a| a.get("quiz_migration_id").and_then(V::as_str) == Some(mig_id))
             });
-        if quiz_type == "assignment" && !has_top_level_quiz_asgn {
+        let has_embedded_asgn = q.get("assignment").is_some_and(V::is_object);
+        let has_asgn_mig_ref = q
+            .get("assignment_migration_id")
+            .and_then(V::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if has_embedded_asgn
+            || (quiz_type == "assignment"
+                && !has_top_level_quiz_asgn
+                && !state.canvas_import
+                && !has_asgn_mig_ref)
+        {
             let qa = q.get("assignment");
             let a_title = qa
                 .and_then(|a| a.get("title"))
@@ -3951,13 +4340,42 @@ async fn import_discussions_and_announcements(
             .fetch_optional(pool)
             .await?;
 
+            let allow_rating = t.get("allow_rating").and_then(V::as_bool).unwrap_or(false);
+            let only_graders_can_rate = t
+                .get("only_graders_can_rate")
+                .and_then(V::as_bool)
+                .unwrap_or(false);
+            let sort_by_rating = t.get("sort_by_rating").and_then(V::as_bool).unwrap_or(false);
+            let sort_order = match t.get("sort_order").and_then(V::as_str) {
+                Some(s @ ("asc" | "desc")) => s,
+                _ => "desc",
+            };
+            let sort_order_locked = t
+                .get("sort_order_locked")
+                .and_then(V::as_bool)
+                .unwrap_or(false);
+            let expanded = t.get("expanded").and_then(V::as_bool).unwrap_or(false);
+            let expanded_locked = t
+                .get("expanded_locked")
+                .and_then(V::as_bool)
+                .unwrap_or(false);
+            let locked = if is_ann {
+                t.get("locked").and_then(V::as_bool).unwrap_or(false)
+            } else {
+                false
+            };
+
             let tid = if let Some(id) = existing {
                 sqlx::query(
                     "UPDATE discussion_topics
                      SET title=$2, message=$3, workflow_state=$4, discussion_type=$5,
                          pinned=$6, require_initial_post=$7, delayed_post_at=$8, lock_at=$9,
                          todo_date=$10, attachment_id=COALESCE($11, attachment_id),
-                         external_feed_id=COALESCE($12, external_feed_id), updated_at=$13
+                         external_feed_id=COALESCE($12, external_feed_id),
+                         allow_rating=$13, only_graders_can_rate=$14, sort_by_rating=$15,
+                         sort_order=$16, sort_order_locked=$17, expanded=$18, expanded_locked=$19,
+                         locked=CASE WHEN $20 THEN $21 ELSE locked END,
+                         updated_at=$22
                      WHERE id=$1",
                 )
                 .bind(id)
@@ -3972,6 +4390,15 @@ async fn import_discussions_and_announcements(
                 .bind(todo_date)
                 .bind(att_id)
                 .bind(feed_id)
+                .bind(allow_rating)
+                .bind(only_graders_can_rate)
+                .bind(sort_by_rating)
+                .bind(sort_order)
+                .bind(sort_order_locked)
+                .bind(expanded)
+                .bind(expanded_locked)
+                .bind(is_ann && t.get("locked").and_then(V::as_bool).is_some())
+                .bind(locked)
                 .bind(state.now)
                 .execute(pool)
                 .await?;
@@ -3982,10 +4409,12 @@ async fn import_discussions_and_announcements(
                      (title, message, context_type, context_id, context_code, user_id,
                       type, workflow_state, discussion_type, pinned, require_initial_post,
                       posted_at, delayed_post_at, lock_at, todo_date, position,
-                      attachment_id, external_feed_id, migration_id, root_account_id,
-                      created_at, updated_at)
+                      attachment_id, external_feed_id, allow_rating, only_graders_can_rate,
+                      sort_by_rating, sort_order, sort_order_locked, expanded, expanded_locked,
+                      locked, migration_id, root_account_id, created_at, updated_at)
                      VALUES ($1, $2, 'Course', $3, $4, $5, $6, $7, $8, $9, $10,
-                             $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $20)
+                             $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
+                             $22, $23, $24, $25, $26, $27, $28, $28)
                      RETURNING id",
                 )
                 .bind(title)
@@ -4005,6 +4434,14 @@ async fn import_discussions_and_announcements(
                 .bind(t.get("position").and_then(V::as_i64).map(|v| v as i32))
                 .bind(att_id)
                 .bind(feed_id)
+                .bind(allow_rating)
+                .bind(only_graders_can_rate)
+                .bind(sort_by_rating)
+                .bind(sort_order)
+                .bind(sort_order_locked)
+                .bind(expanded)
+                .bind(expanded_locked)
+                .bind(locked)
                 .bind(mig_id)
                 .bind(state.root_account_id)
                 .bind(state.now)
@@ -4520,25 +4957,70 @@ async fn import_assignments(
     Ok(())
 }
 
+fn collect_modules_to_import(mods: &[V], state: &ImportState, out: &mut Vec<V>) {
+    for m in mods {
+        let mig_id = m.get("migration_id").and_then(V::as_str).unwrap_or_default();
+        if mig_id.is_empty()
+            || state.import_object("context_modules", mig_id)
+            || state.import_object("modules", mig_id)
+        {
+            out.push(m.clone());
+        } else if let Some(items) = m.get("items").and_then(V::as_array) {
+            let subs: Vec<V> = items
+                .iter()
+                .filter(|it| it.get("type").and_then(V::as_str) == Some("submodule"))
+                .cloned()
+                .collect();
+            if !subs.is_empty() {
+                collect_modules_to_import(&subs, state, out);
+            }
+        }
+    }
+}
+
+fn flatten_module_items(items: &[V], base_indent: i64, out: &mut Vec<V>) {
+    for it in items {
+        if it.get("type").and_then(V::as_str) == Some("submodule") {
+            let title = it.get("title").and_then(V::as_str).unwrap_or("Submodule");
+            let mig = it.get("migration_id").and_then(V::as_str).unwrap_or_default();
+            out.push(json!({
+                "type": "heading",
+                "title": title,
+                "indent": base_indent,
+                "item_migration_id": mig,
+            }));
+            if let Some(sub_items) = it.get("items").and_then(V::as_array) {
+                flatten_module_items(sub_items, base_indent + 1, out);
+            }
+        } else {
+            let mut cloned = it.clone();
+            if let Some(obj) = cloned.as_object_mut() {
+                let cur = obj.get("indent").and_then(V::as_i64).unwrap_or(0);
+                obj.insert("indent".into(), json!(cur + base_indent));
+            }
+            out.push(cloned);
+        }
+    }
+}
+
 async fn import_context_modules(
     pool: &PgPool,
     state: &mut ImportState,
     data: &V,
 ) -> Result<(), JobError> {
     let ctx_code = format!("course_{}", state.context_id);
-    let mods = data
+    let raw_mods = data
         .get("modules")
         .and_then(V::as_array)
         .cloned()
         .unwrap_or_default();
+    let mut mods = Vec::new();
+    collect_modules_to_import(&raw_mods, state, &mut mods);
     for (idx, m) in mods.iter().enumerate() {
         let mig_id = m
             .get("migration_id")
             .and_then(V::as_str)
             .unwrap_or_default();
-        if !mig_id.is_empty() && !state.import_object("context_modules", mig_id) && !state.import_object("modules", mig_id) {
-            continue;
-        }
         let name = m.get("title").and_then(V::as_str).unwrap_or("Module");
         let position = m
             .get("position")
@@ -4618,14 +5100,12 @@ async fn import_context_modules(
         }
         state.record_imported("ContextModule", mid);
 
-        // Import module items -> content_tags
-        for (item_idx, it) in m
-            .get("items")
-            .and_then(V::as_array)
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
+        // Import module items -> content_tags (flattening any nested submodules as headings)
+        let mut flat_items = Vec::new();
+        if let Some(raw_items) = m.get("items").and_then(V::as_array) {
+            flatten_module_items(raw_items, 0, &mut flat_items);
+        }
+        for (item_idx, it) in flat_items.iter().enumerate() {
             let item_mig = it
                 .get("item_migration_id")
                 .and_then(V::as_str)
@@ -4870,13 +5350,17 @@ async fn import_calendar_events(
         }
         let title = e.get("title").and_then(V::as_str).unwrap_or("Event");
         let desc = e.get("description").and_then(V::as_str);
-        let start_at = state.shift(parse_ts(e.get("start_at").and_then(V::as_str)));
+        let raw_start = parse_ts(e.get("start_at").and_then(V::as_str));
+        let start_at = state.shift(raw_start);
         let end_at = state.shift(parse_ts(e.get("end_at").and_then(V::as_str)));
         let all_day = e.get("all_day").and_then(V::as_bool).unwrap_or(false);
-        let all_day_date = state
-            .shift(parse_ts(e.get("all_day_date").and_then(V::as_str)))
-            .map(|dt| dt.date());
+        let raw_all_day_date = parse_ts(e.get("all_day_date").and_then(V::as_str))
+            .map(|dt| dt.date())
+            .or_else(|| if all_day { raw_start.map(|dt| dt.date()) } else { None });
+        let all_day_date = state.shift_date(raw_all_day_date);
         let blackout = e.get("blackout_date").and_then(V::as_bool).unwrap_or(false);
+        let rrule = e.get("rrule").and_then(V::as_str).filter(|s| !s.is_empty());
+        let series_head = e.get("series_head").and_then(V::as_bool);
         let existing: Option<i64> = sqlx::query_scalar(
             "SELECT id FROM calendar_events
              WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
@@ -4890,7 +5374,8 @@ async fn import_calendar_events(
             sqlx::query(
                 "UPDATE calendar_events
                  SET title=$2, description=$3, start_at=$4, end_at=$5, all_day=$6,
-                     all_day_date=$7, blackout_date=$8, updated_at=$9
+                     all_day_date=$7, blackout_date=$8, rrule=COALESCE($9, rrule),
+                     series_head=COALESCE($10, series_head), updated_at=$11
                  WHERE id=$1",
             )
             .bind(id)
@@ -4901,6 +5386,8 @@ async fn import_calendar_events(
             .bind(all_day)
             .bind(all_day_date)
             .bind(blackout)
+            .bind(rrule)
+            .bind(series_head)
             .bind(state.now)
             .execute(pool)
             .await?;
@@ -4910,8 +5397,10 @@ async fn import_calendar_events(
                 "INSERT INTO calendar_events
                  (title, description, start_at, end_at, context_type, context_id, context_code,
                   effective_context_code, user_id, all_day, all_day_date, blackout_date,
-                  workflow_state, migration_id, root_account_id, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, 'Course', $5, $6, $6, $7, $8, $9, $10, 'active', $11, $12, $13, $13)
+                  rrule, series_head, workflow_state, migration_id, root_account_id,
+                  created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, 'Course', $5, $6, $6, $7, $8, $9, $10, $11, $12,
+                         'active', $13, $14, $15, $15)
                  RETURNING id",
             )
             .bind(title)
@@ -4924,6 +5413,8 @@ async fn import_calendar_events(
             .bind(all_day)
             .bind(all_day_date)
             .bind(blackout)
+            .bind(rrule)
+            .bind(series_head)
             .bind(mig_id)
             .bind(state.root_account_id)
             .bind(state.now)
@@ -5070,6 +5561,7 @@ async fn import_nav_menu_links(
             .fetch_one(pool)
             .await?
         };
+        state.nav_menu_links.insert(mig_id.to_string(), lid);
         state.record_imported("NavMenuLink", lid);
     }
     Ok(())
@@ -5088,6 +5580,137 @@ async fn import_course_settings(
         .get("grading_standard_identifier_ref")
         .and_then(V::as_str)
         .and_then(|m| state.grading_standards.get(m).copied());
+
+    // Build `tab_configuration` YAML matching `CourseContentImporter.build_tab_config`
+    let tab_config_yaml: Option<String> = if let Some(tabs) =
+        cs.get("tab_configuration").and_then(V::as_array)
+    {
+        let mut out_tabs: Vec<R> = Vec::new();
+        for tab in tabs {
+            let Some(obj) = tab.as_object() else {
+                continue;
+            };
+            let Some(raw_id) = obj.get("id") else {
+                continue;
+            };
+            let resolved_id: Option<R> = match raw_id {
+                V::Number(n) => n.as_i64().map(R::Int),
+                V::String(s) => {
+                    if let Some(mig) = s.strip_prefix("context_external_tool_") {
+                        let mapped = state.external_tools.get(mig).copied();
+                        let mapped = match mapped {
+                            Some(id) => Some(id),
+                            None => sqlx::query_scalar::<_, i64>(
+                                "SELECT id FROM context_external_tools
+                                 WHERE context_type='Course' AND context_id=$1 AND migration_id=$2
+                                   AND workflow_state<>'deleted'
+                                 LIMIT 1",
+                            )
+                            .bind(state.context_id)
+                            .bind(mig)
+                            .fetch_optional(pool)
+                            .await?,
+                        };
+                        mapped.map(|id| R::Str(format!("context_external_tool_{id}")))
+                    } else if let Some(mig) = s.strip_prefix("nav_menu_link_") {
+                        state
+                            .nav_menu_links
+                            .get(mig)
+                            .copied()
+                            .map(|id| R::Str(format!("nav_menu_link_{id}")))
+                    } else {
+                        Some(R::Str(s.clone()))
+                    }
+                }
+                _ => None,
+            };
+            let Some(id_ruby) = resolved_id else {
+                continue;
+            };
+            let mut entries = Vec::new();
+            for (k, v) in obj {
+                if k == "id" {
+                    entries.push((R::Str("id".into()), id_ruby.clone()));
+                } else {
+                    entries.push((R::Str(k.clone()), json_to_ruby(v)));
+                }
+            }
+            out_tabs.push(R::Hash(entries));
+        }
+        Some(encode_ruby(&R::Array(out_tabs)))
+    } else {
+        None
+    };
+
+    // Merge clonable `courses.settings` YAML entries (symbol keys)
+    let cur_settings_raw: Option<String> =
+        sqlx::query_scalar::<_, Option<String>>("SELECT settings FROM courses WHERE id=$1")
+            .bind(state.context_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+    let mut settings_entries = yaml_hash_entries_lenient(cur_settings_raw.as_deref());
+    let mut settings_changed = false;
+    let set_sym = |entries: &mut Vec<(R, R)>, key: &str, val: R| {
+        if let Some((_, existing)) = entries
+            .iter_mut()
+            .find(|(k, _)| matches!(k, R::Symbol(s) | R::Str(s) if s == key))
+        {
+            *existing = val;
+        } else {
+            entries.push((R::Symbol(key.to_string()), val));
+        }
+    };
+    for key in [
+        "is_public_to_auth_users",
+        "public_syllabus",
+        "public_syllabus_to_auth",
+        "syllabus_course_summary",
+        "allow_student_assignment_edits",
+        "lock_all_announcements",
+        "hide_final_grade",
+        "filter_speed_grader_by_student_group",
+        "hide_distribution_graphs",
+        "allow_student_discussion_topics",
+        "allow_student_discussion_editing",
+        "allow_student_discussion_reporting",
+        "allow_student_anonymous_discussion_topics",
+        "usage_rights_required",
+        "restrict_student_future_view",
+        "restrict_student_past_view",
+        "restrict_quantitative_data",
+        "show_total_grade_as_points",
+        "organize_epub_by_content_type",
+        "enable_offline_web_export",
+        "allow_final_grade_override",
+        "enable_course_paces",
+        "conditional_release",
+        "hide_sections_on_course_users_page",
+    ] {
+        if let Some(b) = cs.get(key).and_then(V::as_bool) {
+            set_sym(&mut settings_entries, key, R::Bool(b));
+            settings_changed = true;
+        }
+    }
+    for key in [
+        "course_color",
+        "alt_name",
+        "default_due_time",
+        "image_url",
+        "banner_image_url",
+        "overridden_course_visibility",
+    ] {
+        if let Some(s) = cs.get(key).and_then(V::as_str).filter(|s| !s.is_empty()) {
+            set_sym(&mut settings_entries, key, R::Str(s.to_string()));
+            settings_changed = true;
+        }
+    }
+    let new_settings_yaml = if settings_changed {
+        Some(encode_ruby(&R::Hash(settings_entries)))
+    } else {
+        None
+    };
+
     sqlx::query(
         "UPDATE courses
          SET default_view = COALESCE($2, default_view),
@@ -5103,7 +5726,15 @@ async fn import_course_settings(
              license = COALESCE($12, license),
              locale = COALESCE($13, locale),
              time_zone = COALESCE($14, time_zone),
-             updated_at = $15
+             tab_configuration = COALESCE($15, tab_configuration),
+             settings = COALESCE($16, settings),
+             allow_student_organized_groups = COALESCE($17, allow_student_organized_groups),
+             indexed = COALESCE($18, indexed),
+             show_public_context_messages = COALESCE($19, show_public_context_messages),
+             default_wiki_editing_roles = COALESCE($20, default_wiki_editing_roles),
+             show_announcements_on_home_page = COALESCE($21, show_announcements_on_home_page),
+             home_page_announcement_limit = COALESCE($22, home_page_announcement_limit),
+             updated_at = $23
          WHERE id = $1",
     )
     .bind(state.context_id)
@@ -5120,9 +5751,29 @@ async fn import_course_settings(
     .bind(cs.get("license").and_then(V::as_str))
     .bind(cs.get("locale").and_then(V::as_str))
     .bind(cs.get("time_zone").and_then(V::as_str))
+    .bind(tab_config_yaml.as_deref())
+    .bind(new_settings_yaml.as_deref())
+    .bind(cs.get("allow_student_organized_groups").and_then(V::as_bool))
+    .bind(cs.get("indexed").and_then(V::as_bool))
+    .bind(cs.get("show_public_context_messages").and_then(V::as_bool))
+    .bind(cs.get("default_wiki_editing_roles").and_then(V::as_str))
+    .bind(cs.get("show_announcements_on_home_page").and_then(V::as_bool))
+    .bind(cs.get("home_page_announcement_limit").and_then(V::as_i64).map(|v| v as i32))
     .bind(state.now)
     .execute(pool)
     .await?;
+
+    if cs.get("lock_all_announcements").and_then(V::as_bool) == Some(true) {
+        sqlx::query(
+            "UPDATE discussion_topics
+             SET locked = true
+             WHERE context_type='Course' AND context_id=$1
+               AND type='Announcement' AND workflow_state='active'",
+        )
+        .bind(state.context_id)
+        .execute(pool)
+        .await?;
+    }
 
     if let Some(dpp) = cs.get("default_post_policy") {
         let pm = dpp

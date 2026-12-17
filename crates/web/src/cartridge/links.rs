@@ -492,6 +492,40 @@ pub struct DateShiftOptions {
     pub day_substitutions: BTreeMap<u32, u32>,
 }
 
+fn parse_flexible_date(raw: &str) -> Option<NaiveDate> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(prefix) = s.get(..10) {
+        if let Ok(d) = NaiveDate::parse_from_str(prefix, "%Y-%m-%d") {
+            return Some(d);
+        }
+    }
+    for fmt in [
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+        "%m/%d/%Y",
+        "%-m/%-d/%Y",
+        "%m-%d-%Y",
+        "%-m-%-d-%Y",
+        "%b %d, %Y",
+        "%b %-d, %Y",
+        "%B %d, %Y",
+        "%B %-d, %Y",
+        "%d %b %Y",
+        "%d %B %Y",
+    ] {
+        if let Ok(d) = NaiveDate::parse_from_str(s, fmt) {
+            return Some(d);
+        }
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.naive_utc().date());
+    }
+    None
+}
+
 impl DateShiftOptions {
     pub fn from_settings(val: &Value, course_start: Option<NaiveDate>, course_end: Option<NaiveDate>) -> Option<Self> {
         let obj = val.as_object()?;
@@ -514,7 +548,7 @@ impl DateShiftOptions {
         }
         let parse_d = |k: &str| -> Option<NaiveDate> {
             let s = obj.get(k)?.as_str()?;
-            NaiveDate::parse_from_str(s.get(..10).unwrap_or(s), "%Y-%m-%d").ok()
+            parse_flexible_date(s)
         };
         let old_start = parse_d("old_start_date").or(course_start);
         let mut old_end = parse_d("old_end_date").or(course_end);
