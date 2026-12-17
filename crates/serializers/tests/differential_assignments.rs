@@ -279,7 +279,7 @@ async fn rebuild(s: &Setup, c: &Case, tamper: bool) -> Result<String, Projection
         for a in rows.assignments.values_mut() {
             a.title.get_or_insert_default().push('!');
             // Also flip unlock_at into the future so locked_for cases change!
-            a.unlock_at = Some(now + chrono::TimeDelta::days(30));
+            a.unlock_at = Some((now + chrono::TimeDelta::days(30)).into());
         }
         for sub in rows.submissions.values_mut() {
             sub.workflow_state.push('!');

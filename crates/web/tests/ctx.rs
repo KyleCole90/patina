@@ -78,7 +78,7 @@ async fn world(test_mode: bool) -> World {
     sqlx::raw_sql(&seed).execute(&pool).await.unwrap();
     let app = Arc::new(App {
         db: Shards::from_default_pool(pool.clone()),
-        cookie_key: Some(CookieKey::new(fx["secret"].as_str().unwrap()).unwrap()),
+        cookie_key: CookieKey::new(fx["secret"].as_str().unwrap()).unwrap(),
         encryption_keys: canvas_web::EncryptionKeys::new(fx["encryption_key"].as_str().unwrap().to_string(), vec![]),
         test_mode,
         flags: Default::default(),
