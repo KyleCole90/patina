@@ -52,6 +52,10 @@ pub(super) struct Client {
 
 impl Client {
     pub async fn load(ctx: &Ctx, account_id: i64) -> Result<Self, Fallback> {
+        Self::load_for(ctx, account_id, false).await
+    }
+
+    async fn load_for(ctx: &Ctx, account_id: i64, initial: bool) -> Result<Self, Fallback> {
         let pool = ctx.app.db.default_pool();
         let test_mode = ctx.app.test_mode;
         let mut client = Self {
@@ -86,23 +90,12 @@ impl Client {
                 .await?
                 .and_then(|u| u.uuid);
         }
-        let env = canvas_flags::Env {
-            pool,
-            registry: &ctx.app.flags,
-            site_admin_id: Some(crate::site_admin::id(ctx).await?),
-            domain_root_account_id: Some(ctx.domain_root_account.id),
-            local: test_mode,
-        };
-        let mut v2 = false;
-        if let Some(target) = canvas_flags::Target::load(&env, ContextRef::Account(account_id))
-            .await
-            .map_err(super::eval_fallback)?
-        {
-            v2 = env
-                .feature_enabled(&target, "ai_experiences_v2_auth")
-                .await
-                .map_err(super::eval_fallback)?;
+        if initial {
+            client.bearer = crate::inst_access::credentials_section("llm_conversation_service", test_mode)
+                .and_then(|section| section["initial_token"].as_str().map(str::to_owned));
+            return Ok(client);
         }
+        let v2 = v2_enabled(ctx, account_id).await?;
         if v2 {
             let global = crate::routes::speedgrader::common::global_id(pool, account_id).await?;
             let key = format!("llm_conversation_service:auth:{global}:api_token");
@@ -194,6 +187,10 @@ impl Client {
             return Err("Token refresh failed".to_owned());
         }
         let data: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+        self.save_tokens(&data).await
+    }
+
+    async fn save_tokens(&mut self, data: &Value) -> Result<(), String> {
         self.bearer = data["api_token"].as_str().map(str::to_owned);
         self.refresh = data["refresh_token"].as_str().map(str::to_owned);
         let account = accounts::find_account(&self.pool, self.account_id)
@@ -550,4 +547,66 @@ pub(super) async fn sync_context(
             .await;
     }
     Ok(plan)
+}
+
+async fn v2_enabled(ctx: &Ctx, account_id: i64) -> Result<bool, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let test_mode = ctx.app.test_mode;
+    let env = canvas_flags::Env {
+        pool,
+        registry: &ctx.app.flags,
+        site_admin_id: Some(crate::site_admin::id(ctx).await?),
+        domain_root_account_id: Some(ctx.domain_root_account.id),
+        local: test_mode,
+    };
+    let mut v2 = false;
+    if let Some(target) = canvas_flags::Target::load(&env, ContextRef::Account(account_id))
+        .await
+        .map_err(super::eval_fallback)?
+    {
+        v2 = env
+            .feature_enabled(&target, "ai_experiences_v2_auth")
+            .await
+            .map_err(super::eval_fallback)?;
+    }
+    Ok(v2)
+}
+
+/// Use the bootstrap credential for provisioning. A 409 means the
+/// account already exists, so the saved credentials remain untouched.
+pub async fn provision_account(ctx: &Ctx, account_id: i64) -> Result<(), String> {
+    if !v2_enabled(ctx, account_id)
+        .await
+        .map_err(|e| e.0.to_owned())?
+    {
+        let account = accounts::find_account(ctx.app.db.default_pool(), account_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("Account not found")?;
+        return Err(format!(
+            "Account {} attempted to provision while AI Experiences V2 Auth Feature Flag was disabled",
+            account.uuid.unwrap_or_default()
+        ));
+    }
+    let mut client = Client::load_for(ctx, account_id, true)
+        .await
+        .map_err(|e| e.0.to_owned())?;
+    let payload = json!({"account_id":client.account_uuid, "root_account_id":client.root_uuid});
+    let result = match client.request("POST", "/provision", Some(payload)).await {
+        Ok(value) => value,
+        Err(ServiceError::Conflict(_)) => return Ok(()),
+        Err(ServiceError::Conversation(message)) => return Err(message),
+    };
+    let global = crate::routes::speedgrader::common::global_id(&client.pool, account_id)
+        .await
+        .map_err(|e| e.0.to_owned())?;
+    client.cache_key = Some(format!("llm_conversation_service:auth:{global}:api_token"));
+    client
+        .save_tokens(
+            result
+                .get("data")
+                .filter(|v| !v.is_null())
+                .unwrap_or(&result),
+        )
+        .await
 }

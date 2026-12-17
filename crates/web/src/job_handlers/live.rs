@@ -28,7 +28,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     emit(env, call, "heartbeat", body).await
 }
 
-async fn emit(env: &Env<'_>, call: &Call, event: &str, body: Value) -> Result<(), JobError> {
+pub(super) async fn emit(env: &Env<'_>, call: &Call, event: &str, body: Value) -> Result<(), JobError> {
     let Some(raw) = dynamic_settings::find(None)
         .tree("private")
         .get_failsafe(Some(env.pool), env.local, "live_events.yml")

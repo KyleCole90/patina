@@ -8,6 +8,7 @@
 pub use canvas_web_core::routes::polls_ai::*;
 mod ai_experiences;
 mod conversation;
+pub use conversation::provision_account;
 mod polling;
 mod smart_search;
 mod search_results;

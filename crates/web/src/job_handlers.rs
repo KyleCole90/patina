@@ -5,6 +5,7 @@ use canvas_jobs::registry::{Call, WebHandlers, register_web};
 mod courses;
 mod grading;
 mod messaging;
+mod misc;
 mod live;
 mod periodic;
 mod microsoft_sync;
@@ -36,6 +37,7 @@ pub fn register(state: crate::AppState) {
             area!(courses),
             area!(grading),
             area!(messaging),
+            area!(misc),
             area!(live),
             area!(rotation),
             area!(periodic),

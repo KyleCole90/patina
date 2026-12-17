@@ -62,7 +62,7 @@ pub async fn regenerate(db: &mut PgConnection, environment: &str) -> Result<()> 
     Ok(())
 }
 
-pub(crate) async fn save_files(db: &mut PgConnection, environment: &str, id: &str) -> Result<()> {
+pub async fn save_files(db: &mut PgConnection, environment: &str, id: &str) -> Result<()> {
     let cdn = crate::cdn::Bucket::load(environment)?;
     let (digest, defaults): (String, Defaults) =
         serde_json::from_str(include_str!("../brand.json"))?;
