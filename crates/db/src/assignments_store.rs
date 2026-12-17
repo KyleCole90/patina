@@ -7519,10 +7519,10 @@ pub async fn sync_due_date_smart_alert_for_type(
     context_type: &str,
     context_id: i64,
     root_account_id: i64,
-    due_at: Option<NaiveDateTime>,
+    due_at: Option<impl Into<crate::civil_date::WideTime>>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    match due_at.filter(|d| *d >= now) {
+    match due_at.map(Into::into).filter(|d| *d >= now.into()) {
         None => {
             sqlx::query(
                 "DELETE FROM public.scheduled_smart_alerts WHERE id = (SELECT id FROM public.scheduled_smart_alerts \
