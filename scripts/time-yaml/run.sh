@@ -15,5 +15,5 @@ export CANVAS_RUST_SERVER_ARGS="$slot_env -e USE_OPTIMIZED_JS=true"
 rust/scripts/rails-test-server.sh >/dev/null
 rust/scripts/rust-test-server.sh >/dev/null
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
-seed="docker exec -i -e DISABLE_SPRING=1 $CANVAS_TEST_SERVER_NAME bundle exec rails runner - < $script_dir/${SEED:-seed.rb}"
+seed="docker exec -i -e DISABLE_SPRING=1 -e CASESET=$1 $CANVAS_TEST_SERVER_NAME bundle exec rails runner - < $script_dir/${SEED:-seed.rb}"
 CASES_DIR="$script_dir" python3 "$script_dir/../timeparse/diff.py" "$1" "http://$(ip "$CANVAS_TEST_SERVER_NAME"):3000" "http://$(ip "$CANVAS_RUST_SERVER_NAME"):3000" "$seed" "canvas_test_$SLOT" "$CANVAS_TEST_SERVER_NAME"

@@ -191,8 +191,8 @@ pub struct WebConferenceRow {
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
     pub ended_at: Option<NaiveDateTime>,
-    pub start_at: Option<NaiveDateTime>,
-    pub end_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub end_at: Option<crate::civil_date::WideTime>,
     pub kind: Option<String>,
     pub settings: Option<String>,
     pub root_account_id: i64,
@@ -4024,8 +4024,8 @@ pub struct ConferenceRow {
     pub description: Option<String>,
     pub duration: Option<f64>,
     pub ended_at: Option<NaiveDateTime>,
-    pub start_at: Option<NaiveDateTime>,
-    pub end_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub end_at: Option<crate::civil_date::WideTime>,
     pub context_code: Option<String>,
     pub kind: Option<String>,
     pub settings: Option<String>,
@@ -4231,8 +4231,8 @@ pub async fn user_current_groups(pool: &PgPool, user_id: i64) -> Result<Vec<Curr
 pub async fn set_web_conference_dates(
     conn: &mut PgConnection,
     conference_id: i64,
-    start_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
+    start_at: Option<crate::civil_date::WideTime>,
+    end_at: Option<crate::civil_date::WideTime>,
 ) -> Result<(), Error> {
     sqlx::query("UPDATE public.web_conferences SET start_at = $2, end_at = $3 WHERE id = $1")
         .bind(conference_id)
@@ -4293,8 +4293,8 @@ pub async fn update_web_conference_fields(
     conference_id: i64,
     title: &str,
     description: Option<&str>,
-    start_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
+    start_at: Option<crate::civil_date::WideTime>,
+    end_at: Option<crate::civil_date::WideTime>,
     settings: &str,
     context_type: &str,
     context_id: i64,

@@ -355,7 +355,7 @@ async fn calendars_show_page(
                 if let Some(sa) = ev.start_at {
                     let tz = super::tz::CalTz::resolve(Some(&shell.time_zone))?;
                     active_event_id = json!(ev.id);
-                    view_start = json!(tz.utc_to_local(sa).format("%Y-%m-%d").to_string());
+                    view_start = json!(sa.with_clock(tz.utc_to_local(sa.representative)).civil_date().to_string());
                 }
             }
         }
@@ -2414,16 +2414,19 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
         now,
     )
     .await;
-    let long_date = |d: chrono::NaiveDate| d.format("%b %-d, %Y").to_string();
-    let tiny = |utc: chrono::NaiveDateTime| {
-        let t = tz.utc_to_local(utc);
+    let long_date = |d: canvas_db::civil_date::CivilDate| {
+        let month = chrono::Month::try_from(d.month() as u8).expect("valid month");
+        format!("{} {}, {}", &month.name()[..3], d.day(), d.year())
+    };
+    let tiny = |utc: crate::time_parse::WideTime| {
+        let t = tz.utc_to_local(utc.representative);
         let f = if chrono::Timelike::minute(&t) == 0 { "%l%P" } else { "%l:%M%P" };
         t.format(f).to_string().trim().to_string()
     };
     let hidden = |h: bool| if h { "display: none;" } else { "" };
     let all_day = ev.all_day.unwrap_or(false);
     let ranged = ev.end_at.is_some() && ev.end_at != ev.start_at;
-    let start_date = ev.start_at.map(|s| long_date(tz.utc_to_local(s).date())).unwrap_or_default();
+    let start_date = ev.start_at.map(|s| long_date(s.with_clock(tz.utc_to_local(s.representative)).civil_date())).unwrap_or_default();
     let title = ev.title.clone().unwrap_or_default();
     let course_id_div = if ctx_type == "Course" { ctx_id.to_string() } else { String::new() };
     let content = format!(

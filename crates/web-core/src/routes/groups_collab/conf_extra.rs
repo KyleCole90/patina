@@ -8,14 +8,14 @@ use crate::api::Fallback;
 
 pub fn active_by_dates(
     now: NaiveDateTime,
-    start: Option<NaiveDateTime>,
-    end: Option<NaiveDateTime>,
+    start: Option<crate::time_parse::WideTime>,
+    end: Option<crate::time_parse::WideTime>,
     ended: Option<NaiveDateTime>,
 ) -> Option<bool> {
     if ended.is_some_and(|e| now > e) {
         return Some(false);
     }
-    if start.is_some_and(|s| end.is_none_or(|e| now > s && now < e)) || ended.is_some_and(|e| now < e) {
+    if start.is_some_and(|s| end.is_none_or(|e| s < now.into() && e > now.into())) || ended.is_some_and(|e| now < e) {
         return Some(true);
     }
     None

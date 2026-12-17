@@ -21,7 +21,7 @@ use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::group::{GroupJsonOpts, GroupNeed, GroupRows, group_json};
 use canvas_serializers::{Need, Rows, View};
-use chrono::NaiveDateTime;
+use crate::time_parse::WideTime;
 use serde_json::{Map, Value, json};
 
 use super::events_api::load_render_data;
@@ -1395,7 +1395,7 @@ async fn next_appointment_action(call: Call, lang: Option<String>) -> Outcome {
         let Some(ag) = data.ags.get(ag_id) else { continue };
         let appts = data.ag_appointments.get(ag_id).map(Vec::as_slice).unwrap_or(&[]);
         for appt in appts {
-            if !appt.start_at.is_some_and(|s| s > now) {
+            if !appt.start_at.is_some_and(|s| s > now.into()) {
                 continue;
             }
             let children = data.child_events.get(&appt.id).map(Vec::as_slice).unwrap_or(&[]);
@@ -1762,7 +1762,7 @@ fn opt_i32(call: &Call, key: &str) -> Option<i32> {
 
 /// `new_appointments=`: each pair builds an appointment, whose `start_at`/`end_at`
 /// cast in `Time.zone`.
-async fn parse_new_appointments(call: &Call, has_existing: bool) -> Result<Vec<(NaiveDateTime, NaiveDateTime)>, Fallback> {
+async fn parse_new_appointments(call: &Call, has_existing: bool) -> Result<Vec<(WideTime, WideTime)>, Fallback> {
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let now = call.ctx.clock.now_naive();
     let Some(param) = call.params.value("appointment_group[new_appointments]") else {
@@ -1782,7 +1782,7 @@ async fn parse_new_appointments(call: &Call, has_existing: bool) -> Result<Vec<(
         ) else {
             continue;
         };
-        let cast = |raw| crate::time_parse::ar_cast(&zone, raw, now);
+        let cast = |raw| crate::time_parse::wide_ar_cast(&zone, raw, now);
         out.push((cast(s_raw), cast(e_raw)));
     }
     // validates_each sorts by start_at first and only then compares end_at.
@@ -1805,19 +1805,19 @@ async fn parse_new_appointments(call: &Call, has_existing: bool) -> Result<Vec<(
 fn validate_appointments(
     call: &Call,
     existing: &[CalendarEventRow],
-    new_slots: &[(NaiveDateTime, NaiveDateTime)],
+    new_slots: &[(WideTime, WideTime)],
 ) -> Option<Response> {
     if new_slots.is_empty() {
         return None;
     }
-    let mut all: Vec<(NaiveDateTime, NaiveDateTime)> = existing
+    let mut all: Vec<(WideTime, WideTime)> = existing
         .iter()
         .filter_map(|e| Some((e.start_at?, e.end_at?)))
         .chain(new_slots.iter().copied())
         .collect();
     all.sort_by_key(|(s, _)| *s);
     let mut errs: Vec<&'static str> = Vec::new();
-    let mut prev_end: Option<NaiveDateTime> = None;
+    let mut prev_end: Option<WideTime> = None;
     for (s, e) in all {
         if e < s {
             errs.push("Appointment end time precedes start time");

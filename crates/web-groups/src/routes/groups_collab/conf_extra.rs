@@ -750,8 +750,8 @@ fn conference_as_json_plain(c: &ConferenceFullRow, recordings: Vec<Value>) -> Va
     m.insert("context_id".into(), json!(c.context_id));
     m.insert("context_type".into(), json!(c.context_type));
     m.insert("context_code".into(), json!(c.context_code));
-    m.insert("start_at".into(), t(c.start_at));
-    m.insert("end_at".into(), t(c.end_at));
+    m.insert("start_at".into(), canvas_serializers::time(c.start_at));
+    m.insert("end_at".into(), canvas_serializers::time(c.end_at));
     m.insert("has_advanced_settings".into(), json!(has_adv));
     m.insert("invitees_ids".into(), json!([]));
     m.insert("attendees_ids".into(), json!([]));
@@ -843,8 +843,8 @@ async fn close_action(
 
     let mut closed = conf;
     closed.ended_at = Some(now);
-    closed.start_at = closed.start_at.or(closed.started_at);
-    closed.end_at = closed.end_at.or(Some(now));
+    closed.start_at = closed.start_at.or(closed.started_at.map(Into::into));
+    closed.end_at = closed.end_at.or(Some(now.into()));
     if let Some(s) = merged_settings {
         closed.settings = Some(s);
     }
@@ -1226,8 +1226,8 @@ async fn conference_with_perms_json(
     m.insert("context_id".into(), json!(c.context_id));
     m.insert("context_type".into(), json!(c.context_type));
     m.insert("context_code".into(), json!(c.context_code));
-    m.insert("start_at".into(), t(c.start_at));
-    m.insert("end_at".into(), t(c.end_at));
+    m.insert("start_at".into(), canvas_serializers::time(c.start_at));
+    m.insert("end_at".into(), canvas_serializers::time(c.end_at));
     m.insert("has_advanced_settings".into(), json!(has_adv));
     m.insert("invitees_ids".into(), json!(invitees));
     m.insert("attendees_ids".into(), json!(attendees));

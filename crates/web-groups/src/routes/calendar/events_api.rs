@@ -15,7 +15,8 @@ use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::{Need, Rows, View};
-use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
+use crate::time_parse::WideTime;
+use chrono::{Datelike, Duration, NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
 use super::assignments_cal;
@@ -862,7 +863,7 @@ impl ConfSync {
         &mut self,
         call: &Call,
         title: Option<&str>,
-        start: Option<Option<NaiveDateTime>>,
+        start: Option<Option<WideTime>>,
     ) -> Result<(), Fallback> {
         use crate::routes::groups_collab::conf_writes as cw;
         if !self.synced && self.users.is_some() {
@@ -951,8 +952,8 @@ pub(super) fn has_nonempty_web_conference(params: &crate::api::Params) -> bool {
 #[derive(Clone, Debug)]
 pub(super) struct ChildEventSpec {
     context_code: String,
-    start_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
+    start_at: Option<WideTime>,
+    end_at: Option<WideTime>,
 }
 
 /// Plan before the parent is saved, then run each child's attachment
@@ -1071,15 +1072,15 @@ pub(super) fn parse_child_event_specs(
         // and it short circuits before checking the end if the start changed.
         if let Some(child) = existing.iter().find(|c| c.context_code.as_ref() == Some(&context_code)) {
             if let Some(raw) = start {
-                if crate::time_parse::zone_parse(req_tz, raw, now)? == child.start_at.map(Into::into) {
+                if crate::time_parse::zone_parse(req_tz, raw, now)? == child.start_at {
                     if let Some(raw) = end {
                         crate::time_parse::zone_parse(req_tz, raw, now)?;
                     }
                 }
             }
         }
-        let start_at = start.and_then(|s| crate::time_parse::ar_cast(req_tz, s, now));
-        let end_at = end.and_then(|s| crate::time_parse::ar_cast(req_tz, s, now));
+        let start_at = start.and_then(|s| crate::time_parse::wide_ar_cast(req_tz, s, now));
+        let end_at = end.and_then(|s| crate::time_parse::wide_ar_cast(req_tz, s, now));
         specs.push(ChildEventSpec {
             context_code,
             start_at,
@@ -1286,6 +1287,7 @@ pub(super) async fn replace_child_events(
                 },
             )
             .await?;
+            cdb::touch_context(pool, "CourseSection", sec.id, now).await?;
             inserted.push(saved);
         }
     }
@@ -1523,10 +1525,10 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         .then(|| call.params.boolean("calendar_event[all_day]"));
 
     // Parse start_at / end_at in request timezone
-    let parse_opt_ts = |key: &str| -> Result<Option<NaiveDateTime>, Fallback> {
+    let parse_opt_ts = |key: &str| -> Result<Option<WideTime>, Fallback> {
         match call.params.get(key) {
             None | Some("") => Ok(None),
-            Some(s) => Ok(crate::time_parse::ar_cast(&req_tz, s, call.ctx.clock.now_naive())),
+            Some(s) => Ok(crate::time_parse::wide_ar_cast(&req_tz, s, call.ctx.clock.now_naive())),
         }
     };
     let base_start = parse_opt_ts("calendar_event[start_at]")?;
@@ -1633,8 +1635,8 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
             None => None,
         }.unwrap_or_else(|| NaiveDateTime::default().into());
         let duration = match (base_start, base_end) {
-            (Some(s), Some(e)) => e - s,
-            _ => Duration::zero(),
+            (Some(s), Some(e)) => e.unix_nanos() - s.unix_nanos(),
+            _ => 0,
         };
         // `tzid: time_zone_edited || @current_user.time_zone&.tzinfo&.name || "UTC"`
         let user_zone = CalTz::known_or_utc(user_row.as_ref().and_then(|u| u.time_zone.as_deref()));
@@ -1688,8 +1690,8 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         }
         created = Vec::with_capacity(dtstarts.len());
         for (i, dts) in dtstarts.into_iter().enumerate() {
-            let s0 = Some(dts);
-            let e0 = Some(dts + duration);
+            let s0 = Some(WideTime::from(dts));
+            let e0 = Some(WideTime::from(dts).checked_add_nanos(duration).ok_or_else(|| Fallback::raised("RangeError", "time out of range".into()))?);
             let (start_at, end_at, all_day, all_day_date) =
                 apply_date_defaults(s0, e0, explicit_all_day, true, &edited_tz);
             let row = cdb::insert_calendar_event(
@@ -1779,13 +1781,13 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         }
         created = Vec::with_capacity(total_count as usize);
 
-        let shift_dup = |t: NaiveDateTime, steps: i64| -> NaiveDateTime {
+        let shift_dup = |t: WideTime, steps: i64| -> WideTime {
             if steps == 0 {
                 return t;
             }
             match dup_freq {
                 "monthly" => {
-                    let local = req_tz.utc_to_local(t);
+                    let local = req_tz.utc_to_local(t.representative);
                     let shifted = if steps > 0 {
                         local
                             .checked_add_months(chrono::Months::new(steps as u32))
@@ -1795,10 +1797,10 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                             .checked_sub_months(chrono::Months::new(steps.unsigned_abs() as u32))
                             .unwrap_or(local)
                     };
-                    req_tz.local_to_utc(shifted)
+                    t.with_clock(req_tz.local_to_utc(shifted))
                 }
-                "daily" => t + Duration::days(steps),
-                _ => t + Duration::weeks(steps),
+                "daily" => t.with_clock(t.representative + Duration::days(steps)),
+                _ => t.with_clock(t.representative + Duration::weeks(steps)),
             }
         };
 
@@ -1963,12 +1965,12 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
 
 /// Applies `CalendarEvent#populate_missing_dates` and `populate_all_day_flag` in `edited_tz`.
 pub(crate) fn apply_date_defaults(
-    raw_start: Option<NaiveDateTime>,
-    raw_end: Option<NaiveDateTime>,
+    raw_start: Option<WideTime>,
+    raw_end: Option<WideTime>,
     explicit_all_day: Option<bool>,
     dates_changed: bool,
     edited_tz: &CalTz,
-) -> (Option<NaiveDateTime>, Option<NaiveDateTime>, Option<bool>, Option<NaiveDate>) {
+) -> (Option<WideTime>, Option<WideTime>, Option<bool>, Option<canvas_db::civil_date::CivilDate>) {
     let mut start = raw_start.or(raw_end);
     let mut end = raw_end.or(start);
     if let (Some(s), Some(e)) = (start, end) {
@@ -1977,16 +1979,16 @@ pub(crate) fn apply_date_defaults(
         }
     }
     let mut all_day: Option<bool> = explicit_all_day;
-    let mut all_day_date: Option<NaiveDate> = None;
+    let mut all_day_date: Option<canvas_db::civil_date::CivilDate> = None;
 
     if explicit_all_day == Some(true) {
-        start = start.map(|t| edited_tz.beginning_of_day_utc(edited_tz.utc_to_local(t).date()));
-        end = end.map(|t| edited_tz.beginning_of_day_utc(edited_tz.utc_to_local(t).date()));
+        start = start.map(|t| t.with_clock(edited_tz.beginning_of_day_utc(edited_tz.utc_to_local(t.representative).date())));
+        end = end.map(|t| t.with_clock(edited_tz.beginning_of_day_utc(edited_tz.utc_to_local(t.representative).date())));
     } else if dates_changed {
         let is_midnight = start.is_some()
             && start == end
             && start.is_some_and(|t| {
-                let loc = edited_tz.utc_to_local(t);
+                let loc = edited_tz.utc_to_local(t.representative);
                 loc.hour() == 0 && loc.minute() == 0
             });
         // `self.start_at && ...` is nil without a start, and a nil that stays nil isn't a change
@@ -1994,9 +1996,9 @@ pub(crate) fn apply_date_defaults(
     }
 
     if all_day == Some(true) {
-        start = start.map(|t| edited_tz.beginning_of_day_utc(edited_tz.utc_to_local(t).date()));
-        end = end.map(|t| edited_tz.beginning_of_day_utc(edited_tz.utc_to_local(t).date()));
-        all_day_date = start.map(|t| edited_tz.utc_to_local(t).date());
+        start = start.map(|t| t.with_clock(edited_tz.beginning_of_day_utc(edited_tz.utc_to_local(t.representative).date())));
+        end = end.map(|t| t.with_clock(edited_tz.beginning_of_day_utc(edited_tz.utc_to_local(t.representative).date())));
+        all_day_date = start.map(|t| t.with_clock(edited_tz.utc_to_local(t.representative)).ruby_date());
     }
     (start, end, all_day, all_day_date)
 }
@@ -2162,7 +2164,7 @@ pub(crate) struct DateChangedBroadcast {
     root_account_id: Option<i64>,
     ctx: BroadcastCtx,
     head_id: i64,
-    old: (Option<chrono::NaiveDateTime>, Option<chrono::NaiveDateTime>),
+    old: (Option<WideTime>, Option<WideTime>),
 }
 
 impl DateChangedBroadcast {
@@ -2531,10 +2533,10 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
     use crate::routes::groups_collab::conf_writes::{self as cw, EventConference};
     let mut conference_errors: Option<(Vec<(&'static str, &'static str, &'static str)>, Option<&'static str>)> = None;
     let conference: Option<EventConference> = if conference_param {
-        let parse = |name: &str| -> Result<Option<NaiveDateTime>, Fallback> {
+        let parse = |name: &str| -> Result<Option<WideTime>, Fallback> {
             match call.params.get(name).filter(|s| !s.is_empty()) {
                 None => Ok(None),
-                Some(s) => Ok(crate::time_parse::ar_cast(&req_tz, s, call.ctx.clock.now_naive())),
+                Some(s) => Ok(crate::time_parse::wide_ar_cast(&req_tz, s, call.ctx.clock.now_naive())),
             }
         };
         let (s0, e0) = (parse("calendar_event[start_at]")?, parse("calendar_event[end_at]")?);
@@ -2649,10 +2651,10 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
     let old_start = event.start_at;
     let old_end = event.end_at;
     if let Some(v) = call.params.value("calendar_event[start_at]") {
-        event.start_at = v.text().and_then(|s| crate::time_parse::ar_cast(&req_tz, s, call.ctx.clock.now_naive()));
+        event.start_at = v.text().and_then(|s| crate::time_parse::wide_ar_cast(&req_tz, s, call.ctx.clock.now_naive()));
     }
     if let Some(v) = call.params.value("calendar_event[end_at]") {
-        event.end_at = v.text().and_then(|s| crate::time_parse::ar_cast(&req_tz, s, call.ctx.clock.now_naive()));
+        event.end_at = v.text().and_then(|s| crate::time_parse::wide_ar_cast(&req_tz, s, call.ctx.clock.now_naive()));
     }
     let dates_changed = event.start_at != old_start || event.end_at != old_end;
     let explicit_all_day = call
@@ -2993,13 +2995,13 @@ async fn update_series_event(
     }
 
     let now_for_cast = call.ctx.clock.now_naive();
-    let param_start: Option<NaiveDateTime> = match call.params.value("calendar_event[start_at]") {
+    let param_start: Option<WideTime> = match call.params.value("calendar_event[start_at]") {
         None | Some(Param::Null) => None,
-        Some(v) => v.text().and_then(|s| crate::time_parse::ar_cast(req_tz, s, now_for_cast)),
+        Some(v) => v.text().and_then(|s| crate::time_parse::wide_ar_cast(req_tz, s, now_for_cast)),
     };
-    let param_end: Option<NaiveDateTime> = match call.params.value("calendar_event[end_at]") {
+    let param_end: Option<WideTime> = match call.params.value("calendar_event[end_at]") {
         None | Some(Param::Null) => None,
-        Some(v) => v.text().and_then(|s| crate::time_parse::ar_cast(req_tz, s, now_for_cast)),
+        Some(v) => v.text().and_then(|s| crate::time_parse::wide_ar_cast(req_tz, s, now_for_cast)),
     };
 
     if converting_single_to_series {
@@ -3046,7 +3048,7 @@ async fn update_series_event(
     }
 
     let mut all_date_change_ok = false;
-    if which == "all" && target_event.start_at.is_some_and(|s| eff_start.date() != s.date()) {
+    if which == "all" && target_event.start_at.is_some_and(|s| eff_start.civil_date() != s.civil_date()) {
         if target_event.series_head.unwrap_or(false) {
             all_date_change_ok = true;
         } else {
@@ -3180,22 +3182,24 @@ async fn update_series_event(
     };
 
     // `tz = @current_user.time_zone || UTC`, not `Time.zone`
-    let target_local_start = user_tz.utc_to_local(eff_start);
-    let target_local_end = user_tz.utc_to_local(eff_end);
+    let target_local_start = user_tz.utc_to_local(eff_start.representative);
+    let target_local_end = user_tz.utc_to_local(eff_end.representative);
     let (first_start_at, first_end_at, date_time_changed) =
         if which == "all" && !all_date_change_ok {
             let e0 = &events[0];
-            let s0_date = user_tz.utc_to_local(e0.start_at.unwrap_or(eff_start)).date();
-            let e0_date = user_tz.utc_to_local(e0.end_at.unwrap_or(eff_end)).date();
-            let fs = user_tz.local_to_utc(s0_date.and_time(target_local_start.time()));
-            let fe = user_tz.local_to_utc(e0_date.and_time(target_local_end.time()));
+            let s0 = e0.start_at.unwrap_or(eff_start);
+            let s0_date = user_tz.utc_to_local(s0.representative).date();
+            let e0 = e0.end_at.unwrap_or(eff_end);
+            let e0_date = user_tz.utc_to_local(e0.representative).date();
+            let fs = s0.with_clock(user_tz.local_to_utc(s0_date.and_time(target_local_start.time())));
+            let fe = e0.with_clock(user_tz.local_to_utc(e0_date.and_time(target_local_end.time())));
             (fs, fe, false)
         } else {
             let changed =
                 Some(eff_start) != target_event.start_at || Some(eff_end) != target_event.end_at;
             (eff_start, eff_end, changed)
         };
-    let duration = first_end_at - first_start_at;
+    let duration = first_end_at.unix_nanos() - first_start_at.unix_nanos();
 
     let update_limit = if rrule_changed {
         RECURRING_EVENT_LIMIT
@@ -3203,7 +3207,7 @@ async fn update_series_event(
         events.len()
     };
     let dtstart_list: Vec<NaiveDateTime> = if let Some(ref rr_str) = param_rrule_val {
-        match validate_and_expand_rrule(rr_str, first_start_at.into(), &user_tz.iana, update_limit, now) {
+        match validate_and_expand_rrule(rr_str, first_start_at, &user_tz.iana, update_limit, now) {
             Ok(list) => list,
             Err(RruleError::BadRequest(msg)) => {
                 return Ok(call.error(ApiError::Json(
@@ -3330,8 +3334,8 @@ async fn update_series_event(
         updated_events.push(saved);
     } else {
         for (i, dts) in dtstart_list.into_iter().enumerate() {
-            let s0 = Some(dts);
-            let e0 = Some(dts + duration);
+            let s0 = Some(WideTime::from(dts));
+            let e0 = Some(WideTime::from(dts).checked_add_nanos(duration).ok_or_else(|| Fallback::raised("RangeError", "time out of range".into()))?);
             if let Some(mut ev) = events.get(i).cloned() {
                 let old_desc_ev = ev.description.clone();
                 apply_mutable_non_date_fields(call, &mut ev, sanitized_desc);
@@ -3515,7 +3519,7 @@ struct CanceledMsg {
     /// Who can read the reservation (the instructors) among the recipients.
     readers: Vec<i64>,
     title: String,
-    start_at: Option<chrono::NaiveDateTime>,
+    start_at: Option<WideTime>,
     updating_user: String,
     attendee: String,
     group_attendees: Option<String>,
@@ -3848,7 +3852,7 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
     let now = call.ctx.clock.now_naive();
     if let Some(pe) = parent {
         if pe.context_type == "AppointmentGroup"
-            && pe.end_at.is_some_and(|e| e < now)
+            && pe.end_at.is_some_and(|e| e < now.into())
             && !ag_r.is_some_and(|r| r.manage)
         {
             return Ok(call.error(ApiError::Json(
@@ -3980,7 +3984,7 @@ async fn destroy_series_event(
         }
         if let Some(pe) = parent {
             if pe.context_type == "AppointmentGroup"
-                && pe.end_at.is_some_and(|e| e < now)
+                && pe.end_at.is_some_and(|e| e < now.into())
                 && !ag_r.is_some_and(|r| r.manage)
             {
                 return Ok(call.error(ApiError::Json(
@@ -4156,8 +4160,8 @@ struct ReservedBroadcast {
     /// Who can read the reservation (the instructors) among the recipients.
     readers: Vec<i64>,
     title: String,
-    start_at: Option<chrono::NaiveDateTime>,
-    end_at: Option<chrono::NaiveDateTime>,
+    start_at: Option<WideTime>,
+    end_at: Option<WideTime>,
     attendee: String,
     group_attendees: Option<String>,
     updating_user: String,
@@ -4360,7 +4364,7 @@ async fn reserve_action(
     }
 
     let now = call.ctx.clock.now_naive();
-    if event.end_at.is_some_and(|e| e < now) && !ag_r.is_some_and(|r| r.manage) {
+    if event.end_at.is_some_and(|e| e < now.into()) && !ag_r.is_some_and(|r| r.manage) {
         return Ok(call.error(ApiError::Json(
             StatusCode::FORBIDDEN,
             json!({ "message": "Cannot create or change reservation for past appointment" }),
@@ -4507,7 +4511,7 @@ async fn reserve_action(
     let mut active_res = existing_res.clone();
     if cancel_existing {
         for r in &existing_res {
-            if r.end_at.is_some_and(|e| e < now) {
+            if r.end_at.is_some_and(|e| e < now.into()) {
                 let res = perm
                     .ask(|p| render_res_err("cannot cancel past reservation", &existing_res, &data, p))
                     .await??;

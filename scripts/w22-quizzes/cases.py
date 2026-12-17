@@ -593,3 +593,16 @@ def answer_dates(s):
 
 SETS["answer_dates"] = answer_dates
 SETS["wide_dates"] = lambda s: deadlines(s) + wide_notes(s) + answer_dates(s)
+
+
+def unlock_dates(s):
+    path = f"/api/v1/courses/{s['tk']}/quizzes/{s['wide']}"
+    rows = f"SELECT unlock_at FROM quizzes WHERE id = {s['wide']}"
+    return [Case(f"unlock date {raw} {who}", path, who=who, method="PUT", write=True, rows=rows,
+                 json_body={"quiz": {"unlock_at": raw}})
+            for raw, who in [("294275-01-01T10:20:30.123456Z", "t"), ("-0001-01-01", "t"),
+                             ("1582-10-04", "t"), ("invalid", "t"), ("294275-01-01", "o"),
+                             ("294275-01-01", None)]]
+
+
+SETS["unlock_dates"] = unlock_dates

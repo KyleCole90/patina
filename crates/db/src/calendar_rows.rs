@@ -4,7 +4,7 @@
 //! user preferences (`user_preference_values` / `users.preferences`), and
 //! read-only checks on `assignments` for calendar event listing.
 
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::NaiveDateTime;
 use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
 
 /// Row from `public.calendar_events`.
@@ -15,8 +15,8 @@ pub struct CalendarEventRow {
     pub description: Option<String>,
     pub location_name: Option<String>,
     pub location_address: Option<String>,
-    pub start_at: Option<NaiveDateTime>,
-    pub end_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub end_at: Option<crate::civil_date::WideTime>,
     pub context_id: i64,
     pub context_type: String,
     pub workflow_state: String,
@@ -24,7 +24,7 @@ pub struct CalendarEventRow {
     pub updated_at: NaiveDateTime,
     pub user_id: Option<i64>,
     pub all_day: Option<bool>,
-    pub all_day_date: Option<NaiveDate>,
+    pub all_day_date: Option<crate::civil_date::CivilDate>,
     pub deleted_at: Option<NaiveDateTime>,
     pub context_code: Option<String>,
     pub time_zone_edited: Option<String>,
@@ -64,8 +64,8 @@ pub struct AppointmentGroupRow {
     pub workflow_state: String,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
-    pub start_at: Option<NaiveDateTime>,
-    pub end_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub end_at: Option<crate::civil_date::WideTime>,
     pub participants_per_appointment: Option<i32>,
     pub max_appointments_per_participant: Option<i32>,
     pub min_appointments_per_participant: Option<i32>,
@@ -300,7 +300,7 @@ pub async fn calendar_events_in_series(
     pool: &PgPool,
     series_uuid: &str,
     for_update: bool,
-    from_start_at: Option<NaiveDateTime>,
+    from_start_at: Option<crate::civil_date::WideTime>,
 ) -> Result<Vec<CalendarEventRow>, sqlx::Error> {
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
         "SELECT {CE_COLS} FROM public.calendar_events WHERE series_uuid = "
@@ -485,14 +485,14 @@ pub struct NewCalendarEvent<'a> {
     pub description: Option<&'a str>,
     pub location_name: Option<&'a str>,
     pub location_address: Option<&'a str>,
-    pub start_at: Option<NaiveDateTime>,
-    pub end_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub end_at: Option<crate::civil_date::WideTime>,
     pub context_id: i64,
     pub context_type: &'a str,
     pub workflow_state: &'a str,
     pub user_id: Option<i64>,
     pub all_day: Option<bool>,
-    pub all_day_date: Option<NaiveDate>,
+    pub all_day_date: Option<crate::civil_date::CivilDate>,
     pub context_code: &'a str,
     pub time_zone_edited: Option<&'a str>,
     pub parent_calendar_event_id: Option<i64>,

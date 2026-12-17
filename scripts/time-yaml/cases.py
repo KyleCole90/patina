@@ -132,3 +132,86 @@ def writes(s):
     return out
 
 SETS = {"parse": parse, "notes": notes, "yaml": yaml, "writes": writes}
+
+
+def wide_attributes(s):
+    import json
+    cases = []
+    date = "294275-01-01T12:34:56.123456Z"
+    for who, raw in [("sa_den", date), ("sa_den", "-0001-01-01"), ("sa_den", "invalid"),
+                     ("other", date), (None, date)]:
+        cases.append(Case(f"notification {raw} {who}", f"/api/v1/accounts/{s['root']}/account_notifications",
+                          who, "POST", JSON_H, {"account_notification[subject]": "Dates",
+                          "account_notification[message]": "Hello", "account_notification[start_at]": raw,
+                          "account_notification[end_at]": "294275-02-01T12:00:00Z"}, True))
+        body = {"results": [{"passed": "yes", "assessed_at": raw, "links": {"user": str(s["tgt"])}}]}
+        cases.append(Case(f"live result {raw} {who}", f"/api/v1/courses/{s['course']}/live_assessments/{s['la']}/results",
+                          who, "POST", {**JSON_H, "Content-Type": "application/json"},
+                          write=True, raw_body=json.dumps(body)))
+    return cases
+
+
+SETS["wide_attributes"] = wide_attributes
+
+
+def wide_writes(s):
+    cases = []
+    c = s["course"]
+    for who, date in [("sa_den", "294275-01-01T12:34:56.123456Z"), ("sa_den", "-0001-01-01"),
+                      ("other", "294275-01-01"), (None, "294275-01-01")]:
+        def add(name, path, params, method="PUT"):
+            cases.append(Case(f"{name} {date} {who}", f"/api/v1/{path}", who, method, JSON_H, params, True))
+        add("period", f"grading_period_sets/{s['gps']}/grading_periods/batch_update",
+            {"grading_periods[][id]": s["gp"], "grading_periods[][title]": "GP",
+             "grading_periods[][start_date]": date, "grading_periods[][end_date]": "294275-02-01T00:00:00Z",
+             "grading_periods[][close_date]": "294275-02-02T00:00:00Z"}, "PATCH")
+        cases.append(Case(f"prefill {date} {who}", f"/courses/{c}/assignments/new?{q(due_at=date)}", who))
+        add("module", f"courses/{c}/modules/{s['mod']}", {"module[unlock_at]": date})
+        add("page", f"courses/{c}/pages/{s['pg']}", {"wiki_page[publish_at]": date, "wiki_page[student_todo_at]": date})
+        add("file", f"files/{s['att']}", {"unlock_at": date})
+        add("course", f"courses/{c}", {"course[start_at]": date})
+        add("term", f"accounts/{s['root']}/terms/{s['term']}", {"enrollment_term[start_at]": date})
+        add("section", f"sections/{s['sec']}", {"course_section[start_at]": date})
+        add("enrollment", f"courses/{c}/enrollments", {"enrollment[user_id]": s["sa_utc"],
+            "enrollment[type]": "TaEnrollment", "enrollment[enrollment_state]": "active",
+            "enrollment[start_at]": date}, "POST")
+    return cases
+
+
+SETS["wide_writes"] = wide_writes
+
+
+def wide_calendar(s):
+    cases = []
+    c = s["course"]
+    api = "/api/v1/calendar_events"
+    web = f"/courses/{c}/calendar_events"
+    for who, year in [("sa_den", "294275"), ("sa_den", "-0001"), ("other", "294275"), (None, "294275")]:
+        start = f"{year}-01-01T12:34:56.123456Z"
+        end = f"{year}-01-01T13:34:56.123456Z"
+
+        def add(name, path, form, method="POST"):
+            cases.append(Case(f"{name} {year} {who}", path, who, method, JSON_H, form, True))
+
+        times = {"calendar_event[start_at]": start, "calendar_event[end_at]": end}
+        event = {"calendar_event[context_code]": f"course_{c}", "calendar_event[title]": "Wide"}
+        add("new event", api, {**event, **times})
+        add("move event", f"{api}/{s['ev']}", times, "PUT")
+        add("new web event", web, {**event, **times})
+        add("move web event", f"{web}/{s['ev']}", times, "PUT")
+        add("appointment", "/api/v1/appointment_groups",
+            {"appointment_group[context_codes][]": f"course_{c}", "appointment_group[title]": "Wide",
+             "appointment_group[new_appointments][0][]": [start, end]})
+        add("conference", f"/courses/{c}/conferences",
+            {f"user[{s['sa_den']}]": "1", "web_conference[title]": "Wide", "web_conference[conference_type]": "BigBlueButton",
+             "web_conference[start_at]": start, "web_conference[duration]": "60"})
+        if who == "sa_den":
+            add("section event", api, {**event,
+                "calendar_event[child_event_data][0][context_code]": f"course_section_{s['sec']}",
+                "calendar_event[child_event_data][0][start_at]": start,
+                "calendar_event[child_event_data][0][end_at]": end})
+            add("all day", api, {**event, "calendar_event[start_at]": f"{year}-01-02", "calendar_event[all_day]": "1"})
+    return cases
+
+
+SETS["wide_calendar"] = wide_calendar

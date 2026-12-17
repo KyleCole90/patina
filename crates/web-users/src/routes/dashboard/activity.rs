@@ -629,8 +629,8 @@ async fn upcoming_events_action(call: Call) -> Outcome {
     }
 
     enum UpcomingEntry {
-        Cal(usize, Option<NaiveDateTime>, String),
-        Asg(i64, Option<NaiveDateTime>, String),
+        Cal(usize, Option<crate::time_parse::WideTime>, String),
+        Asg(i64, Option<crate::time_parse::WideTime>, String),
     }
 
     let mut entries: Vec<UpcomingEntry> = Vec::new();
@@ -702,7 +702,7 @@ async fn upcoming_events_action(call: Call) -> Outcome {
             .await??;
 
         for (aid, due, key) in selected_asgs {
-            entries.push(UpcomingEntry::Asg(aid, due, key));
+            entries.push(UpcomingEntry::Asg(aid, due.map(Into::into), key));
         }
 
         let flag_env = Env {

@@ -249,14 +249,14 @@ impl<'a> RenderCtx<'a> {
             .unwrap_or_else(|| course_name.to_owned())
     }
 
-    pub fn datetime_string(&self, dt: NaiveDateTime) -> String {
+    pub fn datetime_string(&self, dt: impl Into<canvas_db::civil_date::WideTime>) -> String {
         canvas_serializers::locked_for::in_zone(
             canvas_web_core::time_parse::to_local(&self.tz),
             || canvas_serializers::locked_for::datetime_string_event(dt, self.now),
         )
     }
 
-    pub fn datetime_range(&self, start: Option<NaiveDateTime>, end: Option<NaiveDateTime>) -> String {
+    pub fn datetime_range(&self, start: Option<canvas_db::civil_date::WideTime>, end: Option<canvas_db::civil_date::WideTime>) -> String {
         match (start, end) {
             (None, None) => "No Time Set".into(),
             (Some(s), None) => self.datetime_string(s),
@@ -273,7 +273,7 @@ impl<'a> RenderCtx<'a> {
         }
     }
 
-    pub fn appointment_datetime(&self, start: Option<NaiveDateTime>, _end: Option<NaiveDateTime>) -> String {
+    pub fn appointment_datetime(&self, start: Option<canvas_db::civil_date::WideTime>, _end: Option<canvas_db::civil_date::WideTime>) -> String {
         start
             .map(|s| self.datetime_string(s))
             .unwrap_or_default()
@@ -281,8 +281,8 @@ impl<'a> RenderCtx<'a> {
 
     pub fn date_range_no_words(
         &self,
-        start: Option<NaiveDateTime>,
-        end: Option<NaiveDateTime>,
+        start: Option<canvas_db::civil_date::WideTime>,
+        end: Option<canvas_db::civil_date::WideTime>,
     ) -> String {
         canvas_serializers::locked_for::in_zone(
             canvas_web_core::time_parse::to_local(&self.tz),

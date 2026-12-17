@@ -12,6 +12,7 @@ use canvas_core::yaml::{self, RubyValue};
 use canvas_db::groups_collab_store::{self as gdb, ConferenceRow, NewConference};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::UserId;
+use crate::time_parse::WideTime;
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
@@ -28,10 +29,15 @@ use crate::routes::calendar::tz::CalTz;
 
 /// An `ActiveSupport::TimeWithZone`, its zone given (an alias to one
 /// already in the document, or the zone object itself).
-fn twz(t: NaiveDateTime, zone: RubyValue, tz: &CalTz) -> RubyValue {
+fn twz(instant: impl Into<WideTime>, zone: RubyValue, tz: &CalTz) -> RubyValue {
     let s = |v: &str| RubyValue::Str(v.to_string());
-    let time = canvas_jobs::ruby::naive_utc_to_yaml_time(t);
-    let local = canvas_jobs::ruby::naive_utc_to_yaml_time(tz.utc_to_local(t));
+    let instant = instant.into();
+    let t = instant.representative;
+    let mut time = canvas_jobs::ruby::naive_utc_to_yaml_time(t);
+    time.year = instant.year as i32;
+    let clock = tz.utc_to_local(t);
+    let mut local = canvas_jobs::ruby::naive_utc_to_yaml_time(clock);
+    local.year = instant.with_clock(clock).year as i32;
     RubyValue::Object {
         class: "ActiveSupport::TimeWithZone".into(),
         ivars: vec![(s("utc"), RubyValue::Time(time)), (s("zone"), zone), (s("time"), RubyValue::Time(local))],
@@ -102,7 +108,7 @@ async fn serve_create(app: AppState, req: Request, kind: Kind, ctx: String) -> R
     let req = Request::from_parts(parts.clone(), body);
     let xhr = parts.headers.get("x-requested-with").is_some_and(|v| v == "XMLHttpRequest");
     api::serve_json(app, req, move |call| async move {
-        let web = !call.ctx.api;
+        let web = !call.ctx.api && call.ctx.login.is_some();
         let res = create_action(call, kind, ctx, lang, parts, html).await?;
         // `after_action :cache_buster` outside `/api`
         let res = if web { crate::routes::auth::login_redirect::cache_buster(xhr, res) } else { res };
@@ -218,24 +224,34 @@ fn rights(r: [bool; 5]) -> Rights {
     }
 }
 
+/// Creation round-trips the new stream item through Psych inside the
+/// save transaction. Its timestamp scanner admits only four year digits.
+/// TimeWithZone#init_with then calls year on a String and the save rolls back.
+fn check_stream_dates(start: Option<WideTime>, end: Option<WideTime>) -> Result<(), Fallback> {
+    if [start, end].into_iter().flatten().any(|t| t.year.unsigned_abs() > 9999) {
+        return Err(Fallback::raised("NoMethodError", "undefined method 'year' for an instance of String".into()));
+    }
+    Ok(())
+}
+
 /// `conference_params` permits only scalar attributes, and Rails casts
 /// date strings in the viewer's zone. An absent attribute retains its value.
 pub(super) async fn conference_dates(
     call: &Call,
     current: Option<&canvas_db::conference_extra_rows::ConferenceFullRow>,
     duration: Option<f64>,
-) -> Result<(Option<NaiveDateTime>, Option<NaiveDateTime>), Fallback> {
+) -> Result<(Option<WideTime>, Option<WideTime>), Fallback> {
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let now = call.ctx.clock.now_naive();
     let date = |name, old| match call.params.value(name) {
         None | Some(Param::List(_) | Param::Hash(_)) => old,
-        Some(p) => p.text().and_then(|s| crate::time_parse::ar_cast(&zone, s, now)),
+        Some(p) => p.text().and_then(|s| crate::time_parse::wide_ar_cast(&zone, s, now)),
     };
     let start = date("web_conference[start_at]", current.and_then(|c| c.start_at))
-        .or_else(|| current.and_then(|c| c.started_at));
+        .or_else(|| current.and_then(|c| c.started_at).map(Into::into));
     let end = date("web_conference[end_at]", current.and_then(|c| c.end_at))
-        .or_else(|| current.and_then(|c| c.ended_at))
-        .or_else(|| start.zip(duration).map(|(s, d)| s + chrono::Duration::nanoseconds((d * 60e9) as i64)));
+        .or_else(|| current.and_then(|c| c.ended_at).map(Into::into))
+        .or_else(|| start.zip(duration).and_then(|(s, d)| s.checked_add_nanos((d * 60e9) as i128)));
     Ok((start, end))
 }
 
@@ -489,6 +505,9 @@ async fn create_action(
     };
     // `infer_conference_details`: `end_at ||= start_at + duration.minutes`
     let (start_at, end_at) = conference_dates(&call, None, duration).await?;
+    check_stream_dates(start_at, end_at).inspect_err(|_| {
+        crate::after_write::note_error_at(ErrorAt { before_format: true, ..ErrorAt::new(kind.type_name(), ctx.id, Some("conferences")) });
+    })?;
     let event = match calendar_event {
         true => Some(plan_conference_event(&call, ctx.id, start_at, end_at, true).await?),
         false => None,
@@ -596,9 +615,9 @@ async fn create_action(
 
 /// The calendar event `create` saves for its conference, planned before any write.
 pub(super) struct ConferenceEvent {
-    start_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
-    all_day_date: Option<chrono::NaiveDate>,
+    start_at: Option<WideTime>,
+    end_at: Option<WideTime>,
+    all_day_date: Option<canvas_db::civil_date::CivilDate>,
     broadcast: Option<(canvas_db::notify_store::Notification, canvas_db::notify_store::Plan, String, i64, crate::notifications::Zones)>,
 }
 
@@ -608,24 +627,16 @@ pub(super) struct ConferenceEvent {
 async fn plan_conference_event(
     call: &Call,
     course_id: i64,
-    start_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
+    start_at: Option<WideTime>,
+    end_at: Option<WideTime>,
     new_event: bool,
 ) -> Result<ConferenceEvent, Fallback> {
     use canvas_db::notify_store as ns;
     let pool = call.ctx.app.db.default_pool();
     // `populate_missing_dates` and `populate_all_day_flag`
-    let mut start = start_at.or(end_at);
-    let mut end = end_at.max(start);
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
-    let all_day_date = start.filter(|_| start == end)
-        .map(|t| zone.utc_to_local(t))
-        .filter(|t| t.format("%H:%M").to_string() == "00:00")
-        .map(|t| t.date());
-    if let Some(day) = all_day_date {
-        start = Some(zone.beginning_of_day_utc(day));
-        end = start;
-    }
+    let (start, end, _, all_day_date) =
+        crate::routes::calendar::events_api::apply_date_defaults(start_at, end_at, None, true, &zone);
     // `sync_conference` invites every participating member; pre-check the broadcast plan here
     if gdb::notification_exists(pool, "Web Conference Invitation").await?
         && ns::course_available(pool, course_id).await?
@@ -738,8 +749,8 @@ pub(super) async fn plan_calendar_change(
     call: &Call,
     conf: &canvas_db::conference_extra_rows::ConferenceFullRow,
     manage_calendar: bool,
-    start: Option<NaiveDateTime>,
-    end: Option<NaiveDateTime>,
+    start: Option<WideTime>,
+    end: Option<WideTime>,
 ) -> Result<Option<CalendarChange>, Fallback> {
     use canvas_db::calendar_rows as cdb;
     let pool = call.ctx.app.db.default_pool();
@@ -858,8 +869,8 @@ async fn conference_json(
     m.insert("context_id".into(), json!(c.context_id));
     m.insert("context_type".into(), json!(c.context_type));
     m.insert("context_code".into(), json!(c.context_code));
-    m.insert("start_at".into(), t(c.start_at));
-    m.insert("end_at".into(), t(c.end_at));
+    m.insert("start_at".into(), canvas_serializers::time(c.start_at));
+    m.insert("end_at".into(), canvas_serializers::time(c.end_at));
     m.insert("has_advanced_settings".into(), json!(plugin.has_advanced_settings()));
     m.insert("invitees_ids".into(), json!(invitees));
     m.insert("attendees_ids".into(), json!(attendees));
@@ -926,8 +937,8 @@ struct StreamData<'a> {
     settings: RubyValue,
     user_short_name: Option<String>,
     /// The calendar event's dates a conference built through it starts with.
-    start_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
+    start_at: Option<WideTime>,
+    end_at: Option<WideTime>,
 }
 
 impl StreamData<'_> {
@@ -1083,8 +1094,8 @@ enum PlanKind {
         plugin: Plugin,
         title: Option<String>,
         description: Option<String>,
-        start_at: Option<NaiveDateTime>,
-        end_at: Option<NaiveDateTime>,
+        start_at: Option<WideTime>,
+        end_at: Option<WideTime>,
         user_settings: Option<indexmap::IndexMap<String, Param>>,
         lti_settings: Option<Param>,
         /// `default_return_url`'s path when not the context's own
@@ -1099,8 +1110,8 @@ struct Assign {
     new_plugin: Option<Plugin>,
     title: Option<String>,
     description: Option<Option<String>>,
-    start_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
+    start_at: Option<WideTime>,
+    end_at: Option<WideTime>,
     user_settings: Option<indexmap::IndexMap<String, Param>>,
     lti_settings: Option<Param>,
     /// `conf.context = context` moved it from another course or group.
@@ -1189,8 +1200,8 @@ pub(crate) async fn prepare_event_conference(
     call: &Call,
     ectx: EventCtx,
     key: &str,
-    start_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
+    start_at: Option<WideTime>,
+    end_at: Option<WideTime>,
     current: Option<i64>,
     route_id: Option<&str>,
 ) -> Result<EventConference, Fallback> {
@@ -1529,13 +1540,13 @@ pub(crate) async fn save_event_conference(call: &Call, plan: &ConferencePlan) ->
 /// Each duplicate starts from the original nested params, replacing
 /// user_settings with the occurrence's scheduled_date.
 pub(crate) async fn save_event_conference_at(
-    call: &Call, plan: &ConferencePlan, duplicate: Option<Option<NaiveDateTime>>,
+    call: &Call, plan: &ConferencePlan, duplicate: Option<Option<WideTime>>,
 ) -> Result<i64, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(call).expect("require_user");
     let tz = crate::time_parse::request_zone(&call.ctx).await?;
     let now = call.ctx.clock.now_naive();
-    let scheduled = |date: Option<NaiveDateTime>| {
+    let scheduled = |date: Option<WideTime>| {
         let zone = RubyValue::Object {
                 class: "ActiveSupport::TimeZone".into(),
             ivars: vec![(RubyValue::Str("name".into()), RubyValue::Str(tz.iana.clone()))],
@@ -1564,6 +1575,7 @@ pub(crate) async fn save_event_conference_at(
                 value
             };
             let (start_at, end_at) = if duplicate.is_some() { (&None, &None) } else { (start_at, end_at) };
+            check_stream_dates(*start_at, *end_at)?;
             let uuid = securish_uuid();
             let context_code = ctx.code();
             let encoded = yaml::encode_ruby(&settings);
@@ -1676,7 +1688,7 @@ pub(crate) async fn sync_event_conference(
     conf_id: i64,
     loaded: Option<Plugin>,
     title_change: Option<&str>,
-    start_change: Option<Option<NaiveDateTime>>,
+    start_change: Option<Option<WideTime>>,
 ) -> Result<Vec<i64>, Fallback> {
     sync_event_conference_in(call, conf_id, loaded, None, title_change, start_change).await
 }
@@ -1689,7 +1701,7 @@ pub(crate) async fn sync_event_conference_in(
     loaded: Option<Plugin>,
     moved_to: Option<EventCtx>,
     title_change: Option<&str>,
-    start_change: Option<Option<NaiveDateTime>>,
+    start_change: Option<Option<WideTime>>,
 ) -> Result<Vec<i64>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let tz = crate::time_parse::request_zone(&call.ctx).await?;

@@ -188,7 +188,7 @@ pub(crate) fn appointment_group_json(
         };
         let mut arr = Vec::new();
         for ev in appts {
-            if !include_past_appointments && ev.end_at.is_some_and(|e| e <= now) {
+            if !include_past_appointments && ev.end_at.is_some_and(|e| e <= now.into()) {
                 continue;
             }
             arr.push(calendar_event_json(

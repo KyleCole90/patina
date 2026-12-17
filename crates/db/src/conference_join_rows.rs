@@ -20,8 +20,8 @@ pub async fn participant_type(pool: &PgPool, conference_id: i64, user_id: i64) -
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConferenceTimes {
     pub started_at: Option<NaiveDateTime>,
-    pub start_at: Option<NaiveDateTime>,
-    pub end_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub end_at: Option<crate::civil_date::WideTime>,
     pub ended_at: Option<NaiveDateTime>,
     pub conference_key: Option<String>,
     pub settings: Option<String>,

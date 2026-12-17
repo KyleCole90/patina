@@ -11,7 +11,7 @@ use axum::response::Response;
 use canvas_core::yaml::RubyValue;
 use canvas_db::conference_join_rows::{self as jdb, ConferenceTimes};
 use canvas_db::groups_collab_store as gdb;
-use chrono::{Duration, NaiveDateTime};
+use chrono::NaiveDateTime;
 
 use super::bbb::{self, Bbb};
 use super::wimba::{Wimba, WimbaUser, wimba_id};
@@ -295,9 +295,8 @@ async fn join(
     // `restart if ended_at && grants_right?(user, session, :initiate)`
     if conf.cur.ended_at.is_some() && can_initiate {
         let c = &mut conf.cur;
-        c.start_at = c.start_at.or(Some(now));
-        c.end_at = conf.duration.zip(c.start_at).map(|(d, s)| s + Duration::nanoseconds((d * 60e9) as i64));
-        c.started_at = c.started_at.or(c.start_at);
+        c.start_at = c.start_at.or(Some(now.into()));
+        c.end_at = conf.duration.zip(c.start_at).and_then(|(d, s)| s.checked_add_nanos((d * 60e9) as i128));
         c.ended_at = None;
         conf.save(&mut tx, ctx_type, ctx_id, now).await?;
     }

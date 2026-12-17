@@ -3,7 +3,7 @@
 use canvas_jobs::worker::JobError;
 use canvas_web_core::notifications as mail;
 use canvas_web_core::redirect::html_escape;
-use chrono::NaiveDateTime;
+use canvas_db::civil_date::WideTime;
 use sqlx::FromRow;
 
 use super::ctx::{PathKind, RenderCtx, RenderedParts, load_context};
@@ -32,8 +32,8 @@ pub(super) async fn render(
 struct ApptGroupRow {
     id: i64,
     title: Option<String>,
-    start_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
+    start_at: Option<WideTime>,
+    end_at: Option<WideTime>,
     workflow_state: String,
     participants_per_appointment: Option<i32>,
 }
@@ -124,8 +124,8 @@ async fn render_reservation(
     let (ev_id, title, start_at, end_at, ctx_type, ctx_id, ag_id): (
         i64,
         Option<String>,
-        Option<NaiveDateTime>,
-        Option<NaiveDateTime>,
+        Option<WideTime>,
+        Option<WideTime>,
         String,
         i64,
         Option<i64>,
@@ -363,8 +363,8 @@ async fn render_cal_event(
     let (id, title, start_at, end_at, ctx_type, ctx_id, series_uuid, rrule): (
         i64,
         Option<String>,
-        Option<NaiveDateTime>,
-        Option<NaiveDateTime>,
+        Option<WideTime>,
+        Option<WideTime>,
         String,
         i64,
         Option<String>,

@@ -1144,10 +1144,10 @@ async fn planner_items_action(
                     d.todo_date.or(d.posted_at).or(Some(d.created_at)),
                     d.id,
                 ),
-                Entry::Cal(c) => (
+                Entry::Cal(c) => return (
                     "calendar_events",
                     5,
-                    c.start_at.or(Some(c.created_at)),
+                    c.start_at.or(Some(c.created_at.into())),
                     c.id,
                 ),
                 Entry::PeerReview(r) => (
@@ -2103,7 +2103,7 @@ async fn planner_items_action(
                 item.insert("plannable_type".into(), json!("calendar_event"));
                 item.insert("new_activity".into(), json!(false));
                 item.insert("submissions".into(), json!(false));
-                item.insert("plannable_date".into(), opt_time(c.start_at.or(Some(c.created_at))));
+                item.insert("plannable_date".into(), canvas_serializers::time(c.start_at.or(Some(c.created_at.into()))));
 
                 let mut plannable = Map::new();
                 plannable.insert("id".into(), json!(c.id));
@@ -2114,8 +2114,8 @@ async fn planner_items_action(
                 plannable.insert("all_day".into(), json!(c.all_day));
                 plannable.insert("location_address".into(), json!(c.location_address));
                 plannable.insert("description".into(), json!(c.description));
-                plannable.insert("start_at".into(), opt_time(c.start_at));
-                plannable.insert("end_at".into(), opt_time(c.end_at));
+                plannable.insert("start_at".into(), canvas_serializers::time(c.start_at));
+                plannable.insert("end_at".into(), canvas_serializers::time(c.end_at));
                 if let Some(url) = extract_online_meeting_url(c.description.as_deref(), c.location_name.as_deref()) {
                     plannable.insert("online_meeting_url".into(), json!(url));
                 }

@@ -13,7 +13,8 @@ use canvas_flags::{Env, Target};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
 use canvas_serializers::locked_for::datetime_string_event;
-use chrono::{Datelike, Duration, NaiveDateTime, Timelike};
+use chrono::{Datelike, Duration, NaiveDateTime};
+use crate::time_parse::WideTime;
 
 use super::assignments_cal::{self, FeedAssignment};
 use super::events_api::user_pertinent_contexts;
@@ -257,10 +258,10 @@ struct Appointment {
 }
 
 impl Item {
-    fn start_at(&self) -> Option<NaiveDateTime> {
+    fn start_at(&self) -> Option<WideTime> {
         match self {
             Item::Event { row, .. } => row.start_at,
-            Item::Assignment { a, .. } => a.row.due_at,
+            Item::Assignment { a, .. } => a.row.due_at.map(Into::into),
         }
     }
 
@@ -281,7 +282,7 @@ async fn sort_items(pool: &canvas_db::PgPool, items: &mut Vec<Item>) -> Result<(
     for (r, &i) in order.iter().enumerate() {
         rank[i] = r;
     }
-    let mut keyed: Vec<(Option<NaiveDateTime>, usize, Item)> = std::mem::take(items)
+    let mut keyed: Vec<(Option<WideTime>, usize, Item)> = std::mem::take(items)
         .into_iter()
         .enumerate()
         .map(|(i, item)| (item.start_at(), rank[i], item))
@@ -705,9 +706,9 @@ async fn item_ics(
             true,
         ),
         Item::Assignment { a, .. } => (
-            a.row.due_at,
+            a.row.due_at.map(Into::into),
             a.row.all_day,
-            a.row.all_day_date,
+            a.row.all_day_date.map(Into::into),
             a.row.updated_at,
             a.row.description.as_deref(),
             a.include_description,
@@ -820,12 +821,12 @@ async fn item_ics(
             ContextRef::Course(a.row.context_id),
         ),
     };
-    let local = tz.utc_to_local(start_at);
+    let local = tz.utc_to_local(start_at.representative);
     let url = format!(
         "https://{host}/calendar?include_contexts={}&month={:02}&year={}#{tag_and_id}",
         event_ctx.asset_string(),
         local.month(),
-        local.year()
+        start_at.with_clock(local).year
     );
     let mut uid = format!("event-{uid_tag}-{uid_id}");
 
@@ -859,7 +860,10 @@ async fn item_ics(
     lines.push(fold(&format!("UID:{}", text_value(&uid))));
     match (all_day, all_day_date) {
         (true, Some(d)) => {
-            lines.push(format!("DTSTART;VALUE=DATE;VALUE=DATE:{}", d.format("%Y%m%d")));
+            lines.push(format!(
+                "DTSTART;VALUE=DATE;VALUE=DATE:{}{:04}{:02}{:02}",
+                if d.year() < 0 { "-" } else { "" }, d.year().unsigned_abs(), d.month(), d.day()
+            ));
         }
         _ => {
             lines.push(format!("DTSTART:{}", ical_time(start_at)));
@@ -902,9 +906,9 @@ fn title_with_required_replies(row: &adb::Assignment, lk: &Lookups) -> String {
 }
 
 /// `Icalendar::Values::DateTime.new(t.utc.change(sec: 0), "tzid" => "UTC")`.
-fn ical_time(t: NaiveDateTime) -> String {
-    let t = t.with_second(0).and_then(|t| t.with_nanosecond(0)).unwrap_or(t);
-    t.format("%Y%m%dT%H%M%SZ").to_string()
+fn ical_time(t: impl Into<WideTime>) -> String {
+    let t = t.into();
+    format!("{}{}", t.iso_year(), t.representative.format("%m%dT%H%M00Z"))
 }
 
 /// `Icalendar::Values::Text.new(value)`: it unescapes iCal escapes in the input.
@@ -1024,8 +1028,11 @@ async fn atom_xml(
                         n
                     }
                 };
-                let start = row.start_at.map(local);
-                let fmt = |t: Option<NaiveDateTime>, f: &str| t.map(|t| t.format(f).to_string());
+                let wall = |t: WideTime| t.with_clock(local(t.representative));
+                let start = row.start_at.map(wall);
+                let fmt = |t: Option<WideTime>, f: &str| t.map(|t| {
+                    t.representative.format(&f.replace("%Y", &t.iso_year())).to_string()
+                });
                 let when = start.map(|s| datetime_string_event(s, local_now)).unwrap_or_default();
                 let content = format!("{when}<br/>{}", row.description.as_deref().unwrap_or(""));
                 let href = format!(
@@ -1039,7 +1046,7 @@ async fn atom_xml(
                     local(row.created_at).format("%Y-%m-%d"),
                     row.id,
                     fmt(start, "%Y-%m-%d-%H-%M").unwrap_or_else(|| "none".into()),
-                    fmt(row.end_at.map(local), "%Y-%m-%d-%H-%M").unwrap_or_default()
+                    fmt(row.end_at.map(wall), "%Y-%m-%d-%H-%M").unwrap_or_default()
                 );
                 let title = format!("Calendar Event: {}", row.title.as_deref().unwrap_or(""));
                 (ctx_name, content, id, href, row.created_at, title, row.updated_at)

@@ -131,4 +131,8 @@ out.merge!(ep: ep.id, e1: e1.id, e2: e2.id, e3: e3.id)
   out[k] = col.id
 end
 
+out[:la] = LiveAssessments::Assessment.create!(context: course, key: "la1", title: "LA").id
+if ENV["CASESET"] == "wide_calendar"
+  PluginSetting.create!(name: "big_blue_button", settings: { domain: "bbb.example.com", secret: "test", recording_enabled: true })
+end
 puts out.to_json

@@ -7,6 +7,7 @@ use axum::response::Response;
 use canvas_db::calendar_rows::{self as cdb, CalendarEventRow, NewCalendarEvent};
 use canvas_db::calendar_web_rows as cwdb;
 use canvas_policy::ids::UserId;
+use crate::time_parse::WideTime;
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
@@ -273,8 +274,8 @@ pub(super) fn cal_event_as_json(
     m.insert("description".into(), json!(e.description));
     m.insert("location_name".into(), json!(e.location_name));
     m.insert("location_address".into(), json!(e.location_address));
-    m.insert("start_at".into(), fmt_ts_opt(e.start_at));
-    m.insert("end_at".into(), fmt_ts_opt(e.end_at));
+    m.insert("start_at".into(), canvas_serializers::time(e.start_at));
+    m.insert("end_at".into(), canvas_serializers::time(e.end_at));
     m.insert("context_id".into(), json!(e.context_id));
     m.insert("context_type".into(), json!(e.context_type));
     m.insert("workflow_state".into(), json!(e.workflow_state));
@@ -284,7 +285,7 @@ pub(super) fn cal_event_as_json(
     m.insert("all_day".into(), json!(e.all_day.unwrap_or(false)));
     m.insert(
         "all_day_date".into(),
-        e.all_day_date.map_or(Value::Null, |d| json!(d.format("%Y-%m-%d").to_string())),
+        e.all_day_date.map_or(Value::Null, |d| json!(d.to_string())),
     );
     m.insert("deleted_at".into(), fmt_ts_opt(e.deleted_at));
     m.insert("cloned_item_id".into(), json!(cloned_item_id));
@@ -678,8 +679,8 @@ async fn create_action(
         user_row.as_ref().and_then(|u| u.time_zone.as_deref()),
         root_tz.as_ref().and_then(|r| r.default_time_zone.as_deref()),
     )?;
-    let parse_ts = |k: &str| -> Result<Option<NaiveDateTime>, Fallback> {
-        Ok(cal_param_str(ce_pairs, k).and_then(|s| crate::time_parse::ar_cast(&req_tz, s, call.ctx.clock.now_naive())))
+    let parse_ts = |k: &str| -> Result<Option<WideTime>, Fallback> {
+        Ok(cal_param_str(ce_pairs, k).and_then(|s| crate::time_parse::wide_ar_cast(&req_tz, s, call.ctx.clock.now_naive())))
     };
     let base_start = parse_ts("start_at")?;
     let base_end = parse_ts("end_at")?;
@@ -693,7 +694,7 @@ async fn create_action(
     let tz_edited = if req_tz.is_utc() {
         "UTC".to_string()
     } else {
-        req_tz.iana.clone()
+        crate::time_parse::rails_zone_name(&req_tz.iana).unwrap_or_else(|| req_tz.iana.clone())
     };
 
     let sections = match SectionEvents::plan(&call, viewer_id, resolved.ctx_ref, &[], &temp, &req_tz).await? {
@@ -918,12 +919,12 @@ async fn update_action(
         || cal_param_has(ce_pairs, "all_day");
     if dates_touched {
         let s0 = if cal_param_has(ce_pairs, "start_at") {
-            cal_param_str(ce_pairs, "start_at").and_then(|s| crate::time_parse::ar_cast(&req_tz, s, call.ctx.clock.now_naive()))
+            cal_param_str(ce_pairs, "start_at").and_then(|s| crate::time_parse::wide_ar_cast(&req_tz, s, call.ctx.clock.now_naive()))
         } else {
             event.start_at
         };
         let e0 = if cal_param_has(ce_pairs, "end_at") {
-            cal_param_str(ce_pairs, "end_at").and_then(|s| crate::time_parse::ar_cast(&req_tz, s, call.ctx.clock.now_naive()))
+            cal_param_str(ce_pairs, "end_at").and_then(|s| crate::time_parse::wide_ar_cast(&req_tz, s, call.ctx.clock.now_naive()))
         } else {
             event.end_at
         };

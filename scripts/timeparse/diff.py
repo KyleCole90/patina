@@ -24,10 +24,13 @@ def seed():
     # the seed wipes the DB; Rails caches the default developer key and accounts
     subprocess.run(["docker", "restart", RAILS_C], stdout=subprocess.DEVNULL, check=True)
     # a restarted container can come back on another address
-    global RAILS
+    global RAILS, RUST
+    rails_only = RAILS == RUST
     # A service fake can add a second, internal-only interface. Connect through the compose network.
     ip = subprocess.check_output(["docker", "inspect", "-f", '{{with index .NetworkSettings.Networks "canvas-lms_default"}}{{.IPAddress}}{{else}}{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}{{end}}', RAILS_C], text=True).split()[0]
     RAILS = f"http://{ip}:3000"
+    if rails_only:
+        RUST = RAILS
     for _ in range(100):
         try: urllib.request.urlopen(RAILS + "/health_check", timeout=5); break
         except Exception: time.sleep(2)
@@ -119,7 +122,7 @@ def full_rows():
             table = line.split()[1]
         if line.startswith("\\restrict") or line.startswith("\\unrestrict") or line.startswith("--") or line.startswith("SET ") or line.startswith("SELECT pg_catalog"):
             continue
-        line = re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?", "TS", line) if NOW_MASK.search(line) else line
+        line = NOW_MASK.sub("TS", line)
         if "\t" in line and ("inst.team:" in line or "Time#initialize" in line or "\targument out of range\t" in line):
             # an ErrorReport: the backtrace column, request and session ids differ by design
             cols = line.split("\t")
@@ -132,6 +135,22 @@ def full_rows():
         # random per create: lti_context_id and other uuids
         # (Psych quotes a uuid that reads as a number)
         line = UUID_RE.sub("UUID", line).replace("'UUID'", "UUID")
+        if table == "public.page_views" and "\t" in line:
+            # A fresh session identifier accompanies every page view.
+            line = re.sub(r"^UUID\t[0-9a-f]{32}\t", "UUID\tSESSION\t", line)
+        if table == "public.enrollments" and "\t" in line:
+            cols = line.split("\t")
+            if re.fullmatch(r"[A-Za-z0-9]{40}", cols[4]):
+                cols[4] = "ENROLLMENT_UUID"
+            line = "\t".join(cols)
+        # A conference UUID also appears inside the serialized stream item.
+        if table == "public.web_conferences" and "\t" in line:
+            cols = line.split("\t")
+            if re.fullmatch(r"[A-Za-z0-9]{40}", cols[14]):
+                cols[14] = "CONFERENCE_UUID"
+            line = "\t".join(cols)
+        if table == "public.stream_items" and "conference_type:" in line:
+            line = re.sub(r"(?<=uuid: )[A-Za-z0-9]{40}(?=\\n)", "CONFERENCE_UUID", line)
         if table == "public.attachments" and "\t" in line:
             # An attachment copy generates a fresh, 40-character verifier.
             cols = line.split("\t")
@@ -148,7 +167,7 @@ def full_rows():
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
-NOW_MASK = re.compile(time.strftime("%Y-%m-%d", time.gmtime()) + "|error_reports|backtrace")
+NOW_MASK = re.compile(r"(?<!\d)" + time.strftime("%Y-%m-%d", time.gmtime()) + r" \d\d:\d\d:\d\d(\.\d+)?")
 
 def compare(name, a, b, a2=None):
     probs = []

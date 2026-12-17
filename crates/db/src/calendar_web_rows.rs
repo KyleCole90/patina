@@ -78,8 +78,9 @@ pub async fn log_asset_access_participate(
             .bind(display_name)
             .execute(pool)
             .await?;
+            crate::asset_access::record(id, true);
         } else {
-            sqlx::query(
+            let id: i64 = sqlx::query_scalar(
                 "INSERT INTO public.asset_user_accesses (
                     asset_code, asset_group_code, user_id, context_id, context_type,
                     last_access, created_at, updated_at, asset_category, view_score,
@@ -88,7 +89,7 @@ pub async fn log_asset_access_participate(
                     $1, $2, $3, $4, $5,
                     $6, $6, $6, $7, 1.0,
                     1.0, 'participate', $8, $9, $10
-                 )",
+                 ) RETURNING id",
             )
             .bind(asset_code)
             .bind(asset_group_code)
@@ -100,8 +101,9 @@ pub async fn log_asset_access_participate(
             .bind(membership_type)
             .bind(display_name)
             .bind(root_account_id)
-            .execute(pool)
+            .fetch_one(pool)
             .await?;
+            crate::asset_access::record(id, true);
         }
         Ok(())
     })

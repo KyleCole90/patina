@@ -92,7 +92,7 @@ async fn web_index_action(call: Call) -> Outcome {
     // `.order(:start_at).first` only reads `group&.start_at`, so ties share the same value.
     let start = rows.iter().filter_map(|r| r.start_at).min();
     let view_start = match start {
-        Some(s) => json!(user_tz(&call, me).await?.utc_to_local(s).format("%Y-%m-%d").to_string()),
+        Some(s) => json!(s.with_clock(user_tz(&call, me).await?.utc_to_local(s.representative)).civil_date().to_string()),
         None => Value::Null,
     };
     let mut opts = Map::new();
@@ -138,7 +138,7 @@ async fn web_show_action(call: Call, raw_id: String) -> Outcome {
             note_course_ctx();
             return Err(Fallback::nil_method("strftime"));
         };
-        let view_start = user_tz(&call, me).await?.utc_to_local(start).format("%Y-%m-%d").to_string();
+        let view_start = start.with_clock(user_tz(&call, me).await?.utc_to_local(start.representative)).civil_date().to_string();
         opts.insert("view_name".into(), json!("agenda"));
         opts.insert("view_start".into(), json!(view_start));
         opts.insert("find_appointment".into(), json!(format!("course_{course}")));
@@ -195,7 +195,7 @@ async fn web_show_action(call: Call, raw_id: String) -> Outcome {
             note_course_ctx();
             return Err(Fallback::nil_method("strftime"));
         };
-        let view_start = user_tz(&call, me).await?.utc_to_local(start).format("%Y-%m-%d").to_string();
+        let view_start = start.with_clock(user_tz(&call, me).await?.utc_to_local(start.representative)).civil_date().to_string();
         if let Some(ev) = event {
             opts.insert("view_name".into(), json!("month"));
             opts.insert("view_start".into(), json!(view_start));

@@ -471,7 +471,7 @@ pub fn to_sentence(items: &[String]) -> String {
 pub struct ReservationMsg<'a> {
     pub ag_id: i64,
     pub title: &'a str,
-    pub start_at: Option<chrono::NaiveDateTime>,
+    pub start_at: Option<crate::time_parse::WideTime>,
     /// The participant (`asset.context.name`): user name or group name.
     pub attendee: &'a str,
     /// For group signups (`participant_type == "Group"`): `asset.participants.map(&:name).to_sentence`.
@@ -912,8 +912,8 @@ fn announcement_created_by_you(
 }
 
 pub fn event_time(
-    start_at: Option<chrono::NaiveDateTime>,
-    end_at: Option<chrono::NaiveDateTime>,
+    start_at: Option<crate::time_parse::WideTime>,
+    end_at: Option<crate::time_parse::WideTime>,
     now: chrono::NaiveDateTime,
 ) -> String {
     let dt = |d| canvas_serializers::locked_for::datetime_string_event(d, now);
@@ -955,8 +955,8 @@ pub fn event_date_changed(
     course_name: &str,
     event_id: i64,
     title: &str,
-    start_at: Option<chrono::NaiveDateTime>,
-    end_at: Option<chrono::NaiveDateTime>,
+    start_at: Option<crate::time_parse::WideTime>,
+    end_at: Option<crate::time_parse::WideTime>,
     now: chrono::NaiveDateTime,
 ) -> Rendered {
     let link = format!("{base}{ctx_path}/calendar_events/{event_id}");
@@ -988,8 +988,8 @@ pub fn new_event_created(
     course_name: &str,
     event_id: i64,
     title: &str,
-    start_at: Option<chrono::NaiveDateTime>,
-    end_at: Option<chrono::NaiveDateTime>,
+    start_at: Option<crate::time_parse::WideTime>,
+    end_at: Option<crate::time_parse::WideTime>,
     now: chrono::NaiveDateTime,
 ) -> Rendered {
     new_event_created_with_rrule(base, ctx_path, course_name, event_id, title, start_at, end_at, None, now)
@@ -1004,8 +1004,8 @@ pub fn new_event_created_with_rrule(
     course_name: &str,
     event_id: i64,
     title: &str,
-    start_at: Option<chrono::NaiveDateTime>,
-    end_at: Option<chrono::NaiveDateTime>,
+    start_at: Option<crate::time_parse::WideTime>,
+    end_at: Option<crate::time_parse::WideTime>,
     rrule_nl: Option<&str>,
     now: chrono::NaiveDateTime,
 ) -> Rendered {
@@ -1171,8 +1171,8 @@ pub fn peer_review_invitation(
 pub struct AppointmentGroupMsg<'a> {
     pub ag_id: i64,
     pub title: &'a str,
-    pub start_at: Option<chrono::NaiveDateTime>,
-    pub end_at: Option<chrono::NaiveDateTime>,
+    pub start_at: Option<crate::time_parse::WideTime>,
+    pub end_at: Option<crate::time_parse::WideTime>,
     /// `Some(group_category.name)` for Group signup, else Individual.
     pub group_category: Option<&'a str>,
     /// `contexts_for_user(user)` names joined (for subject).
@@ -1187,14 +1187,14 @@ pub struct AppointmentGroupMsg<'a> {
 
 /// `date_string(start_at, end_at, :no_words)` (`TextHelper.date_string`) in
 /// the `locked_for::in_zone` zone.
-pub fn date_range_no_words(start: Option<chrono::NaiveDateTime>, end: Option<chrono::NaiveDateTime>, now: chrono::NaiveDateTime) -> String {
+pub fn date_range_no_words(start: Option<crate::time_parse::WideTime>, end: Option<crate::time_parse::WideTime>, now: chrono::NaiveDateTime) -> String {
     let Some(s) = start else { return String::new() };
     let local = canvas_serializers::locked_for::local;
     let now = local(now);
-    let day = |d: chrono::NaiveDateTime| local(d).date().and_hms_opt(0, 0, 0).unwrap_or(d);
+    let day = |d: crate::time_parse::WideTime| d.with_clock(local(d.representative));
     let sd = crate::i18n::date_string("en", day(s), now);
     match end.map(day) {
-        Some(e) if e != day(s) => crate::i18n::t(
+        Some(e) if e.civil_date() != day(s).civil_date() => crate::i18n::t(
             "en",
             "time.ranges.different_days",
             "%{start_date_and_time} to %{end_date_and_time}",

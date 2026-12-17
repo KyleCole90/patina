@@ -1885,7 +1885,7 @@ pub async fn teacher_todo_and_coming_up_in(
     enum UpcomingItem {
         Cal {
             id: i64,
-            start_at: chrono::NaiveDateTime,
+            start_at: crate::time_parse::WideTime,
             title: String,
             ctx_name: String,
         },
@@ -1994,11 +1994,11 @@ pub async fn teacher_todo_and_coming_up_in(
     up_items.sort_by(|a, b| {
         let ka = match a {
             UpcomingItem::Cal { start_at, title, .. } => (*start_at, title.to_lowercase()),
-            UpcomingItem::Asg { due_at, title, .. } => (*due_at, title.to_lowercase()),
+            UpcomingItem::Asg { due_at, title, .. } => (crate::time_parse::WideTime::from(*due_at), title.to_lowercase()),
         };
         let kb = match b {
             UpcomingItem::Cal { start_at, title, .. } => (*start_at, title.to_lowercase()),
-            UpcomingItem::Asg { due_at, title, .. } => (*due_at, title.to_lowercase()),
+            UpcomingItem::Asg { due_at, title, .. } => (crate::time_parse::WideTime::from(*due_at), title.to_lowercase()),
         };
         ka.cmp(&kb)
     });
@@ -2036,10 +2036,10 @@ pub async fn teacher_todo_and_coming_up_in(
                     let href = format!(
                         "{}/calendar?month={}&amp;year={}",
                         call.origin,
-                        zone.utc_to_local(*start_at).month(),
-                        zone.utc_to_local(*start_at).year()
+                        zone.utc_to_local(start_at.representative).month(),
+                        start_at.with_clock(zone.utc_to_local(start_at.representative)).year
                     );
-                    let dt_str = event_string(*start_at);
+                    let dt_str = crate::i18n::datetime_string_event(locale, start_at.with_clock(zone.utc_to_local(start_at.representative)), zone.utc_to_local(now));
                     out.push_str(&format!(
                         "    <li style=\"{hidden_style}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{href}\"\n  >\n    <i class=\"icon-calendar-day\" aria-label=\"Event\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n        <p>{}</p>\n      <p>\n          {}\n      </p>\n    </div>\n  </a>\n</li>\n",
                         erb_escape(title),

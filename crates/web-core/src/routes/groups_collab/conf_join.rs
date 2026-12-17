@@ -124,10 +124,10 @@ impl Conf {
 
     pub async fn save(&mut self, tx: &mut canvas_db::PgConnection, ctx_type: &str, ctx_id: i64, now: NaiveDateTime) -> Result<(), Fallback> {
         let c = &mut self.cur;
-        c.start_at = c.start_at.or(c.started_at);
-        c.end_at = c.end_at.or(c.ended_at);
+        c.start_at = c.start_at.or(c.started_at.map(Into::into));
+        c.end_at = c.end_at.or(c.ended_at.map(Into::into));
         if let (None, Some(s), Some(d)) = (c.end_at, c.start_at, self.duration) {
-            c.end_at = Some(s + Duration::nanoseconds((d * 60e9) as i64));
+            c.end_at = s.checked_add_nanos((d * 60e9) as i128);
         }
         if let (Some(s), Some(e)) = (c.started_at, c.ended_at)
             && e < s
@@ -182,7 +182,7 @@ pub async fn check_active(
         if conf.cur.ended_at.is_some_and(|e| now > e) {
             return Ok(false);
         }
-        if conf.cur.start_at.is_some_and(|s| conf.cur.end_at.is_none_or(|e| now > s && now < e)) {
+        if conf.cur.start_at.is_some_and(|s| conf.cur.end_at.is_none_or(|e| s < now.into() && e > now.into())) {
             return Ok(true);
         }
         if conf.cur.ended_at.is_some_and(|e| now < e) {
@@ -205,22 +205,22 @@ pub async fn check_active(
     };
     *conference_active = Some(running);
     if running && conf.cur.end_at.is_none() && conf.duration.is_some() {
-        let start = conf.cur.start_at.unwrap_or(now);
+        let start = conf.cur.start_at.unwrap_or(now.into());
         conf.cur.start_at = Some(start);
-        let base = start.min(now);
-        conf.cur.end_at = Some(base + Duration::nanoseconds((conf.duration.unwrap() * 60e9) as i64));
+        let base = start.min(now.into());
+        conf.cur.end_at = base.checked_add_nanos((conf.duration.unwrap() * 60e9) as i128);
         let mut tx = pool.begin().await?;
         conf.save(&mut tx, ctx_type, ctx_id, now).await?;
         tx.commit().await?;
-    } else if running && conf.cur.end_at.is_some_and(|e| e < now - Duration::minutes(15)) && conf.cur.ended_at.is_none() {
+    } else if running && conf.cur.end_at.is_some_and(|e| e < (now - Duration::minutes(15)).into()) && conf.cur.ended_at.is_none() {
         conf.cur.ended_at = Some(now);
-        conf.cur.start_at = conf.cur.start_at.or(conf.cur.started_at);
-        conf.cur.end_at = conf.cur.end_at.or(conf.cur.ended_at);
+        conf.cur.start_at = conf.cur.start_at.or(conf.cur.started_at.map(Into::into));
+        conf.cur.end_at = conf.cur.end_at.or(conf.cur.ended_at.map(Into::into));
         *conference_active = Some(false);
         let mut tx = pool.begin().await?;
         conf.save(&mut tx, ctx_type, ctx_id, now).await?;
         tx.commit().await?;
-    } else if !running && conf.cur.started_at.is_some() && conf.cur.end_at.is_some_and(|e| e < now) && conf.cur.ended_at.is_none() {
+    } else if !running && conf.cur.started_at.is_some() && conf.cur.end_at.is_some_and(|e| e < now.into()) && conf.cur.ended_at.is_none() {
         // `BigBlueButtonConference#close`: `end_meeting` then `super`
         if let Status::Bbb(bbb) = status {
             let admin_pw = conf.settings.get("admin_key").cloned().unwrap_or(RubyValue::Nil);
@@ -229,8 +229,8 @@ pub async fn check_active(
             let _ = bbb.request_values(pool, test_mode, "end", &end, use_fb).await?;
         }
         conf.cur.ended_at = Some(now);
-        conf.cur.start_at = conf.cur.start_at.or(conf.cur.started_at);
-        conf.cur.end_at = conf.cur.end_at.or(conf.cur.ended_at);
+        conf.cur.start_at = conf.cur.start_at.or(conf.cur.started_at.map(Into::into));
+        conf.cur.end_at = conf.cur.end_at.or(conf.cur.ended_at.map(Into::into));
         let mut tx = pool.begin().await?;
         conf.save(&mut tx, ctx_type, ctx_id, now).await?;
         tx.commit().await?;

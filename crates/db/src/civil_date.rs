@@ -251,12 +251,33 @@ impl WideTime {
             + i128::from(self.representative.and_utc().timestamp_subsec_nanos())
     }
 
+    /// Apply an elapsed duration on the Gregorian time line, including
+    /// recurrences spanning more than chrono's range.
+    pub fn checked_add_nanos(self, delta: i128) -> Option<Self> {
+        const DAY: i128 = 86_400_000_000_000;
+        let nanos = self.unix_nanos().checked_add(delta)?;
+        let day = nanos.div_euclid(DAY).checked_add(2440588)?.try_into().ok()?;
+        let date = CivilDate::from_day_number(day, false)?;
+        let clock = nanos.rem_euclid(DAY);
+        let time = NaiveTime::from_num_seconds_from_midnight_opt(
+            (clock / 1_000_000_000) as u32,
+            (clock % 1_000_000_000) as u32,
+        )?;
+        Self::from_fields(date, time)
+    }
+
     pub fn civil_date(self) -> CivilDate {
         CivilDate(
             self.year as i32,
             self.representative.month(),
             self.representative.day(),
         )
+    }
+
+    /// Time#to_date preserves the Julian day across Ruby's calendar reform.
+    pub fn ruby_date(self) -> CivilDate {
+        let jd = self.civil_date().day_number(false);
+        CivilDate::from_day_number(jd, jd < REFORM).expect("time within civil year range")
     }
 
     pub fn seconds_since(self, earlier: Self) -> i64 {
