@@ -8,6 +8,7 @@ mod cleanup;
 pub use cleanup::{expire_imports, register_duplicate_reporter};
 mod courses;
 mod grading;
+pub use grading::submission_word_count;
 mod maintenance;
 mod messaging;
 mod parse;

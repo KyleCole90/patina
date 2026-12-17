@@ -6,6 +6,7 @@ mod outcome_fix;
 pub(super) mod periods;
 mod regrade;
 mod submission;
+pub use submission::word_count as submission_word_count;
 use super::Call;
 use crate::ruby::RubyValue as R;
 use crate::worker::{Env, JobError};

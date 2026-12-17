@@ -42,7 +42,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
 }
 
 // Split before removing tags. A break separates words, an inline tag doesn't.
-fn word_count(body: &str) -> i32 {
+pub fn word_count(body: &str) -> i32 {
     let mut rest = body;
     let mut segment = String::new();
     while let Some((before, after)) = rest.split_once("<br") {
