@@ -3,6 +3,7 @@
 mod csv_file;
 mod files;
 mod groups;
+mod identity;
 mod structure;
 use super::{Call, Env, JobError, PerformableMethod, R, RubyJob};
 use canvas_core::yaml::{self, Value as V};
@@ -32,14 +33,36 @@ impl Row<'_> {
     }
 
     async fn warning(&self, env: &Env<'_>, message: impl AsRef<str>) -> Result<bool, JobError> {
-        let mut csv = csv::Writer::from_writer(Vec::new());
-        let mut values: Vec<_> = self.fields.iter().map(String::as_str).collect();
-        values.resize(values.len().max(self.file.headers.len()), "");
-        let line = self.line.to_string();
-        values.push(&line);
-        csv.write_record(values).map_err(|e| JobError::new(e.to_string()))?;
-        let info = String::from_utf8(csv.into_inner().map_err(|e| JobError::new(e.to_string()))?)
-            .map_err(|e| JobError::new(e.to_string()))?;
+        // SIS::Models::User only exposes the fields on its diagnostic allowlist.
+        // In particular, never put passwords or hashes in a batch error.
+        let info = if matches!(self.file.kind, "user" | "login") {
+            let keys = if self.file.kind == "login" {
+                "existing_user_id existing_integration_id existing_canvas_user_id root_account_id user_id login_id status email integration_id authentication_provider_id"
+            } else {
+                "user_id login_id status first_name last_name email integration_id short_name full_name sortable_name canvas_password_notification authentication_provider_id declared_user_type home_account"
+            };
+            let fields = keys
+                .split_whitespace()
+                .map(|key| {
+                    let value = match key {
+                        "root_account_id" => self.optional("root_account"),
+                        "status" if self.file.kind == "login" => Some("active"),
+                        _ => self.optional(key),
+                    };
+                    (V::Symbol(key.into()), value.map(|v| V::Str(v.into())).unwrap_or(V::Nil))
+                })
+                .collect();
+            canvas_web_core::api::raised::ruby_inspect_yaml(&V::Array(vec![V::Hash(fields)]))
+        } else {
+            let mut csv = csv::Writer::from_writer(Vec::new());
+            let mut values: Vec<_> = self.fields.iter().map(String::as_str).collect();
+            values.resize(values.len().max(self.file.headers.len()), "");
+            let line = self.line.to_string();
+            values.push(&line);
+            csv.write_record(values).map_err(|e| JobError::new(e.to_string()))?;
+            String::from_utf8(csv.into_inner().map_err(|e| JobError::new(e.to_string()))?)
+                .map_err(|e| JobError::new(e.to_string()))?
+        };
         sqlx::query(
             "INSERT INTO sis_batch_errors(sis_batch_id,root_account_id,file,message,row,row_info,failure,created_at)
           VALUES($1,$2,$3,$4,$5,$6,false,$7)",
@@ -86,6 +109,10 @@ impl Row<'_> {
     async fn apply(&self, env: &Env<'_>) -> Result<bool, JobError> {
         match self.file.kind {
             "group_category" | "group" => groups::group(env, self).await,
+            "user" | "login" => identity::user(env, self).await,
+            "admin" => identity::admin(env, self).await,
+            "user_observer" => identity::observer(env, self).await,
+            "change_sis_id" => identity::change_id(env, self).await,
             "group_membership" => groups::membership(env, self).await,
             "account" => structure::account(env, self).await,
             "term" => structure::term(env, self).await,
@@ -220,7 +247,10 @@ impl Batch {
                 let call = Call::parse(self.job, None, &job.tag(), &job.handler())?;
                 let attachment = super::errors::write(env, &call).await?;
                 sqlx::query("UPDATE sis_batches SET errors_attachment_id=$2 WHERE id=$1")
-                    .bind(self.id).bind(attachment).execute(&mut *tx).await?;
+                    .bind(self.id)
+                    .bind(attachment)
+                    .execute(&mut *tx)
+                    .await?;
             } else {
                 let opts = super::RubyOptions {
                     max_attempts: 5,
@@ -416,6 +446,31 @@ async fn import_matches_rails_rows_and_files() {
         let want = expected.as_array().unwrap();
         assert_eq!(actual.len(), want.len(), "{table}");
         for (row, reference) in actual.iter_mut().zip(want) {
+            let generated: &[&str] = match table.as_str() {
+                "users" => &["uuid", "lti_id"],
+                "pseudonyms" => &[
+                    "password_salt",
+                    "crypted_password",
+                    "perishable_token",
+                    "persistence_token",
+                    "single_access_token",
+                ],
+                _ => &[],
+            };
+            for &field in generated {
+                if row[field] != reference[field] {
+                    let got = row[field].as_str().unwrap();
+                    let expected = reference[field].as_str().unwrap();
+                    assert_eq!(got.len(), expected.len(), "{field}");
+                    if field == "crypted_password" {
+                        assert_eq!(
+                            got.split('$').take(3).collect::<Vec<_>>(),
+                            expected.split('$').take(3).collect::<Vec<_>>()
+                        );
+                    }
+                    row[field] = reference[field].clone();
+                }
+            }
             if matches!(table.as_str(), "groups" | "group_memberships") && row["uuid"] != reference["uuid"] {
                 assert_eq!(row["uuid"].as_str().unwrap().len(), 40);
                 row["uuid"] = reference["uuid"].clone();
