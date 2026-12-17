@@ -7,6 +7,7 @@ mod messages;
 mod posting;
 mod provisional;
 mod score;
+mod self_assessment;
 mod thread;
 
 use super::super::super::{GqlRequest, Outcome, helpers, variable_errors};
@@ -300,6 +301,10 @@ fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
                 ("courseId", "ID!"),
             ],
         ),
+        "setRubricSelfAssessment" => (
+            "SetRubricSelfAssessmentInput!",
+            &[("assignmentId", "ID!"), ("rubricSelfAssessmentEnabled", "Boolean!")],
+        ),
         "selectProvisionalGrade" => (
             "SelectProvisionalGradeInput!",
             &[("assignmentId", "ID!"), ("provisionalGradeId", "ID!")],
@@ -496,6 +501,11 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
             }
         }
         "submitAutoGradeFeedback" => return feedback::submit(req, field, &input).await,
+        "setRubricSelfAssessment" => {
+            if let Err(response) = self_assessment::apply(req, field, &input).await {
+                return response;
+            }
+        }
         "selectProvisionalGrade" => {
             if let Err(response) = provisional::select(req, field, &input, &mut payload).await {
                 return response;
