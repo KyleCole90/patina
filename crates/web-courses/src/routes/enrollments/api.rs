@@ -2051,6 +2051,7 @@ struct EnrollmentSave<'a> {
 
 async fn save_enrollment(call: &Call, save: EnrollmentSave<'_>) -> Result<i64, Fallback> {
     let pool = call.ctx.app.db.default_pool();
+    let login_pool = call.ctx.app.db.login_pool();
     let now = call.ctx.clock.now_naive();
     let EnrollmentSave {
         active, owner, course, sec, role, target_user, resolved_type, associated_user_id, self_enrolled, limit_priv,
@@ -2087,7 +2088,7 @@ async fn save_enrollment(call: &Call, save: EnrollmentSave<'_>) -> Result<i64, F
     let associated = associated_user_id.map(|id| active.stored(id)).transpose()?;
     let source = temp_source.map(|id| active.stored(id)).transpose()?;
     let pairing = temp_pairing.map(|id| active.stored(id)).transpose()?;
-    let mut tx = active.pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_write(&active.pool).await?;
     let existing = store::find_existing_enrollment(
         &mut *tx,
         local_course,
@@ -2129,7 +2130,7 @@ async fn save_enrollment(call: &Call, save: EnrollmentSave<'_>) -> Result<i64, F
         broadcast.plan(&call.ctx, &save).await?;
     }
     for uid in [Some(target_user.id), associated_user_id, temp_source].into_iter().flatten() {
-        store::ensure_user_shadow(pool, &mut tx, uid, active.stored(uid)?, active.id).await?;
+        store::ensure_user_shadow(login_pool, &mut tx, uid, active.stored(uid)?, active.id).await?;
     }
     let mut changed = true;
     let (enrollment_id, final_wf_state) = if let Some(ex) = existing {
@@ -2228,12 +2229,19 @@ async fn save_enrollment(call: &Call, save: EnrollmentSave<'_>) -> Result<i64, F
     if course.workflow_state == "created" && is_admin_type {
         store::claim_course(&mut *tx, local_course, now).await?;
     }
-    let gained = if active.id == 0 {
-        store::ensure_user_account_associations(&mut tx, user, &chain, owner.root_account_id, now).await?;
-        0
-    } else {
-        canvas_db::courses_rows::sync_user_account_associations(&mut tx, user, false, now).await?
-    };
+    // On a new StudentEnrollment, Rails runs `after_create :create_linked_enrollments`
+    // (which inserts linked observers' user_account_associations) before
+    // `after_save :update_user_account_associations_if_necessary` for the student.
+    let defer_own_uaa = was.is_none() && resolved_type == "StudentEnrollment";
+    let mut gained = 0;
+    if !defer_own_uaa {
+        gained = if active.id == 0 && canvas_core::id::GlobalId(user).shard() == 0 {
+            store::ensure_user_account_associations(&mut tx, user, &chain, owner.root_account_id, now).await?;
+            0
+        } else {
+            canvas_db::courses_rows::sync_user_account_associations(&mut tx, user, false, now).await?
+        };
+    }
     for uid in [Some(user), associated].into_iter().flatten() {
         if canvas_core::id::GlobalId(uid).shard() == 0 {
             store::touch_user(&mut tx, uid, now).await?;
@@ -2251,11 +2259,33 @@ async fn save_enrollment(call: &Call, save: EnrollmentSave<'_>) -> Result<i64, F
     for uid in [Some(user), associated].into_iter().flatten() {
         if canvas_core::id::GlobalId(uid).shard() != 0 {
             let home = active.returned(uid).map_err(Fallback::after_write)?;
-            store::touch_home_user(pool, home, now).await.map_err(Fallback::after_write)?;
+            store::touch_home_user(login_pool, home, now).await.map_err(Fallback::after_write)?;
         }
     }
-    crate::routes::users::sync_new_roots_on(pool, now, user, gained, active.id).await?;
-    super::callbacks::after_enrollment_saved(&active.pool, owner, enrollment_id, was.as_deref(), now).await?;
+    let owning_shard = if active.id != 0 {
+        active.id
+    } else {
+        canvas_db::default_shard_id(login_pool).await.map_err(Fallback::after_write)?
+    };
+    if !defer_own_uaa {
+        crate::routes::users::sync_new_roots_on(login_pool, now, user, gained, owning_shard).await?;
+    }
+    super::callbacks::after_enrollment_saved_on(login_pool, active, owner, enrollment_id, was.as_deref(), true, now).await?;
+    if defer_own_uaa {
+        let mut uaa_tx = canvas_db::shards::begin_write(&active.pool).await.map_err(Fallback::after_write)?;
+        gained = if active.id == 0 && canvas_core::id::GlobalId(user).shard() == 0 {
+            store::ensure_user_account_associations(&mut uaa_tx, user, &chain, owner.root_account_id, now)
+                .await
+                .map_err(Fallback::after_write)?;
+            0
+        } else {
+            canvas_db::courses_rows::sync_user_account_associations(&mut uaa_tx, user, false, now)
+                .await
+                .map_err(Fallback::after_write)?
+        };
+        uaa_tx.commit().await.map_err(Fallback::after_write)?;
+        crate::routes::users::sync_new_roots_on(login_pool, now, user, gained, owning_shard).await?;
+    }
     let enrollment_id = active.returned(enrollment_id).map_err(Fallback::after_write)?;
     broadcast.send(&call.ctx, enrollment_id).await?;
 
@@ -2647,7 +2677,7 @@ pub async fn destroy(call: Call, raw_course: String, raw_id: String, lang: Optio
         _ => Event::Conclude,
     };
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
-    super::callbacks::transition(pool, &course, &e, event, &zone, call.ctx.clock.now_naive()).await?;
+    super::callbacks::transition(call.ctx.app.db.login_pool(), &course, &e, event, &zone, call.ctx.clock.now_naive()).await?;
 
     let mut list = render_enrollments_json(&call, &[e.id], Some(course.id), &[], false, None).await.map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(list.remove(0)))
@@ -2686,7 +2716,8 @@ pub async fn accept(call: Call, raw_course: String, raw_id: String, lang: Option
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "no current invitation"}))));
     }
     let now = call.ctx.clock.now_naive();
-    let owner = canvas_db::shards::ActiveShard::for_parent(call.ctx.app.db.login_pool(), course.id).await?;
+    let login_pool = call.ctx.app.db.login_pool();
+    let owner = canvas_db::shards::ActiveShard::for_parent(login_pool, course.id).await?;
     let course_id = owner.stored(course.id)?;
     let enrollment_id = owner.stored(e.id)?;
     let user_id = owner.stored(e.user_id)?;
@@ -2694,7 +2725,7 @@ pub async fn accept(call: Call, raw_course: String, raw_id: String, lang: Option
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "no current invitation"}))));
     }
     if canvas_core::id::GlobalId(user_id).shard() != 0 {
-        store::touch_home_user(pool, e.user_id, now).await.map_err(Fallback::after_write)?;
+        store::touch_home_user(login_pool, e.user_id, now).await.map_err(Fallback::after_write)?;
     }
     // `Enrollment.recompute_final_score_in_singleton` (inline outside production)
     if e.kind == "StudentEnrollment" {
@@ -2738,7 +2769,7 @@ pub async fn reject(call: Call, raw_course: String, raw_id: String, lang: Option
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "no current invitation"}))));
     }
     let now = call.ctx.clock.now_naive();
-    if !reject_invited_enrollment(pool, course.id, e.id, now).await? {
+    if !reject_invited_enrollment(call.ctx.app.db.login_pool(), course.id, e.id, now).await? {
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "no current invitation"}))));
     }
 
@@ -2767,7 +2798,7 @@ pub async fn reactivate(call: Call, raw_course: String, raw_id: String, lang: Op
     if e.workflow_state != "inactive" {
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "enrollment not inactive"}))));
     }
-    super::callbacks::transition(pool, &course, &e, super::callbacks::Event::Reactivate, &crate::routes::calendar::tz::CalTz::utc(), call.ctx.clock.now_naive()).await?;
+    super::callbacks::transition(call.ctx.app.db.login_pool(), &course, &e, super::callbacks::Event::Reactivate, &crate::routes::calendar::tz::CalTz::utc(), call.ctx.clock.now_naive()).await?;
 
     let mut list = render_enrollments_json(&call, &[e.id], Some(course.id), &[], false, None).await.map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(list.remove(0)))
@@ -2798,10 +2829,13 @@ pub async fn bulk_enrollment(call: Call, raw_account: String, lang: Option<Strin
     let mut role: Option<RoleRow> = None;
     if let Some(rid_raw) = params.get("enrollment_role_id").filter(|s| !s.is_empty()) {
         let chain = store::account_chain_ids(pool, account.id).await?;
-        let found = match rid_raw.parse::<i64>().ok() {
-            Some(id) => store::role_by_id(pool, id)
-                .await?
-                .filter(|r| r.workflow_state == "built_in" || r.account_id.is_some_and(|a| chain.contains(&a))),
+        let found = match crate::api::find::where_id(rid_raw) {
+            Some(raw_id) => match canvas_db::shards::relative_id(pool, raw_id).await? {
+                Some(id) => store::role_by_id(pool, id)
+                    .await?
+                    .filter(|r| r.workflow_state == "built_in" || r.account_id.is_some_and(|a| chain.contains(&a))),
+                None => None,
+            },
             None => None,
         };
         let Some(r) = found.filter(|r| is_course_role(&r.base_role_type)) else {
@@ -2878,8 +2912,9 @@ pub async fn bulk_enrollment(call: Call, raw_account: String, lang: Option<Strin
         shard_id_from_default,
     };
     let now = call.ctx.clock.now_naive();
-    let default_shard = canvas_db::default_shard_id(pool).await?;
-    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    let login_pool = call.ctx.app.db.login_pool();
+    let default_shard = canvas_db::default_shard_id(login_pool).await?;
+    let mut tx = canvas_db::shards::begin_write(login_pool).await.map_err(Fallback::after_write)?;
     let progress = canvas_jobs::progress::create(
         &mut tx,
         "bulk_enrollment",
@@ -3015,7 +3050,7 @@ pub async fn last_attended(call: Call, raw_course: String, raw_user: String) -> 
         if canvas_db::shards::relative_id(pool, course_id).await? == Some(course.id)
             && let Some(user) = canvas_db::shards::relative_id(pool, user_id).await?
         {
-            store::set_last_attended(pool, course.id, user, at).await?;
+            store::set_last_attended(call.ctx.app.db.login_pool(), course.id, user, at).await?;
         }
     }
     Ok(call.json(json!({ "date": crate::time_parse::wide_oj_time(&zone, at) })))

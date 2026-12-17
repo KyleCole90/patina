@@ -517,10 +517,11 @@ pub async fn create(call: Call, raw_account: String, is_api: bool, lang: Option<
     };
 
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await?;
-    let term = store::insert_term(
-        &mut *tx,
-        account.id,
+    let mut scope = canvas_db::shards::WriteScope::for_parent(call.ctx.app.db.login_pool(), account.id).await?;
+    let local_account = scope.stored(account.id)?;
+    let mut term = store::insert_term(
+        &mut *scope.tx,
+        local_account,
         name.as_deref(),
         sis_source_id.as_deref(),
         start_at,
@@ -530,20 +531,25 @@ pub async fn create(call: Call, raw_account: String, is_api: bool, lang: Option<
     .await?;
     let mut saved_overrides = Vec::with_capacity(overrides.len());
     for ov in &overrides {
-        let row = store::upsert_term_override(
-            &mut *tx,
+        let mut row = store::upsert_term_override(
+            &mut *scope.tx,
             term.id,
-            account.id,
-            account.id,
+            local_account,
+            local_account,
             ov.enrollment_type,
             ov.start_at,
             ov.end_at,
             now,
         )
         .await?;
+        row.id = scope.returned(row.id)?;
+        row.enrollment_term_id = row.enrollment_term_id.map(|id| scope.returned(id)).transpose()?;
         saved_overrides.push(row);
     }
-    tx.commit().await?;
+    term.id = scope.returned(term.id)?;
+    term.root_account_id = scope.returned(term.root_account_id)?;
+    term.grading_period_group_id = term.grading_period_group_id.map(|id| scope.returned(id)).transpose()?;
+    scope.tx.commit().await?;
 
     if is_api {
         let includes = vec!["overrides".to_string()];
@@ -679,10 +685,12 @@ pub async fn update(call: Call, raw_account: String, raw_id: String, is_api: boo
     }
 
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await?;
-    let updated = store::update_term(
-        &mut *tx,
-        term.id,
+    let mut scope = canvas_db::shards::WriteScope::for_parent(call.ctx.app.db.login_pool(), account.id).await?;
+    let local_term = scope.stored(term.id)?;
+    let local_account = scope.stored(account.id)?;
+    let mut updated = store::update_term(
+        &mut *scope.tx,
+        local_term,
         new_name.as_deref(),
         new_sis.as_deref(),
         new_start,
@@ -692,10 +700,10 @@ pub async fn update(call: Call, raw_account: String, raw_id: String, is_api: boo
     .await?;
     for ov in &overrides {
         store::upsert_term_override(
-            &mut *tx,
-            term.id,
-            account.id,
-            account.id,
+            &mut *scope.tx,
+            local_term,
+            local_account,
+            local_account,
             ov.enrollment_type,
             ov.start_at,
             ov.end_at,
@@ -703,9 +711,12 @@ pub async fn update(call: Call, raw_account: String, raw_id: String, is_api: boo
         )
         .await?;
     }
-    tx.commit().await?;
+    updated.id = scope.returned(updated.id)?;
+    updated.root_account_id = scope.returned(updated.root_account_id)?;
+    updated.grading_period_group_id = updated.grading_period_group_id.map(|id| scope.returned(id)).transpose()?;
+    scope.tx.commit().await?;
     if !courses.is_empty() {
-        store::touch_term_courses(pool, term.id, now).await?;
+        store::touch_term_courses(call.ctx.app.db.login_pool(), term.id, now).await?;
         let kinds = term_dates_changed.then_some(None).into_iter().chain(changed_types.iter().map(|t| Some(*t)));
         for kind in kinds {
             for (course_id, ..) in &courses {
@@ -785,9 +796,13 @@ pub async fn destroy(call: Call, raw_account: String, raw_id: String, is_api: bo
         }
     }
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await?;
-    let deleted = store::soft_delete_term(&mut *tx, term.id, now).await?;
-    tx.commit().await?;
+    let mut scope = canvas_db::shards::WriteScope::for_parent(call.ctx.app.db.login_pool(), account.id).await?;
+    let local_term = scope.stored(term.id)?;
+    let mut deleted = store::soft_delete_term(&mut *scope.tx, local_term, now).await?;
+    deleted.id = scope.returned(deleted.id)?;
+    deleted.root_account_id = scope.returned(deleted.root_account_id)?;
+    deleted.grading_period_group_id = deleted.grading_period_group_id.map(|id| scope.returned(id)).transpose()?;
+    scope.tx.commit().await?;
 
     if is_api {
         Ok(call.json(term_api_json(&deleted, read_sis, manage_sis, &[], None, None, None)))

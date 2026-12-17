@@ -33,8 +33,8 @@ pub async fn enrollment_with_state(pool: &PgPool, id: i64) -> Result<Option<Enro
                 (es.enrollment_id IS NOT NULL) AS has_state, es.state, es.state_is_current,
                 es.state_started_at, es.state_valid_until, es.restricted_access,
                 es.access_is_current, es.lock_version
-         FROM public.enrollments e
-         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         FROM enrollments e
+         LEFT JOIN enrollment_states es ON es.enrollment_id = e.id
          WHERE e.id = $1",
     )
     .bind(id)
@@ -61,11 +61,11 @@ pub async fn create_state<'c>(
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
-        "INSERT INTO public.enrollment_states
+        "INSERT INTO enrollment_states
             (enrollment_id, state, state_is_current, state_started_at, state_valid_until,
              restricted_access, access_is_current, updated_at, lock_version, root_account_id)
          SELECT id, $2, TRUE, $3, $4, $5, TRUE, $6, 1, root_account_id
-           FROM public.enrollments WHERE id = $1
+           FROM enrollments WHERE id = $1
          ON CONFLICT (enrollment_id) DO NOTHING",
     )
     .bind(enrollment_id)
@@ -88,13 +88,14 @@ pub async fn save_state(
     new: &NewState<'_>,
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, enrollment_id).await?;
     let done = sqlx::query(
-        "UPDATE public.enrollment_states
+        "UPDATE enrollment_states
          SET state = $3, state_is_current = TRUE, state_started_at = $4, state_valid_until = $5,
              restricted_access = $6, access_is_current = $7, lock_version = $2 + 1, updated_at = $8
          WHERE enrollment_id = $1 AND lock_version = $2",
     )
-    .bind(enrollment_id)
+    .bind(scope.stored(enrollment_id)?)
     .bind(lock_version)
     .bind(new.state)
     .bind(new.state_started_at)
@@ -102,17 +103,19 @@ pub async fn save_state(
     .bind(new.restricted_access)
     .bind(new.access_is_current)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(done.rows_affected() == 1)
 }
 
 /// `user.touch` after the state changed.
 pub async fn touch_user(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
-        .bind(user_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(user_id)?)
         .bind(now)
-        .execute(pool)
-        .await
-        .map(drop)
+        .execute(&mut *scope.tx)
+        .await?;
+    scope.tx.commit().await
 }

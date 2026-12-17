@@ -28,14 +28,14 @@ pub fn clear_settings_cache() -> Result<i64> {
 /// Setting.set preserves the secret bit and skips timestamp changes on a no-op.
 pub async fn set_setting(pool: &PgPool, name: &str, value: Option<&str>) -> Result<()> {
     let mut cache = redis()?;
-    let mut tx = pool.begin().await?;
-    let old: Option<Option<String>> = sqlx::query_scalar("SELECT value FROM public.settings WHERE name=$1 FOR UPDATE")
+    let mut tx = db::shards::begin_write(pool).await?;
+    let old: Option<Option<String>> = sqlx::query_scalar("SELECT value FROM settings WHERE name=$1 FOR UPDATE")
         .bind(name)
         .fetch_optional(&mut *tx)
         .await?;
     match old {
         None => {
-            sqlx::query("INSERT INTO public.settings(name,value,created_at,updated_at) VALUES ($1,$2,$3,$3)")
+            sqlx::query("INSERT INTO settings(name,value,created_at,updated_at) VALUES ($1,$2,$3,$3)")
                 .bind(name)
                 .bind(value)
                 .bind(Utc::now().naive_utc())
@@ -43,7 +43,7 @@ pub async fn set_setting(pool: &PgPool, name: &str, value: Option<&str>) -> Resu
                 .await?;
         }
         Some(previous) if previous.as_deref() != value => {
-            sqlx::query("UPDATE public.settings SET value=$2,updated_at=$3 WHERE name=$1")
+            sqlx::query("UPDATE settings SET value=$2,updated_at=$3 WHERE name=$1")
                 .bind(name)
                 .bind(value)
                 .bind(Utc::now().naive_utc())

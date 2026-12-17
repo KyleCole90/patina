@@ -107,7 +107,7 @@ pub async fn apply_score(app: &AppState, env: &Env<'_>, call: &Call) -> Result<(
         if matches!(result, Ok(Ok(_))) {
             if flag("mark_as_missing") {
                 sqlx::query(
-                    "UPDATE public.submissions SET late_policy_status='missing' WHERE id=$1",
+                    "UPDATE submissions SET late_policy_status='missing' WHERE id=$1",
                 )
                 .bind(submission)
                 .execute(pool)

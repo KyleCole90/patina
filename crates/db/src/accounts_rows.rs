@@ -392,18 +392,19 @@ pub async fn create_default_terms_of_service(
     passive: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?;
     sqlx::query(
-        "INSERT INTO public.terms_of_services
+        "INSERT INTO terms_of_services
              (account_id, terms_type, passive, workflow_state, created_at, updated_at)
          VALUES ($1, 'default', $2, 'active', $3, $3)
          ON CONFLICT DO NOTHING",
     )
-    .bind(root_account_id)
+    .bind(scope.stored(root_account_id)?)
     .bind(passive)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
-    Ok(())
+    scope.tx.commit().await
 }
 
 /// Find direct sub-account by id or name under `root_account_id` (for `manually_created_courses_account`).
@@ -690,30 +691,31 @@ pub async fn destroy_sub_account(
     account_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE public.account_users SET workflow_state = 'deleted' WHERE account_id = $1")
-        .bind(account_id)
-        .execute(&mut *tx)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?;
+    let local_id = scope.stored(account_id)?;
+    sqlx::query("UPDATE account_users SET workflow_state = 'deleted' WHERE account_id = $1")
+        .bind(local_id)
+        .execute(&mut *scope.tx)
         .await?;
     sqlx::query(
-        "UPDATE public.lti_context_controls
+        "UPDATE lti_context_controls
          SET workflow_state = 'deleted_with_context', updated_at = $2
          WHERE account_id = $1 AND workflow_state = 'active'",
     )
-    .bind(account_id)
+    .bind(local_id)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
     sqlx::query(
-        "UPDATE public.accounts
+        "UPDATE accounts
          SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2
          WHERE id = $1",
     )
-    .bind(account_id)
+    .bind(local_id)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1310,8 +1312,9 @@ pub async fn update_account_web_row(
     turnitin_secret: Option<(&str, &str)>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query(
-        "UPDATE public.accounts
+        "UPDATE accounts
          SET name = $2,
              sis_source_id = $3,
              default_time_zone = $4,
@@ -1345,7 +1348,7 @@ pub async fn update_account_web_row(
                THEN $22 ELSE updated_at END
          WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(name)
     .bind(sis_source_id)
     .bind(default_time_zone)
@@ -1356,7 +1359,7 @@ pub async fn update_account_web_row(
     .bind(default_group_storage_quota)
     .bind(allowed_services)
     .bind(settings)
-    .bind(course_template_id)
+    .bind(course_template_id.map(|cid| scope.stored(cid)).transpose()?)
     .bind(allow_sis_import)
     .bind(integration_id)
     .bind(brand_config_md5)
@@ -1369,9 +1372,9 @@ pub async fn update_account_web_row(
     .bind(now)
     .bind(turnitin_secret.map(|t| t.0))
     .bind(turnitin_secret.map(|t| t.1))
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
-    Ok(())
+    scope.tx.commit().await
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -1405,19 +1408,25 @@ pub async fn insert_terms_of_service(
     content_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<TermsOfServiceRow, sqlx::Error> {
-    sqlx::query_as(
-        "INSERT INTO public.terms_of_services
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?;
+    let mut row: TermsOfServiceRow = sqlx::query_as(
+        "INSERT INTO terms_of_services
             (account_id, terms_type, passive, terms_of_service_content_id, workflow_state, created_at, updated_at)
          VALUES ($1, $2, $3, $4, 'active', $5, $5)
          RETURNING id, terms_type, passive, terms_of_service_content_id, account_id",
     )
-    .bind(account_id)
+    .bind(scope.stored(account_id)?)
     .bind(terms_type)
     .bind(passive)
-    .bind(content_id)
+    .bind(content_id.map(|cid| scope.stored(cid)).transpose()?)
     .bind(now)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *scope.tx)
+    .await?;
+    row.id = scope.returned(row.id)?;
+    row.account_id = scope.returned(row.account_id)?;
+    row.terms_of_service_content_id = row.terms_of_service_content_id.map(|cid| scope.returned(cid)).transpose()?;
+    scope.tx.commit().await?;
+    Ok(row)
 }
 
 pub async fn update_terms_of_service_row(
@@ -1428,22 +1437,23 @@ pub async fn update_terms_of_service_row(
     content_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query(
-        "UPDATE public.terms_of_services
+        "UPDATE terms_of_services
          SET terms_type = $2,
              passive = $3,
              terms_of_service_content_id = $4,
              updated_at = $5
          WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(terms_type)
     .bind(passive)
-    .bind(content_id)
+    .bind(content_id.map(|cid| scope.stored(cid)).transpose()?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
-    Ok(())
+    scope.tx.commit().await
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -1473,17 +1483,22 @@ pub async fn insert_terms_of_service_content(
     content: &str,
     now: NaiveDateTime,
 ) -> Result<TermsOfServiceContentRow, sqlx::Error> {
-    sqlx::query_as(
-        "INSERT INTO public.terms_of_service_contents
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?;
+    let mut row: TermsOfServiceContentRow = sqlx::query_as(
+        "INSERT INTO terms_of_service_contents
             (account_id, content, terms_updated_at, workflow_state, created_at, updated_at)
          VALUES ($1, $2, $3, 'active', $3, $3)
          RETURNING id, content, account_id",
     )
-    .bind(account_id)
+    .bind(scope.stored(account_id)?)
     .bind(content)
     .bind(now)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *scope.tx)
+    .await?;
+    row.id = scope.returned(row.id)?;
+    row.account_id = row.account_id.map(|aid| scope.returned(aid)).transpose()?;
+    scope.tx.commit().await?;
+    Ok(row)
 }
 
 pub async fn update_terms_of_service_content_row(
@@ -1492,19 +1507,20 @@ pub async fn update_terms_of_service_content_row(
     content: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query(
-        "UPDATE public.terms_of_service_contents
+        "UPDATE terms_of_service_contents
          SET content = $2,
              terms_updated_at = $3,
              updated_at = $3
          WHERE id = $1",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(content)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
-    Ok(())
+    scope.tx.commit().await
 }
 
 /// `account.as_json(only: [:id, :name], methods: [:course_count, :sub_account_count])`'s values.

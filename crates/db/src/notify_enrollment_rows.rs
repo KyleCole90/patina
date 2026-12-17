@@ -15,7 +15,7 @@ pub async fn enrollment_accepted_recipients(
     temporary_enrollments: bool,
 ) -> Result<Vec<i64>, sqlx::Error> {
     let admins: Vec<i64> = sqlx::query_scalar(
-        "SELECT e.user_id FROM public.users u JOIN public.enrollments e ON e.user_id = u.id \
+        "SELECT e.user_id FROM users u JOIN enrollments e ON e.user_id = u.id \
          WHERE e.course_id = $1 AND e.type IN ('TaEnrollment', 'TeacherEnrollment', 'DesignerEnrollment') \
            AND e.workflow_state = 'active' \
            AND (e.limit_privileges_to_course_section IS NULL OR e.limit_privileges_to_course_section <> true \
@@ -31,8 +31,8 @@ pub async fn enrollment_accepted_recipients(
         return Ok(admins);
     }
     let keep: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT e.user_id FROM public.enrollments e \
-         JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+        "SELECT DISTINCT e.user_id FROM enrollments e \
+         JOIN enrollment_states es ON es.enrollment_id = e.id \
          WHERE e.user_id = ANY($1) AND e.course_section_id = $2 \
            AND (e.temporary_enrollment_source_user_id IS NULL AND e.workflow_state = 'active' \
                 OR (e.temporary_enrollment_source_user_id IS NOT NULL AND es.state = 'active'))",
@@ -70,12 +70,12 @@ pub async fn enrollment_note_facts(pool: &PgPool, enrollment_id: i64) -> Result<
         "SELECT e.id, e.type AS kind, e.uuid, e.course_id, c.name AS course_name, c.root_account_id, \
                 a.name AS account_name, CASE WHEN r.workflow_state <> 'built_in' THEN r.name END AS role, \
                 e.user_id, u.name AS user_name, u.workflow_state AS user_workflow_state, u.locale AS user_locale, \
-                (SELECT p.unique_id FROM public.pseudonyms p WHERE p.user_id = e.user_id \
+                (SELECT p.unique_id FROM pseudonyms p WHERE p.user_id = e.user_id \
                     AND p.workflow_state <> 'deleted' ORDER BY p.position, p.id LIMIT 1) AS login \
-           FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id \
-           JOIN public.users u ON u.id = e.user_id \
-           LEFT JOIN public.accounts a ON a.id = c.root_account_id \
-           LEFT JOIN public.roles r ON r.id = e.role_id \
+           FROM enrollments e JOIN courses c ON c.id = e.course_id \
+           JOIN users u ON u.id = e.user_id \
+           LEFT JOIN accounts a ON a.id = c.root_account_id \
+           LEFT JOIN roles r ON r.id = e.role_id \
           WHERE e.id = $1",
     )
     .bind(enrollment_id)
@@ -94,7 +94,7 @@ pub struct DefaultChannel {
 
 pub async fn default_channel(pool: &PgPool, user_id: i64) -> Result<Option<DefaultChannel>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, path, confirmation_code FROM public.communication_channels \
+        "SELECT id, path, confirmation_code FROM communication_channels \
          WHERE user_id = $1 AND workflow_state <> 'retired' ORDER BY position, id LIMIT 1",
     )
     .bind(user_id)
@@ -104,7 +104,7 @@ pub async fn default_channel(pool: &PgPool, user_id: i64) -> Result<Option<Defau
 
 /// `user.registered?`
 pub async fn user_registered(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
-    let state: Option<String> = sqlx::query_scalar("SELECT workflow_state FROM public.users WHERE id = $1")
+    let state: Option<String> = sqlx::query_scalar("SELECT workflow_state FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(pool)
         .await?;
@@ -115,8 +115,8 @@ pub async fn user_registered(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::
 /// enrollment state is active.
 pub async fn course_instructors_by_date(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT e.user_id FROM public.enrollments e \
-         JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+        "SELECT DISTINCT e.user_id FROM enrollments e \
+         JOIN enrollment_states es ON es.enrollment_id = e.id \
          WHERE e.course_id = $1 AND e.type IN ('TaEnrollment', 'TeacherEnrollment') \
            AND e.workflow_state = 'active' AND es.state = 'active' ORDER BY e.user_id",
     )

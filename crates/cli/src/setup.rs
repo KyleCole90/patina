@@ -244,7 +244,7 @@ pub async fn run(pool: &PgPool, url: &str, task: &str) -> Result<()> {
 pub async fn nuke(pool: &PgPool) -> Result<()> {
     use canvas_db::files_store::{soft_delete_attachment, touch_context};
     let attachments: Vec<(i64, Option<String>, Option<i64>)> =
-        sqlx::query_as("SELECT id,context_type,context_id FROM public.attachments ORDER BY id")
+        sqlx::query_as("SELECT id,context_type,context_id FROM attachments ORDER BY id")
             .fetch_all(pool)
             .await?;
     for (id, kind, context) in attachments {
@@ -252,7 +252,7 @@ pub async fn nuke(pool: &PgPool) -> Result<()> {
             .fetch_one(pool)
             .await?;
         sqlx::query(
-            "UPDATE public.content_tags SET workflow_state='deleted',updated_at=$1
+            "UPDATE content_tags SET workflow_state='deleted',updated_at=$1
           WHERE workflow_state <> 'deleted' AND ((content_type='Attachment' AND content_id=$2)
           OR (context_type='Attachment' AND context_id=$2))",
         )
@@ -260,16 +260,16 @@ pub async fn nuke(pool: &PgPool) -> Result<()> {
         .bind(id)
         .execute(pool)
         .await?;
-        sqlx::query("UPDATE public.media_objects SET attachment_id=NULL,updated_at=$1 WHERE attachment_id=$2")
+        sqlx::query("UPDATE media_objects SET attachment_id=NULL,updated_at=$1 WHERE attachment_id=$2")
             .bind(now).bind(id).execute(pool).await?;
-        sqlx::query("UPDATE public.lti_assets SET workflow_state='deleted',updated_at=now() WHERE attachment_id=$1")
+        sqlx::query("UPDATE lti_assets SET workflow_state='deleted',updated_at=now() WHERE attachment_id=$1")
             .bind(id)
             .execute(pool)
             .await?;
-        sqlx::query("UPDATE public.users u SET avatar_image_url=NULL FROM public.attachments a
+        sqlx::query("UPDATE users u SET avatar_image_url=NULL FROM attachments a
              WHERE a.id=$1 AND a.context_type='User' AND a.context_id=u.id AND u.avatar_image_url LIKE '%'||a.uuid||'%'")
             .bind(id).execute(pool).await?;
-        sqlx::query("DELETE FROM public.submission_draft_attachments WHERE attachment_id=$1")
+        sqlx::query("DELETE FROM submission_draft_attachments WHERE attachment_id=$1")
             .bind(id)
             .execute(pool)
             .await?;

@@ -172,11 +172,20 @@ impl EnrollmentBroadcast {
                 crate::notifications::infer_course_locale(course_locale.as_deref(), user_locale, acct_locale.as_deref())
                     .to_string()
             };
-            let msg = Msg { base: &base, f: &f, email: &email, channel: channel.as_ref(), registration };
+            let course_for = |uid: i64| -> i64 {
+                let target = canvas_core::id::GlobalId(uid).shard();
+                let target = if target != 0 { target } else { shard };
+                if shard == 0 || target == 0 {
+                    f.course_id
+                } else {
+                    canvas_db::shards::relative_to(f.course_id, shard, target).unwrap_or(f.course_id)
+                }
+            };
             let rendered: Vec<Rendered> = plan
                 .deliveries
                 .iter()
                 .map(|d| {
+                    let msg = Msg { base: &base, f: &f, course_id: course_for(d.user_id), email: &email, channel: channel.as_ref(), registration };
                     let mut r = msg.email(note, &locale_of(d.user_id));
                     r.from_name = Some(from_name.clone());
                     r
@@ -184,6 +193,7 @@ impl EnrollmentBroadcast {
                 .collect();
             let mut summaries = Vec::with_capacity(plan.summaries.len());
             for s in &plan.summaries {
+                let msg = Msg { base: &base, f: &f, course_id: course_for(s.user_id), email: &email, channel: channel.as_ref(), registration };
                 let (subject, url, body) = msg.summary(note, &locale_of(s.user_id));
                 summaries.push(ns::SummaryText {
                     subject,
@@ -194,7 +204,7 @@ impl EnrollmentBroadcast {
             }
             let stream = ns::StreamCtx { context_type: "Course", context_id: f.course_id, short_name: "" };
             ns::write_full(
-                pool,
+                ctx.app.db.login_pool(),
                 &n,
                 &plan,
                 "Enrollment",
@@ -216,6 +226,7 @@ impl EnrollmentBroadcast {
 struct Msg<'a> {
     base: &'a str,
     f: &'a rows::EnrollmentNoteFacts,
+    course_id: i64,
     email: &'a str,
     channel: Option<&'a rows::DefaultChannel>,
     registration: bool,
@@ -226,12 +237,16 @@ impl Msg<'_> {
         self.f.role.clone().unwrap_or_else(|| crate::routes::users::readable_enrollment_type(locale, &self.f.kind))
     }
 
+    fn course_param(&self) -> String {
+        crate::shard::to_param(self.course_id)
+    }
+
     fn course_link(&self) -> String {
-        format!("{}/courses/{}", self.base, self.f.course_id)
+        format!("{}/courses/{}", self.base, self.course_param())
     }
 
     fn invitation_link(&self) -> String {
-        format!("{}/courses/{}?invitation={}", self.base, self.f.course_id, self.f.uuid.as_deref().unwrap_or_default())
+        format!("{}/courses/{}?invitation={}", self.base, self.course_param(), self.f.uuid.as_deref().unwrap_or_default())
     }
 
     fn email(&self, note: Note, locale: &str) -> Rendered {
@@ -241,7 +256,7 @@ impl Msg<'_> {
                 self.base,
                 locale,
                 &InvitationFacts {
-                    course_id: f.course_id,
+                    course_id: self.course_id,
                     course: &f.course_name,
                     account: f.account_name.as_deref().unwrap_or_default(),
                     role: f.role.as_deref(),
@@ -347,7 +362,7 @@ impl Msg<'_> {
         let t = |key: &str, default: &str, vars: &[(&str, &str)]| {
             crate::i18n::t(locale, &format!("messages.enrollment_accepted.email.{key}"), default, vars)
         };
-        let link = format!("{}/courses/{}/users", self.base, self.f.course_id);
+        let link = format!("{}/courses/{}/users", self.base, self.course_param());
         let mut body = format!("\n{sentence}\n\n{}\n{link}\n", t("details", "See the list of current enrollments here:", &[]));
         if !self.registration {
             body = crate::notifications::with_footer_loc(self.base, locale, &body);
@@ -406,7 +421,7 @@ impl Msg<'_> {
                 let (user, sentence) = self.accepted_vars(locale);
                 (
                     subject("enrollment_accepted", "%{user} accepted the Course Invitation", &[("user", &user)]),
-                    format!("{}/courses/{}/users", self.base, f.course_id),
+                    format!("{}/courses/{}/users", self.base, self.course_param()),
                     format!("\n{sentence}\n"),
                 )
             }
@@ -497,7 +512,7 @@ pub fn invitation_message(
     let role = e.role.map(str::to_string).unwrap_or_else(|| crate::routes::users::readable_enrollment_type(locale, e.kind));
     let vars = [("course", e.course), ("role_type", &role), ("account", e.account)];
     let t = |key: &str, default: &str| crate::i18n::t(locale, &format!("messages.{template}.email.{key}"), default, &vars);
-    let link = format!("{base}/courses/{}?invitation={}", e.course_id, e.uuid.unwrap_or_default());
+    let link = format!("{base}/courses/{}?invitation={}", crate::shard::to_param(e.course_id), e.uuid.unwrap_or_default());
     let invitation = if registered {
         "You've been invited to participate in the course, %{course}. Course role: %{role_type}"
     } else {

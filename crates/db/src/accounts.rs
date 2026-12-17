@@ -57,7 +57,7 @@ pub async fn ensure_special(
         return Ok(Some(acc));
     }
     let setting_name = format!("{kind}_account_id");
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::shards::begin_write(pool).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(73829104)")
         .execute(&mut *tx)
         .await?;
@@ -75,7 +75,7 @@ pub async fn ensure_special(
     }
     let dummy_lti_guid = format!("{dummy_uuid}:canvas-lms");
     sqlx::query(
-        "INSERT INTO public.accounts (
+        "INSERT INTO accounts (
             id, name, created_at, updated_at, workflow_state, root_account_id,
             external_status, show_section_name_as_course_name, allow_sis_import,
             uuid, stuck_sis_fields, lti_guid, account_calendar_subscription_type,
@@ -94,7 +94,7 @@ pub async fn ensure_special(
 
     let lti_guid = format!("{uuid}:canvas-lms");
     let acc: Account = sqlx::query_as(
-        "INSERT INTO public.accounts (
+        "INSERT INTO accounts (
             name, created_at, updated_at, workflow_state, root_account_id,
             external_status, show_section_name_as_course_name, allow_sis_import,
             uuid, stuck_sis_fields, lti_guid, account_calendar_subscription_type,
@@ -113,7 +113,7 @@ pub async fn ensure_special(
     .await?;
 
     sqlx::query(
-        "INSERT INTO public.enrollment_terms (
+        "INSERT INTO enrollment_terms (
             root_account_id, name, created_at, updated_at, workflow_state, stuck_sis_fields
          ) VALUES ($1, 'Default Term', $2, $2, 'active', 'name')",
     )
@@ -123,7 +123,7 @@ pub async fn ensure_special(
     .await?;
 
     sqlx::query(
-        "INSERT INTO public.authentication_providers (
+        "INSERT INTO authentication_providers (
             account_id, auth_type, auth_over_tls, created_at, updated_at,
             position, parent_registration, workflow_state, jit_provisioning,
             settings, verify_tls_cert_opt_in
@@ -152,7 +152,7 @@ pub async fn ensure_special(
         "NoPermissions",
     ] {
         sqlx::query(
-            "INSERT INTO public.roles (
+            "INSERT INTO roles (
                 name, base_role_type, workflow_state, created_at, updated_at, root_account_id
              ) VALUES ($1, $1, 'built_in', $2, $2, $3)",
         )
@@ -164,7 +164,7 @@ pub async fn ensure_special(
     }
 
     let inserted = sqlx::query(
-        "INSERT INTO public.settings (name, value, created_at, updated_at, secret)
+        "INSERT INTO settings (name, value, created_at, updated_at, secret)
          VALUES ($1, $2, $3, $3, false)
          ON CONFLICT (name) DO NOTHING",
     )

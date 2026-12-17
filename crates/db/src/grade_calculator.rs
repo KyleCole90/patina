@@ -1982,12 +1982,13 @@ pub async fn set_student_entered_score(
     submission_id: i64,
     score: Option<f64>,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.submissions SET student_entered_score = $2 WHERE id = $1")
-        .bind(submission_id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, submission_id).await?;
+    sqlx::query("UPDATE submissions SET student_entered_score = $2 WHERE id = $1")
+        .bind(scope.stored(submission_id)?)
         .bind(score)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
-    Ok(())
+    scope.tx.commit().await
 }
 
 /// `Submission.where(user:, course:).update_all(student_entered_score: nil, updated_at: now)`.
@@ -1997,16 +1998,17 @@ pub async fn reset_student_entered_scores(
     course_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
     sqlx::query(
-        "UPDATE public.submissions SET student_entered_score = NULL, updated_at = $3
+        "UPDATE submissions SET student_entered_score = NULL, updated_at = $3
          WHERE user_id = $1 AND course_id = $2",
     )
-    .bind(user_id)
-    .bind(course_id)
+    .bind(scope.stored(user_id)?)
+    .bind(scope.stored(course_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
-    Ok(())
+    scope.tx.commit().await
 }
 
 #[cfg(test)]

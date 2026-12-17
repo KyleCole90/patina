@@ -110,7 +110,7 @@ async fn advance(
     percent: f64,
     now: chrono::NaiveDateTime,
 ) -> Result<bool, JobError> {
-    Ok(sqlx::query("UPDATE public.progresses SET completion = $2, updated_at = $3 WHERE id = $1 AND workflow_state <> 'failed'")
+    Ok(sqlx::query("UPDATE progresses SET completion = $2, updated_at = $3 WHERE id = $1 AND workflow_state <> 'failed'")
         .bind(progress).bind(percent).bind(now).execute(pool).await?.rows_affected()>0)
 }
 
@@ -547,12 +547,12 @@ async fn save_csv(
         .write(id, &name, &bytes)
         .map_err(|e| JobError::new(e.to_string()))?;
     let mut tx = env.pool.begin().await?;
-    sqlx::query("UPDATE public.attachments SET workflow_state='processed',content_type='text/csv',filename=$2,
+    sqlx::query("UPDATE attachments SET workflow_state='processed',content_type='text/csv',filename=$2,
         size=$3,md5=$4,updated_at=$5 WHERE id=$1").bind(id).bind(name).bind(stored.size).bind(stored.md5).bind(now).execute(&mut *tx).await?;
     file_store::enqueue_infer_encoding(&mut tx, id, shard, now)
         .await
         .map_err(|e| JobError::new(e.0))?;
-    sqlx::query("UPDATE public.users SET updated_at=$2 WHERE id=$1")
+    sqlx::query("UPDATE users SET updated_at=$2 WHERE id=$1")
         .bind(user)
         .bind(now)
         .execute(&mut *tx)

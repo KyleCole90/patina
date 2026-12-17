@@ -86,30 +86,7 @@ pub async fn transition(
     zone: &crate::routes::calendar::tz::CalTz,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
-    let owner = canvas_db::shards::ActiveShard::for_parent(pool, course.id).await?;
-    if owner.id == 0 {
-        return transition_with_due_dates(pool, course, e, event, zone, now, true).await;
-    }
-    let course = store::scoped_course(&owner.pool, owner.stored(course.id)?).await?.ok_or(Fallback::NOT_FOUND)?;
-    let row = store::enrollment_in_course(&owner.pool, course.id, owner.stored(e.id)?)
-        .await?.ok_or(Fallback::NOT_FOUND)?;
-    transition_with_due_dates(&owner.pool, &course, &row, event, zone, now, true).await?;
-    if canvas_core::id::GlobalId(row.user_id).shard() != 0 && row.workflow_state != event.to_state() {
-        store::touch_home_user(pool, e.user_id, now).await.map_err(Fallback::after_write)?;
-        if event == Event::Destroy {
-            // Non-incremental User#update_account_associations activates
-            // the primary user shard, never the course's user shadow.
-            let fake = crate::auth::is_fake_student(pool, e.user_id).await.map_err(Fallback::after_write)?;
-            let mut home = canvas_db::shards::WriteScope::for_parent(pool, e.user_id)
-                .await.map_err(Fallback::after_write)?;
-            let user = home.stored(e.user_id).map_err(Fallback::after_write)?;
-            let gained = canvas_db::courses_rows::sync_user_account_associations(&mut home.tx, user, fake, now)
-                .await.map_err(Fallback::after_write)?;
-            home.tx.commit().await.map_err(Fallback::after_write)?;
-            crate::routes::users::sync_new_roots_at(pool, now, user, gained).await?;
-        }
-    }
-    Ok(())
+    transition_with_due_dates(pool, course, e, event, zone, now, true).await
 }
 
 /// User#delete_enrollments suspends the per-enrollment due date callback
@@ -123,6 +100,30 @@ pub async fn transition_with_due_dates(
     now: NaiveDateTime,
     due_dates: bool,
 ) -> Result<(), Fallback> {
+    let owner = canvas_db::shards::ActiveShard::for_parent(pool, course.id).await?;
+    let (scoped_course, scoped_e) = if owner.id == 0 {
+        (course.clone(), e.clone())
+    } else {
+        let c = store::scoped_course(&owner.pool, owner.stored(course.id)?).await?.ok_or(Fallback::NOT_FOUND)?;
+        let r = store::enrollment_in_course(&owner.pool, c.id, owner.stored(e.id)?)
+            .await?.ok_or(Fallback::NOT_FOUND)?;
+        (c, r)
+    };
+    transition_on_shard(pool, &owner, &scoped_course, &scoped_e, event, zone, now, due_dates).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn transition_on_shard(
+    login_pool: &canvas_db::PgPool,
+    owner: &canvas_db::shards::ActiveShard,
+    course: &CourseRow,
+    e: &EnrollmentRow,
+    event: Event,
+    zone: &crate::routes::calendar::tz::CalTz,
+    now: NaiveDateTime,
+    due_dates: bool,
+) -> Result<(), Fallback> {
+    let pool = &owner.pool;
     let to = event.to_state();
     let from = e.workflow_state.as_str();
     let changed = from != to;
@@ -169,7 +170,7 @@ pub async fn transition_with_due_dates(
 
     // `update_linked_enrollments` (after_save)
     if student && changed {
-        plan.linked = plan_linked(pool, course, e, Some(from), to, &sec, term.as_ref(), &overrides, now).await?;
+        plan.linked = plan_linked_on(login_pool, owner, course, e, Some(from), to, &sec, term.as_ref(), &overrides, now).await?;
     }
 
     // `update_assignment_overrides_if_needed`: deleting the last enrollment
@@ -209,8 +210,12 @@ pub async fn transition_with_due_dates(
         Event::Unconclude if e.completed_at.is_some() => Some(None),
         _ => None,
     };
-    let fake = crate::auth::is_fake_student(pool, e.user_id).await.map_err(Fallback::after_write)?;
-    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    let home_user = owner.returned(e.user_id).map_err(Fallback::after_write)?;
+    let user_shard = canvas_db::shards::ActiveShard::for_parent(login_pool, home_user).await.map_err(Fallback::after_write)?;
+    let fake = crate::auth::is_fake_student(&user_shard.pool, user_shard.stored(home_user).map_err(Fallback::after_write)?)
+        .await.map_err(Fallback::after_write)?;
+    let mut tx = canvas_db::shards::begin_write(pool).await.map_err(Fallback::after_write)?;
+    let mut foreign_obs_touches = Vec::new();
     let w = async {
         if changed || completed_at.is_some() {
             store::update_enrollment_workflow_state(&mut tx, e.id, to, completed_at, now).await?;
@@ -220,7 +225,7 @@ pub async fn transition_with_due_dates(
             store::upsert_enrollment_state(&mut tx, e.id, e.root_account_id, &es, es_start, es_until, restricted, now).await?;
             after_save_own(&mut tx, course, e.user_id, to, now).await?;
         }
-        write_linked(&mut tx, e, to, &plan.linked, now).await?;
+        foreign_obs_touches = write_linked_on(login_pool, owner, &mut tx, e, to, &plan.linked, now).await?;
         for &id in &plan.override_students {
             store::soft_delete_override_student(&mut tx, id, now).await?;
         }
@@ -235,14 +240,33 @@ pub async fn transition_with_due_dates(
     w.await.map_err(Fallback::after_write)?;
     let mut gained = 0;
     let mut observer_gains: Vec<(i64, usize)> = Vec::new();
-    if event == Event::Destroy && changed && canvas_core::id::GlobalId(e.user_id).shard() == 0 {
-        // `user.update_account_associations`
+    if event == Event::Destroy && changed && owner.id == 0 {
+        // `user.update_account_associations` defaults to `all_shards: true`,
+        // which reconciles `user.associated_shards` (`[Shard.default]`).
         gained = canvas_db::courses_rows::sync_user_account_associations(&mut tx, e.user_id, fake, now)
             .await
             .map_err(Fallback::after_write)?;
     }
-    observer_gains.extend(sync_linked_associations(pool, &mut tx, &plan.linked, now).await?);
+    observer_gains.extend(sync_linked_associations_on(login_pool, owner, &mut tx, &plan.linked, now).await?);
     tx.commit().await.map_err(Fallback::after_write)?;
+
+    // Touch foreign users on their home shard after commit.
+    if changed && canvas_core::id::GlobalId(e.user_id).shard() != 0 {
+        store::touch_home_user(login_pool, home_user, now).await.map_err(Fallback::after_write)?;
+    }
+    if event == Event::Destroy && changed && owner.id != 0 {
+        // Reconcile `user.associated_shards` (`[Shard.default]`) on the login shard.
+        let mut def_tx = canvas_db::shards::begin_write(login_pool).await.map_err(Fallback::after_write)?;
+        let def_gained = canvas_db::courses_rows::sync_user_account_associations(&mut def_tx, home_user, fake, now)
+            .await
+            .map_err(Fallback::after_write)?;
+        def_tx.commit().await.map_err(Fallback::after_write)?;
+        let default_shard = canvas_db::default_shard_id(login_pool).await.map_err(Fallback::after_write)?;
+        crate::routes::users::sync_new_roots_on(login_pool, now, home_user, def_gained, default_shard).await?;
+    }
+    for home_obs in foreign_obs_touches {
+        store::touch_home_user(login_pool, home_obs, now).await.map_err(Fallback::after_write)?;
+    }
 
     // after commit
     let after = async {
@@ -265,13 +289,24 @@ pub async fn transition_with_due_dates(
                 crate::routes::assignments::slm::recompute(pool, &run, now).await?;
             }
         }
+        let owning_shard = if owner.id != 0 {
+            owner.id
+        } else {
+            canvas_db::default_shard_id(login_pool).await?
+        };
         for (uid, g) in std::iter::once((e.user_id, gained)).chain(observer_gains) {
-            crate::routes::users::sync_new_roots_at(pool, now, uid, g).await?;
+            crate::routes::users::sync_new_roots_on(login_pool, now, uid, g, owning_shard).await?;
         }
         // the observers' saves (`update_linked_enrollments`) favorite first
-        linked_favorites(pool, course, to, &plan.linked, now).await?;
+        linked_favorites_on(login_pool, owner, course, to, &plan.linked, now).await?;
         if to_active {
-            store::add_to_favorites(pool, e.user_id, course.id, course.root_account_id, now).await?;
+            store::add_to_favorites(
+                login_pool,
+                home_user,
+                owner.returned(course.id)?,
+                owner.returned(course.root_account_id)?,
+                now,
+            ).await?;
             for &id in &plan.conferences {
                 let mut conn = pool.acquire().await?;
                 canvas_db::groups_collab_store::upsert_conference_participant(&mut conn, id, e.user_id, "invitee", e.root_account_id, now)
@@ -334,6 +369,31 @@ pub async fn can_be_enrolled_in_course(pool: &canvas_db::PgPool, user_id: i64, c
     Ok(pending && store::user_has_enrollment_in_course(pool, user_id, course.id).await?)
 }
 
+async fn can_be_enrolled_in_course_on(
+    login_pool: &canvas_db::PgPool,
+    owner: &canvas_db::shards::ActiveShard,
+    home_user: i64,
+    user_on_course: i64,
+    course: &CourseRow,
+) -> Result<bool, Fallback> {
+    if store::user_has_pseudonym_in_account(&owner.pool, user_on_course, course.root_account_id).await? {
+        return Ok(true);
+    }
+    let user_shard = canvas_db::shards::ActiveShard::for_parent(login_pool, home_user).await?;
+    let local_user = user_shard.stored(home_user)?;
+    let home_root = owner.returned(course.root_account_id)?;
+    let root_on_user = user_shard.stored(home_root)?;
+    if user_shard.id != owner.id
+        && store::user_has_pseudonym_in_account(&user_shard.pool, local_user, root_on_user).await?
+    {
+        return Ok(true);
+    }
+    let pending = canvas_db::users_rows::find_active_user(&user_shard.pool, local_user)
+        .await?
+        .is_some_and(|u| u.workflow_state == "creation_pending");
+    Ok(pending && store::user_has_enrollment_in_course(&owner.pool, user_on_course, course.id).await?)
+}
+
 pub fn restricted_access(course: &CourseRow, state: &str, kind: &str) -> bool {
     if !matches!(kind, "StudentEnrollment" | "ObserverEnrollment") {
         return false;
@@ -360,17 +420,40 @@ pub async fn plan_linked(
     overrides: &[store::TermOverrideRow],
     now: NaiveDateTime,
 ) -> Result<Vec<Linked>, Fallback> {
-    let mut roots = vec![e.root_account_id];
-    if let Some(sa) = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id) {
-        if sa != e.root_account_id {
-            roots.push(sa);
+    let owner = canvas_db::shards::ActiveShard::for_parent(pool, course.id).await?;
+    plan_linked_on(pool, &owner, course, e, from, to, sec, term, overrides, now).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn plan_linked_on(
+    login_pool: &canvas_db::PgPool,
+    owner: &canvas_db::shards::ActiveShard,
+    course: &CourseRow,
+    e: &EnrollmentRow,
+    from: Option<&str>,
+    to: &str,
+    sec: &SectionRow,
+    term: Option<&store::TermRow>,
+    overrides: &[store::TermOverrideRow],
+    now: NaiveDateTime,
+) -> Result<Vec<Linked>, Fallback> {
+    let home_student = owner.returned(e.user_id)?;
+    let home_root = owner.returned(e.root_account_id)?;
+    let student_shard = canvas_db::shards::ActiveShard::for_parent(login_pool, home_student).await?;
+    let student_local = student_shard.stored(home_student)?;
+    let mut student_roots = vec![student_shard.stored(home_root)?];
+    if let Some(sa) = canvas_db::accounts::special(login_pool, "site_admin").await?.map(|a| a.id) {
+        if sa != home_root {
+            student_roots.push(student_shard.stored(sa)?);
         }
     }
-    let role = store::built_in_role(pool, "ObserverEnrollment", e.root_account_id).await?;
+    let role = store::built_in_role(&owner.pool, "ObserverEnrollment", e.root_account_id).await?;
     let restorable = from.is_none_or(|f| matches!(f, "inactive" | "deleted" | "completed"));
     let mut out = Vec::new();
-    for observer_id in store::linked_observer_ids(pool, e.user_id, &roots).await? {
-        let linked = store::linked_observer_enrollment(pool, observer_id, e.user_id, e.course_section_id).await?;
+    for obs_on_student in store::linked_observer_ids(&student_shard.pool, student_local, &student_roots).await? {
+        let home_obs = student_shard.returned(obs_on_student)?;
+        let observer_id = owner.stored(home_obs)?;
+        let linked = store::linked_observer_enrollment(&owner.pool, observer_id, e.user_id, e.course_section_id).await?;
         // `active_linked_enrollment_for` never undeletes an explicitly deleted one
         let active = match from {
             Some(f) => linked.clone().filter(|l| !(l.workflow_state == "deleted" && f != "deleted")),
@@ -383,7 +466,7 @@ pub async fn plan_linked(
                 if linked.as_ref().is_some_and(|l| !matches!(l.workflow_state.as_str(), "deleted" | "inactive")) {
                     continue;
                 }
-                if !can_be_enrolled_in_course(pool, observer_id, course).await? {
+                if !can_be_enrolled_in_course_on(login_pool, owner, home_obs, observer_id, course).await? {
                     continue;
                 }
                 linked
@@ -429,7 +512,9 @@ pub async fn write_linked(
                     if matches!(workflow, "completed" | "inactive" | "deleted") {
                         store::delete_student_allocation_rules(tx, l.observer_id, e.course_id).await?;
                     }
-                    store::touch_user(tx, l.observer_id, now).await?;
+                    if canvas_core::id::GlobalId(l.observer_id).shard() == 0 {
+                        store::touch_user(tx, l.observer_id, now).await?;
+                    }
                 }
             }
             None => {
@@ -459,11 +544,41 @@ pub async fn write_linked(
                 for _ in 0..2 {
                     store::upsert_enrollment_state(tx, id, e.root_account_id, st, *s0, *s1, l.restricted, now).await?;
                 }
-                store::touch_user(tx, l.observer_id, now).await?;
+                if canvas_core::id::GlobalId(l.observer_id).shard() == 0 {
+                    store::touch_user(tx, l.observer_id, now).await?;
+                }
             }
         }
     }
     Ok(())
+}
+
+async fn write_linked_on(
+    login_pool: &canvas_db::PgPool,
+    owner: &canvas_db::shards::ActiveShard,
+    tx: &mut canvas_db::PgConnection,
+    e: &EnrollmentRow,
+    to: &str,
+    linked: &[Linked],
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, canvas_db::Error> {
+    let workflow = if to == "invited" { "active" } else { to };
+    let mut foreign_touches = Vec::new();
+    for l in linked {
+        if l.existing.is_none() && canvas_core::id::GlobalId(l.observer_id).shard() != 0 {
+            let home_obs = owner.returned(l.observer_id)?;
+            store::ensure_user_shadow(login_pool, tx, home_obs, l.observer_id, owner.id).await?;
+        }
+        let touched = match &l.existing {
+            Some(x) => x.workflow_state != workflow,
+            None => true,
+        };
+        if touched && canvas_core::id::GlobalId(l.observer_id).shard() != 0 {
+            foreign_touches.push(owner.returned(l.observer_id)?);
+        }
+    }
+    write_linked(tx, e, to, linked, now).await?;
+    Ok(foreign_touches)
 }
 
 /// `update_user_account_associations_if_necessary` for the new observer
@@ -485,6 +600,28 @@ pub async fn sync_linked_associations(
     Ok(out)
 }
 
+async fn sync_linked_associations_on(
+    login_pool: &canvas_db::PgPool,
+    owner: &canvas_db::shards::ActiveShard,
+    tx: &mut canvas_db::PgConnection,
+    linked: &[Linked],
+    now: NaiveDateTime,
+) -> Result<Vec<(i64, usize)>, Fallback> {
+    let mut out = Vec::new();
+    for l in linked.iter().filter(|l| l.existing.is_none()) {
+        let home_obs = owner.returned(l.observer_id).map_err(Fallback::after_write)?;
+        let obs_shard = canvas_db::shards::ActiveShard::for_parent(login_pool, home_obs)
+            .await.map_err(Fallback::after_write)?;
+        let fake = crate::auth::is_fake_student(&obs_shard.pool, obs_shard.stored(home_obs).map_err(Fallback::after_write)?)
+            .await.map_err(Fallback::after_write)?;
+        let g = canvas_db::courses_rows::sync_user_account_associations(tx, l.observer_id, fake, now)
+            .await
+            .map_err(Fallback::after_write)?;
+        out.push((l.observer_id, g));
+    }
+    Ok(out)
+}
+
 /// `add_to_favorites_later` for observer enrollments that became active.
 pub async fn linked_favorites(pool: &canvas_db::PgPool, course: &CourseRow, to: &str, linked: &[Linked], now: NaiveDateTime) -> Result<(), Fallback> {
     let workflow = if to == "invited" { "active" } else { to };
@@ -492,6 +629,27 @@ pub async fn linked_favorites(pool: &canvas_db::PgPool, course: &CourseRow, to: 
         let was = l.existing.as_ref().map(|x| x.workflow_state.as_str());
         if workflow == "active" && was != Some("active") {
             store::add_to_favorites(pool, l.observer_id, course.id, course.root_account_id, now).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn linked_favorites_on(
+    login_pool: &canvas_db::PgPool,
+    owner: &canvas_db::shards::ActiveShard,
+    course: &CourseRow,
+    to: &str,
+    linked: &[Linked],
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let workflow = if to == "invited" { "active" } else { to };
+    let home_course = owner.returned(course.id)?;
+    let home_root = owner.returned(course.root_account_id)?;
+    for l in linked {
+        let was = l.existing.as_ref().map(|x| x.workflow_state.as_str());
+        if workflow == "active" && was != Some("active") {
+            let home_obs = owner.returned(l.observer_id)?;
+            store::add_to_favorites(login_pool, home_obs, home_course, home_root, now).await?;
         }
     }
     Ok(())
@@ -521,6 +679,29 @@ pub async fn after_enrollment_saved_opts(
     due_dates: bool,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
+    let owner = canvas_db::shards::ActiveShard::for_parent(pool, course.id).await.map_err(Fallback::after_write)?;
+    let (scoped_course, local_eid) = if owner.id == 0 {
+        (course.clone(), enrollment_id)
+    } else {
+        let c = store::scoped_course(&owner.pool, owner.stored(course.id).map_err(Fallback::after_write)?)
+            .await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)?;
+        let eid = owner.stored(enrollment_id).map_err(Fallback::after_write)?;
+        (c, eid)
+    };
+    after_enrollment_saved_on(pool, &owner, &scoped_course, local_eid, was, due_dates, now).await
+}
+
+/// Shard-aware entry point when the caller already holds `login_pool` and `owner`.
+pub async fn after_enrollment_saved_on(
+    login_pool: &canvas_db::PgPool,
+    owner: &canvas_db::shards::ActiveShard,
+    course: &CourseRow,
+    enrollment_id: i64,
+    was: Option<&str>,
+    due_dates: bool,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = &owner.pool;
     let w = async {
         let e = store::enrollment_in_course(pool, course.id, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
         let to = e.workflow_state.as_str();
@@ -533,24 +714,38 @@ pub async fn after_enrollment_saved_opts(
         let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
         let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
         let linked = if student {
-            plan_linked(pool, course, &e, was, to, &sec, term.as_ref(), &overrides, now).await?
+            plan_linked_on(login_pool, owner, course, &e, was, to, &sec, term.as_ref(), &overrides, now).await?
         } else {
             Vec::new()
         };
-        let mut tx = pool.begin().await?;
-        write_linked(&mut tx, &e, to, &linked, now).await?;
+        let mut tx = canvas_db::shards::begin_write(pool).await?;
+        let foreign_obs_touches = write_linked_on(login_pool, owner, &mut tx, &e, to, &linked, now).await?;
         // `copy_scores_from_existing_enrollment`
         if student && was.is_none_or(|w| w == "deleted") {
             store::copy_scores_from_other_enrollment(&mut tx, &e, now).await?;
         }
-        let gains = sync_linked_associations(pool, &mut tx, &linked, now).await?;
+        let gains = sync_linked_associations_on(login_pool, owner, &mut tx, &linked, now).await?;
         tx.commit().await?;
-        for (uid, g) in gains {
-            crate::routes::users::sync_new_roots_at(pool, now, uid, g).await?;
+        for home_obs in foreign_obs_touches {
+            store::touch_home_user(login_pool, home_obs, now).await?;
         }
-        linked_favorites(pool, course, to, &linked, now).await?;
+        let owning_shard = if owner.id != 0 {
+            owner.id
+        } else {
+            canvas_db::default_shard_id(login_pool).await?
+        };
+        for (uid, g) in gains {
+            crate::routes::users::sync_new_roots_on(login_pool, now, uid, g, owning_shard).await?;
+        }
+        linked_favorites_on(login_pool, owner, course, to, &linked, now).await?;
         if to == "active" {
-            store::add_to_favorites(pool, e.user_id, course.id, course.root_account_id, now).await?;
+            store::add_to_favorites(
+                login_pool,
+                owner.returned(e.user_id)?,
+                owner.returned(course.id)?,
+                owner.returned(course.root_account_id)?,
+                now,
+            ).await?;
             if e.kind != "StudentViewEnrollment" {
                 for id in super::api::invite_all_conference_ids(pool, course.id, &e.kind).await? {
                     let mut conn = pool.acquire().await?;

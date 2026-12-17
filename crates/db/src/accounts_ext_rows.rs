@@ -236,27 +236,27 @@ pub async fn insert_announcement_alerts(
     now: NaiveDateTime,
 ) -> Result<(), DbError> {
     sqlx::query(
-        "INSERT INTO public.observer_alerts
+        "INSERT INTO observer_alerts
            (observer_alert_threshold_id, context_type, context_id, alert_type, workflow_state,
             action_date, title, created_at, updated_at, user_id, observer_id)
          SELECT t.id, 'AccountNotification', n.id, t.alert_type, 'unread',
                 n.start_at, n.subject, $2, $2, t.user_id, t.observer_id
-           FROM public.account_notifications n
-           JOIN public.user_account_associations a ON a.account_id = n.account_id
-           JOIN public.observer_alert_thresholds t ON t.observer_id = a.user_id
+           FROM account_notifications n
+           JOIN user_account_associations a ON a.account_id = n.account_id
+           JOIN observer_alert_thresholds t ON t.observer_id = a.user_id
           WHERE n.id = $1 AND n.start_at <= $2
             AND t.workflow_state <> 'deleted' AND t.alert_type = 'institution_announcement'
-            AND (NOT EXISTS (SELECT 1 FROM public.account_notification_roles r
+            AND (NOT EXISTS (SELECT 1 FROM account_notification_roles r
                               WHERE r.account_notification_id = n.id AND r.workflow_state <> 'deleted')
-                 OR EXISTS (SELECT 1 FROM public.account_notification_roles r
-                             JOIN public.roles role ON role.id = r.role_id
+                 OR EXISTS (SELECT 1 FROM account_notification_roles r
+                             JOIN roles role ON role.id = r.role_id
                             WHERE r.account_notification_id = n.id AND r.workflow_state <> 'deleted'
                               AND role.name IN ('StudentEnrollment', 'ObserverEnrollment')))
-            AND (EXISTS (SELECT 1 FROM public.user_observers l
+            AND (EXISTS (SELECT 1 FROM user_observers l
                           WHERE l.observer_id = t.observer_id AND l.user_id = t.user_id AND l.workflow_state <> 'deleted')
-                 OR EXISTS (SELECT 1 FROM public.enrollments e
+                 OR EXISTS (SELECT 1 FROM enrollments e
                              WHERE e.user_id = t.observer_id AND e.associated_user_id = t.user_id AND e.workflow_state = 'active'))
-            AND NOT EXISTS (SELECT 1 FROM public.observer_alerts x
+            AND NOT EXISTS (SELECT 1 FROM observer_alerts x
                              WHERE x.context_type = 'AccountNotification' AND x.context_id = n.id
                                AND x.observer_alert_threshold_id = t.id)
           ORDER BY t.id",
@@ -1415,36 +1415,40 @@ pub async fn insert_alert(
     criteria: &[(Option<String>, f64)],
     now: NaiveDateTime,
 ) -> Result<(AlertRow, Vec<AlertCriterionRow>), DbError> {
-    let mut tx = pool.begin().await?;
-    let alert = sqlx::query_as::<_, AlertRow>(
-        "INSERT INTO public.alerts (context_id, context_type, recipients, repetition, created_at, updated_at) \
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
+    let mut alert = sqlx::query_as::<_, AlertRow>(
+        "INSERT INTO alerts (context_id, context_type, recipients, repetition, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, $5) \
          RETURNING id, context_id, context_type, recipients, repetition",
     )
-    .bind(context_id)
+    .bind(scope.stored(context_id)?)
     .bind(context_type)
     .bind(recipients_yaml)
     .bind(repetition)
     .bind(now)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     let mut out_criteria = Vec::with_capacity(criteria.len());
     for (ctype, thresh) in criteria {
-        let row = sqlx::query_as::<_, AlertCriterionRow>(
-            "INSERT INTO public.alert_criteria (alert_id, criterion_type, threshold) \
+        let mut row = sqlx::query_as::<_, AlertCriterionRow>(
+            "INSERT INTO alert_criteria (alert_id, criterion_type, threshold) \
              VALUES ($1, $2, $3) \
              RETURNING id, alert_id, criterion_type, threshold",
         )
         .bind(alert.id)
         .bind(ctype)
         .bind(*thresh)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *scope.tx)
         .await?;
+        row.id = scope.returned(row.id)?;
+        row.alert_id = row.alert_id.map(|v| scope.returned(v)).transpose()?;
         out_criteria.push(row);
     }
 
-    tx.commit().await?;
+    alert.id = scope.returned(alert.id)?;
+    alert.context_id = scope.returned(alert.context_id)?;
+    scope.tx.commit().await?;
     Ok((alert, out_criteria))
 }
 
@@ -1456,65 +1460,76 @@ pub async fn update_alert(
     criteria: Option<&[(Option<String>, f64)]>,
     now: NaiveDateTime,
 ) -> Result<(AlertRow, Vec<AlertCriterionRow>), DbError> {
-    let mut tx = pool.begin().await?;
-    let alert = sqlx::query_as::<_, AlertRow>(
-        "UPDATE public.alerts \
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let local_id = scope.stored(id)?;
+    let mut alert = sqlx::query_as::<_, AlertRow>(
+        "UPDATE alerts \
          SET recipients = $2, repetition = $3, updated_at = $4 \
          WHERE id = $1 \
          RETURNING id, context_id, context_type, recipients, repetition",
     )
-    .bind(id)
+    .bind(local_id)
     .bind(recipients_yaml)
     .bind(repetition)
     .bind(now)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
 
     let out_criteria = if let Some(list) = criteria {
-        sqlx::query("DELETE FROM public.alert_criteria WHERE alert_id = $1")
-            .bind(id)
-            .execute(&mut *tx)
+        sqlx::query("DELETE FROM alert_criteria WHERE alert_id = $1")
+            .bind(local_id)
+            .execute(&mut *scope.tx)
             .await?;
         let mut rows = Vec::with_capacity(list.len());
         for (ctype, thresh) in list {
-            let row = sqlx::query_as::<_, AlertCriterionRow>(
-                "INSERT INTO public.alert_criteria (alert_id, criterion_type, threshold) \
+            let mut row = sqlx::query_as::<_, AlertCriterionRow>(
+                "INSERT INTO alert_criteria (alert_id, criterion_type, threshold) \
                  VALUES ($1, $2, $3) \
                  RETURNING id, alert_id, criterion_type, threshold",
             )
-            .bind(id)
+            .bind(local_id)
             .bind(ctype)
             .bind(*thresh)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *scope.tx)
             .await?;
+            row.id = scope.returned(row.id)?;
+            row.alert_id = row.alert_id.map(|v| scope.returned(v)).transpose()?;
             rows.push(row);
         }
         rows
     } else {
-        sqlx::query_as::<_, AlertCriterionRow>(
+        let mut rows = sqlx::query_as::<_, AlertCriterionRow>(
             "SELECT id, alert_id, criterion_type, threshold \
-             FROM public.alert_criteria WHERE alert_id = $1 ORDER BY id ASC",
+             FROM alert_criteria WHERE alert_id = $1 ORDER BY id ASC",
         )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?
+        .bind(local_id)
+        .fetch_all(&mut *scope.tx)
+        .await?;
+        for row in &mut rows {
+            row.id = scope.returned(row.id)?;
+            row.alert_id = row.alert_id.map(|v| scope.returned(v)).transpose()?;
+        }
+        rows
     };
 
-    tx.commit().await?;
+    alert.id = scope.returned(alert.id)?;
+    alert.context_id = scope.returned(alert.context_id)?;
+    scope.tx.commit().await?;
     Ok((alert, out_criteria))
 }
 
 pub async fn delete_alert(pool: &PgPool, id: i64) -> Result<(), DbError> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM public.alert_criteria WHERE alert_id = $1")
-        .bind(id)
-        .execute(&mut *tx)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let local_id = scope.stored(id)?;
+    sqlx::query("DELETE FROM alert_criteria WHERE alert_id = $1")
+        .bind(local_id)
+        .execute(&mut *scope.tx)
         .await?;
-    sqlx::query("DELETE FROM public.alerts WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
+    sqlx::query("DELETE FROM alerts WHERE id = $1")
+        .bind(local_id)
+        .execute(&mut *scope.tx)
         .await?;
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -1745,104 +1760,107 @@ pub async fn last_complete_reports_for_account(
 
 /// Account#denormalize_horizon_account_if_changed on disabling Horizon.
 pub async fn disable_horizon_courses(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query(
-        "UPDATE public.courses SET horizon_course = false
+        "UPDATE courses SET horizon_course = false
           WHERE workflow_state <> 'deleted' AND id IN
-                (SELECT course_id FROM public.course_account_associations WHERE account_id = $1)",
+                (SELECT course_id FROM course_account_associations WHERE account_id = $1)",
     )
-    .bind(id)
-    .execute(pool)
+    .bind(scope.stored(id)?)
+    .execute(&mut *scope.tx)
     .await?;
-    Ok(())
+    scope.tx.commit().await
 }
 
 /// Account#update_account_associations and ContextControl.update_paths_for_reparent.
 /// Keep existing association ids and timestamps when only the depth changes.
 pub async fn set_parent_account(pool: &PgPool, account_id: i64, parent: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?;
+    let account_id = scope.stored(account_id)?;
+    let parent = scope.stored(parent)?;
     let paths: (String, String) = sqlx::query_as(
         "WITH RECURSIVE chain(leaf, id, path, parent_id) AS (
-            SELECT id, id, 'a' || id || '.', parent_account_id FROM public.accounts WHERE id IN ($1,$2)
+            SELECT id, id, 'a' || id || '.', parent_account_id FROM accounts WHERE id IN ($1,$2)
             UNION ALL
             SELECT leaf, a.id, 'a' || a.id || '.' || path, a.parent_account_id
-              FROM chain JOIN public.accounts a ON a.id = parent_id
+              FROM chain JOIN accounts a ON a.id = parent_id
          )
          SELECT max(path) FILTER (WHERE leaf = $1), max(path) FILTER (WHERE leaf = $2) || 'a' || $1 || '.'
            FROM chain WHERE parent_id IS NULL",
     )
     .bind(account_id)
     .bind(parent)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *scope.tx)
     .await?;
-    sqlx::query("UPDATE public.accounts SET parent_account_id = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE accounts SET parent_account_id = $2, updated_at = $3 WHERE id = $1")
         .bind(account_id)
         .bind(parent)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
-    sqlx::query("UPDATE public.lti_context_controls SET path = replace(path, $1, $2) WHERE path LIKE '%' || $1 || '%'")
+    sqlx::query("UPDATE lti_context_controls SET path = replace(path, $1, $2) WHERE path LIKE '%' || $1 || '%'")
         .bind(&paths.0)
         .bind(&paths.1)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
     let courses: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.courses WHERE account_id = $1
-         UNION SELECT course_id FROM public.course_account_associations WHERE account_id = $1 ORDER BY 1",
+        "SELECT id FROM courses WHERE account_id = $1
+         UNION SELECT course_id FROM course_account_associations WHERE account_id = $1 ORDER BY 1",
     )
     .bind(account_id)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *scope.tx)
     .await?;
     // For each active section include the original and cross-listed courses'
     // chains, keeping the shortest distance to any common ancestor.
     sqlx::query(
         "WITH RECURSIVE starting AS (
             SELECT c.id AS course_id, c.root_account_id, NULL::bigint AS section_id, c.account_id
-              FROM public.courses c WHERE c.id = ANY($1)
+              FROM courses c WHERE c.id = ANY($1)
             UNION
             SELECT c.id, c.root_account_id, s.id, source.account_id
-              FROM public.courses c JOIN public.course_sections s ON s.course_id = c.id
-              JOIN public.courses source ON source.id IN (c.id, s.nonxlist_course_id)
+              FROM courses c JOIN course_sections s ON s.course_id = c.id
+              JOIN courses source ON source.id IN (c.id, s.nonxlist_course_id)
              WHERE c.id = ANY($1) AND s.workflow_state = 'active'
          ), chain AS (
             SELECT *, 0 AS depth FROM starting
             UNION ALL
             SELECT c.course_id, c.root_account_id, c.section_id, a.parent_account_id, c.depth + 1
-              FROM chain c JOIN public.accounts a ON a.id = c.account_id
+              FROM chain c JOIN accounts a ON a.id = c.account_id
              WHERE a.parent_account_id IS NOT NULL AND c.depth < 64
          ), desired AS (
             SELECT course_id, root_account_id, section_id, account_id, min(depth) AS depth
               FROM chain GROUP BY course_id, root_account_id, section_id, account_id
          ), matched AS (
             SELECT d.*, old.id AS old_id, old.depth AS old_depth
-              FROM desired d LEFT JOIN public.course_account_associations old
+              FROM desired d LEFT JOIN course_account_associations old
                 ON old.course_id = d.course_id AND old.account_id = d.account_id
                AND old.course_section_id IS NOT DISTINCT FROM d.section_id
          ), prune AS (
-            DELETE FROM public.course_account_associations
+            DELETE FROM course_account_associations
              WHERE course_id = ANY($1) AND id NOT IN (SELECT old_id FROM matched WHERE old_id IS NOT NULL)
          ), update_depth AS (
-            UPDATE public.course_account_associations a SET depth = m.depth FROM matched m
+            UPDATE course_account_associations a SET depth = m.depth FROM matched m
              WHERE a.id = m.old_id AND m.old_depth <> m.depth
          )
-         INSERT INTO public.course_account_associations
+         INSERT INTO course_account_associations
             (course_id, root_account_id, course_section_id, account_id, depth, created_at, updated_at)
          SELECT course_id, root_account_id, section_id, account_id, depth, $2, $2 FROM matched
           WHERE old_id IS NULL ORDER BY course_id, section_id NULLS LAST, depth, account_id",
     )
     .bind(&courses)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
     let users: Vec<i64> = sqlx::query_scalar(
-        "SELECT user_id FROM public.user_account_associations WHERE account_id = $1
-         UNION SELECT user_id FROM public.enrollments WHERE course_id = ANY($2)",
+        "SELECT user_id FROM user_account_associations WHERE account_id = $1
+         UNION SELECT user_id FROM enrollments WHERE course_id = ANY($2)",
     )
     .bind(account_id)
     .bind(&courses)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *scope.tx)
     .await?;
-    crate::courses_rows::rebuild_account_associations(&mut tx, &users, Some(now)).await?;
-    tx.commit().await
+    crate::courses_rows::rebuild_account_associations(&mut scope.tx, &users, Some(now)).await?;
+    scope.tx.commit().await
 }
 
 /// `api_find(User, "sis_user_id:…")`: users joined to an active pseudonym
@@ -1941,7 +1959,7 @@ pub async fn delete_pseudonym_for_removal(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.pseudonyms SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2,
+        "UPDATE pseudonyms SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2,
                 perishable_token = $3 WHERE id = $1",
     )
     .bind(id)
@@ -1955,7 +1973,7 @@ pub async fn delete_pseudonym_for_removal(
 /// `communication_channels.unretired.each(&:destroy)`.
 pub async fn retire_user_channels(conn: &mut sqlx::PgConnection, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.communication_channels SET workflow_state = 'retired', updated_at = $2
+        "UPDATE communication_channels SET workflow_state = 'retired', updated_at = $2
          WHERE user_id = $1 AND workflow_state <> 'retired'",
     )
     .bind(user_id)
@@ -1969,7 +1987,7 @@ pub async fn retire_user_channels(conn: &mut sqlx::PgConnection, user_id: i64, n
 /// drop its rows for the root's accounts.
 pub async fn delete_root_user_associations(conn: &mut sqlx::PgConnection, root_id: i64, user_id: i64) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "DELETE FROM public.user_account_associations uaa USING public.accounts a
+        "DELETE FROM user_account_associations uaa USING accounts a
          WHERE a.id = uaa.account_id AND uaa.user_id = $1 AND (a.id = $2 OR a.root_account_id = $2)",
     )
     .bind(user_id)
@@ -2173,18 +2191,20 @@ pub async fn sync_menu_links(
     new: &[MenuLink],
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account).await?;
+    let account = scope.stored(account)?;
+    let root = scope.stored(root)?;
     let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.nav_menu_links
+        "SELECT id FROM nav_menu_links
           WHERE account_id = $1 AND workflow_state = 'active' AND id::text <> ALL($2) FOR UPDATE",
     )
     .bind(account)
     .bind(keep)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *scope.tx)
     .await?;
     for link in new {
         sqlx::query(
-            "INSERT INTO public.nav_menu_links
+            "INSERT INTO nav_menu_links
                 (account_id, root_account_id, label, url, course_nav, account_nav, user_nav, workflow_state, created_at, updated_at)
              VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8,$8)",
         )
@@ -2196,17 +2216,17 @@ pub async fn sync_menu_links(
         .bind(link.account_nav)
         .bind(link.user_nav)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
     }
     if !ids.is_empty() {
-        sqlx::query("UPDATE public.nav_menu_links SET workflow_state = 'deleted', updated_at = $2 WHERE id = ANY($1)")
+        sqlx::query("UPDATE nav_menu_links SET workflow_state = 'deleted', updated_at = $2 WHERE id = ANY($1)")
             .bind(&ids)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
     }
-    tx.commit().await
+    scope.tx.commit().await
 }
 
 /// UserObservationLink#destroy and Eportfolio#destroy run even when
@@ -2217,7 +2237,7 @@ pub async fn remove_user_links(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let pairs: Vec<(i64, i64, i64)> = sqlx::query_as(
-        "UPDATE public.user_observers SET workflow_state = 'deleted', updated_at = $2
+        "UPDATE user_observers SET workflow_state = 'deleted', updated_at = $2
           WHERE (user_id = $1 OR observer_id = $1) AND workflow_state <> 'deleted'
           RETURNING observer_id, user_id, root_account_id",
     )
@@ -2227,7 +2247,7 @@ pub async fn remove_user_links(
     .await?;
     for (observer, student, root) in pairs {
         let ids: Vec<i64> = sqlx::query_scalar(
-            "UPDATE public.enrollments SET workflow_state = 'deleted', updated_at = $4
+            "UPDATE enrollments SET workflow_state = 'deleted', updated_at = $4
               WHERE user_id = $1 AND associated_user_id = $2 AND root_account_id = $3
                 AND type = 'ObserverEnrollment' AND workflow_state <> 'deleted' RETURNING id",
         )
@@ -2244,7 +2264,7 @@ pub async fn remove_user_links(
         crate::enrollments_store::touch_user(conn, observer, now).await?;
     }
     sqlx::query(
-        "UPDATE public.eportfolios SET workflow_state = 'deleted', updated_at = $2, deleted_at = $2
+        "UPDATE eportfolios SET workflow_state = 'deleted', updated_at = $2, deleted_at = $2
          WHERE user_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(user_id)

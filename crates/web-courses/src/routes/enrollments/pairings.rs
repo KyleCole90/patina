@@ -120,19 +120,24 @@ pub async fn create(call: Call, raw_account: String, lang: Option<String>) -> Ou
         Some("inactive") => "inactive",
         _ => "deleted",
     };
-    let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await?;
-    let pairing = store::insert_pairing(
-        &mut *tx,
-        call.ctx.domain_root_account.id,
+    let mut scope = canvas_db::shards::WriteScope::for_parent(call.ctx.app.db.login_pool(), call.ctx.domain_root_account.id).await?;
+    let local_root = scope.stored(call.ctx.domain_root_account.id)?;
+    let local_me = scope.stored(me)?;
+    let mut pairing = store::insert_pairing(
+        &mut *scope.tx,
+        local_root,
         workflow_state,
-        me,
+        local_me,
         ending,
         now,
     )
     .await?;
-    tx.commit().await?;
+    pairing.id = scope.returned(pairing.id)?;
+    pairing.root_account_id = scope.returned(pairing.root_account_id)?;
+    pairing.created_by_id = pairing.created_by_id.map(|id| scope.returned(id)).transpose()?;
+    pairing.deleted_by_id = pairing.deleted_by_id.map(|id| scope.returned(id)).transpose()?;
+    scope.tx.commit().await?;
     Ok(call.enc.render(StatusCode::CREATED, pairing_json(&pairing)))
 }
 
@@ -166,7 +171,7 @@ pub async fn destroy(call: Call, raw_account: String, raw_id: String, lang: Opti
     };
     if p.created_by_id.is_some() {
         let me = call.ctx.login.as_ref().expect("require_user").user.id;
-        store::soft_delete_pairing(pool, p.id, me, call.ctx.clock.now_naive()).await?;
+        store::soft_delete_pairing(call.ctx.app.db.login_pool(), p.id, me, call.ctx.clock.now_naive()).await?;
     }
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)

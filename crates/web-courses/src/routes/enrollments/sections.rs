@@ -685,17 +685,23 @@ pub async fn create(call: Call, raw_course: String, is_api: bool, lang: Option<S
                     return failed(json!({"errors": {"integration_id": [{"attribute": "integration_id", "message": msg, "type": msg}]}}));
                 }
             }
-            let mut tx = pool.begin().await?;
-            let section = store::reactivate_section(
-                &mut *tx,
-                deleted.id,
+            let mut scope = canvas_db::shards::WriteScope::for_parent(call.ctx.app.db.login_pool(), course.id).await?;
+            let local_deleted = scope.stored(deleted.id)?;
+            let local_course = scope.stored(course.id)?;
+            let mut section = store::reactivate_section(
+                &mut *scope.tx,
+                local_deleted,
                 Some(sis),
                 integration_id.as_deref(),
                 now,
             )
             .await?;
-            store::touch_course(&mut *tx, course.id, now).await?;
-            tx.commit().await?;
+            store::touch_course(&mut *scope.tx, local_course, now).await?;
+            section.id = scope.returned(section.id)?;
+            section.course_id = scope.returned(section.course_id)?;
+            section.root_account_id = scope.returned(section.root_account_id)?;
+            section.nonxlist_course_id = section.nonxlist_course_id.map(|id| scope.returned(id)).transpose()?;
+            scope.tx.commit().await?;
             return render_written_section(&call, &course, &section, is_api).await.map_err(Fallback::after_write);
         }
     }
@@ -748,13 +754,19 @@ pub async fn create(call: Call, raw_course: String, is_api: bool, lang: Option<S
 
     // `update_account_associations_if_changed`: the new section joins the course's account chain
     let chain = store::account_chain_ids(pool, course.account_id).await?;
-    let depths: Vec<(i64, i32)> = chain.iter().enumerate().map(|(i, &a)| (a, i as i32)).collect();
-    let mut tx = pool.begin().await?;
-    let section = store::insert_section(
-        &mut *tx,
+    let mut scope = canvas_db::shards::WriteScope::for_parent(call.ctx.app.db.login_pool(), course.id).await?;
+    let local_course = scope.stored(course.id)?;
+    let local_root = scope.stored(course.root_account_id)?;
+    let depths: Vec<(i64, i32)> = chain
+        .iter()
+        .enumerate()
+        .map(|(i, &a)| Ok((scope.stored(a)?, i as i32)))
+        .collect::<Result<_, canvas_db::Error>>()?;
+    let mut section = store::insert_section(
+        &mut *scope.tx,
         &NewSection {
-            course_id: course.id,
-            root_account_id: course.root_account_id,
+            course_id: local_course,
+            root_account_id: local_root,
             name: &name,
             sis_source_id: final_sis.as_deref(),
             integration_id: final_int.as_deref(),
@@ -766,9 +778,13 @@ pub async fn create(call: Call, raw_course: String, is_api: bool, lang: Option<S
         now,
     )
     .await?;
-    store::sync_section_account_associations(&mut *tx, section.id, course.id, course.root_account_id, &depths, now).await?;
-    store::touch_course(&mut *tx, course.id, now).await?;
-    tx.commit().await?;
+    store::sync_section_account_associations(&mut *scope.tx, section.id, local_course, local_root, &depths, now).await?;
+    store::touch_course(&mut *scope.tx, local_course, now).await?;
+    section.id = scope.returned(section.id)?;
+    section.course_id = scope.returned(section.course_id)?;
+    section.root_account_id = scope.returned(section.root_account_id)?;
+    section.nonxlist_course_id = section.nonxlist_course_id.map(|id| scope.returned(id)).transpose()?;
+    scope.tx.commit().await?;
 
     let mut res = if html {
         // an action's redirect: `cache_buster` runs
@@ -1039,10 +1055,12 @@ async fn update_in(
         sorted.join(",")
     });
     let mut expired = Vec::new();
-    let mut tx = pool.begin().await?;
+    let mut scope = canvas_db::shards::WriteScope::for_parent(call.ctx.app.db.login_pool(), course.id).await?;
+    let local_section = scope.stored(section.id)?;
+    let local_course = scope.stored(course.id)?;
     let mut updated = store::update_section(
-        &mut *tx,
-        section.id,
+        &mut *scope.tx,
+        local_section,
         &UpdateSection {
             name: &new_name,
             sis_source_id: new_sis.as_deref(),
@@ -1059,24 +1077,34 @@ async fn update_in(
         updated.stuck_sis_fields = Some(model_stuck.join(","));
     }
     if dates_changed {
-        let enrollments = store::section_enrollments_for_recalc(&mut *tx, section.id).await?;
+        let mut scoped_course = course.clone();
+        scoped_course.id = local_course;
+        scoped_course.root_account_id = scope.stored(course.root_account_id)?;
+        let enrollments = store::section_enrollments_for_recalc(&mut *scope.tx, local_section).await?;
         expired = recalculate_section_enrollment_states(
-            &mut *tx,
-            &course,
+            &mut *scope.tx,
+            &scoped_course,
             &updated,
             term.as_ref(),
             &overrides,
             &enrollments,
             now,
         )
-        .await?;
-        store::touch_section_enrollments_and_users(&mut *tx, section.id, now).await?;
+        .await?
+        .into_iter()
+        .map(|id| scope.returned(id))
+        .collect::<Result<Vec<_>, _>>()?;
+        store::touch_section_enrollments_and_users(&mut *scope.tx, local_section, now).await?;
     }
     // `@context.touch`: the section itself on `/sections/:id`, saved just above
     if raw_course.is_some() {
-        store::touch_course(&mut *tx, course.id, now).await?;
+        store::touch_course(&mut *scope.tx, local_course, now).await?;
     }
-    tx.commit().await?;
+    updated.id = scope.returned(updated.id)?;
+    updated.course_id = scope.returned(updated.course_id)?;
+    updated.root_account_id = scope.returned(updated.root_account_id)?;
+    updated.nonxlist_course_id = updated.nonxlist_course_id.map(|id| scope.returned(id)).transpose()?;
+    scope.tx.commit().await?;
     for id in expired {
         super::current_state::ensure_current(pool, id, now).await.map_err(Fallback::after_write)?;
     }
@@ -1120,7 +1148,7 @@ async fn destroy_section_children(call: &Call, course: &CourseRow, id: i64, now:
     for row in enrollments {
         if row.workflow_state == "rejected" && row.kind != "StudentViewEnrollment" {
             if let Some(e) = store::enrollment_in_course(pool, course.id, row.id).await? {
-                super::callbacks::transition(pool, course, &e, super::callbacks::Event::Destroy, &zone, now).await?;
+                super::callbacks::transition(call.ctx.app.db.login_pool(), course, &e, super::callbacks::Event::Destroy, &zone, now).await?;
             }
         }
     }
@@ -1241,14 +1269,20 @@ pub async fn destroy(
     }
     let now = call.ctx.clock.now_naive();
     destroy_section_children(&call, &course, section.id, now).await.map_err(Fallback::after_write)?;
-    let mut tx = pool.begin().await?;
-    let deleted = store::soft_delete_section(&mut *tx, section.id, now).await?;
+    let mut scope = canvas_db::shards::WriteScope::for_parent(call.ctx.app.db.login_pool(), course.id).await?;
+    let local_section = scope.stored(section.id)?;
+    let local_course = scope.stored(course.id)?;
+    let mut deleted = store::soft_delete_section(&mut *scope.tx, local_section, now).await?;
     // `@context.touch`: the course under `/courses/:course_id`; on
     // `/api/v1/sections/:id` the context is the section, already touched
     if raw_course.is_some() {
-        store::touch_course(&mut *tx, course.id, now).await?;
+        store::touch_course(&mut *scope.tx, local_course, now).await?;
     }
-    tx.commit().await?;
+    deleted.id = scope.returned(deleted.id)?;
+    deleted.course_id = scope.returned(deleted.course_id)?;
+    deleted.root_account_id = scope.returned(deleted.root_account_id)?;
+    deleted.nonxlist_course_id = deleted.nonxlist_course_id.map(|id| scope.returned(id)).transpose()?;
+    scope.tx.commit().await?;
     remove_section_from_filters(&call, &section, now).await.map_err(Fallback::after_write)?;
 
     let mut res = if html {
@@ -1752,12 +1786,28 @@ async fn move_section_full(
         vec![]
     };
 
+    let login_pool = call.ctx.app.db.login_pool();
     let mut effective_target = target_course.clone();
     let mut crosslist_expired = Vec::new();
     let mut slm_users = Vec::new();
-    let mut tx = pool.begin().await?;
+    let mut foreign_touches = Vec::new();
+    let mut scope = canvas_db::shards::WriteScope::for_parent(login_pool, target_course.id).await?;
+    let local_section = scope.stored(section.id)?;
+    let local_old_course = scope.stored(old_course.id)?;
+    let local_target_course = scope.stored(target_course.id)?;
+    let local_target_root = scope.stored(target_course.root_account_id)?;
+    let local_target_account = scope.stored(target_course.account_id)?;
+    let local_nonxlist = new_nonxlist.map(|id| scope.stored(id)).transpose()?;
+    let local_depths: Vec<(i64, i32)> = account_depths
+        .iter()
+        .map(|&(a, d)| Ok((scope.stored(a)?, d)))
+        .collect::<Result<_, canvas_db::Error>>()?;
+    let local_target_chain: Vec<i64> = target_chain
+        .iter()
+        .map(|&a| scope.stored(a))
+        .collect::<Result<_, canvas_db::Error>>()?;
     if restore_deleted {
-        store::restore_deleted_course_claimed(&mut *tx, target_course.id, now).await?;
+        store::restore_deleted_course_claimed(&mut *scope.tx, local_target_course, now).await?;
         effective_target.workflow_state = "claimed".to_string();
         if let Some(uid) = me {
             let mut rnd = [0u8; 16];
@@ -1772,93 +1822,111 @@ async fn move_section_full(
             );
             let rec = canvas_db::courses_rows::CourseAuditRecord {
                 uuid: &uuid,
-                account_id: target_course.account_id,
-                course_id: target_course.id,
+                account_id: local_target_account,
+                course_id: local_target_course,
                 data_json: "{}",
                 event_source: if is_api { "api" } else { "manual" },
                 event_type: "claimed",
                 request_id: "",
-                user_id: Some(uid),
+                user_id: Some(scope.stored(uid)?),
                 created_at: now,
             };
-            let _ = canvas_db::courses_rows::insert_course_audit_record(&mut *tx, &rec)
+            let _ = canvas_db::courses_rows::insert_course_audit_record(&mut *scope.tx, &rec)
                 .await
                 .map_err(Fallback::after_write)?;
         }
     }
 
     // `maybe_touch_all_enrollments` (before_save, on the course change)
-    store::touch_section_enrollments_and_users(&mut *tx, section.id, now).await?;
-    let updated = store::move_section_to_course(
-        &mut *tx,
-        section.id,
-        target_course.id,
-        target_course.root_account_id,
-        new_nonxlist,
+    store::touch_section_enrollments_and_users(&mut *scope.tx, local_section, now).await?;
+    let mut updated = store::move_section_to_course(
+        &mut *scope.tx,
+        local_section,
+        local_target_course,
+        local_target_root,
+        local_nonxlist,
         now,
     )
     .await?;
     store::sync_section_account_associations(
-        &mut *tx,
-        section.id,
-        target_course.id,
-        target_course.root_account_id,
-        &account_depths,
+        &mut *scope.tx,
+        local_section,
+        local_target_course,
+        local_target_root,
+        &local_depths,
         now,
     )
     .await?;
-    store::delete_section_overrides_and_visibilities(&mut *tx, section.id, now).await?;
+    store::delete_section_overrides_and_visibilities(&mut *scope.tx, local_section, now).await?;
 
-    let enrollments = store::section_enrollments_for_recalc(&mut *tx, section.id).await?;
+    let enrollments = store::section_enrollments_for_recalc(&mut *scope.tx, local_section).await?;
     if !enrollments.is_empty() {
-        store::move_section_enrollments(&mut *tx, section.id, target_course.id, target_course.root_account_id).await?;
+        store::move_section_enrollments(&mut *scope.tx, local_section, local_target_course, local_target_root).await?;
         let mut user_ids: Vec<i64> = enrollments.iter().map(|e| e.user_id).collect();
         user_ids.sort_unstable();
         user_ids.dedup();
         slm_users = user_ids.clone();
         store::carry_over_and_auto_add_favorites(
-            &mut *tx,
+            &mut *scope.tx,
             &user_ids,
-            old_course.id,
-            target_course.id,
-            target_course.root_account_id,
+            local_old_course,
+            local_target_course,
+            local_target_root,
             now,
         )
         .await?;
+        let mut scoped_target = effective_target.clone();
+        scoped_target.id = local_target_course;
+        scoped_target.root_account_id = local_target_root;
         crosslist_expired = recalculate_section_enrollment_states(
-            &mut *tx,
-            &effective_target,
+            &mut *scope.tx,
+            &scoped_target,
             &updated,
             term.as_ref(),
             &overrides,
             &enrollments,
             now,
         )
-        .await?;
-        if !target_chain.is_empty() {
+        .await?
+        .into_iter()
+        .map(|id| scope.returned(id))
+        .collect::<Result<Vec<_>, _>>()?;
+        if !local_target_chain.is_empty() {
             for &uid in &user_ids {
                 store::ensure_user_account_associations(
-                    &mut *tx,
+                    &mut *scope.tx,
                     uid,
-                    &target_chain,
-                    target_course.root_account_id,
+                    &local_target_chain,
+                    local_target_root,
                     now,
                 )
                 .await?;
             }
         }
         for &uid in &user_ids {
-            store::touch_user(&mut *tx, uid, now).await?;
+            if canvas_core::id::GlobalId(uid).shard() == 0 {
+                store::touch_user(&mut *scope.tx, uid, now).await?;
+            } else {
+                foreign_touches.push(scope.returned(uid)?);
+            }
         }
     }
-    store::touch_course_assignments(&mut *tx, old_course.id, target_course.id, now).await?;
-    tx.commit().await?;
+    store::touch_course_assignments(&mut *scope.tx, local_old_course, local_target_course, now).await?;
+    updated.id = scope.returned(updated.id)?;
+    updated.course_id = scope.returned(updated.course_id)?;
+    updated.root_account_id = scope.returned(updated.root_account_id)?;
+    updated.nonxlist_course_id = updated.nonxlist_course_id.map(|id| scope.returned(id)).transpose()?;
+    scope.tx.commit().await?;
+    for uid in foreign_touches {
+        store::touch_home_user(login_pool, uid, now).await.map_err(Fallback::after_write)?;
+    }
     for id in crosslist_expired {
         super::current_state::ensure_current(pool, id, now).await.map_err(Fallback::after_write)?;
     }
     // `SubmissionLifecycleManager.recompute_users_for_course(user_ids, course, update_grades: true)`
-    let aids = canvas_db::courses_rows::course_active_assignment_ids(pool, target_course.id).await.map_err(Fallback::after_write)?;
-    canvas_db::modules_rows::recompute_slm_for_users_with_grades(pool, target_course.id, target_course.root_account_id, &aids, &slm_users, now)
+    let owner = canvas_db::shards::ActiveShard::for_parent(login_pool, target_course.id).await.map_err(Fallback::after_write)?;
+    let aids = canvas_db::courses_rows::course_active_assignment_ids(&owner.pool, local_target_course).await.map_err(Fallback::after_write)?;
+    canvas_db::modules_rows::recompute_slm_for_users_with_grades(&owner.pool, local_target_course, local_target_root, &aids, &slm_users, now)
         .await
         .map_err(Fallback::after_write)?;
     Ok(updated)

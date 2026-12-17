@@ -1687,14 +1687,14 @@ pub async fn import_group_job(
     writes::touch_outcome_group_chain_on(&mut tx, target.id, now).await?;
     match ctx {
         ContextObj::Course(course) => {
-            sqlx::query("UPDATE public.courses SET updated_at=$2 WHERE id=$1")
+            sqlx::query("UPDATE courses SET updated_at=$2 WHERE id=$1")
                 .bind(course.id)
                 .bind(now)
                 .execute(&mut *tx)
                 .await?;
         }
         ContextObj::Account(account) => {
-            sqlx::query("UPDATE public.accounts SET updated_at=$2 WHERE id=$1")
+            sqlx::query("UPDATE accounts SET updated_at=$2 WHERE id=$1")
                 .bind(account.id)
                 .bind(now)
                 .execute(&mut *tx)

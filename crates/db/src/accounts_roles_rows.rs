@@ -191,64 +191,87 @@ pub async fn create_or_reactivate_account_user(
     user_workflow_state: &str,
     now: NaiveDateTime,
 ) -> Result<(i64, bool), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?;
+    let local_account = scope.stored(account_id)?;
+    let local_user = scope.stored(user_id)?;
+    let local_role = scope.stored(role_id)?;
+    let local_root = scope.stored(root_account_id)?;
+    let local_chain: Vec<i64> = account_chain_ids
+        .iter()
+        .map(|&a| scope.stored(a))
+        .collect::<Result<_, _>>()?;
     let mut root_changed = false;
+    let mut touched = false;
     let existing: Option<(i64, String)> = sqlx::query_as(
-        "SELECT id, workflow_state FROM public.account_users
+        "SELECT id, workflow_state FROM account_users
          WHERE account_id = $1 AND user_id = $2 AND role_id = $3
          ORDER BY id ASC LIMIT 1",
     )
-    .bind(account_id)
-    .bind(user_id)
-    .bind(role_id)
-    .fetch_optional(&mut *tx)
+    .bind(local_account)
+    .bind(local_user)
+    .bind(local_role)
+    .fetch_optional(&mut *scope.tx)
     .await?;
 
     let id = if let Some((existing_id, state)) = existing {
         if state != "active" {
             sqlx::query(
-                "UPDATE public.account_users SET workflow_state = 'active', updated_at = $2 WHERE id = $1",
+                "UPDATE account_users SET workflow_state = 'active', updated_at = $2 WHERE id = $1",
             )
             .bind(existing_id)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
             // `update_account_associations_later` (inline outside production):
             // the account chain joins the user's associations
-            root_changed = insert_chain_associations(&mut tx, user_id, root_account_id, account_chain_ids, user_workflow_state, now).await?;
-            sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
-                .bind(user_id)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
+            root_changed = insert_chain_associations(&mut scope.tx, local_user, local_root, &local_chain, user_workflow_state, now).await?;
+            if canvas_core::id::GlobalId(local_user).shard() == 0 {
+                sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
+                    .bind(local_user)
+                    .bind(now)
+                    .execute(&mut *scope.tx)
+                    .await?;
+            } else {
+                touched = true;
+            }
         }
         existing_id
     } else {
+        let active_shard = scope.active_shard();
+        crate::enrollments_store::ensure_user_shadow(pool, &mut scope.tx, user_id, local_user, active_shard).await?;
         let new_id: i64 = sqlx::query_scalar(
-            "INSERT INTO public.account_users
+            "INSERT INTO account_users
                  (account_id, user_id, role_id, root_account_id, workflow_state, created_at, updated_at)
              VALUES ($1, $2, $3, $4, 'active', $5, $5)
              RETURNING id",
         )
-        .bind(account_id)
-        .bind(user_id)
-        .bind(role_id)
-        .bind(root_account_id)
+        .bind(local_account)
+        .bind(local_user)
+        .bind(local_role)
+        .bind(local_root)
         .bind(now)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *scope.tx)
         .await?;
 
-        root_changed = insert_chain_associations(&mut tx, user_id, root_account_id, account_chain_ids, user_workflow_state, now).await?;
-        sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
-            .bind(user_id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
+        root_changed = insert_chain_associations(&mut scope.tx, local_user, local_root, &local_chain, user_workflow_state, now).await?;
+        if canvas_core::id::GlobalId(local_user).shard() == 0 {
+            sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
+                .bind(local_user)
+                .bind(now)
+                .execute(&mut *scope.tx)
+                .await?;
+        } else {
+            touched = true;
+        }
         new_id
     };
 
-    tx.commit().await?;
-    Ok((id, root_changed))
+    let returned_id = scope.returned(id)?;
+    scope.tx.commit().await?;
+    if touched {
+        crate::enrollments_store::touch_home_user(pool, user_id, now).await?;
+    }
+    Ok((returned_id, root_changed))
 }
 
 /// `user.update_account_associations` with the account chain precalculated:
@@ -269,7 +292,7 @@ async fn insert_chain_associations(
         // Rails inserts only the missing rows: an `ON CONFLICT` insert would
         // still take a sequence value for each existing one.
         let current: Option<i32> = sqlx::query_scalar(
-            "SELECT depth FROM public.user_account_associations WHERE user_id = $1 AND account_id = $2",
+            "SELECT depth FROM user_account_associations WHERE user_id = $1 AND account_id = $2",
         )
         .bind(user_id)
         .bind(aid)
@@ -277,12 +300,12 @@ async fn insert_chain_associations(
         .await?;
         let written = match current {
             None => sqlx::query(
-                "INSERT INTO public.user_account_associations
+                "INSERT INTO user_account_associations
                      (user_id, account_id, depth, root_account_id, created_at, updated_at)
                  VALUES ($1, $2, $3, $4, $5, $5)",
             ),
             Some(d) if d > depth as i32 => sqlx::query(
-                "UPDATE public.user_account_associations SET depth = $3, updated_at = $5
+                "UPDATE user_account_associations SET depth = $3, updated_at = $5
                   WHERE user_id = $1 AND account_id = $2 AND $4::bigint IS NOT NULL",
             ),
             Some(_) => continue,
@@ -309,34 +332,44 @@ pub async fn soft_delete_account_user(
     audit_uuid: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let local_id = scope.stored(id)?;
+    let local_user = scope.stored(user_id)?;
+    let local_root = scope.stored(root_account_id)?;
+    let local_perf = scope.stored(performing_user_id)?;
     sqlx::query(
-        "UPDATE public.account_users SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
+        "UPDATE account_users SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
     )
-    .bind(id)
+    .bind(local_id)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *scope.tx)
     .await?;
-    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
-        .bind(user_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+    let foreign_user = canvas_core::id::GlobalId(local_user).shard() != 0;
+    if !foreign_user {
+        sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
+            .bind(local_user)
+            .bind(now)
+            .execute(&mut *scope.tx)
+            .await?;
+    }
     if !was_deleted {
         sqlx::query(
-            "INSERT INTO public.auditor_account_user_records
+            "INSERT INTO auditor_account_user_records
                  (performing_user_id, root_account_id, account_user_id, action, hostname, uuid, event_type, created_at)
              VALUES ($1, $2, $3, 'deleted', 'canvas-rust', $4, 'account_user', $5)",
         )
-        .bind(performing_user_id)
-        .bind(root_account_id)
-        .bind(id)
+        .bind(local_perf)
+        .bind(local_root)
+        .bind(local_id)
         .bind(audit_uuid)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
     }
-    tx.commit().await?;
+    scope.tx.commit().await?;
+    if foreign_user {
+        crate::enrollments_store::touch_home_user(pool, user_id, now).await?;
+    }
     Ok(())
 }
 
@@ -480,8 +513,9 @@ pub async fn create_role(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<RoleRow, sqlx::Error> {
-    sqlx::query_as(
-        "INSERT INTO public.roles
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?;
+    let mut row: RoleRow = sqlx::query_as(
+        "INSERT INTO roles
              (name, base_role_type, account_id, root_account_id, workflow_state, deleted_at, created_at, updated_at)
          VALUES ($1, $2, $3, $4, 'active', NULL, $5, $5)
          RETURNING id, name, base_role_type, account_id, workflow_state, root_account_id,
@@ -489,11 +523,16 @@ pub async fn create_role(
     )
     .bind(name)
     .bind(base_role_type)
-    .bind(account_id)
-    .bind(root_account_id)
+    .bind(scope.stored(account_id)?)
+    .bind(scope.stored(root_account_id)?)
     .bind(now)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *scope.tx)
+    .await?;
+    row.id = scope.returned(row.id)?;
+    row.account_id = row.account_id.map(|a| scope.returned(a)).transpose()?;
+    row.root_account_id = scope.returned(row.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(row)
 }
 
 pub async fn update_role_name(
@@ -502,16 +541,22 @@ pub async fn update_role_name(
     name: &str,
     now: NaiveDateTime,
 ) -> Result<RoleRow, sqlx::Error> {
-    sqlx::query_as(
-        "UPDATE public.roles SET name = $2, updated_at = $3 WHERE id = $1
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut row: RoleRow = sqlx::query_as(
+        "UPDATE roles SET name = $2, updated_at = $3 WHERE id = $1
          RETURNING id, name, base_role_type, account_id, workflow_state, root_account_id,
                    created_at, updated_at, deleted_at",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(name)
     .bind(now)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *scope.tx)
+    .await?;
+    row.id = scope.returned(row.id)?;
+    row.account_id = row.account_id.map(|a| scope.returned(a)).transpose()?;
+    row.root_account_id = scope.returned(row.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(row)
 }
 
 pub async fn update_role_state(
@@ -520,25 +565,32 @@ pub async fn update_role_state(
     state: &str,
     now: NaiveDateTime,
 ) -> Result<RoleRow, sqlx::Error> {
-    sqlx::query_as(
-        "UPDATE public.roles SET workflow_state = $2, updated_at = $3 WHERE id = $1
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let mut row: RoleRow = sqlx::query_as(
+        "UPDATE roles SET workflow_state = $2, updated_at = $3 WHERE id = $1
          RETURNING id, name, base_role_type, account_id, workflow_state, root_account_id,
                    created_at, updated_at, deleted_at",
     )
-    .bind(id)
+    .bind(scope.stored(id)?)
     .bind(state)
     .bind(now)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *scope.tx)
+    .await?;
+    row.id = scope.returned(row.id)?;
+    row.account_id = row.account_id.map(|a| scope.returned(a)).transpose()?;
+    row.root_account_id = scope.returned(row.root_account_id)?;
+    scope.tx.commit().await?;
+    Ok(row)
 }
 
 pub async fn touch_role(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.roles SET updated_at = $2 WHERE id = $1")
-        .bind(id)
+    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    sqlx::query("UPDATE roles SET updated_at = $2 WHERE id = $1")
+        .bind(scope.stored(id)?)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
-    Ok(())
+    scope.tx.commit().await
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -589,6 +641,10 @@ pub async fn manage_role_override(
     applies_to_descendants: Option<bool>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?;
+    let local_account = scope.stored(account_id)?;
+    let local_root = scope.stored(root_account_id)?;
+    let local_role = scope.stored(role_id)?;
     let existing: Option<RoleOverrideRow> = sqlx::query_as(
         "SELECT id, permission, enabled, locked, context_id,
                 applies_to_self, applies_to_descendants, role_id
@@ -596,12 +652,13 @@ pub async fn manage_role_override(
          WHERE context_type = 'Account' AND context_id = $1 AND role_id = $2 AND permission = $3
          LIMIT 1",
     )
-    .bind(account_id)
-    .bind(role_id)
+    .bind(local_account)
+    .bind(local_role)
     .bind(permission)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *scope.tx)
     .await?;
 
+    let mut touched = false;
     if override_val.is_some() || locked == Some(true) {
         if let Some(row) = existing {
             let new_enabled = override_val.unwrap_or(row.enabled);
@@ -609,7 +666,7 @@ pub async fn manage_role_override(
             let new_self = applies_to_self.unwrap_or(row.applies_to_self);
             let new_desc = applies_to_descendants.unwrap_or(row.applies_to_descendants);
             sqlx::query(
-                "UPDATE public.role_overrides
+                "UPDATE role_overrides
                  SET enabled = $2, locked = $3, applies_to_self = $4, applies_to_descendants = $5, updated_at = $6
                  WHERE id = $1",
             )
@@ -619,7 +676,7 @@ pub async fn manage_role_override(
             .bind(new_self)
             .bind(new_desc)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
         } else {
             let new_enabled = override_val.unwrap_or(true);
@@ -627,7 +684,7 @@ pub async fn manage_role_override(
             let new_self = applies_to_self.unwrap_or(true);
             let new_desc = applies_to_descendants.unwrap_or(true);
             sqlx::query(
-                "INSERT INTO public.role_overrides
+                "INSERT INTO role_overrides
                      (permission, enabled, locked, context_id, context_type,
                       applies_to_self, applies_to_descendants, role_id, root_account_id,
                       created_at, updated_at)
@@ -636,21 +693,25 @@ pub async fn manage_role_override(
             .bind(permission)
             .bind(new_enabled)
             .bind(new_locked)
-            .bind(account_id)
+            .bind(local_account)
             .bind(new_self)
             .bind(new_desc)
-            .bind(role_id)
-            .bind(root_account_id)
+            .bind(local_role)
+            .bind(local_root)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
         }
-        touch_role(pool, role_id, now).await?;
+        touched = true;
     } else if let Some(row) = existing {
-        sqlx::query("DELETE FROM public.role_overrides WHERE id = $1")
+        sqlx::query("DELETE FROM role_overrides WHERE id = $1")
             .bind(row.id)
-            .execute(pool)
+            .execute(&mut *scope.tx)
             .await?;
+        touched = true;
+    }
+    scope.tx.commit().await?;
+    if touched {
         touch_role(pool, role_id, now).await?;
     }
     Ok(())

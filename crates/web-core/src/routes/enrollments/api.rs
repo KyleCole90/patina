@@ -101,7 +101,7 @@ pub async fn accept_invited_enrollment(
     let Some(plan) = plan_invitation(pool, course_id, enrollment_id, now).await? else {
         return Ok(false);
     };
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_write(pool).await?;
     plan.apply(&mut tx, now).await?;
     tx.commit().await?;
     finish_invitation(pool, &plan, now).await.map_err(Fallback::after_write)?;
@@ -196,11 +196,14 @@ pub async fn reject_invited_enrollment(
     enrollment_id: i64,
     now: NaiveDateTime,
 ) -> Result<bool, Fallback> {
-    let course = store::scoped_course(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
-    let e = store::enrollment_in_course(pool, course_id, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
-    let sec = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback::NOT_FOUND)?;
-    let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
-    let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
+    let owner = canvas_db::shards::ActiveShard::for_parent(pool, course_id).await?;
+    let local_course = owner.stored(course_id)?;
+    let local_enrollment = owner.stored(enrollment_id)?;
+    let mut course = store::scoped_course(&owner.pool, local_course).await?.ok_or(Fallback::NOT_FOUND)?;
+    let mut e = store::enrollment_in_course(&owner.pool, local_course, local_enrollment).await?.ok_or(Fallback::NOT_FOUND)?;
+    let sec = store::section_by_id(&owner.pool, e.course_section_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let term = store::term_by_id(&owner.pool, course.root_account_id, course.enrollment_term_id).await?;
+    let overrides = store::term_overrides(&owner.pool, &[course.enrollment_term_id]).await?;
     let (cur_es, _, _) = compute_enrollment_state(
         "invited",
         &e.kind,
@@ -215,6 +218,8 @@ pub async fn reject_invited_enrollment(
     if cur_es != "invited" {
         return Ok(false);
     }
+    course.id = course_id;
+    e.id = enrollment_id;
     // an invitation isn't restorable, so no observer link is created and
     // no root association is gained
     super::callbacks::transition(pool, &course, &e, super::callbacks::Event::Reject, &crate::routes::calendar::tz::CalTz::utc(), now).await?;
@@ -294,7 +299,7 @@ pub async fn self_enroll_student(
     let term_overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
     let chain = store::account_chain_ids(pool, course.account_id).await?;
 
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_write(pool).await?;
     let existing = store::find_existing_enrollment(
         &mut *tx,
         course.id,

@@ -144,7 +144,7 @@ pub async fn update_overrides(app: &AppState, env: &Env<'_>, call: &Call) -> Res
                         let table =
                             canvas_db::auditors::ensure_grade_change_partition(&mut tx, now)
                                 .await?;
-                        sqlx::query(&format!("INSERT INTO public.{table}
+                        sqlx::query(&format!("INSERT INTO {table}
                             (uuid,account_id,root_account_id,context_id,context_type,event_type,excused_before,excused_after,
                              graded_anonymously,grader_id,grade_before,grade_after,score_before,score_after,student_id,
                              request_id,submission_version_number,created_at,grading_period_id)
@@ -158,9 +158,9 @@ pub async fn update_overrides(app: &AppState, env: &Env<'_>, call: &Call) -> Res
             }
             if statuses && let Some(status) = field(row, "override_status_id") {
                 let status = (*status != R::Nil).then(|| id(status));
-                sqlx::query("UPDATE public.scores SET custom_grade_status_id=$2,updated_at=$3 WHERE id=$1
+                sqlx::query("UPDATE scores SET custom_grade_status_id=$2,updated_at=$3 WHERE id=$1
                     AND custom_grade_status_id IS DISTINCT FROM $2 AND ($2::bigint IS NULL OR EXISTS
-                      (SELECT FROM public.custom_grade_statuses WHERE id=$2 AND root_account_id=$4 AND workflow_state='active'))")
+                      (SELECT FROM custom_grade_statuses WHERE id=$2 AND root_account_id=$4 AND workflow_state='active'))")
                     .bind(score.id).bind(status).bind(now).bind(course.root_account_id).execute(pool).await?;
             }
             seen.insert(uid);
