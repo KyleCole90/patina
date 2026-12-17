@@ -1,11 +1,11 @@
-//! In-memory conversion for flat Canvas CC 1.1 exports. Job tags stay with
+//! In-memory conversion for flat Canvas CC 1.1 and 1.3 exports. Job tags stay with
 //! Rails until the remaining resource and import types are implemented.
 mod import;
 pub use import::{Asset, import_assets};
 mod manifest;
 pub mod qti;
 pub mod store;
-pub use manifest::{Manifest, Resource, key};
+pub use manifest::{Manifest, Resource, Version, key};
 use manifest::{attr, child};
 use roxmltree::{Document, Node};
 use serde_json::{Value as V, json};
@@ -105,7 +105,7 @@ fn wiki(path: &str, html: &str) -> Result<V, String> {
     )
 }
 
-fn assignment(node: Node<'_, '_>, html: &str) -> Result<V, String> {
+fn assignment(node: Node<'_, '_>, description: &str) -> Result<V, String> {
     if child(node, "assignment_overrides").is_some_and(|n| n.children().any(|n| n.is_element())) {
         return Err("assignment overrides".into());
     }
@@ -119,7 +119,7 @@ fn assignment(node: Node<'_, '_>, html: &str) -> Result<V, String> {
         moderated_grading grader_comments_visible_to_graders anonymous_grading graders_anonymous_to_graders
         grader_names_visible_to_final_grader anonymous_instructor_annotations");
     out["migration_id"] = json!(attr(node, "identifier")?);
-    out["description"] = json!(body(html, parse(html)?.root_element())?);
+    out["description"] = json!(description);
     for (name, tag) in [
         (
             "assignment_group_migration_id",
@@ -182,7 +182,44 @@ pub fn convert(files: &BTreeMap<String, String>, folder: &str) -> Result<(V, V),
         .collect::<Result<Vec<_>, _>>()?;
     let mut pages = vec![];
     let mut assignments = vec![];
-    for r in manifest.resources {
+    for r in &manifest.resources {
+        if let Some((_, target)) = &r.variant {
+            if !manifest
+                .resources
+                .iter()
+                .any(|a| a.id == *target && a.kind == "assignment_xmlv1p0")
+            {
+                return Err(format!("unresolved assignment variant {target}"));
+            }
+            continue;
+        }
+        if r.kind == "assignment_xmlv1p0" {
+            let doc = parse(get(&r.href)?)?;
+            let root = doc.root_element();
+            let extension = child(root, "extensions")
+                .and_then(|n| child(n, "assignment"))
+                .ok_or("missing Canvas assignment extension")?;
+            // CC::Importer::Standard::AssignmentConverter emits the list
+            // even for an empty Nokogiri NodeSet.
+            let mut description = format!("{}\n<ul>", text(root, "text").unwrap_or_default());
+            for attachment in root
+                .descendants()
+                .filter(|n| n.tag_name().name() == "attachment")
+            {
+                let url = canvas_web_core::redirect::html_escape(attr(attachment, "href")?);
+                description.push_str(&format!(
+                    "\n<li><a href=\"{url}\">{}</a>",
+                    url.rsplit('/').next().unwrap()
+                ));
+            }
+            description.push_str("\n</ul>");
+            let mut item = assignment(extension, &description)?;
+            item["migration_id"] = json!(r.id);
+            item["instructor_description"] = json!(text(root, "instructor_text"));
+            item["gradable"] = json!(text(root, "gradable").map(|v| v == "true"));
+            assignments.push(item);
+            continue;
+        }
         if !r.dependencies.is_empty() {
             return Err(format!("dependencies on {}", r.id));
         }
@@ -196,9 +233,10 @@ pub fn convert(files: &BTreeMap<String, String>, folder: &str) -> Result<(V, V),
             .iter()
             .find(|s| s.ends_with("/assignment_settings.xml"))
         {
+            let html = get(&r.href)?;
             assignments.push(assignment(
                 parse(get(path)?)?.root_element(),
-                get(&r.href)?,
+                body(html, parse(html)?.root_element())?,
             )?);
         } else {
             return Err(format!("unsupported resource {}", r.href));
@@ -257,6 +295,6 @@ pub fn convert(files: &BTreeMap<String, String>, folder: &str) -> Result<(V, V),
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod qti_tests;
+#[cfg(test)]
+mod tests;

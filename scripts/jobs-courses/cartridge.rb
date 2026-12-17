@@ -47,7 +47,7 @@ end
 Timecop.freeze(Time.now.utc.change(usec: 0)) do
   export = source.content_exports.create!(user:, export_type: "common_cartridge")
   export.initialize_job_progress
-  export.export
+  export.export(ENV["CC_VERSION"] ? {version: ENV["CC_VERSION"]} : {})
   perform(Delayed::Job.where(tag: "ContentExport#export").order(:id).last, export)
   target = make_course.call("Cartridge destination")
   migration = target.content_migrations.create!(user:, migration_type: "common_cartridge_importer", attachment: export.attachment, migration_settings: {import_immediately: false})

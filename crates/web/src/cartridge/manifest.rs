@@ -11,6 +11,27 @@ pub fn key(asset_string: &str, prefix: &str, global: bool) -> String {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Version {
+    V11,
+    V13,
+}
+
+impl Version {
+    fn metadata(self) -> (&'static str, &'static str) {
+        match self {
+            Self::V11 => (
+                "1.1.0",
+                r#""http://www.imsglobal.org/xsd/imsccv1p1/imscp_v1p1" xmlns:lom="http://ltsc.ieee.org/xsd/imsccv1p1/LOM/resource" xmlns:lomimscc="http://ltsc.ieee.org/xsd/imsccv1p1/LOM/manifest" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.imsglobal.org/xsd/imsccv1p1/imscp_v1p1 http://www.imsglobal.org/profile/cc/ccv1p1/ccv1p1_imscp_v1p2_v1p0.xsd http://ltsc.ieee.org/xsd/imsccv1p1/LOM/resource http://www.imsglobal.org/profile/cc/ccv1p1/LOM/ccv1p1_lomresource_v1p0.xsd http://ltsc.ieee.org/xsd/imsccv1p1/LOM/manifest http://www.imsglobal.org/profile/cc/ccv1p1/LOM/ccv1p1_lommanifest_v1p0.xsd""#,
+            ),
+            Self::V13 => (
+                "1.3.0",
+                r#""http://www.imsglobal.org/xsd/imsccv1p3/imscp_v1p1" xmlns:lom="http://ltsc.ieee.org/xsd/imsccv1p3/LOM/resource" xmlns:lomimscc="http://ltsc.ieee.org/xsd/imsccv1p3/LOM/manifest" xmlns:cpx="http://www.imsglobal.org/xsd/imsccv1p3/imscp_extensionv1p2" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://ltsc.ieee.org/xsd/imsccv1p3/LOM/resource http://www.imsglobal.org/profile/cc/ccv1p3/LOM/ccv1p3_lomresource_v1p0.xsd http://www.imsglobal.org/xsd/imsccv1p3/imscp_v1p1 http://www.imsglobal.org/profile/cc/ccv1p3/ccv1p3_imscp_v1p2_v1p0.xsd http://ltsc.ieee.org/xsd/imsccv1p3/LOM/manifest http://www.imsglobal.org/profile/cc/ccv1p3/LOM/ccv1p3_lommanifest_v1p0.xsd http://www.imsglobal.org/xsd/imsccv1p3/imscp_extensionv1p2 http://www.imsglobal.org/profile/cc/ccv1p3/ccv1p3_cpextensionv1p2_v1p0.xsd""#,
+            ),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Resource {
     pub id: String,
@@ -18,10 +39,12 @@ pub struct Resource {
     pub href: String,
     pub files: Vec<String>,
     pub dependencies: Vec<String>,
+    pub variant: Option<(String, String)>,
 }
 
 #[derive(Debug, PartialEq)]
 pub struct Manifest {
+    pub version: Version,
     pub id: String,
     pub title: String,
     pub date: String,
@@ -42,12 +65,11 @@ impl Manifest {
     pub fn parse(xml: &str) -> Result<Self, String> {
         let doc = Document::parse(xml).map_err(|e| e.to_string())?;
         let root = doc.root_element();
-        if !root.has_tag_name((
-            "http://www.imsglobal.org/xsd/imsccv1p1/imscp_v1p1",
-            "manifest",
-        )) {
-            return Err("expected Common Cartridge 1.1".into());
-        }
+        let version = match (root.tag_name().name(), root.tag_name().namespace()) {
+            ("manifest", Some("http://www.imsglobal.org/xsd/imsccv1p1/imscp_v1p1")) => Version::V11,
+            ("manifest", Some("http://www.imsglobal.org/xsd/imsccv1p3/imscp_v1p1")) => Version::V13,
+            _ => return Err("expected Common Cartridge 1.1 or 1.3".into()),
+        };
         let path = |names: &str| {
             names
                 .split('/')
@@ -65,20 +87,31 @@ impl Manifest {
             let mut r = Resource {
                 id: attr(node, "identifier")?.into(),
                 kind: attr(node, "type")?.into(),
-                href: attr(node, "href")?.into(),
+                href: node.attribute("href").unwrap_or_default().into(),
                 files: vec![],
                 dependencies: vec![],
+                variant: None,
             };
             for item in node.children().filter(Node::is_element) {
                 match item.tag_name().name() {
                     "file" => r.files.push(attr(item, "href")?.into()),
+                    "variant" if version == Version::V13 => {
+                        r.variant = Some((
+                            attr(item, "identifier")?.into(),
+                            attr(item, "identifierref")?.into(),
+                        ))
+                    }
                     "dependency" => r.dependencies.push(attr(item, "identifierref")?.into()),
                     tag => return Err(format!("unsupported resource child {tag}")),
                 }
             }
+            if r.href.is_empty() && r.variant.is_none() {
+                return Err("missing resource href".into());
+            }
             resources.push(r);
         }
         Ok(Self {
+            version,
             id: attr(root, "identifier")?.into(),
             title: path("metadata/lom/general/title/string")?
                 .text()
@@ -99,14 +132,28 @@ impl Manifest {
     pub fn xml(&self) -> String {
         let mut resources = String::new();
         for r in &self.resources {
-            writeln!(
+            write!(
                 resources,
-                r#"    <resource identifier="{}" type="{}" href="{}">"#,
+                r#"    <resource identifier="{}" type="{}""#,
                 html_escape(&r.id),
-                html_escape(&r.kind),
-                html_escape(&r.href)
+                html_escape(&r.kind)
             )
             .unwrap();
+            if !r.href.is_empty() {
+                write!(resources, r#" href="{}""#, html_escape(&r.href)).unwrap();
+            }
+            resources.push_str(">\n");
+            if let Some((id, target)) = &r.variant {
+                writeln!(
+                    resources,
+                    r#"      <cpx:variant identifier="{}" identifierref="{}">
+        <cpx:metadata/>
+      </cpx:variant>"#,
+                    html_escape(id),
+                    html_escape(target)
+                )
+                .unwrap();
+            }
             for file in &r.files {
                 writeln!(resources, r#"      <file href="{}"/>"#, html_escape(file)).unwrap();
             }
@@ -120,8 +167,11 @@ impl Manifest {
             }
             resources.push_str("    </resource>\n");
         }
+        let (version, namespaces) = self.version.metadata();
         format!(
             include_str!("manifest.xml"),
+            version = version,
+            namespaces = namespaces,
             id = html_escape(&self.id),
             title = html_escape(&self.title),
             date = html_escape(&self.date),
@@ -147,6 +197,7 @@ impl Resource {
             href,
             files,
             dependencies: vec![],
+            variant: None,
         }
     }
 
@@ -159,18 +210,41 @@ impl Resource {
             files: vec![href.clone()],
             href,
             dependencies: vec![],
+            variant: None,
         }
     }
 
-    pub fn assignment(id: String, title: &str) -> Self {
+    pub fn assignment(version: Version, id: String, title: &str) -> Vec<Self> {
         let href = format!("{id}/{}.html", canvas_web_core::stringex::to_url(title));
+        if version == Version::V13 {
+            let xml = format!("{id}/assignment.xml");
+            return vec![
+                Self {
+                    id: id.clone(),
+                    kind: "assignment_xmlv1p0".into(),
+                    href: xml.clone(),
+                    files: vec![xml],
+                    dependencies: vec![],
+                    variant: None,
+                },
+                Self {
+                    id: format!("{id}_fallback"),
+                    kind: "webcontent".into(),
+                    href: String::new(),
+                    files: vec![href],
+                    dependencies: vec![],
+                    variant: Some((format!("{id}_variant"), id)),
+                },
+            ];
+        }
         let files = vec![href.clone(), format!("{id}/assignment_settings.xml")];
-        Self {
+        vec![Self {
             id,
             kind: LOR.into(),
             href,
             files,
             dependencies: vec![],
-        }
+            variant: None,
+        }]
     }
 }

@@ -63,33 +63,34 @@ async fn conversion_and_copy_match_rails() {
             .unwrap();
             let assignment_path = files
                 .keys()
-                .find(|name| name.ends_with("/assignment_settings.xml"))
+                .find(|name| {
+                    name.ends_with("/assignment_settings.xml") || name.ends_with("/assignment.xml")
+                })
                 .unwrap();
             let doc = parse(&files[assignment_path]).unwrap();
             let assignment = doc.root_element();
-            assert_eq!(
-                m.resources,
-                vec![
-                    Resource::course_settings(
-                        key(&asset, "", true),
-                        &[
-                            "course_settings.xml",
-                            "assignment_groups.xml",
-                            "files_meta.xml",
-                            "context.xml"
-                        ]
-                    ),
-                    Resource::page(
-                        page["migration_id"].as_str().unwrap().into(),
-                        page["url_name"].as_str().unwrap(),
-                        false
-                    ),
-                    Resource::assignment(
-                        attr(assignment, "identifier").unwrap().into(),
-                        text(assignment, "title").unwrap()
-                    )
-                ]
-            );
+            let mut resources = vec![
+                Resource::course_settings(
+                    key(&asset, "", true),
+                    &[
+                        "course_settings.xml",
+                        "assignment_groups.xml",
+                        "files_meta.xml",
+                        "context.xml",
+                    ],
+                ),
+                Resource::page(
+                    page["migration_id"].as_str().unwrap().into(),
+                    page["url_name"].as_str().unwrap(),
+                    false,
+                ),
+            ];
+            resources.extend(Resource::assignment(
+                m.version,
+                attr(assignment, "identifier").unwrap().into(),
+                text(assignment, "title").unwrap(),
+            ));
+            assert_eq!(m.resources, resources);
             source = files;
             continue;
         }
@@ -150,6 +151,7 @@ async fn conversion_and_copy_match_rails() {
 #[test]
 fn manifest_preserves_escaped_references_and_rejects_modules() {
     let m = Manifest {
+        version: Version::V11,
         id: "course".into(),
         title: "A < B & C".into(),
         rights: "CC".into(),
@@ -160,6 +162,7 @@ fn manifest_preserves_escaped_references_and_rejects_modules() {
             href: "a&b.html".into(),
             files: vec!["a&b.html".into()],
             dependencies: vec!["other".into()],
+            variant: None,
         }],
     };
     let xml = m.xml();
