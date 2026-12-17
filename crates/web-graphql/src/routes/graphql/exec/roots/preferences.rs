@@ -1,4 +1,5 @@
 //! Preferences and read-state mutations for inbox and grade summary clients.
+mod messages;
 mod score;
 mod thread;
 
@@ -226,6 +227,7 @@ fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
             "UpdateSpeedGraderSettingsInput!",
             &[("gradeByQuestion", "Boolean!")],
         ),
+        "deleteConversationMessages" => ("DeleteConversationMessagesInput!", &[("ids", "[ID!]!")]),
         "dismissAccountNotification" => (
             "DismissAccountNotificationInput!",
             &[("notificationId", "ID!")],
@@ -332,6 +334,11 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
         json!({"__typename":super::super::field_type("Mutation",&field.name),"errors":null});
     let mut saved_scale = None;
     match field.name.as_str() {
+        "deleteConversationMessages" => {
+            if let Err(response) = messages::delete(req, field, &input, &mut payload).await {
+                return response;
+            }
+        }
         "upsertStandardGradeStatus" => {
             if let Err(response) =
                 super::grading_settings::standard(req, field, &input, &mut payload).await

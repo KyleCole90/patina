@@ -1386,6 +1386,27 @@ async fn add_message(req: &GqlRequest) -> Outcome {
 
 // ---- DeleteConversations ----
 
+pub(super) async fn student_access_restricted(req: &GqlRequest) -> Result<bool, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let account = match canvas_db::unreg_a_rows::user_pseudonym_account(pool, req.user_id)
+        .await
+        .map_err(db_err)?
+    {
+        Some(a) => a,
+        None => crate::site_admin::default_id(&req.call.ctx).await?,
+    };
+    let root = match canvas_db::graphql_notif_prefs::account_root(pool, account)
+        .await
+        .map_err(db_err)?
+    {
+        Some(Some(r)) if r != 0 => r,
+        _ => account,
+    };
+    let env = super::flag_env(&req.call).await?;
+    let target = canvas_flags::Target::account(&env, root).await.map_err(db_err)?;
+    env.feature_enabled(&target, "restrict_student_access").await.map_err(db_err)
+}
+
 /// `Mutations::DeleteConversations`: `remove_messages(:all)` on the caller's
 /// participant row of each conversation.
 async fn delete_conversations(req: &GqlRequest) -> Outcome {
@@ -1411,27 +1432,7 @@ async fn delete_conversations(req: &GqlRequest) -> Outcome {
     };
     // `current_user.account.root_account.feature_enabled?(:restrict_student_access)`
     // runs BEFORE `input[:ids].filter_map` in Rails.
-    let account = match canvas_db::unreg_a_rows::user_pseudonym_account(pool, req.user_id)
-        .await
-        .map_err(db_err)?
-    {
-        Some(a) => a,
-        None => crate::site_admin::default_id(&req.call.ctx).await?,
-    };
-    let root = match canvas_db::graphql_notif_prefs::account_root(pool, account)
-        .await
-        .map_err(db_err)?
-    {
-        Some(Some(r)) if r != 0 => r,
-        _ => account,
-    };
-    let env = super::flag_env(&req.call).await?;
-    let target = canvas_flags::Target::account(&env, root).await.map_err(db_err)?;
-    if env
-        .feature_enabled(&target, "restrict_student_access")
-        .await
-        .map_err(db_err)?
-    {
+    if student_access_restricted(req).await? {
         return super::helpers::root_field_error(req, "deleteConversations", "Insufficient permissions");
     }
     if wrong_type {
