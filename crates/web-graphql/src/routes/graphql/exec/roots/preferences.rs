@@ -1,4 +1,5 @@
 //! Preferences and read-state mutations for inbox and grade summary clients.
+mod auto_grade;
 mod comments;
 mod completion;
 mod create_draft;
@@ -314,6 +315,7 @@ fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
             ],
         ),
         "deleteDiscussionTopic" => ("DeleteDiscussionTopicInput!", &[("id", "ID!")]),
+        "autoGradeSubmission" => ("AutoGradeSubmissionInput!", &[("submissionId", "ID!")]),
         "submitAutoGradeFeedback" => (
             "SubmitAutoGradeFeedbackInput!",
             &[
@@ -556,6 +558,7 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
                 return response;
             }
         }
+        "autoGradeSubmission" => return auto_grade::apply(req, field, &input).await,
         "submitAutoGradeFeedback" => return feedback::submit(req, field, &input).await,
         "createGroupInSet" => {
             if let Err(response) = groups::create_group(req, field, input, &mut payload).await {
