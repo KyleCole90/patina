@@ -150,11 +150,8 @@ pub async fn convert_tag_overrides_quiz(
     .await
 }
 
-fn fmt_time(dt: Option<NaiveDateTime>) -> Value {
-    match dt {
-        Some(t) => Value::String(t.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
-        None => Value::Null,
-    }
+fn fmt_time(dt: Option<impl Into<crate::time_parse::WideTime>>) -> Value {
+    canvas_serializers::time(dt)
 }
 
 async fn check_wiki_page_manage_assign_to(
@@ -1262,7 +1259,7 @@ async fn update_page_action(
         return Ok(unauthorized(&call));
     }
 
-    let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Option<NaiveDateTime> {
+    let parse_dt = |key: &str, cur: Option<crate::time_parse::WideTime>| -> Option<crate::time_parse::WideTime> {
         if !call.params.has(key) {
             return cur;
         }
@@ -1270,7 +1267,7 @@ async fn update_page_action(
             None | Some(Param::Null) => None,
             Some(p) => match p.text() {
                 None | Some("") => None,
-                Some(s) => crate::time_parse::ar_cast(&zone, s, now),
+                Some(s) => crate::time_parse::wide_ar_cast(&zone, s, now),
             },
         }
     };
@@ -1359,6 +1356,7 @@ async fn update_page_action(
             .await
             .map_err(crate::api::Fallback::after_write)?;
         canvas_db::pages_store::insert_version(&mut tx, page.id, &yaml, now).await?;
+        canvas_db::pages_store::touch_wiki_and_context(&mut tx, page.wiki_id, "Course", course.id, now).await?;
         tx.commit().await?;
     }
     if let Some(ref plan) = ov_plan {
@@ -1461,7 +1459,7 @@ async fn update_quiz_action(
         }
     }
 
-    let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Option<NaiveDateTime> {
+    let parse_dt = |key: &str, cur: Option<crate::time_parse::WideTime>| -> Option<crate::time_parse::WideTime> {
         if !call.params.has(key) {
             return cur;
         }
@@ -1469,11 +1467,11 @@ async fn update_quiz_action(
             None | Some(Param::Null) => None,
             Some(p) => match p.text() {
                 None | Some("") => None,
-                Some(s) => crate::time_parse::ar_cast(&zone, s, now),
+                Some(s) => crate::time_parse::wide_ar_cast(&zone, s, now),
             },
         }
     };
-    let fancy = |d: NaiveDateTime| zone.local_to_utc(fancy_midnight(zone.utc_to_local(d)));
+    let fancy = |d: crate::time_parse::WideTime| d.with_clock(zone.local_to_utc(fancy_midnight(zone.utc_to_local(d.representative))));
     let raw_due = parse_dt("due_at", quiz.due_at);
     let new_due = if raw_due != quiz.due_at {
         raw_due.map(fancy)
@@ -1682,12 +1680,13 @@ async fn update_quiz_action(
         new_ov,
         &quiz_leading,
         now,
+        |attrs| attrs.in_zone(&zone.iana, |t| zone.utc_to_local(t)),
     )
     .await?;
     if let (Some(aid), Some(la)) = (quiz.assignment_id, linked_asg.as_ref()) {
-        let (all_day, all_day_date) = super::all_day_interpretation(
-            new_due.map(|d| zone.utc_to_local(d)),
-            la.due_at.map(|d| zone.utc_to_local(d)),
+        let (all_day, all_day_date) = super::wide_all_day(
+            new_due.map(|d| d.with_clock(zone.utc_to_local(d.representative))),
+            la.due_at.map(|d| d.with_clock(zone.utc_to_local(d.representative))),
             la.all_day,
             la.all_day_date,
         );
@@ -1773,6 +1772,7 @@ async fn update_quiz_action(
         }
     }
 
+    store::touch_course(pool, course.id, now).await?;
     Ok(no_content_response())
 }
 

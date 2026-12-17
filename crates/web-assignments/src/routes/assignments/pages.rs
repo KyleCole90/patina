@@ -1616,23 +1616,32 @@ impl ShowZones {
     }
 
     /// `date_string(t)`, or `date_string(t, :no_words)`
-    fn date(&self, t: NaiveDateTime, no_words: bool) -> String {
-        let local = self.local(t);
+    fn date(&self, t: impl Into<crate::time_parse::WideTime>, no_words: bool) -> String {
+        let t = t.into();
+        let local = self.local(t.representative);
         let midnight = (!no_words).then(|| self.user.local_to_utc(local.date().and_time(chrono::NaiveTime::MIN)));
-        present_local_date(&self.locale, local, self.local(self.now), midnight)
+        present_local_date(&self.locale, local, self.local(self.now), midnight).replace(&local.format("%Y").to_string(), &t.with_clock(local).iso_year())
+    }
+
+    fn numeric_date(&self, t: crate::time_parse::WideTime) -> String {
+        let local = self.local(t.representative);
+        format!("{}/{}", local.format("%m/%d"), t.with_clock(local).iso_year())
     }
 
     /// `time_string(t)`
-    fn time(&self, t: NaiveDateTime) -> String {
-        present_local_time(&self.locale, self.local(t))
+    fn time(&self, t: impl Into<crate::time_parse::WideTime>) -> String {
+        present_local_time(&self.locale, self.local(t.into().representative))
     }
 
     /// `context_sensitive_datetime_title(t, course, just_text: true)`: the
     /// course's time too when it prints differently.
-    fn title(&self, t: NaiveDateTime) -> String {
+    fn title(&self, t: impl Into<crate::time_parse::WideTime>) -> String {
+        let t = t.into();
         let local = self.datetime(t);
         let l = self.locale.as_str();
-        let course = local_datetime_string(l, self.course.utc_to_local(t), self.course.utc_to_local(self.now));
+        let course_time = self.course.utc_to_local(t.representative);
+        let course = local_datetime_string(l, course_time, self.course.utc_to_local(self.now))
+            .replace(&course_time.format("%Y").to_string(), &t.with_clock(course_time).iso_year());
         if course == local {
             local
         } else {
@@ -1661,12 +1670,12 @@ async fn override_list_rows(
     viewer_id: i64,
     zones: &ShowZones,
     l: &str,
-) -> Result<(Vec<Value>, Option<NaiveDateTime>), Fallback> {
+) -> Result<(Vec<Value>, Option<crate::time_parse::WideTime>), Fallback> {
     struct Date {
         id: Option<i64>,
-        due_at: Option<NaiveDateTime>,
-        unlock_at: Option<NaiveDateTime>,
-        lock_at: Option<NaiveDateTime>,
+        due_at: Option<crate::time_parse::WideTime>,
+        unlock_at: Option<crate::time_parse::WideTime>,
+        lock_at: Option<crate::time_parse::WideTime>,
         title: Option<String>,
         base: bool,
     }
@@ -1765,9 +1774,9 @@ async fn override_list_rows(
         }
         let d = Date {
             id: Some(o.id),
-            due_at: o.due_at,
-            unlock_at: o.unlock_at,
-            lock_at: o.lock_at,
+            due_at: o.due_at.map(Into::into),
+            unlock_at: o.unlock_at.map(Into::into),
+            lock_at: o.lock_at.map(Into::into),
             title,
             base: false,
         };
@@ -1844,7 +1853,7 @@ async fn overridden_due_at_for_admin(
     a: &adb::Assignment,
     overrides: &[store::ListedOverride],
     can_manage: bool,
-) -> Result<Option<NaiveDateTime>, Fallback> {
+) -> Result<Option<crate::time_parse::WideTime>, Fallback> {
     // overrides after the first unassigned one don't apply
     let applied: Vec<&store::ListedOverride> = overrides.iter().take_while(|o| !o.unassign_item).collect();
     let mut due = a.due_at;
@@ -1864,7 +1873,7 @@ async fn overridden_due_at_for_admin(
                 _ => Some(o),
             }));
         if let Some(o) = selected {
-            due = o.due_at;
+            due = o.due_at.map(Into::into);
         }
     }
     // teachers see the assignment's date when it is more lenient, unless every
@@ -1882,7 +1891,7 @@ async fn overridden_due_at_for_admin(
             let course_due = applied
                 .iter()
                 .find(|o| o.set_type.as_deref() == Some("Course"))
-                .and_then(|o| o.due_at)
+                .and_then(|o| o.due_at.map(Into::into))
                 .or(a.due_at);
             due = match (course_due, due) {
                 (Some(x), Some(y)) => Some(x.max(y)),
@@ -1894,7 +1903,7 @@ async fn overridden_due_at_for_admin(
 }
 
 fn format_override_date_cell(
-    dt: Option<NaiveDateTime>,
+    dt: Option<crate::time_parse::WideTime>,
     zones: &ShowZones,
     is_due: bool,
     na: &str,
@@ -1902,7 +1911,7 @@ fn format_override_date_cell(
     match dt {
         None => ("-".into(), na.into(), None),
         Some(t) => {
-            let display = if is_due && is_fancy_midnight(zones.local(t)) {
+            let display = if is_due && is_fancy_midnight(zones.local(t.representative)) {
                 zones.date(t, true)
             } else {
                 zones.datetime(t)
@@ -3305,12 +3314,12 @@ async fn show_assignment_inner(
     };
     let allowed_attempts = a_row.allowed_attempts.filter(|&n| n > 0);
     // the sidebar shows `@assignment`, overridden for the viewer
-    let due_timestamp = viewer_due_at.map_or(0, |d| d.and_utc().timestamp());
+    let due_timestamp = viewer_due_at.map_or(0, |d| d.unix_seconds());
     let due_date_string = viewer_due_at
-        .map(|d| zones.local(d).format("%m/%d/%Y").to_string())
+        .map(|d| zones.numeric_date(d))
         .unwrap_or_default();
     let due_time_string = viewer_due_at
-        .map(|d| zones.local(d).format("%I:%M%p").to_string().to_lowercase())
+        .map(|d| zones.local(d.representative).format("%I:%M%p").to_string().to_lowercase())
         .unwrap_or_default();
 
     let asset_manifest = assets::get().map_err(Fallback)?;
@@ -3609,7 +3618,7 @@ fn readable_duration(l: &str, total_seconds: i64) -> String {
 /// `assignments/_student_assignment_overview` on the tool page.
 fn tool_overview(
     a_row: &adb::Assignment,
-    (unlock_at, lock_at, due_at): (Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>),
+    (unlock_at, lock_at, due_at): (Option<crate::time_parse::WideTime>, Option<crate::time_parse::WideTime>, Option<crate::time_parse::WideTime>),
     enable_course_paces: bool,
     zones: &ShowZones,
     rqd: bool,
@@ -3629,8 +3638,8 @@ fn tool_overview(
 }
 
 fn format_available_dates(
-    unlock_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+    unlock_at: Option<crate::time_parse::WideTime>,
+    lock_at: Option<crate::time_parse::WideTime>,
     enable_course_paces: bool,
     zones: &ShowZones,
 ) -> (Option<String>, Option<String>) {
@@ -3647,7 +3656,7 @@ fn format_available_dates(
                 "%{start_time} - %{end_time}",
                 &[("start_time", &start), ("end_time", &end)],
             );
-            let window = (l - u).num_seconds();
+            let window = l.seconds_since(u);
             let dur = if window <= 86400 {
                 Some(readable_duration(loc, window))
             } else {
@@ -4185,7 +4194,7 @@ async fn show_classic_student_view(
     rows: &AssignmentRows,
     pledge: &similarity::Pledge,
     lock: Option<canvas_serializers::locked_for::LockInfo>,
-    eff_dates: (Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>),
+    eff_dates: (Option<crate::time_parse::WideTime>, Option<crate::time_parse::WideTime>, Option<crate::time_parse::WideTime>),
     can_update: bool,
     can_submit: bool,
     can_read_own_sub: bool,
@@ -4253,7 +4262,7 @@ async fn show_classic_student_view(
         if is_observer && !active_ovs.is_empty() {
             let (_, observed) = store::observer_info(pool, course_id, uid).await?;
             if observed.len() > 1 {
-                let mut distinct_dues: Vec<Option<NaiveDateTime>> = Vec::new();
+                let mut distinct_dues: Vec<Option<crate::time_parse::WideTime>> = Vec::new();
                 for obs_stu in &observed {
                     let stu_secs = store::user_active_student_section_ids(pool, course_id, *obs_stu).await?;
                     let matching: Vec<&adb::AssignmentOverride> = active_ovs
@@ -4275,7 +4284,7 @@ async fn show_classic_student_view(
                         matching
                             .iter()
                             .filter(|o| o.due_at_overridden)
-                            .map(|o| o.due_at)
+                            .map(|o| o.due_at.map(Into::into))
                             .max()
                             .unwrap_or(a_row.due_at)
                     };
@@ -4737,12 +4746,12 @@ async fn show_classic_student_view(
     let (available_display, available_duration) =
         format_available_dates(eff_unlock_at, eff_lock_at, enable_course_paces, &zones);
 
-    let due_timestamp = eff_due_at.map_or(0, |d| d.and_utc().timestamp());
+    let due_timestamp = eff_due_at.map_or(0, |d| d.unix_seconds());
     let due_date_string = eff_due_at
-        .map(|d| zones.local(d).format("%m/%d/%Y").to_string())
+        .map(|d| zones.numeric_date(d))
         .unwrap_or_default();
     let due_time_string = eff_due_at
-        .map(|d| zones.local(d).format("%I:%M%p").to_string().to_lowercase())
+        .map(|d| zones.local(d.representative).format("%I:%M%p").to_string().to_lowercase())
         .unwrap_or_default();
 
     let description_html = if desc_raw.trim().is_empty() {

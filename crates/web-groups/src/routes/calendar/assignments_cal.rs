@@ -743,9 +743,9 @@ fn expand_page_assignments(
                 // Student path: `assignment.overridden_for(user)` + `infer_all_day(Time.zone)`
                 let applied = calendar_overrides_for_user(base, &active_ovs, p, uid);
                 let mut eff = apply_overrides_to_assignment(base, &applied);
-                (eff.all_day, eff.all_day_date) = crate::routes::assignments::all_day_interpretation(
-                    eff.due_at.map(|due| tz.utc_to_local(due)),
-                    base.due_at.map(|due| tz.utc_to_local(due)),
+                (eff.all_day, eff.all_day_date) = crate::routes::assignments::wide_all_day(
+                    eff.due_at.map(|due| due.with_clock(tz.utc_to_local(due.representative))),
+                    base.due_at.map(|due| due.with_clock(tz.utc_to_local(due.representative))),
                     base.all_day,
                     base.all_day_date,
                 );
@@ -941,7 +941,7 @@ fn expand_page_assignments(
     if !all_events && !undated {
         if let (Some(s), Some(e)) = (start_date, end_date) {
             out.retain(|item| match item.effective.due_at {
-                Some(due) => due >= s && due <= e,
+                Some(due) => due >= s.into() && due <= e.into(),
                 None => true,
             });
         }

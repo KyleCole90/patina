@@ -56,9 +56,9 @@ pub(crate) async fn convert_checkpointed_tag_overrides(
                 set_type: "ADHOC",
                 set_id: None,
                 student_ids: students.clone(),
-                due_at: t.and_then(|t| t.due_at),
-                unlock_at: t.and_then(|t| t.unlock_at),
-                lock_at: t.and_then(|t| t.lock_at),
+                due_at: t.and_then(|t| t.due_at).map(Into::into),
+                unlock_at: t.and_then(|t| t.unlock_at).map(Into::into),
+                lock_at: t.and_then(|t| t.lock_at).map(Into::into),
                 unassign_item: t.is_some_and(|t| t.unassign_item),
                 absent: [false; 3],
             });
@@ -71,7 +71,7 @@ pub(crate) async fn convert_checkpointed_tag_overrides(
         // latest date. Availability comes from the parent assignment.
         let latest = |rows: &[store::TagOverrideRow], field: fn(&store::TagOverrideRow) -> Option<NaiveDateTime>, name: &str| {
             rows.iter().filter(|row| row.set_id.is_some_and(|g| groups.contains(&g)))
-                .map(field).max_by_key(|date| (date.is_none(), *date)).ok_or_else(|| Fallback::nil_method(name))
+                .map(field).map(|d| d.map(crate::time_parse::WideTime::from)).max_by_key(|date| (date.is_none(), *date)).ok_or_else(|| Fallback::nil_method(name))
         };
         let unlock_at = latest(&tag_ovs, |o| o.unlock_at, "unlock_at")?;
         let lock_at = latest(&tag_ovs, |o| o.lock_at, "lock_at")?;

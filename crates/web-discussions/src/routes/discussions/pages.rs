@@ -752,10 +752,10 @@ pub(super) async fn topic_lock(
             };
             (dates, module)
         }).await?;
-        if !paced && dates.0.is_some_and(|u| u > now) {
+        if !paced && dates.0.is_some_and(|u| u > now.into()) {
             return Ok(TopicLock::Future);
         }
-        if !paced && dates.1.is_some_and(|l| l < now) {
+        if !paced && dates.1.is_some_and(|l| l < now.into()) {
             return Ok(TopicLock::Closed);
         }
         let locked = match module {
@@ -1796,7 +1796,7 @@ async fn course_topic_show_inner(
         && topic.user_id != Some(me)
         && !ctx.can("manage")
         && !ctx.can("read_as_admin")
-        && (topic.lock_at.is_some_and(|t| now > t) || topic.unlock_at.is_some_and(|t| t > now));
+        && (topic.lock_at.is_some_and(|t| t < now.into()) || topic.unlock_at.is_some_and(|t| t > now.into()));
     let readable = can_read && !ann_hidden_by_date;
     if !readable && !non_html {
         let enrollment = ddb::user_course_enrollment_feed(pool, course_id, me).await?;

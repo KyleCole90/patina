@@ -1410,9 +1410,9 @@ async fn handle_get_user_course_work(req: &GqlRequest, include_typename: bool) -
             overridden_due_map
                 .get(&r.assignment_id)
                 .copied()
-                .unwrap_or(r.assignment_due_at)
+                .unwrap_or(r.assignment_due_at.map(Into::into))
         } else {
-            r.assignment_due_at
+            r.assignment_due_at.map(Into::into)
         };
 
         let quiz_val = if let Some(qid) = r.quiz_id {
@@ -1597,7 +1597,7 @@ async fn resolve_assignment_due_overrides(
     req: &GqlRequest,
     edges: &[(usize, &gdb_dash::CourseWorkSubmissionRow)],
     asgn_ids: &[i64],
-) -> Result<HashMap<i64, Option<NaiveDateTime>>, Fallback> {
+) -> Result<HashMap<i64, Option<crate::time_parse::WideTime>>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let course_ids: Vec<CourseId> = {
         let mut c: Vec<i64> = edges.iter().map(|(_, r)| r.course_id).collect();

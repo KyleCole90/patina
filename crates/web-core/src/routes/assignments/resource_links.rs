@@ -14,8 +14,8 @@ use crate::api::{Fallback, Param};
 pub struct LineItemFields<'a> {
     pub label: &'a str,
     pub score_maximum: f64,
-    pub start: Option<NaiveDateTime>,
-    pub end: Option<NaiveDateTime>,
+    pub start: Option<crate::time_parse::WideTime>,
+    pub end: Option<crate::time_parse::WideTime>,
 }
 
 pub struct Update {

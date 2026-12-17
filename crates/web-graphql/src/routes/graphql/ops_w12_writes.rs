@@ -1695,9 +1695,9 @@ pub(super) async fn parse_checkpoints(
                 set_type,
                 set_id,
                 student_ids,
-                due_at,
-                unlock_at,
-                lock_at,
+                due_at: due_at.map(Into::into),
+                unlock_at: unlock_at.map(Into::into),
+                lock_at: lock_at.map(Into::into),
                 unassign_item: false,
                 absent: ["dueAt", "unlockAt", "lockAt"].map(|key| d.get(key).is_none()),
             });
@@ -1732,9 +1732,9 @@ pub(super) async fn parse_checkpoints(
         out.push(CheckpointInput {
             tag,
             points_possible: item["pointsPossible"].as_f64(),
-            due_at,
-            unlock_at,
-            lock_at,
+            due_at: due_at.map(Into::into),
+            unlock_at: unlock_at.map(Into::into),
+            lock_at: lock_at.map(Into::into),
             replies_required,
             only_visible,
             overrides,
@@ -1773,7 +1773,7 @@ pub(super) async fn restore_topic_link(
     {
         let saved = submittable::Saved {
             course_id: a.context_id, title, description: plan.description.as_deref(), published,
-            due_at: a.due_at, unlock_at: topic.unlock_at, lock_at: topic.lock_at,
+            due_at: a.due_at.map(Into::into), unlock_at: topic.unlock_at.map(Into::into), lock_at: topic.lock_at.map(Into::into),
             points_possible: a.points_possible, assignment_group_id: a.assignment_group_id, dates_changed: false,
         };
         Some(submittable::plan_topic(&req.call, &topic, &saved, now).await?)

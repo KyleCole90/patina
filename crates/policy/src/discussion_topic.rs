@@ -369,7 +369,7 @@ impl<'a> Policy<'a> {
         &self,
         dt: &DiscussionTopic,
         user: Option<UserId>,
-    ) -> (Option<chrono::NaiveDateTime>, Option<chrono::NaiveDateTime>) {
+    ) -> (Option<canvas_db::civil_date::WideTime>, Option<canvas_db::civil_date::WideTime>) {
         if let Some(aid) = dt.assignment_id {
             let a = self.cw_assignment(aid);
             let c = self.course(a.course_id);
@@ -383,7 +383,7 @@ impl<'a> Policy<'a> {
                 a.only_visible_to_overrides,
                 a.group_category_id,
             );
-            (u_at, l_at)
+            (u_at.map(Into::into), l_at.map(Into::into))
         } else {
             match dt.context {
                 TopicContext::Course(cid) => {
@@ -428,7 +428,7 @@ impl<'a> Policy<'a> {
                 a.only_visible_to_overrides,
                 a.group_category_id,
             );
-            (u_at, l_at, self.course_enable_paces(c))
+            (u_at.map(Into::into), l_at.map(Into::into), self.course_enable_paces(c))
         } else {
             match dt.context {
                 TopicContext::Course(cid) => {
@@ -449,10 +449,10 @@ impl<'a> Policy<'a> {
             }
         };
 
-        if !paces && unlock_at.is_some_and(|t| t > self.now()) {
+        if !paces && unlock_at.is_some_and(|t| t > self.now().into()) {
             return true;
         }
-        if !paces && lock_at.is_some_and(|t| t < self.now()) {
+        if !paces && lock_at.is_some_and(|t| t < self.now().into()) {
             return true;
         }
         if dt.locked {
@@ -590,10 +590,10 @@ impl<'a> Policy<'a> {
         }
 
         if dt.is_announcement {
-            if dt.lock_at.is_some_and(|t| self.now() > t) {
+            if dt.lock_at.is_some_and(|t| t < self.now().into()) {
                 return false;
             }
-            if dt.unlock_at.is_some_and(|t| t > self.now()) {
+            if dt.unlock_at.is_some_and(|t| t > self.now().into()) {
                 return false;
             }
         }

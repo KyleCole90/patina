@@ -40,7 +40,7 @@ pub struct TopicRow {
     pub last_reply_at: Option<NaiveDateTime>,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
-    pub delayed_post_at: Option<NaiveDateTime>,
+    pub delayed_post_at: Option<crate::civil_date::WideTime>,
     pub posted_at: Option<NaiveDateTime>,
     pub assignment_id: Option<i64>,
     pub attachment_id: Option<i64>,
@@ -56,20 +56,20 @@ pub struct TopicRow {
     pub podcast_has_student_posts: bool,
     pub require_initial_post: bool,
     pub discussion_type: Option<String>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<crate::civil_date::WideTime>,
     pub pinned: bool,
     pub locked: bool,
     pub group_category_id: Option<i64>,
     pub allow_rating: bool,
     pub only_graders_can_rate: bool,
     pub sort_by_rating: bool,
-    pub todo_date: Option<NaiveDateTime>,
+    pub todo_date: Option<crate::civil_date::WideTime>,
     pub is_section_specific: bool,
     pub root_account_id: i64,
     pub anonymous_state: Option<String>,
     pub is_anonymous_author: bool,
     pub reply_to_entry_required_count: i32,
-    pub unlock_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<crate::civil_date::WideTime>,
     pub only_visible_to_overrides: bool,
     pub summary_enabled: bool,
     pub edited_at: Option<NaiveDateTime>,
@@ -85,7 +85,7 @@ impl TopicRow {
     }
 
     /// `DiscussionTopic#delayed_post_at` / `#unlock_at`
-    pub fn effective_delayed_post_at(&self) -> Option<NaiveDateTime> {
+    pub fn effective_delayed_post_at(&self) -> Option<crate::civil_date::WideTime> {
         self.unlock_at.or(self.delayed_post_at)
     }
 
@@ -3937,9 +3937,9 @@ pub struct CreateTopicInput<'a> {
     pub message: Option<&'a str>,
     pub workflow_state: &'a str,
     pub discussion_type: &'a str,
-    pub delayed_post_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
-    pub todo_date: Option<NaiveDateTime>,
+    pub delayed_post_at: Option<crate::civil_date::WideTime>,
+    pub lock_at: Option<crate::civil_date::WideTime>,
+    pub todo_date: Option<crate::civil_date::WideTime>,
     pub podcast_enabled: bool,
     pub podcast_has_student_posts: bool,
     pub require_initial_post: bool,
@@ -4136,10 +4136,10 @@ pub struct UpdateTopicInput<'a> {
     pub message: Option<&'a str>,
     pub workflow_state: &'a str,
     pub discussion_type: &'a str,
-    pub delayed_post_at: Option<NaiveDateTime>,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
-    pub todo_date: Option<NaiveDateTime>,
+    pub delayed_post_at: Option<crate::civil_date::WideTime>,
+    pub unlock_at: Option<crate::civil_date::WideTime>,
+    pub lock_at: Option<crate::civil_date::WideTime>,
+    pub todo_date: Option<crate::civil_date::WideTime>,
     pub posted_at: Option<NaiveDateTime>,
     /// Set when `Some` (`publish` stamps it); kept otherwise.
     pub last_reply_at: Option<NaiveDateTime>,

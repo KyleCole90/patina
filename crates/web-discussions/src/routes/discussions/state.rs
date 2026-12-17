@@ -152,7 +152,7 @@ pub(crate) async fn mark_all_topics_read(
         .into_iter()
         .filter(|t| {
             let published_ok = only_announcements || t.workflow_state == "active";
-            let unlocked_ok = t.unlock_at.is_none_or(|u| u <= now);
+            let unlocked_ok = t.unlock_at.is_none_or(|u| u <= now.into());
             published_ok && unlocked_ok
         })
         .collect();

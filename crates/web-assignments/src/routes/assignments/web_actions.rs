@@ -731,18 +731,17 @@ async fn web_create_assignment_action(
         }
     };
 
-    let parse_opt_date = |key: &str| -> Option<chrono::NaiveDateTime> {
+    let parse_opt_date = |key: &str| -> Option<crate::time_parse::WideTime> {
         match ap.get(key) {
             None | Some(crate::api::Param::Null) => None,
             Some(p) => match p.text() {
                 None | Some("") => None,
-                Some(s) => crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive())
-                    .map(super::micros),
+                Some(s) => crate::time_parse::wide_ar_cast(&zone, s, call.ctx.clock.now_naive()),
             },
         }
     };
     // `infer_times`: `CanvasTime.fancy_midnight` in `Time.zone`
-    let fancy = |d: chrono::NaiveDateTime| zone.local_to_utc(super::fancy_midnight(zone.utc_to_local(d)));
+    let fancy = |d: crate::time_parse::WideTime| d.with_clock(zone.local_to_utc(super::fancy_midnight(zone.utc_to_local(d.representative))));
     let due_at = parse_opt_date("due_at").map(fancy);
     let unlock_at = parse_opt_date("unlock_at");
     let lock_at = parse_opt_date("lock_at").map(fancy);
@@ -825,7 +824,7 @@ async fn web_create_assignment_action(
         Some(p) => p,
         None => canvas_db::assignments_submittable::acts_as_list_bottom(pool, group_id).await? + 1,
     };
-    let (all_day, all_day_date) = super::all_day_interpretation(due_at.map(|d| zone.utc_to_local(d)), None, false, None);
+    let (all_day, all_day_date) = super::wide_all_day(due_at.map(|d| d.with_clock(zone.utc_to_local(d.representative))), None, false, None);
     let only_visible_to_overrides = ap
         .get("only_visible_to_overrides")
         .is_some_and(super::param_to_bool);
@@ -1026,14 +1025,8 @@ async fn web_create_assignment_action(
         })
         .await?;
 
-    let fmt_ts = |t: Option<chrono::NaiveDateTime>| -> Value {
-        t.map_or(Value::Null, |dt| {
-            Value::String(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-        })
-    };
-    let fmt_dt = |d: Option<chrono::NaiveDate>| -> Value {
-        d.map_or(Value::Null, |dt| Value::String(dt.format("%Y-%m-%d").to_string()))
-    };
+    let fmt_ts = |t: Option<crate::time_parse::WideTime>| canvas_serializers::time(t);
+    let fmt_dt = |d: Option<crate::time_parse::CivilDate>| d.map_or(Value::Null, |dt| Value::String(dt.to_string()));
     let mut a = serde_json::Map::with_capacity(88);
     a.insert("id".into(), json!(new_id));
     a.insert("title".into(), json!(title));
@@ -1052,8 +1045,8 @@ async fn web_create_assignment_action(
     a.insert("context_type".into(), json!("Course"));
     a.insert("assignment_group_id".into(), json!(group_id));
     a.insert("grading_standard_id".into(), json!(grading_standard_id));
-    a.insert("created_at".into(), fmt_ts(Some(now)));
-    a.insert("updated_at".into(), fmt_ts(Some(now)));
+    a.insert("created_at".into(), fmt_ts(Some(now.into())));
+    a.insert("updated_at".into(), fmt_ts(Some(now.into())));
     a.insert("submissions_downloads".into(), json!(0));
     a.insert("peer_review_count".into(), json!(peer_review_count));
     a.insert("peer_reviews_due_at".into(), fmt_ts(peer_reviews_due_at));

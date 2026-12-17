@@ -193,6 +193,10 @@ def linked(s):
         for name, body, token in [
             ("label", {"label": "Changed"}, s["li_tok"]),
             ("score", {"scoreMaximum": 17}, s["li_tok"]),
+            ("extended dates", {"startDateTime": "294275-01-01T12:34:56Z", "endDateTime": "294275-01-02T12:34:56Z"}, s["li_tok"]),
+            ("BCE dates", {"startDateTime": "-0001-01-01T12:34:56Z", "endDateTime": "-0001-01-02T12:34:56Z"}, s["li_tok"]),
+            ("extended scope", {"startDateTime": "294275-01-01T12:34:56Z"}, s["ags_tok"]),
+            ("extended anonymous", {"startDateTime": "294275-01-01T12:34:56Z"}, None),
             ("dates", {"startDateTime": "2026-05-06T10:00:00Z", "endDateTime": "2026-05-09T12:00:00Z"}, s["li_tok"]),
             ("scope", {"label": "Changed"}, s["ags_tok"]),
             ("logged out", {"label": "Changed"}, None),

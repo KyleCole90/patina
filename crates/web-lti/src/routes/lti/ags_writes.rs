@@ -53,19 +53,19 @@ struct LiParams {
     label: Given<String>,
     tag: Given<String>,
     resource_id: Given<String>,
-    start_date_time: Given<NaiveDateTime>,
-    end_date_time: Given<NaiveDateTime>,
+    start_date_time: Given<crate::time_parse::WideTime>,
+    end_date_time: Given<crate::time_parse::WideTime>,
 }
 
 fn text_param(call: &ServiceCall, key: &str) -> Given<String> {
     call.params.value(key).and_then(advantage::permitted_string)
 }
 
-fn time_param(call: &ServiceCall, key: &str, zone: &crate::routes::calendar::tz::CalTz) -> Given<NaiveDateTime> {
+fn time_param(call: &ServiceCall, key: &str, zone: &crate::routes::calendar::tz::CalTz) -> Given<crate::time_parse::WideTime> {
     let value = text_param(call, key)?;
     Some(value.and_then(|s| {
-        DateTime::parse_from_rfc3339(s.trim()).ok().map(|t| t.naive_utc())
-            .or_else(|| crate::time_parse::ar_cast(zone, s.trim(), call.clock.now().naive_utc()))
+        DateTime::parse_from_rfc3339(s.trim()).ok().map(|t| t.naive_utc().into())
+            .or_else(|| crate::time_parse::wide_ar_cast(zone, s.trim(), call.clock.now().naive_utc()))
     }))
 }
 
@@ -562,7 +562,7 @@ async fn create_assignment(
         .await?
         .id;
     let position = canvas_db::assignments_submittable::acts_as_list_bottom(pool, group).await? + 1;
-    let (all_day, all_day_date) = crate::routes::assignments::all_day_interpretation(a.end_date_time.map(|d| zone.utc_to_local(d)), None, false, None);
+    let (all_day, all_day_date) = crate::routes::assignments::wide_all_day(a.end_date_time.map(|d| d.with_clock(zone.utc_to_local(d.representative))), None, false, None);
     let lti_context_id = crate::routes::assignments::random_uuid_v4()?;
     let id = store::create_assignment(
         pool,

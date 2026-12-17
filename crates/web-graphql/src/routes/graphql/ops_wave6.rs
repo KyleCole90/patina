@@ -5254,7 +5254,7 @@ async fn submit_peer_review(
         eula_agreement_timestamp: None,
         resource_link_lookup_uuid: None,
         annotatable_attachment_id: None,
-        effective_due_date: facts.pr_due_at,
+        effective_due_date: facts.pr_due_at.map(Into::into),
         post_manually,
         discussion_checkpoints_enabled: false,
         encryption_key: &ek,

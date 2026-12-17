@@ -1822,7 +1822,7 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     );
 
     let page_ids: Vec<i64> = page.edges.iter().map(|(_, a)| a.id).collect();
-    let overridden_due: HashMap<i64, Option<NaiveDateTime>> = if gdb::assignments_have_active_overrides(pool, &page_ids)
+    let overridden_due: HashMap<i64, Option<crate::time_parse::WideTime>> = if gdb::assignments_have_active_overrides(pool, &page_ids)
         .await
         .map_err(db_err)?
     {
@@ -1891,7 +1891,7 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
                 .unwrap_or(Value::Null),
         );
         n.insert("submissionTypes".into(), Value::Array(sub_types));
-        let eff_due_at = overridden_due.get(&a.id).copied().unwrap_or(a.due_at);
+        let eff_due_at = overridden_due.get(&a.id).copied().unwrap_or(a.due_at.map(Into::into));
         n.insert("dueAt".into(), opt_iso8601(eff_due_at));
         n.insert(
             "published".into(),
@@ -2100,7 +2100,7 @@ pub(super) async fn module_content_error(req: &GqlRequest, tag: &mdb::ContentTag
 
 pub(super) struct ModuleCheckpoint {
     pub row: canvas_db::graphql_grading::CheckpointRow,
-    due_at: Option<NaiveDateTime>,
+    due_at: Option<crate::time_parse::WideTime>,
 }
 
 /// Both module item documents request the ordered checkpoint list with
@@ -2129,7 +2129,7 @@ pub(super) async fn module_checkpoints(
         let p = Policy::new(facts, f, now);
         rows.iter().map(|row| {
             facts.coursework.assignments.get(&row.id)
-                .map_or(row.due_at, |a| p.assignment_overridden_dates(a, req.viewer_id().map(UserId)).2)
+                .map_or(row.due_at.map(Into::into), |a| p.assignment_overridden_dates(a, req.viewer_id().map(UserId)).2)
         }).collect::<Vec<_>>()
     }).await.map_err(db_err)?;
     Ok(rows.into_iter().zip(dates).map(|(row, due_at)| ModuleCheckpoint { row, due_at }).collect())
@@ -4268,7 +4268,7 @@ async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename:
             pr_subs_by_parent.entry(sub.parent_assignment_id).or_insert(sub);
         }
     }
-    let pr_sub_overridden_due: HashMap<i64, Option<NaiveDateTime>> = if !pr_sub_override_ids.is_empty() {
+    let pr_sub_overridden_due: HashMap<i64, Option<crate::time_parse::WideTime>> = if !pr_sub_override_ids.is_empty() {
         let cw_scope = CourseworkScope {
             assignments: pr_sub_override_ids.clone(),
             ..Default::default()
@@ -4356,7 +4356,7 @@ async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename:
 
                         let pr_sub_val = match sub_row {
                             Some(s) => {
-                                let eff_due = pr_sub_overridden_due.get(&s.id).copied().unwrap_or(s.due_at);
+                                let eff_due = pr_sub_overridden_due.get(&s.id).copied().unwrap_or(s.due_at.map(Into::into));
                                 let mut sm = Map::new();
                                 sm.insert("dueAt".into(), opt_iso8601(eff_due));
                                 if include_typename {

@@ -89,8 +89,8 @@ pub struct WikiPageRow {
     pub root_account_id: Option<i64>,
     pub publish_at: Option<crate::civil_date::WideTime>,
     pub current_lookup_id: Option<i64>,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<crate::civil_date::WideTime>,
+    pub lock_at: Option<crate::civil_date::WideTime>,
     pub only_visible_to_overrides: bool,
 }
 

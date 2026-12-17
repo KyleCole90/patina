@@ -25,8 +25,8 @@ pub async fn sync_from_parent(
     parent: &store::AssignmentWriteMeta,
     state: &str,
     grading: &str,
-    unlock_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+    unlock_at: Option<crate::time_parse::WideTime>,
+    lock_at: Option<crate::time_parse::WideTime>,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let save_state = state != parent.workflow_state;
@@ -103,8 +103,22 @@ pub async fn save_checkpoint(
     lead: &[&str],
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
+    save_checkpoint_in_zone(pool, id, changes, lead, now, None).await
+}
+
+async fn save_checkpoint_in_zone(
+    pool: &canvas_db::PgPool,
+    id: i64,
+    changes: &cdb::CheckpointChanges,
+    lead: &[&str],
+    now: NaiveDateTime,
+    zone: Option<&crate::routes::calendar::tz::CalTz>,
+) -> Result<(), Fallback> {
     cdb::update_checkpoint(pool, id, changes, now).await?;
-    let attrs = av::load_attrs(pool, id).await.map_err(Fallback::after_write)?;
+    let mut attrs = av::load_attrs(pool, id).await.map_err(Fallback::after_write)?;
+    if let Some(zone) = zone.filter(|z| !z.is_utc()) {
+        attrs.in_zone(&zone.iana, |t| zone.utc_to_local(t));
+    }
     let mut tx = pool.begin().await?;
     av::insert_version(&mut tx, id, &attrs.version_yaml(lead), now).await?;
     tx.commit().await?;
@@ -116,9 +130,9 @@ pub async fn save_checkpoint(
 pub struct CheckpointInput {
     pub tag: &'static str,
     pub points_possible: Option<f64>,
-    pub due_at: Option<NaiveDateTime>,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub due_at: Option<crate::time_parse::WideTime>,
+    pub unlock_at: Option<crate::time_parse::WideTime>,
+    pub lock_at: Option<crate::time_parse::WideTime>,
     pub replies_required: i32,
     /// `only_visible_to_overrides?`: no "everyone" date and some override
     pub only_visible: bool,
@@ -132,9 +146,9 @@ pub struct CheckpointOverride {
     pub set_type: &'static str,
     pub set_id: Option<i64>,
     pub student_ids: Vec<i64>,
-    pub due_at: Option<NaiveDateTime>,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub due_at: Option<crate::time_parse::WideTime>,
+    pub unlock_at: Option<crate::time_parse::WideTime>,
+    pub lock_at: Option<crate::time_parse::WideTime>,
     /// `unassign_item` (the ADHOC and section creators keep it)
     pub unassign_item: bool,
     /// due, unlock and lock dates the request left out: `apply_overridden_dates`
@@ -229,7 +243,7 @@ pub async fn create_checkpoint_with_grades(
     let due_at = input.due_at;
     let lock_at = input.lock_at;
     let (zone, _) = super::assignment_zone(call).await.map_err(crate::api::Fallback::after_write)?;
-    let (all_day, all_day_date) = super::all_day_interpretation(due_at.map(|d| zone.utc_to_local(d)), None, false, None);
+    let (all_day, all_day_date) = super::wide_all_day(due_at.map(|d| d.with_clock(zone.utc_to_local(d.representative))), None, false, None);
     let lti = super::random_uuid_v4()?;
     let id = cdb::insert_checkpoint(
         pool,
@@ -273,7 +287,7 @@ pub async fn create_checkpoint_with_grades(
     if !sub_was && lead.is_empty() && due_was.is_none() {
         store::set_has_sub_assignments(pool, parent_id).await?;
     }
-    let (all_day, all_day_date) = super::all_day_interpretation(None, due_was, all_day_was, all_day_date_was);
+    let (all_day, all_day_date) = super::wide_all_day(None, due_was, all_day_was, all_day_date_was);
     if due_was.is_some() {
         lead.push("due_at");
     }
@@ -298,7 +312,7 @@ pub async fn create_checkpoint_with_grades(
         }
     }
     // `update_due_date_smart_alerts`: published and due later
-    if let Some(d) = due_at.filter(|d| published && *d > now) {
+    if let Some(d) = due_at.filter(|d| published && *d > now.into()) {
         cdb::insert_due_date_smart_alert(pool, "SubAssignment", id, d, root_account_id, now).await?;
     }
     // `workflow_change_refresh_content_partication_counts` (the column default is "published")
@@ -394,7 +408,7 @@ pub async fn update_discussion_checkpoint_with_parent(
     // `attribute_changed?`: blank equals blank
     let blank_s = |v: &Option<String>| v.as_deref().is_none_or(|s| s.trim().is_empty());
     let differs_s = |a: &Option<String>, b: &Option<String>| a != b && !(blank_s(a) && blank_s(b));
-    let secs = |t: Option<NaiveDateTime>| t.map(|t| t.and_utc().timestamp());
+    let secs = |t: Option<crate::time_parse::WideTime>| t.map(|t| t.unix_seconds());
     let [has_due, has_unlock, has_lock] = dates_present;
     let due_at = if has_due { input.due_at } else { c.due_at };
     let unlock_at = if has_unlock { input.unlock_at } else { c.p_unlock_at };
@@ -457,9 +471,9 @@ pub async fn update_discussion_checkpoint_with_parent(
     let due_changed = has_due && secs(c.due_at) != secs(due_at);
     if due_changed {
         let (zone, _) = super::assignment_zone(call).await.map_err(crate::api::Fallback::after_write)?;
-        let (all_day, all_day_date) = super::all_day_interpretation(
-            due_at.map(|d| zone.utc_to_local(d)),
-            c.due_at.map(|d| zone.utc_to_local(d)),
+        let (all_day, all_day_date) = super::wide_all_day(
+            due_at.map(|d| d.with_clock(zone.utc_to_local(d.representative))),
+            c.due_at.map(|d| d.with_clock(zone.utc_to_local(d.representative))),
             c.all_day,
             c.all_day_date,
         );
@@ -478,7 +492,7 @@ pub async fn update_discussion_checkpoint_with_parent(
     let (ov_was, sub_was, due_was, all_day_was, all_day_date_was) = cdb::parent_checkpoint_fields(pool, parent_id).await?;
     let parent_visibility_changed = ov_was != Some(input.only_visible);
     if parent_visibility_changed || !sub_was || due_was.is_some() {
-        let (all_day, date) = super::all_day_interpretation(None, due_was, all_day_was, all_day_date_was);
+        let (all_day, date) = super::wide_all_day(None, due_was, all_day_was, all_day_date_was);
         cdb::update_checkpoint_parent(pool, parent_id, input.only_visible, all_day, date, now).await?;
         if due_was.is_some() {
             cdb::delete_assignment_smart_alert(pool, parent_id).await?;
@@ -507,7 +521,8 @@ pub async fn update_discussion_checkpoint_with_parent(
         lead.push("updated_at");
     }
     if changed {
-        save_checkpoint(pool, c.id, &ch, &lead, now).await?;
+        let (zone, _) = super::assignment_zone(call).await.map_err(Fallback::after_write)?;
+        save_checkpoint_in_zone(pool, c.id, &ch, &lead, now, Some(&zone)).await?;
     }
     // `update_grading_period_grades`
     if due_changed {
@@ -536,7 +551,7 @@ pub async fn update_discussion_checkpoint_with_parent(
     }
     let workflow = ch.workflow_state.clone().unwrap_or_else(|| c.c_workflow_state.clone());
     if due_changed {
-        match (c.smart_alert_id, due_at.filter(|d| workflow == "published" && *d > now)) {
+        match (c.smart_alert_id, due_at.filter(|d| workflow == "published" && *d > now.into())) {
             (Some(alert), d) => cdb::update_smart_alert(pool, alert, d, now).await?,
             (None, Some(d)) => cdb::insert_due_date_smart_alert(pool, "SubAssignment", c.id, d, root_account_id, now).await?,
             (None, None) => {}
@@ -755,12 +770,12 @@ pub async fn insert_override(
     now: NaiveDateTime,
 ) -> Result<i64, Fallback> {
     let [no_due, no_unlock, no_lock] = o.absent;
-    let due_at = if shell || no_due { None } else { o.due_at.map(super::fancy_midnight) };
+    let due_at = if shell || no_due { None } else { o.due_at.map(|d| d.with_clock(super::fancy_midnight(d.representative))) };
     // a due date never assigned leaves `all_day` unset
     let (all_day, all_day_date) = if no_due {
         (None, None)
     } else {
-        let (d, dd) = super::all_day_interpretation(due_at, None, false, None);
+        let (d, dd) = super::wide_all_day(due_at, None, false, None);
         (Some(d), dd)
     };
     let version = av::max_version_number(pool, "Assignment", assignment_id).await?;
@@ -778,7 +793,7 @@ pub async fn insert_override(
             all_day,
             all_day_date,
             unlock_at: o.unlock_at.filter(|_| !no_unlock),
-            lock_at: o.lock_at.map(super::fancy_midnight).filter(|_| !no_lock),
+            lock_at: o.lock_at.map(|d| d.with_clock(super::fancy_midnight(d.representative))).filter(|_| !no_lock),
             overridden: [!no_due, !no_unlock, !no_lock],
             unassign_item: o.unassign_item && matches!(o.set_type, "ADHOC" | "CourseSection"),
             now,
@@ -792,7 +807,7 @@ pub async fn insert_override(
     let mut tx = pool.begin().await?;
     av::insert_typed_version(&mut tx, "AssignmentOverride", id, &attrs.new_record_version_yaml(), av::OVERRIDE_KEEP, now).await?;
     tx.commit().await?;
-    if let Some(d) = due_at.filter(|d| published && *d > now) {
+    if let Some(d) = due_at.filter(|d| published && *d > now.into()) {
         cdb::upsert_override_smart_alert(pool, id, d, root_account_id, now).await?;
     }
     Ok(id)
@@ -1098,64 +1113,11 @@ pub async fn update_checkpoint_override(
                 .await
                 .map_err(crate::api::Fallback::after_write)?;
             }
-            // Update ADHOC titles when student count changed.
-            if *child_changed {
-                let _ = store::update_assignment_override(
-                    pool,
-                    row.id,
-                    &store::OverrideWrite {
-                        assignment_id: row.assignment_id.unwrap_or_default(),
-                        assignment_version: row.assignment_version.unwrap_or(0),
-                        quiz_id: None,
-                        quiz_version: None,
-                        root_account_id: Some(root_account_id),
-                        set_type: "ADHOC",
-                        set_id: None,
-                        title,
-                        due_at_overridden: row.due_at_overridden,
-                        due_at: row.due_at,
-                        all_day: row.all_day,
-                        all_day_date: row.all_day_date,
-                        unlock_at_overridden: row.unlock_at_overridden,
-                        unlock_at: row.unlock_at,
-                        lock_at_overridden: row.lock_at_overridden,
-                        lock_at: row.lock_at,
-                        unassign_item: o.unassign_item,
-                        student_ids: None,
-                        now,
-                    },
-                )
-                .await
-                .map_err(crate::api::Fallback::after_write)?;
-            }
-            if *parent_changed {
-                let _ = store::update_assignment_override(
-                    pool,
-                    parent.id,
-                    &store::OverrideWrite {
-                        assignment_id: parent.assignment_id.unwrap_or_default(),
-                        assignment_version: parent.assignment_version.unwrap_or(0),
-                        quiz_id: None,
-                        quiz_version: None,
-                        root_account_id: Some(root_account_id),
-                        set_type: "ADHOC",
-                        set_id: None,
-                        title,
-                        due_at_overridden: parent.due_at_overridden,
-                        due_at: parent.due_at,
-                        all_day: parent.all_day,
-                        all_day_date: parent.all_day_date,
-                        unlock_at_overridden: parent.unlock_at_overridden,
-                        unlock_at: parent.unlock_at,
-                        lock_at_overridden: parent.lock_at_overridden,
-                        lock_at: parent.lock_at,
-                        unassign_item: o.unassign_item,
-                        student_ids: None,
-                        now,
-                    },
-                )
-                .await
-                .map_err(crate::api::Fallback::after_write)?;
+            // Updating membership only changes the title. Keep all date fields intact.
+            for (changed, ov) in [(*child_changed, &row), (*parent_changed, &parent)] {
+                if changed {
+                    cdb::rename_override(pool, ov.id, title, now).await?;
+                }
             }
             (*child_changed, *parent_changed)
         }
@@ -1188,20 +1150,20 @@ pub async fn save_override_dates(
 ) -> Result<bool, Fallback> {
     let assignment_id = row.assignment_id.unwrap_or_default();
     let [no_due, no_unlock, no_lock] = o.absent;
-    let due_at = if no_due { row.due_at } else if shell { None } else { o.due_at.map(super::fancy_midnight) };
+    let due_at = if no_due { row.due_at } else if shell { None } else { o.due_at.map(|d| d.with_clock(super::fancy_midnight(d.representative))) };
     let (all_day, all_day_date) = if no_due {
         (row.all_day.unwrap_or(false), row.all_day_date)
     } else {
-        super::all_day_interpretation(due_at, row.due_at, row.all_day.unwrap_or(false), row.all_day_date)
+        super::wide_all_day(due_at, row.due_at, row.all_day.unwrap_or(false), row.all_day_date)
     };
     let unlock_at = if no_unlock { row.unlock_at } else { o.unlock_at };
-    let lock_at = if no_lock { row.lock_at } else { o.lock_at.map(super::fancy_midnight) };
+    let lock_at = if no_lock { row.lock_at } else { o.lock_at.map(|d| d.with_clock(super::fancy_midnight(d.representative))) };
     let overridden = [
         if no_due { row.due_at_overridden } else { true },
         if no_unlock { row.unlock_at_overridden } else { true },
         if no_lock { row.lock_at_overridden } else { true },
     ];
-    let secs = |t: Option<NaiveDateTime>| t.map(|t| t.and_utc().timestamp_micros());
+    let secs = |t: Option<crate::time_parse::WideTime>| t.map(|t| t.unix_nanos().div_euclid(1000));
     let due_changed = row.due_at_overridden != overridden[0] || secs(row.due_at) != secs(due_at);
     let dates_changed = due_changed
         || (!no_due && row.all_day.unwrap_or(false) != all_day)
@@ -1230,7 +1192,7 @@ pub async fn save_override_dates(
     cdb::touch_assignment(pool, assignment_id, now).await?;
     // `update_due_date_smart_alerts`
     if due_changed && published {
-        match due_at.filter(|d| *d >= now) {
+        match due_at.filter(|d| *d >= now.into()) {
             Some(d) => cdb::upsert_override_smart_alert(pool, row.id, d, root_account_id, now).await?,
             None => cdb::delete_override_smart_alert(pool, row.id).await?,
         }

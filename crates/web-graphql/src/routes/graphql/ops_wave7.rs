@@ -3001,7 +3001,7 @@ async fn submit_first_discussion_entry(
         eula_agreement_timestamp: None,
         resource_link_lookup_uuid: None,
         annotatable_attachment_id: None,
-        effective_due_date,
+        effective_due_date: effective_due_date.map(Into::into),
         post_manually,
         discussion_checkpoints_enabled: checkpoints,
         encryption_key: &ek,

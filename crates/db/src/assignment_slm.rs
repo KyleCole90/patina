@@ -113,10 +113,10 @@ pub async fn recompute_for_students(
         .flat_map(|(a, ss)| ss.iter().map(move |s| (*a, *s)))
         .collect();
     let (pair_asgs, pair_users): (Vec<i64>, Vec<i64>) = audit_pairs.iter().copied().unzip();
-    let previous: HashMap<i64, NaiveDateTime> = if audit_pairs.is_empty() {
+    let previous: HashMap<i64, crate::civil_date::WideTime> = if audit_pairs.is_empty() {
         HashMap::new()
     } else {
-        sqlx::query_as::<_, (i64, NaiveDateTime)>(
+        sqlx::query_as::<_, (i64, crate::civil_date::WideTime)>(
             "SELECT s.id, s.cached_due_date FROM public.submissions s \
              JOIN UNNEST($1::int8[], $2::int8[]) AS v(a, u) ON s.assignment_id = v.a AND s.user_id = v.u \
              WHERE s.cached_due_date IS NOT NULL",
@@ -179,7 +179,7 @@ pub async fn recompute_for_students(
 
     // `record_due_date_changes_for_auditable_assignments!`
     if let (Some(user), false) = (run.executing_user, audit_pairs.is_empty()) {
-        let updated: Vec<(i64, i64, Option<NaiveDateTime>)> = sqlx::query_as(
+        let updated: Vec<(i64, i64, Option<crate::civil_date::WideTime>)> = sqlx::query_as(
             "SELECT s.id, s.assignment_id, s.cached_due_date FROM public.submissions s \
              JOIN UNNEST($1::int8[], $2::int8[]) AS v(a, u) ON s.assignment_id = v.a AND s.user_id = v.u",
         )
@@ -192,7 +192,7 @@ pub async fn recompute_for_students(
             if new_due == old_due {
                 continue;
             }
-            let quoted = |t: Option<NaiveDateTime>| t.map_or("null".to_string(), |t| format!("\"{}\"", iso8601(t)));
+            let quoted = |t: Option<crate::civil_date::WideTime>| t.map_or("null".to_string(), |t| format!("\"{}\"", t.utc_iso()));
             let payload = format!("{{\"due_at\":[{},{}]}}", quoted(old_due), quoted(new_due));
             sqlx::query(
                 "INSERT INTO public.anonymous_or_moderation_events \
@@ -218,11 +218,6 @@ pub async fn recompute_for_students(
             })?;
     }
     Ok(())
-}
-
-/// `Time#iso8601` in UTC.
-fn iso8601(t: NaiveDateTime) -> String {
-    t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 /// The account of `course_id` when a checkpointed parent is among `ids`.

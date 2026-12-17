@@ -68,8 +68,8 @@ pub struct LineItem {
     pub id: i64,
     pub label: String,
     pub score_maximum: f64,
-    pub start_date_time: Option<NaiveDateTime>,
-    pub end_date_time: Option<NaiveDateTime>,
+    pub start_date_time: Option<crate::civil_date::WideTime>,
+    pub end_date_time: Option<crate::civil_date::WideTime>,
 }
 
 /// `assignment.line_items.order(:created_at).first`

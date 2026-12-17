@@ -95,15 +95,15 @@ pub fn apply_overrides_to_assignment(
     }
     // Due date: first priority tier with `due_at_overridden`
     if let Some(ov) = overrides.iter().find(|o| o.due_at_overridden) {
-        eff.due_at = ov.due_at;
+        eff.due_at = ov.due_at.map(Into::into);
         eff.all_day = ov.all_day.unwrap_or(false);
-        eff.all_day_date = ov.all_day_date;
+        eff.all_day_date = ov.all_day_date.map(Into::into);
     }
     if let Some(ov) = overrides.iter().find(|o| o.unlock_at_overridden) {
-        eff.unlock_at = ov.unlock_at;
+        eff.unlock_at = ov.unlock_at.map(Into::into);
     }
     if let Some(ov) = overrides.iter().find(|o| o.lock_at_overridden) {
-        eff.lock_at = ov.lock_at;
+        eff.lock_at = ov.lock_at.map(Into::into);
     }
     eff
 }

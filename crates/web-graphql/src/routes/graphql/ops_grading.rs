@@ -3878,7 +3878,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
         .map_err(super::raised::db_err)?
         .into_iter()
         .collect();
-    let cp_ov_dates: HashMap<i64, (Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>)> =
+    let cp_ov_dates: HashMap<i64, (Option<crate::time_parse::WideTime>, Option<crate::time_parse::WideTime>, Option<crate::time_parse::WideTime>)> =
         if !cp_with_ov.is_empty() {
             let cw_scope = CourseworkScope {
                 assignments: cp_with_ov.iter().copied().collect(),
@@ -3909,7 +3909,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
         let (unlock_at, lock_at, due_at) = cp_ov_dates
             .get(&cp.id)
             .copied()
-            .unwrap_or((cp.unlock_at, cp.lock_at, cp.due_at));
+            .unwrap_or((cp.unlock_at.map(Into::into), cp.lock_at.map(Into::into), cp.due_at.map(Into::into)));
         let mut cm = Map::new();
         cm.insert("unlockAt".into(), opt_iso8601(unlock_at));
         cm.insert("lockAt".into(), opt_iso8601(lock_at));
@@ -3952,7 +3952,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
     let with_overrides: Vec<i64> = ggdb::assignments_with_active_overrides(pool, &all_ids)
         .await
         .map_err(super::raised::db_err)?;
-    let overridden_due: HashMap<i64, Option<NaiveDateTime>> = if !with_overrides.is_empty() {
+    let overridden_due: HashMap<i64, Option<crate::time_parse::WideTime>> = if !with_overrides.is_empty() {
         let missing_ids: Vec<i64> = with_overrides
             .iter()
             .copied()
@@ -4071,7 +4071,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
             "submissionTypes".into(),
             Value::Array(filter_submission_types(a.submission_types.as_deref())),
         );
-        let eff_due_at = overridden_due.get(&a.id).copied().unwrap_or(a.due_at);
+        let eff_due_at = overridden_due.get(&a.id).copied().unwrap_or(a.due_at.map(Into::into));
         m.insert("dueAt".into(), opt_iso8601(eff_due_at));
         m.insert(
             "groupCategoryId".into(),
@@ -6396,9 +6396,9 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
                         .assignments
                         .get(&asgn.id)
                         .map(|a| p.assignment_overridden_dates(a, u).2)
-                        .unwrap_or(asgn.due_at)
+                        .unwrap_or(asgn.due_at.map(Into::into))
                 } else {
-                    asgn.due_at
+                    asgn.due_at.map(Into::into)
                 };
                 let prd = pr_sub.as_ref().map(|ps| {
                     if with_overrides.contains(&ps.id) {
@@ -6407,9 +6407,9 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
                             .assignments
                             .get(&ps.id)
                             .map(|a| p.assignment_overridden_dates(a, u))
-                            .unwrap_or((ps.unlock_at, ps.lock_at, ps.due_at))
+                            .unwrap_or((ps.unlock_at.map(Into::into), ps.lock_at.map(Into::into), ps.due_at.map(Into::into)))
                     } else {
-                        (ps.unlock_at, ps.lock_at, ps.due_at)
+                        (ps.unlock_at.map(Into::into), ps.lock_at.map(Into::into), ps.due_at.map(Into::into))
                     }
                 });
                 (adue, prd)
@@ -6418,8 +6418,8 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
             .map_err(super::raised::db_err)?
     } else {
         (
-            asgn.due_at,
-            pr_sub.as_ref().map(|ps| (ps.unlock_at, ps.lock_at, ps.due_at)),
+            asgn.due_at.map(Into::into),
+            pr_sub.as_ref().map(|ps| (ps.unlock_at.map(Into::into), ps.lock_at.map(Into::into), ps.due_at.map(Into::into))),
         )
     };
 
@@ -6434,7 +6434,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
                     let (u, l, _) = p.assignment_overridden_dates(a, me);
                     (u, l, a.could_be_locked)
                 }
-                None => (asgn.unlock_at, asgn.lock_at, false),
+                None => (asgn.unlock_at.map(Into::into), asgn.lock_at.map(Into::into), false),
             };
             (
                 c.is_some_and(|c| p.grants(c, me, "read_as_admin")),
@@ -6456,14 +6456,14 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
             let hidden = if read_as_admin {
                 false
             } else {
-                touch_unlock = unlock_at.filter(|u| *u > now && *u < now + chrono::TimeDelta::hours(1));
-                if !paces && unlock_at.is_some_and(|u| u > now) {
+                touch_unlock = unlock_at.and_then(|t| t.naive()).filter(|u| *u > now && *u < now + chrono::TimeDelta::hours(1));
+                if !paces && unlock_at.is_some_and(|u| u > now.into()) {
                     true
                 } else if could_be_locked
                     && super::ops_reads::assignment_module_locked(req, asgn.context_id, asgn.id, req.user_id).await?
                 {
                     true
-                } else if !paces && lock_at.is_some_and(|l| l < now) {
+                } else if !paces && lock_at.is_some_and(|l| l < now.into()) {
                     false
                 } else {
                     let kind = match asgn.submission_types.as_deref() {

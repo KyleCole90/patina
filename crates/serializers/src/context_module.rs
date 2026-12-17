@@ -935,10 +935,10 @@ impl<'a> ModuleView<'a> {
         };
         let paced = self.p.facts.courses.get(&CourseId(cm.context_id))
             .is_some_and(|c| c.settings.truthy("enable_course_paces"));
-        let date_lock = |asset_string, unlock_at: Option<chrono::NaiveDateTime>, lock_at: Option<chrono::NaiveDateTime>, can_view| LockInfo {
+        let date_lock = |asset_string, unlock_at: Option<canvas_db::civil_date::WideTime>, lock_at: Option<canvas_db::civil_date::WideTime>, can_view| LockInfo {
             asset_string,
-            unlock_at: unlock_at.map(Into::into),
-            lock_at: lock_at.map(Into::into),
+            unlock_at,
+            lock_at,
             can_view,
             context_module: None,
             manually_locked: None,
@@ -1086,18 +1086,18 @@ impl<'a> ModuleView<'a> {
                             let (_, unlock, lock) = self.overridden_assignment_dates(id)?;
                             (format!("assignment_{id}"), unlock, lock)
                         }
-                        _ => (format!("wiki_page_{cid}"), wp.unlock_at, wp.lock_at),
+                        _ => (format!("wiki_page_{cid}"), wp.unlock_at.map(Into::into), wp.lock_at.map(Into::into)),
                     };
                     let lock_info = if admin {
                         None
-                    } else if !paced && unlock.is_some_and(|u| u > self.now) {
+                    } else if !paced && unlock.is_some_and(|u| u > self.now.into()) {
                         Some(date_lock(asset, unlock, None, None))
                     } else if wp.could_be_locked == Some(true)
                         && module_status(&wp.tag_module_states, &wp.tag_module_unlocks, &wp.tag_module_gated, &wp.tag_module_ids, &wp.tag_positions)
                             .ok_or(ProjectionError::Missing("content_details wiki_page locked_for non-admin"))?
                     {
                         Some(module_lock(format!("wiki_page_{cid}")))
-                    } else if !paced && lock.is_some_and(|l| l < self.now) {
+                    } else if !paced && lock.is_some_and(|l| l < self.now.into()) {
                         Some(date_lock(asset, None, lock, None))
                     } else {
                         None
@@ -1126,7 +1126,7 @@ impl<'a> ModuleView<'a> {
                 // `item.overridden_for(user)`: a graded quiz's overrides are its assignment's.
                 let (q_due, q_unlock, q_lock) = match (q.has_active_overrides, q.assignment_id) {
                     (true, Some(aid)) => self.overridden_assignment_dates(aid)?,
-                    _ => (q.due_at, q.unlock_at, q.lock_at),
+                    _ => (q.due_at.map(Into::into), q.unlock_at.map(Into::into), q.lock_at.map(Into::into)),
                 };
                 if let Some(d) = q_due {
                     details.insert("due_at".into(), time(Some(d)));
@@ -1147,21 +1147,21 @@ impl<'a> ModuleView<'a> {
                     let manually_unlocked = self.viewer.is_some_and(|v| q.manually_unlocked_user_ids.contains(&v));
                     let lock_info = if manually_unlocked {
                         None
-                    } else if !paced && q_unlock.is_some_and(|u| u > self.now) {
+                    } else if !paced && q_unlock.is_some_and(|u| u > self.now.into()) {
                         Some(LockInfo {
                             asset_string: q_asset,
-                            unlock_at: q_unlock.map(Into::into),
+                            unlock_at: q_unlock,
                             lock_at: None,
                             can_view: None,
                             context_module: None,
                             manually_locked: None,
                             missing_permission: None,
                         })
-                    } else if !paced && q_lock.is_some_and(|l| l <= self.now) {
+                    } else if !paced && q_lock.is_some_and(|l| l <= self.now.into()) {
                         Some(LockInfo {
                             asset_string: q_asset,
                             unlock_at: None,
-                            lock_at: q_lock.map(Into::into),
+                            lock_at: q_lock,
                             can_view: Some(true),
                             context_module: None,
                             manually_locked: None,
@@ -1215,7 +1215,7 @@ impl<'a> ModuleView<'a> {
                     // Ungraded: `item` is the topic itself.
                     let (unlock, lock) = self.p.facts.coursework.discussion_topics.get(&cid)
                         .map(|topic| self.p.topic_overridden_dates(topic, self.me()))
-                        .unwrap_or((dt.unlock_at.or(dt.delayed_post_at), dt.lock_at));
+                        .unwrap_or((dt.unlock_at.or(dt.delayed_post_at).map(Into::into), dt.lock_at.map(Into::into)));
                     if dt.locked == Some(true) {
                         details.insert("locked".into(), Value::Bool(true));
                     }
@@ -1229,9 +1229,9 @@ impl<'a> ModuleView<'a> {
                         // `DiscussionTopic#low_level_locked_for?(check_policies: true)`
                         let lock_info = if self.cm_can(cm.id, "read_as_admin") {
                             None
-                        } else if !paced && unlock.is_some_and(|u| u > self.now) {
+                        } else if !paced && unlock.is_some_and(|u| u > self.now.into()) {
                             Some(date_lock(format!("discussion_topic_{cid}"), unlock, None, None))
-                        } else if !paced && lock.is_some_and(|l| l < self.now) {
+                        } else if !paced && lock.is_some_and(|l| l < self.now.into()) {
                             Some(date_lock(format!("discussion_topic_{cid}"), None, lock, Some(true)))
                         } else {
                             let topic_lock = LockInfo {
@@ -1252,9 +1252,9 @@ impl<'a> ModuleView<'a> {
                                     .and_then(|root| {
                                         let (unlock, lock) = self.p.topic_overridden_dates(root, self.me());
                                         let asset = format!("discussion_topic_{}", root.id);
-                                        if !paced && unlock.is_some_and(|u| u > self.now) {
+                                        if !paced && unlock.is_some_and(|u| u > self.now.into()) {
                                             Some(date_lock(asset, unlock, None, None))
-                                        } else if !paced && lock.is_some_and(|l| l < self.now) {
+                                        } else if !paced && lock.is_some_and(|l| l < self.now.into()) {
                                             Some(date_lock(asset, None, lock, Some(true)))
                                         } else {
                                             root.locked.then(|| date_lock(asset, None, None, Some(true)))
@@ -1295,7 +1295,7 @@ impl<'a> ModuleView<'a> {
     fn overridden_assignment_dates(
         &self,
         cid: i64,
-    ) -> Result<(Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>), ProjectionError> {
+    ) -> Result<(Option<canvas_db::civil_date::WideTime>, Option<canvas_db::civil_date::WideTime>, Option<canvas_db::civil_date::WideTime>), ProjectionError> {
         let av = self
             .assignment_view
             .as_ref()

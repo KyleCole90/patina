@@ -237,7 +237,7 @@ impl<'a> Policy<'a> {
         match vis {
             "immediate" => true,
             "after_grading" => s.current_submission_graded(),
-            "after_due_date" => a.due_at.is_some_and(|d| d < self.now()),
+            "after_due_date" => a.due_at.is_some_and(|d| d < self.now().into()),
             _ => false,
         }
     }

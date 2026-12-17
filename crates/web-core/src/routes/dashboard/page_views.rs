@@ -492,7 +492,7 @@ impl TopicSnapshot {
         dt.only_visible_to_overrides = self.only_visible_to_overrides;
         dt.user_id = self.user_id.map(UserId);
         dt.assignment_id = self.assignment_id;
-        [dt.delayed_post_at, dt.unlock_at, dt.lock_at] = self.times;
+        [dt.delayed_post_at, dt.unlock_at, dt.lock_at] = self.times.map(|t| t.map(Into::into));
     }
 }
 
@@ -1536,7 +1536,7 @@ pub async fn teacher_todo_and_coming_up_in(
     // Filter submitting_rows by DA visibility + compute per-assignment metadata via AssignmentView
     let mut grading_counts: HashMap<i64, i64> = HashMap::new();
     let mut asg_due_label: HashMap<i64, String> = HashMap::new();
-    let mut upcoming_asg_list: Vec<(i64, chrono::NaiveDateTime, String, i64, Option<f64>, Option<String>)> = Vec::new();
+    let mut upcoming_asg_list: Vec<(i64, crate::time_parse::WideTime, String, i64, Option<f64>, Option<String>)> = Vec::new();
     let mut course_short_names: HashMap<i64, String> = HashMap::new();
     let mut all_sn_cids: Vec<i64> = cids.to_vec();
     all_sn_cids.extend(uc_cids.iter().copied());
@@ -1607,7 +1607,7 @@ pub async fn teacher_todo_and_coming_up_in(
                             a.due_at
                         };
                         let lbl = match due {
-                            Some(dt) => event_string(dt),
+                            Some(dt) => crate::i18n::datetime_string_event(locale, dt.with_clock(zone.utc_to_local(dt.representative)), zone.utc_to_local(now)),
                             None => "No Due Date".to_string(),
                         };
                         dlbl.insert(aid, lbl);
@@ -1628,7 +1628,7 @@ pub async fn teacher_todo_and_coming_up_in(
                         continue;
                     }
                     let due = match assignment_dates.get(&aid) {
-                        Some(date) => Some(*date),
+                        Some(date) => Some((*date).into()),
                         None => super::activity::upcoming_due(&av, a, me, now, end_at)?,
                     };
                     let Some(due) = due else {
@@ -1891,7 +1891,7 @@ pub async fn teacher_todo_and_coming_up_in(
         },
         Asg {
             id: i64,
-            due_at: chrono::NaiveDateTime,
+            due_at: crate::time_parse::WideTime,
             title: String,
             course_id: i64,
             ctx_name: String,
@@ -1972,7 +1972,7 @@ pub async fn teacher_todo_and_coming_up_in(
         let due_label = asg_due_label
             .get(&aid)
             .cloned()
-            .unwrap_or_else(|| event_string(due));
+            .unwrap_or_else(|| crate::i18n::datetime_string_event(locale, due.with_clock(zone.utc_to_local(due.representative)), zone.utc_to_local(now)));
         let grade = match (my_grades.get(&aid), arows_opt.as_ref().and_then(|ar| ar.assignments.get(&aid))) {
             (Some((g, ws)), Some(a)) if !a.muted => {
                 format_readable_grade(g.as_deref(), ws, a.grading_type.as_deref(), pp)
@@ -1994,11 +1994,11 @@ pub async fn teacher_todo_and_coming_up_in(
     up_items.sort_by(|a, b| {
         let ka = match a {
             UpcomingItem::Cal { start_at, title, .. } => (*start_at, title.to_lowercase()),
-            UpcomingItem::Asg { due_at, title, .. } => (crate::time_parse::WideTime::from(*due_at), title.to_lowercase()),
+            UpcomingItem::Asg { due_at, title, .. } => (*due_at, title.to_lowercase()),
         };
         let kb = match b {
             UpcomingItem::Cal { start_at, title, .. } => (*start_at, title.to_lowercase()),
-            UpcomingItem::Asg { due_at, title, .. } => (crate::time_parse::WideTime::from(*due_at), title.to_lowercase()),
+            UpcomingItem::Asg { due_at, title, .. } => (*due_at, title.to_lowercase()),
         };
         ka.cmp(&kb)
     });

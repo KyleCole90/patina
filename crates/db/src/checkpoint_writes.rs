@@ -1,7 +1,7 @@
 //! Writes `Checkpoints::DiscussionCheckpointCreatorService` makes for a
 //! discussion checkpoint (a `SubAssignment` of a graded topic's assignment).
 
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::NaiveDateTime;
 use sqlx::{Error, PgPool};
 
 /// The checkpoint's own attributes; the rest it inherits from the parent
@@ -10,11 +10,11 @@ pub struct NewCheckpoint<'a> {
     pub parent_id: i64,
     pub tag: &'a str,
     pub points_possible: Option<f64>,
-    pub due_at: Option<NaiveDateTime>,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub due_at: Option<crate::civil_date::WideTime>,
+    pub unlock_at: Option<crate::civil_date::WideTime>,
+    pub lock_at: Option<crate::civil_date::WideTime>,
     pub all_day: bool,
-    pub all_day_date: Option<NaiveDate>,
+    pub all_day_date: Option<crate::civil_date::CivilDate>,
     pub lti_context_id: &'a str,
     pub only_visible_to_overrides: bool,
     pub now: NaiveDateTime,
@@ -63,7 +63,7 @@ pub async fn insert_due_date_smart_alert(
     pool: &PgPool,
     context_type: &str,
     context_id: i64,
-    due_at: NaiveDateTime,
+    due_at: crate::civil_date::WideTime,
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
@@ -127,15 +127,15 @@ pub struct CheckpointPair {
     pub p_title: Option<String>,
     pub c_workflow_state: String,
     pub p_workflow_state: String,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
-    pub p_unlock_at: Option<NaiveDateTime>,
-    pub p_lock_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<crate::civil_date::WideTime>,
+    pub lock_at: Option<crate::civil_date::WideTime>,
+    pub p_unlock_at: Option<crate::civil_date::WideTime>,
+    pub p_lock_at: Option<crate::civil_date::WideTime>,
     pub points_possible: Option<f64>,
-    pub due_at: Option<NaiveDateTime>,
+    pub due_at: Option<crate::civil_date::WideTime>,
     pub only_visible_to_overrides: bool,
     pub all_day: bool,
-    pub all_day_date: Option<NaiveDate>,
+    pub all_day_date: Option<crate::civil_date::CivilDate>,
 }
 
 pub async fn checkpoint_pair(pool: &PgPool, parent_id: i64, tag: &str) -> Result<Option<CheckpointPair>, Error> {
@@ -178,10 +178,10 @@ pub struct CheckpointChanges {
     pub submission_types: Option<Option<String>>,
     pub title: Option<Option<String>>,
     pub workflow_state: Option<String>,
-    pub unlock_at: Option<Option<NaiveDateTime>>,
-    pub lock_at: Option<Option<NaiveDateTime>>,
+    pub unlock_at: Option<Option<crate::civil_date::WideTime>>,
+    pub lock_at: Option<Option<crate::civil_date::WideTime>>,
     pub points_possible: Option<Option<f64>>,
-    pub due_at: Option<(Option<NaiveDateTime>, bool, Option<NaiveDate>)>,
+    pub due_at: Option<(Option<crate::civil_date::WideTime>, bool, Option<crate::civil_date::CivilDate>)>,
     pub only_visible_to_overrides: Option<bool>,
 }
 
@@ -235,7 +235,7 @@ pub async fn update_checkpoint(pool: &PgPool, id: i64, ch: &CheckpointChanges, n
 }
 
 /// The due date reminder follows the due date (`update_due_date_smart_alerts`).
-pub async fn update_smart_alert(pool: &PgPool, alert_id: i64, due_at: Option<NaiveDateTime>, now: NaiveDateTime) -> Result<(), Error> {
+pub async fn update_smart_alert(pool: &PgPool, alert_id: i64, due_at: Option<crate::civil_date::WideTime>, now: NaiveDateTime) -> Result<(), Error> {
     match due_at {
         Some(d) => sqlx::query("UPDATE scheduled_smart_alerts SET due_at = $2, updated_at = $3 WHERE id = $1")
             .bind(alert_id)
@@ -259,11 +259,11 @@ pub struct CheckpointOverrideRow<'a> {
     pub set_type: &'a str,
     pub set_id: Option<i64>,
     pub title: &'a str,
-    pub due_at: Option<NaiveDateTime>,
+    pub due_at: Option<crate::civil_date::WideTime>,
     pub all_day: Option<bool>,
-    pub all_day_date: Option<NaiveDate>,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub all_day_date: Option<crate::civil_date::CivilDate>,
+    pub unlock_at: Option<crate::civil_date::WideTime>,
+    pub lock_at: Option<crate::civil_date::WideTime>,
     /// due, unlock and lock `*_overridden`
     pub overridden: [bool; 3],
     pub unassign_item: bool,
@@ -387,7 +387,7 @@ pub async fn active_section_name(pool: &PgPool, course_id: i64, section_id: i64)
 pub async fn upsert_override_smart_alert(
     pool: &PgPool,
     override_id: i64,
-    due_at: NaiveDateTime,
+    due_at: crate::civil_date::WideTime,
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
@@ -498,8 +498,8 @@ pub async fn soft_delete_override(
 pub async fn parent_checkpoint_fields(
     pool: &PgPool,
     parent_id: i64,
-) -> Result<(Option<bool>, bool, Option<NaiveDateTime>, bool, Option<NaiveDate>), Error> {
-    let r: (Option<bool>, Option<bool>, Option<NaiveDateTime>, Option<bool>, Option<NaiveDate>) = sqlx::query_as(
+) -> Result<(Option<bool>, bool, Option<crate::civil_date::WideTime>, bool, Option<crate::civil_date::CivilDate>), Error> {
+    let r: (Option<bool>, Option<bool>, Option<crate::civil_date::WideTime>, Option<bool>, Option<crate::civil_date::CivilDate>) = sqlx::query_as(
         "SELECT only_visible_to_overrides, has_sub_assignments, due_at, all_day, all_day_date FROM assignments WHERE id = $1",
     )
     .bind(parent_id)
@@ -514,7 +514,7 @@ pub async fn update_checkpoint_parent(
     parent_id: i64,
     only_visible: bool,
     all_day: bool,
-    all_day_date: Option<NaiveDate>,
+    all_day_date: Option<crate::civil_date::CivilDate>,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
     sqlx::query(
@@ -579,13 +579,13 @@ pub struct OverrideDates {
     pub set_id: Option<i64>,
     pub workflow_state: String,
     pub parent_override_id: Option<i64>,
-    pub due_at: Option<NaiveDateTime>,
+    pub due_at: Option<crate::civil_date::WideTime>,
     pub due_at_overridden: bool,
     pub all_day: Option<bool>,
-    pub all_day_date: Option<NaiveDate>,
-    pub unlock_at: Option<NaiveDateTime>,
+    pub all_day_date: Option<crate::civil_date::CivilDate>,
+    pub unlock_at: Option<crate::civil_date::WideTime>,
     pub unlock_at_overridden: bool,
-    pub lock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<crate::civil_date::WideTime>,
     pub lock_at_overridden: bool,
     pub assignment_version: Option<i32>,
 }
@@ -655,11 +655,11 @@ pub async fn update_override_dates(
     pool: &PgPool,
     id: i64,
     overridden: [bool; 3],
-    due_at: Option<NaiveDateTime>,
+    due_at: Option<crate::civil_date::WideTime>,
     all_day: bool,
-    all_day_date: Option<NaiveDate>,
-    unlock_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+    all_day_date: Option<crate::civil_date::CivilDate>,
+    unlock_at: Option<crate::civil_date::WideTime>,
+    lock_at: Option<crate::civil_date::WideTime>,
     assignment_version: i32,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
@@ -711,8 +711,8 @@ pub async fn topic_checkpoint_context(pool: &PgPool, topic_id: i64, parent_id: i
 pub async fn set_parent_availability(
     pool: &PgPool,
     parent_id: i64,
-    unlock_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+    unlock_at: Option<crate::civil_date::WideTime>,
+    lock_at: Option<crate::civil_date::WideTime>,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
     sqlx::query("UPDATE assignments SET unlock_at = $2, lock_at = $3, updated_at = $4 WHERE id = $1")
@@ -723,4 +723,19 @@ pub async fn set_parent_availability(
         .execute(pool)
         .await
         .map(drop)
+}
+
+pub async fn rename_override(pool: &PgPool, id: i64, title: &str, now: NaiveDateTime) -> Result<(), Error> {
+    sqlx::query(
+        "WITH changed AS (
+             UPDATE assignment_overrides SET title = $2, updated_at = $3 WHERE id = $1
+             RETURNING assignment_id
+         ) UPDATE assignments SET updated_at = $3 WHERE id IN (SELECT assignment_id FROM changed)",
+    )
+    .bind(id)
+    .bind(title)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
 }

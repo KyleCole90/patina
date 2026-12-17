@@ -522,11 +522,11 @@ pub struct AssignmentWriteMeta {
     pub submission_types: Option<String>,
     pub workflow_state: String,
     pub position: Option<i32>,
-    pub due_at: Option<NaiveDateTime>,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub due_at: Option<crate::civil_date::WideTime>,
+    pub unlock_at: Option<crate::civil_date::WideTime>,
+    pub lock_at: Option<crate::civil_date::WideTime>,
     pub all_day: bool,
-    pub all_day_date: Option<NaiveDate>,
+    pub all_day_date: Option<crate::civil_date::CivilDate>,
     pub only_visible_to_overrides: bool,
     pub omit_from_final_grade: bool,
     pub hide_in_gradebook: bool,
@@ -534,7 +534,7 @@ pub struct AssignmentWriteMeta {
     pub peer_reviews: bool,
     pub automatic_peer_reviews: bool,
     pub peer_review_count: Option<i32>,
-    pub peer_reviews_due_at: Option<NaiveDateTime>,
+    pub peer_reviews_due_at: Option<crate::civil_date::WideTime>,
     pub peer_reviews_assigned: bool,
     pub intra_group_peer_reviews: bool,
     pub anonymous_peer_reviews: bool,
@@ -880,11 +880,11 @@ pub struct NewAssignmentRow<'a, G = i64, P = i32> {
     pub grading_standard_id: Option<i64>,
     pub submission_types: &'a str,
     pub workflow_state: &'a str,
-    pub due_at: Option<NaiveDateTime>,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub due_at: Option<crate::civil_date::WideTime>,
+    pub unlock_at: Option<crate::civil_date::WideTime>,
+    pub lock_at: Option<crate::civil_date::WideTime>,
     pub all_day: bool,
-    pub all_day_date: Option<NaiveDate>,
+    pub all_day_date: Option<crate::civil_date::CivilDate>,
     pub only_visible_to_overrides: bool,
     pub omit_from_final_grade: bool,
     pub hide_in_gradebook: bool,
@@ -892,7 +892,7 @@ pub struct NewAssignmentRow<'a, G = i64, P = i32> {
     pub peer_reviews: bool,
     pub automatic_peer_reviews: bool,
     pub peer_review_count: i32,
-    pub peer_reviews_due_at: Option<NaiveDateTime>,
+    pub peer_reviews_due_at: Option<crate::civil_date::WideTime>,
     pub intra_group_peer_reviews: bool,
     pub anonymous_peer_reviews: bool,
     pub group_category_id: Option<i64>,
@@ -1013,11 +1013,11 @@ pub struct UpdateAssignmentRow<'a> {
     pub submission_types: &'a str,
     pub annotatable_attachment_id: Option<i64>,
     pub workflow_state: &'a str,
-    pub due_at: Option<NaiveDateTime>,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub due_at: Option<crate::civil_date::WideTime>,
+    pub unlock_at: Option<crate::civil_date::WideTime>,
+    pub lock_at: Option<crate::civil_date::WideTime>,
     pub all_day: bool,
-    pub all_day_date: Option<NaiveDate>,
+    pub all_day_date: Option<crate::civil_date::CivilDate>,
     pub only_visible_to_overrides: bool,
     pub omit_from_final_grade: bool,
     pub hide_in_gradebook: bool,
@@ -1025,7 +1025,7 @@ pub struct UpdateAssignmentRow<'a> {
     pub peer_reviews: bool,
     pub automatic_peer_reviews: bool,
     pub peer_review_count: Option<i32>,
-    pub peer_reviews_due_at: Option<NaiveDateTime>,
+    pub peer_reviews_due_at: Option<crate::civil_date::WideTime>,
     pub intra_group_peer_reviews: bool,
     pub anonymous_peer_reviews: bool,
     pub group_category_id: Option<i64>,
@@ -2214,8 +2214,8 @@ pub struct WikiPageDatesRow {
     pub wiki_id: i64,
     pub context_id: i64,
     pub assignment_id: Option<i64>,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<crate::civil_date::WideTime>,
+    pub lock_at: Option<crate::civil_date::WideTime>,
     pub only_visible_to_overrides: bool,
     pub workflow_state: String,
     pub url: Option<String>,
@@ -2292,9 +2292,9 @@ pub struct DiscussionTopicDatesRow {
     pub context_id: i64,
     pub assignment_id: Option<i64>,
     pub group_category_id: Option<i64>,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub delayed_post_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<crate::civil_date::WideTime>,
+    pub delayed_post_at: Option<crate::civil_date::WideTime>,
+    pub lock_at: Option<crate::civil_date::WideTime>,
     pub only_visible_to_overrides: bool,
     pub is_section_specific: bool,
     pub workflow_state: String,
@@ -2350,9 +2350,9 @@ pub struct QuizDatesRow {
     pub id: i64,
     pub context_id: i64,
     pub assignment_id: Option<i64>,
-    pub due_at: Option<NaiveDateTime>,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub due_at: Option<crate::civil_date::WideTime>,
+    pub unlock_at: Option<crate::civil_date::WideTime>,
+    pub lock_at: Option<crate::civil_date::WideTime>,
     pub only_visible_to_overrides: bool,
     pub workflow_state: String,
     pub migration_id: Option<String>,
@@ -2531,8 +2531,8 @@ pub async fn groups_by_ids(
 pub async fn update_wiki_page_dates(
     pool: &PgPool,
     page_id: i64,
-    unlock_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+    unlock_at: Option<crate::civil_date::WideTime>,
+    lock_at: Option<crate::civil_date::WideTime>,
     only_visible_to_overrides: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
@@ -2555,8 +2555,8 @@ pub async fn update_wiki_page_dates(
 pub async fn update_discussion_topic_dates(
     pool: &PgPool,
     topic_id: i64,
-    unlock_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+    unlock_at: Option<crate::civil_date::WideTime>,
+    lock_at: Option<crate::civil_date::WideTime>,
     only_visible_to_overrides: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
@@ -3137,11 +3137,11 @@ pub async fn set_assignment_time_zone_edited(pool: &PgPool, assignment_id: i64, 
 pub async fn update_assignment_dates_only(
     pool: &PgPool,
     assignment_id: i64,
-    due_at: Option<NaiveDateTime>,
-    unlock_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+    due_at: Option<impl Into<crate::civil_date::WideTime>>,
+    unlock_at: Option<impl Into<crate::civil_date::WideTime>>,
+    lock_at: Option<impl Into<crate::civil_date::WideTime>>,
     all_day: bool,
-    all_day_date: Option<NaiveDate>,
+    all_day_date: Option<impl Into<crate::civil_date::CivilDate>>,
     only_visible_to_overrides: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
@@ -3152,11 +3152,11 @@ pub async fn update_assignment_dates_only(
            updated_at = $7 \
          WHERE id = $8",
     )
-    .bind(due_at)
-    .bind(unlock_at)
-    .bind(lock_at)
+    .bind(due_at.map(Into::into))
+    .bind(unlock_at.map(Into::into))
+    .bind(lock_at.map(Into::into))
     .bind(all_day)
-    .bind(all_day_date)
+    .bind(all_day_date.map(Into::into))
     .bind(only_visible_to_overrides)
     .bind(now)
     .bind(assignment_id)
@@ -3170,12 +3170,13 @@ pub async fn update_quiz_dates_only(
     pool: &PgPool,
     quiz_id: i64,
     assignment_id: Option<i64>,
-    due_at: Option<NaiveDateTime>,
-    unlock_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+    due_at: Option<crate::civil_date::WideTime>,
+    unlock_at: Option<crate::civil_date::WideTime>,
+    lock_at: Option<crate::civil_date::WideTime>,
     only_visible_to_overrides: bool,
     leading: &[&str],
     now: NaiveDateTime,
+    in_zone: impl FnOnce(&mut crate::assignment_versions::RowAttrs),
 ) -> Result<(), sqlx::Error> {
     let before = crate::quiz_versions::snapshot(pool, quiz_id).await?;
     let mut tx = pool.begin().await?;
@@ -3212,12 +3213,7 @@ pub async fn update_quiz_dates_only(
     }
     tx.commit().await?;
     // `quiz.update!(params)`: `set_defaults` + `simply_versioned` with Rails' attribute key order
-    crate::quiz_versions::set_last_assignment_id(pool, &before).await?;
-    let after = crate::quiz_versions::snapshot(pool, quiz_id).await?;
-    if !before.same_except_updated_at(&after) {
-        let yaml = after.version_yaml(leading);
-        crate::quizzes_store::insert_quiz_version(pool, quiz_id, &yaml, now).await?;
-    }
+    crate::quiz_versions::after_save_in_zone(pool, Some(&before), quiz_id, now, leading, in_zone).await?;
     Ok(())
 }
 
@@ -4326,7 +4322,7 @@ pub struct PeerReviewSubFullRow {
     pub peer_reviews: bool,
     pub automatic_peer_reviews: bool,
     pub peer_review_count: Option<i32>,
-    pub peer_reviews_due_at: Option<NaiveDateTime>,
+    pub peer_reviews_due_at: Option<crate::civil_date::WideTime>,
     pub peer_reviews_assigned: bool,
     pub intra_group_peer_reviews: bool,
     pub anonymous_peer_reviews: bool,
@@ -4378,7 +4374,7 @@ pub struct NewPeerReviewSubRow<'a> {
     pub peer_reviews: bool,
     pub automatic_peer_reviews: bool,
     pub peer_review_count: Option<i32>,
-    pub peer_reviews_due_at: Option<NaiveDateTime>,
+    pub peer_reviews_due_at: Option<crate::civil_date::WideTime>,
     pub peer_reviews_assigned: bool,
     pub intra_group_peer_reviews: bool,
     pub anonymous_peer_reviews: bool,
@@ -4494,7 +4490,7 @@ pub struct UpdatePeerReviewSubRow<'a> {
     pub peer_reviews: bool,
     pub automatic_peer_reviews: bool,
     pub peer_review_count: Option<i32>,
-    pub peer_reviews_due_at: Option<NaiveDateTime>,
+    pub peer_reviews_due_at: Option<crate::civil_date::WideTime>,
     pub peer_reviews_assigned: bool,
     pub intra_group_peer_reviews: bool,
     pub anonymous_peer_reviews: bool,

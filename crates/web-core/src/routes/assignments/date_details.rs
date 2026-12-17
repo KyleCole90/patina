@@ -14,7 +14,7 @@ use chrono::NaiveDateTime;
 use serde_json::{Value, json};
 
 use super::super::courses::{Outcome, english, english_context, find_course, require_user, unauthorized};
-use super::{CwPerm, all_day_interpretation, param_to_bool, parse_id, strip_json};
+use super::{CwPerm, param_to_bool, parse_id, strip_json};
 use crate::api::{ApiError, Call, Fallback, Param};
 
 /// `update_ungraded_discussion`: the date details update for a topic with only
@@ -169,7 +169,7 @@ pub async fn apply_quiz_override_batch(
         for save in saves {
             let due = overrides.iter().find(|ov| ov.id == save.id).and_then(|ov| ov.due_at);
             if let Some(d) = due.filter(|d| *d > now && asg.workflow_state == "published") {
-                canvas_db::checkpoint_writes::upsert_override_smart_alert(pool, save.id, d, root_account_id, now).await?;
+                canvas_db::checkpoint_writes::upsert_override_smart_alert(pool, save.id, d.into(), root_account_id, now).await?;
             } else {
                 canvas_db::checkpoint_writes::delete_override_smart_alert(pool, save.id).await?;
             }
@@ -253,7 +253,7 @@ pub async fn update_assignment_inner(
     course: &canvas_db::serializer_rows::Course,
     asg_id: i64,
     target: DateTarget,
-) -> Result<(Response, Option<NaiveDateTime>, Option<NaiveDateTime>), Fallback> {
+) -> Result<(Response, Option<crate::time_parse::WideTime>, Option<crate::time_parse::WideTime>), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let Some(existing) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
         return Ok((call.error(ApiError::NotFound), None, None));
@@ -339,7 +339,7 @@ pub async fn update_assignment_inner(
     {
         return Ok((call.enc.render(StatusCode::BAD_REQUEST, errors), None, None));
     }
-    let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Result<Option<NaiveDateTime>, Fallback> {
+    let parse_dt = |key: &str, cur: Option<crate::time_parse::WideTime>| -> Result<Option<crate::time_parse::WideTime>, Fallback> {
         if !call.params.has(key) {
             return Ok(cur);
         }
@@ -347,25 +347,17 @@ pub async fn update_assignment_inner(
             None | Some(Param::Null) => Ok(None),
             Some(p) => match p.text() {
                 None | Some("") => Ok(None),
-                Some(s) => Ok(super::parse_api_time(&zone, s, now)),
+                Some(s) => Ok(super::parse_api_time(&zone, s, now).map(Into::into)),
             },
         }
     };
     // a changed value at midnight in `Time.zone` becomes `fancy_midnight`;
     // the columns keep microseconds
-    let assigned = |mem: Option<NaiveDateTime>, cur: Option<NaiveDateTime>, fancy: bool| {
-        if mem.map(super::micros) == cur {
-            cur
-        } else if fancy {
-            mem.map(|d| zone.local_to_utc(super::fancy_midnight_mem(zone.utc_to_local(d))))
-        } else {
-            mem
-        }
-    };
+    let assigned = |mem, cur, fancy| super::api_crud::assigned_wide_date(&zone, mem, cur, fancy);
     let due_mem = assigned(parse_dt("due_at", existing.due_at)?, existing.due_at, true);
     let unlock_mem = assigned(parse_dt("unlock_at", existing.unlock_at)?, existing.unlock_at, false);
     let lock_mem = assigned(parse_dt("lock_at", existing.lock_at)?, existing.lock_at, true);
-    let (new_due, new_unlock, new_lock) = (due_mem.map(super::micros), unlock_mem.map(super::micros), lock_mem.map(super::micros));
+    let (new_due, new_unlock, new_lock) = (due_mem.map(super::api_crud::wide_micros), unlock_mem.map(super::api_crud::wide_micros), lock_mem.map(super::api_crud::wide_micros));
     // `assignment_editable_fields_valid?`: of the permitted dates, a constrained
     // user can't move the availability of an assignment due in a closed grading period
     let gradeable = !matches!(existing.submission_types.as_deref().unwrap_or("none"), "not_graded" | "wiki_page");
@@ -557,8 +549,8 @@ pub async fn update_assignment_inner(
     let note = crate::notifications::AssignmentNote::DueDateChanged;
     let broadcast = notifications_exist && cmeta.workflow_state == "available"
         && existing.workflow_state == "published"
-        && existing.due_at.map(|d| d.and_utc().timestamp().div_euclid(60))
-            != new_due.map(|d| d.and_utc().timestamp().div_euclid(60))
+        && existing.due_at.map(|d| d.unix_seconds().div_euclid(60))
+            != new_due.map(|d| d.unix_seconds().div_euclid(60))
         && canvas_db::quizzes_store::course_active_now(pool, course.id, now).await?
         && super::api_crud::preflight_note(pool, course, note, now).await?;
 
@@ -591,9 +583,9 @@ pub async fn update_assignment_inner(
     let pre_attrs = canvas_db::assignment_versions::load_attrs(pool, asg_id)
         .await?;
     let pre_override_stamps = canvas_db::assignment_versions::override_stamps(pool, asg_id).await?;
-    let (all_day, all_day_date) = all_day_interpretation(
-        new_due.map(|d| edited_zone.utc_to_local(d)),
-        existing.due_at.map(|d| edited_zone.utc_to_local(d)),
+    let (all_day, all_day_date) = super::wide_all_day(
+        new_due.map(|d| d.with_clock(edited_zone.utc_to_local(d.representative))),
+        existing.due_at.map(|d| d.with_clock(edited_zone.utc_to_local(d.representative))),
         existing.all_day,
         existing.all_day_date,
     );
@@ -886,7 +878,7 @@ pub async fn update_discussion_action(
         return Ok(unauthorized(&call));
     }
 
-    let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Option<NaiveDateTime> {
+    let parse_dt = |key: &str, cur: Option<crate::time_parse::WideTime>| -> Option<crate::time_parse::WideTime> {
         if !call.params.has(key) {
             return cur;
         }
@@ -894,7 +886,7 @@ pub async fn update_discussion_action(
             None | Some(Param::Null) => None,
             Some(p) => match p.text() {
                 None | Some("") => None,
-                Some(s) => crate::time_parse::ar_cast(&zone, s, now),
+                Some(s) => crate::time_parse::wide_ar_cast(&zone, s, now),
             },
         }
     };
@@ -953,32 +945,9 @@ pub async fn update_discussion_action(
         return Ok(call.json(serde_json::Value::Null));
     }
     store::update_discussion_topic_dates(pool, topic.id, new_unlock, new_lock, new_ov, now).await?;
-    // `DiscussionTopic#schedule_delayed_post`: enqueue `update_based_on_date` when delayed_post_at changes to non-nil
-    if new_unlock != prev_unlock {
-        if let Some(run_at) = new_unlock {
-            let default_shard_id = canvas_db::default_shard_id(pool).await?;
-            let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
-                canvas_jobs::ruby::PerformableMethod::on_record(
-                    "DiscussionTopic",
-                    topic.id,
-                    "update_based_on_date",
-                )
-                .kwargs(vec![(
-                    "for_blueprint".into(),
-                    canvas_jobs::ruby::RubyValue::Nil,
-                )])
-                .sender(canvas_jobs::ruby::Sender::SelfObject),
-            );
-            let opts = canvas_jobs::ruby::RubyOptions {
-                run_at: Some(run_at),
-                shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
-                ..canvas_jobs::ruby::RubyOptions::default()
-            };
-            let mut conn = pool.acquire().await?;
-            canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
-                .await
-                .map_err(crate::api::Fallback::after_write)?;
-        }
+    store::touch_course(pool, course.id, now).await?;
+    if new_unlock != prev_unlock && let Some(run_at) = new_unlock {
+        crate::routes::discussions::topics::enqueue_delayed_post_job(pool, topic.id, false, run_at, now).await?;
     }
     let mut mc_changed: Vec<&'static str> = Vec::new();
     if new_unlock != topic.unlock_at.or(topic.delayed_post_at) {

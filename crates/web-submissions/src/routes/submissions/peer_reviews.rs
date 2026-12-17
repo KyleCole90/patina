@@ -732,18 +732,19 @@ async fn allocate_action(
             .overrides
             .iter()
             .filter(|o| o.assignment_id == Some(asg.id))
-            .find_map(|o| o.due_at)
+            .find_map(|o| o.due_at).map(crate::time_parse::WideTime::from)
             .or(parent_a.due_at);
         let pr_ovs = canvas_db::assignments_store::all_active_overrides_for_assignment(pool, pr_sub.id).await?;
         let eff_pr_unlock = pr_ovs.iter().find_map(|o| o.unlock_at).or(pr_sub.unlock_at);
         let eff_pr_lock = pr_ovs.iter().find_map(|o| o.lock_at).or(pr_sub.lock_at);
-        let start_date = eff_pr_unlock.or(eff_parent_due);
-        if let Some(d) = start_date.filter(|&d| d > now) {
+        let start_date = eff_pr_unlock.map(Into::into).or(eff_parent_due);
+        if let Some(d) = start_date.filter(|&d| d > now.into()) {
             let (user_tz, root_tz) =
                 canvas_db::gradebook_rows::user_and_root_time_zones(pool, viewer, ctx.course.root_account_id).await?;
             let chosen = user_tz.as_deref().filter(|z| !z.trim().is_empty()).or(root_tz.as_deref());
             let tz = crate::routes::calendar::tz::CalTz::for_request(user_tz.as_deref(), root_tz.as_deref())?;
-            let shown = fmt_twz(d, chosen, &tz);
+            let local = tz.utc_to_local(d.representative);
+            let shown = fmt_twz(d.representative, chosen, &tz).replace(&local.format("%Y").to_string(), &d.with_clock(local).iso_year());
             return Ok(call.error(ApiError::Json(
                 StatusCode::FORBIDDEN,
                 json!({ "errors": { "base": format!("Peer reviews are not available until {shown}") } }),

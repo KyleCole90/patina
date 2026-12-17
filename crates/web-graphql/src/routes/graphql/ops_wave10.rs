@@ -1200,9 +1200,9 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
                 is_announcement,
                 user_id: uid,
                 workflow_state: initial_ws.to_string(),
-                delayed_post_at,
-                unlock_at: delayed_post_at,
-                lock_at,
+                delayed_post_at: delayed_post_at.map(Into::into),
+                unlock_at: delayed_post_at.map(Into::into),
+                lock_at: lock_at.map(Into::into),
                 locked: input_locked.unwrap_or(false),
                 could_be_locked: false,
                 assignment_id: None,
@@ -1852,7 +1852,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         let unlock = assignment.unlock_at;
         if lock != lock_at || unlock != delayed_post_at {
             canvas_db::assignments_store::update_discussion_topic_dates(
-                pool, topic_id, unlock, lock, only_visible_to_overrides, now,
+                pool, topic_id, unlock.map(Into::into), lock.map(Into::into), only_visible_to_overrides, now,
             ).await.map_err(Fallback::after_write)?;
             if let Some(run_at) = unlock.filter(|_| unlock != delayed_post_at) {
                 enqueue_delayed_post_job(pool, false, topic_id, run_at, now).await.map_err(Fallback::after_write)?;
@@ -3225,9 +3225,9 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         is_announcement: topic.is_announcement(),
         user_id: topic.user_id.map(UserId),
         workflow_state: topic.workflow_state.clone(),
-        delayed_post_at: topic.delayed_post_at,
-        unlock_at: topic.unlock_at,
-        lock_at: topic.lock_at,
+        delayed_post_at: topic.delayed_post_at.map(Into::into),
+        unlock_at: topic.unlock_at.map(Into::into),
+        lock_at: topic.lock_at.map(Into::into),
         locked: topic.locked,
         could_be_locked: topic.could_be_locked,
         assignment_id: topic.assignment_id,

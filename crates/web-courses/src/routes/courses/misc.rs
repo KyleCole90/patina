@@ -1206,7 +1206,7 @@ async fn effective_due_dates_action(
     for r in rows {
         let entry = out.entry(r.assignment_id.to_string()).or_insert_with(|| Value::Object(Map::new()));
         entry[r.student_id.to_string()] = json!({
-            "due_at": r.due_at.map(iso8601),
+            "due_at": r.due_at.map(|t| t.utc_iso()),
             "grading_period_id": r.grading_period_id,
             "in_closed_grading_period": r.grading_period_id.is_some_and(|id| closed.contains(&id)),
         });

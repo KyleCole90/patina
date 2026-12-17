@@ -867,11 +867,11 @@ impl<'a> DiscussionView<'a> {
         if !t.is_announcement() {
             if let Some(aid) = t.assignment_id {
                 if let Some(a) = self.rows.assignments.assignments.get(&aid) {
-                    if a.due_at.is_some_and(|d| d > now) {
+                    if a.due_at.is_some_and(|d| d > now.into()) {
                         return false;
                     }
                 } else if let Some(a) = self.view.p.facts.coursework.assignments.get(&aid) {
-                    if a.due_at.is_some_and(|d| d > now) {
+                    if a.due_at.is_some_and(|d| d > now.into()) {
                         return false;
                     }
                 }
@@ -1006,10 +1006,10 @@ impl<'a> DiscussionView<'a> {
         };
 
         let asset_string = t.asset_string();
-        if !paced && unlock_at.is_some_and(|u| u > now) {
+        if !paced && unlock_at.is_some_and(|u| u > now.into()) {
             return Ok(Some(LockInfo {
                 asset_string,
-                unlock_at: unlock_at.map(Into::into),
+                unlock_at,
                 lock_at: None,
                 can_view: None,
                 context_module: None,
@@ -1017,11 +1017,11 @@ impl<'a> DiscussionView<'a> {
                 missing_permission: None,
             }));
         }
-        if !paced && lock_at.is_some_and(|l| l < now) {
+        if !paced && lock_at.is_some_and(|l| l < now.into()) {
             return Ok(Some(LockInfo {
                 asset_string,
                 unlock_at: None,
-                lock_at: lock_at.map(Into::into),
+                lock_at,
                 can_view: Some(true),
                 context_module: None,
                 manually_locked: None,
@@ -1166,8 +1166,8 @@ impl<'a> DiscussionView<'a> {
         if args.include_root_topic_fields {
             if let Some(rt_id) = t.root_topic_id {
                 if let Some(rf) = self.rows.root_topic_fields.get(&rt_id) {
-                    delayed_post_at = delayed_post_at.or(rf.delayed_post_at);
-                    lock_at = lock_at.or(rf.lock_at);
+                    delayed_post_at = delayed_post_at.or(rf.delayed_post_at.map(Into::into));
+                    lock_at = lock_at.or(rf.lock_at.map(Into::into));
                 }
             }
         }

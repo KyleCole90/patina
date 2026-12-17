@@ -743,7 +743,7 @@ async fn submit_first_entry(
         eula_agreement_timestamp: None,
         resource_link_lookup_uuid: None,
         annotatable_attachment_id: None,
-        effective_due_date: override_due.or(due_at),
+        effective_due_date: override_due.or(due_at).map(Into::into),
         post_manually,
         discussion_checkpoints_enabled: checkpoints,
         encryption_key: &ek,

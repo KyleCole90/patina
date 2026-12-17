@@ -160,7 +160,7 @@ async fn assignment(e: &Env<'_>, course: i64, id: i64) -> Result<(bool, Option<S
                     visible,
                     av.overridden_dates_for(row, viewer)
                         .2
-                        .map(super::format_time),
+                        .map(|t| t.utc_iso()),
                 ))
             })
             .await?;

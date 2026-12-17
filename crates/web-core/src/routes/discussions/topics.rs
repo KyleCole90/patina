@@ -89,7 +89,7 @@ pub async fn enqueue_delayed_post_job(
     pool: &canvas_db::PgPool,
     topic_id: i64,
     is_announcement: bool,
-    run_at: chrono::NaiveDateTime,
+    run_at: impl Into<crate::time_parse::WideTime>,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     let default_shard_id = canvas_db::default_shard_id(pool).await?;
@@ -108,12 +108,11 @@ pub async fn enqueue_delayed_post_job(
         .sender(canvas_jobs::ruby::Sender::SelfObject),
     );
     let opts = canvas_jobs::ruby::RubyOptions {
-        run_at: Some(run_at),
         shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
         ..canvas_jobs::ruby::RubyOptions::default()
     };
     let mut conn = pool.acquire().await?;
-    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+    canvas_jobs::ruby::enqueue_at(&mut conn, &job, &opts, run_at.into(), now)
         .await
         .map_err(Fallback::after_write)?;
     Ok(())

@@ -2166,8 +2166,8 @@ pub enum AssignmentNote {
     /// links to the parent and displays both checkpoint dates.
     CheckpointsCreated {
         parent_id: i64,
-        topic_due: Option<chrono::NaiveDateTime>,
-        entry_due: Option<chrono::NaiveDateTime>,
+        topic_due: Option<crate::time_parse::WideTime>,
+        entry_due: Option<crate::time_parse::WideTime>,
         replies: i32,
     },
     Changed,
@@ -2202,7 +2202,7 @@ pub struct AssignmentBroadcast {
     acct_locale: Option<String>,
     root_account_id: i64,
     /// `filter_asset_by_recipient`'s `overridden_for(user)` due dates
-    due_by_user: std::collections::HashMap<i64, Option<chrono::NaiveDateTime>>,
+    due_by_user: std::collections::HashMap<i64, Option<crate::time_parse::WideTime>>,
     multiple_dates: std::collections::HashSet<i64>,
     /// the `AssignmentOverride` asset (id, title) of an override broadcast
     override_asset: Option<(i64, String)>,
@@ -2317,8 +2317,8 @@ impl AssignmentBroadcast {
     }
 
     /// Each recipient's `overridden_for(user).due_at`; others get the message's.
-    pub fn with_due_by_user(mut self, due: std::collections::HashMap<i64, Option<chrono::NaiveDateTime>>) -> Self {
-        self.due_by_user = due;
+    pub fn with_due_by_user(mut self, due: std::collections::HashMap<i64, Option<impl Into<crate::time_parse::WideTime>>>) -> Self {
+        self.due_by_user = due.into_iter().map(|(id, d)| (id, d.map(Into::into))).collect();
         self
     }
 
@@ -2366,7 +2366,7 @@ impl AssignmentBroadcast {
                 p.user_locales.get(&user_id).map(String::as_str),
                 self.acct_locale.as_deref(),
             );
-            let due_at = self.due_by_user.get(&user_id).map_or_else(|| a.due_at.map(Into::into), |d| d.map(Into::into));
+            let due_at = self.due_by_user.get(&user_id).map_or_else(|| a.due_at.map(Into::into), |d| *d);
             let multiple = self.multiple_dates.contains(&user_id);
             let course_name = p.nicknames.get(&user_id).unwrap_or(&self.course_name);
             renders
@@ -2445,13 +2445,7 @@ fn assignment_message(
         _ => a.assignment_id,
     };
     let link = format!("{base}/courses/{}/assignments/{link_id}", a.course_id);
-    let format_date = |d| {
-        if locale == "en" {
-            canvas_serializers::locked_for::datetime_string_event(zone.utc_to_local(d), zone.utc_to_local(now))
-        } else {
-            crate::i18n::datetime_string_event(locale, zone.utc_to_local(d), zone.utc_to_local(now))
-        }
-    };
+    let format_date = |d| notification_time(zone, d, now, locale);
     let due = a.due_at.map(|date| notification_time(zone, date, now, locale));
     let title = &a.title;
     let (subject, sum_subject, body, inner, footer_text, summary) = match note {
@@ -2491,7 +2485,7 @@ fn assignment_message(
             );
             let view_txt = crate::i18n::t_inferred(locale, "View the assignment", &[]);
             let (plain, html) = if let AssignmentNote::CheckpointsCreated { topic_due, entry_due, replies, .. } = note {
-                let date = |at: Option<chrono::NaiveDateTime>| at.map(format_date)
+                let date = |at: Option<crate::time_parse::WideTime>| at.map(format_date)
                     .unwrap_or_else(|| crate::i18n::t_inferred(locale, "No Due Date", &[]));
                 let topic = crate::i18n::t_inferred(
                     locale, "due: reply to topic: %{assignment_due_date_time}",

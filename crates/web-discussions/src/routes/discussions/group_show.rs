@@ -177,7 +177,7 @@ pub(crate) async fn group_topic_show_inner(
         && topic.user_id != Some(me)
         && !ctx.can("manage")
         && !ctx.can("read_as_admin")
-        && (topic.lock_at.is_some_and(|t| now > t) || topic.unlock_at.is_some_and(|t| t > now));
+        && (topic.lock_at.is_some_and(|t| t < now.into()) || topic.unlock_at.is_some_and(|t| t > now.into()));
     let readable = can_read && !ann_hidden_by_date;
     if !readable && !non_html {
         ddb::log_asset_access(

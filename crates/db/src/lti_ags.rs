@@ -11,8 +11,8 @@ pub struct LineItem {
     pub label: Option<String>,
     pub resource_id: Option<String>,
     pub tag: Option<String>,
-    pub start_date_time: Option<NaiveDateTime>,
-    pub end_date_time: Option<NaiveDateTime>,
+    pub start_date_time: Option<crate::civil_date::WideTime>,
+    pub end_date_time: Option<crate::civil_date::WideTime>,
     pub assignment_id: i64,
     pub client_id: Option<i64>,
     /// jsonb as text, keys in Postgres order
@@ -171,8 +171,8 @@ pub struct LineItemAttrs {
     pub label: Option<String>,
     pub tag: Option<String>,
     pub resource_id: Option<String>,
-    pub start_date_time: Option<NaiveDateTime>,
-    pub end_date_time: Option<NaiveDateTime>,
+    pub start_date_time: Option<crate::civil_date::WideTime>,
+    pub end_date_time: Option<crate::civil_date::WideTime>,
 }
 
 /// `line_item.update!(attrs)` with something changed.
@@ -1632,7 +1632,7 @@ pub async fn update_mapped_assignment(
     attrs: &LineItemAttrs,
     points: Option<f64>,
     all_day: bool,
-    all_day_date: Option<chrono::NaiveDate>,
+    all_day_date: Option<crate::civil_date::CivilDate>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(

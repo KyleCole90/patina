@@ -41,7 +41,7 @@ out.merge!(tgt: tgt.id, tgt_p: tgt_p.id, other: other.id, other_p: other_p.id)
 
 course = root.courses.create!(name: "C NY", workflow_state: "available", time_zone: "America/New_York")
 course.enroll_teacher(User.find(out["sa_den"]), enrollment_state: "active")
-course.enroll_student(tgt, enrollment_state: "active")
+course.enroll_student(tgt, enrollment_state: "active") unless ENV["CASESET"] == "wide_assignments"
 course.enroll_student(other, enrollment_state: "active")
 out[:course] = course.id
 
@@ -134,5 +134,17 @@ end
 out[:la] = LiveAssessments::Assessment.create!(context: course, key: "la1", title: "LA").id
 if ENV["CASESET"] == "wide_calendar"
   PluginSetting.create!(name: "big_blue_button", settings: { domain: "bbb.example.com", secret: "test", recording_enabled: true })
+end
+if ENV["CASESET"] == "wide_assignments"
+  out[:assignment] = course.assignments.create!(title: "Wide", submission_types: "online_text_entry", workflow_state: "published").id
+  out[:survey] = course.quizzes.create!(title: "Wide", quiz_type: "survey", workflow_state: "available").id
+  out[:topic] = course.discussion_topics.create!(title: "Wide", message: "m", user: User.find(out["sa_den"])).id
+  root.enable_feature!(:discussion_checkpoints)
+  checkpoint = DiscussionTopic.create_graded_topic!(course:, title: "Checkpoints")
+  out[:checkpoint] = checkpoint.id
+  [CheckpointLabels::REPLY_TO_TOPIC, CheckpointLabels::REPLY_TO_ENTRY].each do |label|
+    Checkpoints::DiscussionCheckpointCreatorService.call(discussion_topic: checkpoint, checkpoint_label: label,
+      dates: [{ type: "everyone" }], points_possible: 5, replies_required: 2, updating_user: User.find(out["sa_den"]))
+  end
 end
 puts out.to_json

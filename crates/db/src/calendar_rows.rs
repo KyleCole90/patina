@@ -2026,7 +2026,7 @@ pub async fn active_group_categories_for_courses(
 pub struct CalendarAssignmentStub {
     pub id: i64,
     pub context_id: i64,
-    pub due_at: Option<NaiveDateTime>,
+    pub due_at: Option<crate::civil_date::WideTime>,
     pub parent_assignment_id: Option<i64>,
     pub workflow_state: String,
     pub has_sub_assignments: bool,

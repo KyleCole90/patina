@@ -681,7 +681,7 @@ pub(super) async fn update_topic_streams(
     let unpublished = mdb::unpublished_topic_ids(pool, ids).await?;
     for &id in ids {
         let Some(topic) = topics::find_topic(pool, "Course", course_id, id, true).await? else { continue };
-        if !topic.published() || topic.delayed_post_at.is_some_and(|t| t > now)
+        if !topic.published() || topic.delayed_post_at.is_some_and(|t| t > now.into())
             || topic.cloned_item_id.is_some() || (topic.root_topic_id.is_some() && topic.group_category_id.is_some())
             || unpublished.contains(&id) || topics::topic_locked_by_module(pool, id, now).await?
         {

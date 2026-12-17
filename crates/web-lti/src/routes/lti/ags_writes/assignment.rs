@@ -161,7 +161,7 @@ pub(super) async fn plan(
     let checkpoints = call.app.test_mode && super::advantage::root_flag(call, course.account_id, "discussion_checkpoints").await?;
     let mut broadcasts = Vec::new();
     if meta.workflow_state == "available" && old.workflow_state == "published" {
-        let minute = |d: chrono::NaiveDateTime| d.and_utc().timestamp().div_euclid(60);
+        let minute = |d: crate::time_parse::WideTime| d.unix_seconds().div_euclid(60);
         if active && old.due_at.map(minute) != due.map(minute) {
             let excluded = assignment_slm::participants_with_overridden_due_at(pool, course.id, id).await?;
             broadcasts.extend(notifications::plan_assignment_excluding(
@@ -185,8 +185,8 @@ impl Change {
         let due = self.attrs.end_date_time;
         let dates_changed = self.old.due_at != due || self.old.unlock_at != self.attrs.start_date_time;
         let title = self.attrs.label.as_deref().unwrap_or_default();
-        let (all_day, date) = assignments::all_day_interpretation(
-            due.map(|t| zone.utc_to_local(t)), self.old.due_at.map(|t| zone.utc_to_local(t)),
+        let (all_day, date) = assignments::wide_all_day(
+            due.map(|t| t.with_clock(zone.utc_to_local(t.representative))), self.old.due_at.map(|t| t.with_clock(zone.utc_to_local(t.representative))),
             self.old.all_day, self.old.all_day_date,
         );
         if let Some((_, plan)) = &self.linked {

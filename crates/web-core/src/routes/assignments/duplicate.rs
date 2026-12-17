@@ -189,7 +189,7 @@ pub async fn copy_assignment(
                 peer_reviews: p.peer_reviews,
                 automatic_peer_reviews: p.automatic_peer_reviews,
                 peer_review_count: p.peer_review_count,
-                peer_reviews_due_at: p.peer_reviews_due_at,
+                peer_reviews_due_at: p.peer_reviews_due_at.map(Into::into),
                 peer_reviews_assigned: p.peer_reviews_assigned,
                 intra_group_peer_reviews: p.intra_group_peer_reviews,
                 anonymous_peer_reviews: p.anonymous_peer_reviews,

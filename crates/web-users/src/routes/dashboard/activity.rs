@@ -666,7 +666,7 @@ async fn upcoming_events_action(call: Call) -> Outcome {
         let jwt_key = jwt_encryption_key()?;
 
         let course_set: HashSet<i64> = course_ids.iter().copied().collect();
-        let selected_asgs: Vec<(i64, Option<NaiveDateTime>, String)> = perm
+        let selected_asgs: Vec<(i64, Option<crate::time_parse::WideTime>, String)> = perm
             .ask(|p| {
                 let v = View {
                     p,

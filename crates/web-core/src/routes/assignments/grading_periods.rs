@@ -58,14 +58,14 @@ pub fn forbidden(call: &Call, attribute: &str, message: &str) -> Response {
 
 /// A time-zone-aware attribute's cast of a param: `Time.zone.parse`, nil for
 /// a blank, non-string, or unparseable value.
-pub fn cast_time(zone: &CalTz, p: Option<&Param>, now: NaiveDateTime) -> Result<Option<NaiveDateTime>, Fallback> {
+pub fn cast_time(zone: &CalTz, p: Option<&Param>, now: NaiveDateTime) -> Result<Option<crate::time_parse::WideTime>, Fallback> {
     let Some(raw) = p.and_then(Param::text) else {
         return Ok(None);
     };
     if raw.trim().is_empty() {
         return Ok(None);
     }
-    match crate::time_parse::chrono_zone_parse(zone, raw, now) {
+    match crate::time_parse::zone_parse(zone, raw, now) {
         Ok(Some(t)) => Ok(Some(t)),
         _ => Ok(None),
     }
@@ -78,7 +78,7 @@ pub const CHANGE_ONLY_VISIBLE: &str = "Cannot set only visible to overrides when
 /// What `grading_periods_allow_submittable_update?` reads of the saved assignment.
 pub struct Was<'a> {
     pub submission_types: Option<&'a str>,
-    pub due_at: Option<NaiveDateTime>,
+    pub due_at: Option<crate::time_parse::WideTime>,
     pub only_visible_to_overrides: bool,
 }
 
@@ -114,7 +114,7 @@ pub async fn allow_update(
         Some(p) => cast_time(zone, p, now)?,
         None => was.due_at,
     };
-    let secs = |d: Option<NaiveDateTime>| d.map_or(0, |d| d.and_utc().timestamp());
+    let secs = |d: Option<crate::time_parse::WideTime>| d.map_or(0, |d| d.unix_seconds());
     let due_changed = secs(was.due_at) != secs(due_at);
     if only_visible == was.only_visible_to_overrides && !due_changed {
         return Ok(None);
@@ -141,7 +141,7 @@ pub async fn allow_update(
 
 /// `GradingPeriod.for_date_in_course(date:, course:)`: the period holding
 /// `date`, or the last-ending period for a nil date.
-pub fn period_for_date(periods: &[canvas_db::quizzes_store::GradingPeriodRow], date: Option<NaiveDateTime>) -> Option<i64> {
+pub fn period_for_date(periods: &[canvas_db::quizzes_store::GradingPeriodRow], date: Option<impl Into<crate::time_parse::WideTime> + Copy>) -> Option<i64> {
     match date {
         None => periods.iter().max_by_key(|p| p.end_date).map(|p| p.id),
         Some(d) => periods
@@ -158,8 +158,8 @@ pub fn period_for_date(periods: &[canvas_db::quizzes_store::GradingPeriodRow], d
 pub async fn update_grading_period_grades(
     call: &Call,
     course_id: i64,
-    due_was: Option<NaiveDateTime>,
-    due_now: Option<NaiveDateTime>,
+    due_was: Option<impl Into<crate::time_parse::WideTime> + Copy>,
+    due_now: Option<impl Into<crate::time_parse::WideTime> + Copy>,
     recomputes_anyway: bool,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
@@ -170,8 +170,8 @@ pub async fn update_grading_period_grades(
 pub async fn update_for_app(
     app: &crate::AppState,
     course_id: i64,
-    due_was: Option<NaiveDateTime>,
-    due_now: Option<NaiveDateTime>,
+    due_was: Option<impl Into<crate::time_parse::WideTime> + Copy>,
+    due_now: Option<impl Into<crate::time_parse::WideTime> + Copy>,
     recomputes_anyway: bool,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {

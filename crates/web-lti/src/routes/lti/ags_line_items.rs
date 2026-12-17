@@ -115,7 +115,7 @@ pub(super) async fn serialize(
     launch_url: bool,
     zone: &CalTz,
 ) -> Result<Value, Fallback> {
-    let at = |t: Option<chrono::NaiveDateTime>| t.map_or(Value::Null, |t| json!(crate::page::env_helpers::iso8601_in(zone, t)));
+    let at = |t: Option<crate::time_parse::WideTime>| t.map_or(Value::Null, |t| json!(crate::page::env_helpers::iso8601_in(zone, t)));
     let mut h = Map::new();
     h.insert("id".into(), json!(format!("http://{host}/api/lti/courses/{raw_course_id}/line_items/{}", li.id)));
     h.insert("scoreMaximum".into(), json!(li.score_maximum));

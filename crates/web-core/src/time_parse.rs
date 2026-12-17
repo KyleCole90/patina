@@ -280,10 +280,6 @@ pub fn wide_ar_cast(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Option<Wid
     Some(t.with_clock(t.representative.with_nanosecond(nanos)?))
 }
 
-pub fn ar_cast(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Option<NaiveDateTime> {
-    wide_ar_cast(zone, s, now_utc)?.naive()
-}
-
 /// `ActiveRecord::Type::DateTime` casting a string outside an attribute (a
 /// `where` value): `Date._parse`'s fields read as UTC, no `Time.zone` and no
 /// defaults from now; nil without a year or when `Time.utc` raises.

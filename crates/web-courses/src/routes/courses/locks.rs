@@ -63,7 +63,7 @@ pub(super) async fn assignment_locks(
     // `assignment_for_user.touch_on_unlock_if_necessary`: a job for an
     // unlock inside the hour, whether or not the assignment is locked
     for (&id, (_, u)) in ids.iter().zip(&evaluated) {
-        if let Some(u) = u.filter(|&u| now < u && u < now + chrono::Duration::hours(1))
+        if let Some(u) = u.and_then(|t| t.naive()).filter(|&u| now < u && u < now + chrono::Duration::hours(1))
             && !touches.contains(&(id, u))
         {
             touches.push((id, u));

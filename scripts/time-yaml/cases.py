@@ -215,3 +215,31 @@ def wide_calendar(s):
 
 
 SETS["wide_calendar"] = wide_calendar
+
+
+def wide_assignments(s):
+    cases = []
+    c = s["course"]
+    api = f"/api/v1/courses/{c}"
+    for who, year in [("sa_den", "294275"), ("sa_den", "-0001"), ("other", "294275"), (None, "294275")]:
+        start = f"{year}-01-01T12:34:56.123456Z"
+        end = f"{year}-01-02T13:34:56.123456Z"
+
+        def add(name, path, form, method="PUT"):
+            cases.append(Case(f"{name} {year} {who}", path, who, method, JSON_H, form, True))
+
+        add("wiki dates", f"{api}/pages/{s['pg']}/date_details", {"unlock_at": start, "lock_at": end})
+        add("quiz dates", f"{api}/quizzes/{s['survey']}/date_details", {"unlock_at": start, "due_at": end})
+        add("topic dates", f"{api}/discussion_topics/{s['topic']}/date_details", {"unlock_at": start, "lock_at": end})
+        add("topic edit", f"{api}/discussion_topics/{s['topic']}",
+            {"delayed_post_at": start, "lock_at": end, "todo_date": end})
+        add("checkpoint", f"{api}/discussion_topics/{s['checkpoint']}/date_details",
+            {"reply_to_topic_due_at": start, "required_replies_due_at": end})
+        add("calendar assignment", f"/api/v1/calendar_events/assignment_{s['assignment']}",
+            {"calendar_event[start_at]": start})
+        add("web assignment", f"/courses/{c}/assignments",
+            {"assignment[name]": "Essay", "assignment[unlock_at]": start, "assignment[due_at]": end}, "POST")
+    return cases
+
+
+SETS["wide_assignments"] = wide_assignments

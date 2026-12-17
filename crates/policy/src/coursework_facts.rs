@@ -67,9 +67,9 @@ pub struct Assignment {
     pub course_id: CourseId,
     pub workflow_state: String,
     pub submission_types: Option<String>,
-    pub due_at: Option<NaiveDateTime>,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub due_at: Option<canvas_db::civil_date::WideTime>,
+    pub unlock_at: Option<canvas_db::civil_date::WideTime>,
+    pub lock_at: Option<canvas_db::civil_date::WideTime>,
     pub could_be_locked: bool,
     pub only_visible_to_overrides: bool,
     pub group_category_id: Option<i64>,
@@ -190,9 +190,9 @@ pub struct DiscussionTopic {
     pub is_announcement: bool,
     pub user_id: Option<UserId>,
     pub workflow_state: String,
-    pub delayed_post_at: Option<NaiveDateTime>,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub delayed_post_at: Option<canvas_db::civil_date::WideTime>,
+    pub unlock_at: Option<canvas_db::civil_date::WideTime>,
+    pub lock_at: Option<canvas_db::civil_date::WideTime>,
     pub locked: bool,
     pub could_be_locked: bool,
     pub assignment_id: Option<i64>,
@@ -362,9 +362,9 @@ struct AssignmentRow {
     context_id: i64,
     workflow_state: String,
     submission_types: Option<String>,
-    due_at: Option<NaiveDateTime>,
-    unlock_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+    due_at: Option<canvas_db::civil_date::WideTime>,
+    unlock_at: Option<canvas_db::civil_date::WideTime>,
+    lock_at: Option<canvas_db::civil_date::WideTime>,
     could_be_locked: Option<bool>,
     only_visible_to_overrides: bool,
     group_category_id: Option<i64>,
@@ -404,9 +404,9 @@ struct DiscussionTopicRow {
     kind: Option<String>,
     user_id: Option<i64>,
     workflow_state: String,
-    delayed_post_at: Option<NaiveDateTime>,
-    unlock_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+    delayed_post_at: Option<canvas_db::civil_date::WideTime>,
+    unlock_at: Option<canvas_db::civil_date::WideTime>,
+    lock_at: Option<canvas_db::civil_date::WideTime>,
     locked: Option<bool>,
     could_be_locked: Option<bool>,
     assignment_id: Option<i64>,
@@ -1675,17 +1675,17 @@ impl<'a> Policy<'a> {
 
     /// Computes overridden `(unlock_at, lock_at, due_at)` for an assignment or discussion topic
     /// following `AssignmentOverrideApplicator.assignment_overridden_for`.
-    pub(crate) fn overridden_dates(
+    pub(crate) fn overridden_dates<T: From<NaiveDateTime> + Copy + Ord>(
         &self,
         target: OverrideTarget,
         course: &Course,
         user: Option<UserId>,
-        base_unlock: Option<NaiveDateTime>,
-        base_lock: Option<NaiveDateTime>,
-        base_due: Option<NaiveDateTime>,
+        base_unlock: Option<T>,
+        base_lock: Option<T>,
+        base_due: Option<T>,
         only_visible_to_overrides: bool,
         group_category_id: Option<i64>,
-    ) -> (Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>) {
+    ) -> (Option<T>, Option<T>, Option<T>) {
         let Some(user) = user else {
             return (base_unlock, base_lock, base_due);
         };
@@ -1741,11 +1741,11 @@ impl<'a> Policy<'a> {
             || self.course_user_has_no_enrollments(course, user);
 
         let pick_date = |ovs: Vec<&AssignmentOverride>,
-                         base: Option<NaiveDateTime>,
+                         base: Option<T>,
                          get: fn(&AssignmentOverride) -> Option<NaiveDateTime>,
                          take_max: bool,
                          is_lock_at: bool|
-         -> Option<NaiveDateTime> {
+         -> Option<T> {
             let (nonactive, active): (Vec<_>, Vec<_>) =
                 ovs.into_iter().partition(|o| is_nonactive(o));
             let pool = if !active.is_empty() {
@@ -1777,7 +1777,7 @@ impl<'a> Policy<'a> {
                 }
             });
             match selected {
-                Some(o) if !o.unassign_item => get(o),
+                Some(o) if !o.unassign_item => get(o).map(Into::into),
                 _ => base,
             }
         };
@@ -1838,7 +1838,7 @@ impl<'a> Policy<'a> {
                     .iter()
                     .find(|o| o.set_type == "Course")
                     .and_then(|o| o.due_at);
-                let base_or_course = course_ov_due.or(base_due);
+                let base_or_course = course_ov_due.map(Into::into).or(base_due);
                 due_at = match (base_or_course, due_at) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     _ => None,

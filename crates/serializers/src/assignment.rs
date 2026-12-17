@@ -83,7 +83,7 @@ pub struct AssignmentNeed {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DueAtLabel {
     Multiple,
-    Single(Option<NaiveDateTime>),
+    Single(Option<WideTime>),
 }
 
 /// Preloaded rows for assignment, submission, assignment_group, locked_for, and avatar serializers.
@@ -1794,7 +1794,7 @@ impl AssignmentView<'_> {
                     for d in &mut dates {
                         if let Value::Object(m) = d {
                             let due = m.get("due_at").and_then(Value::as_str)
-                                .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ").ok());
+                                .and_then(parse_iso_utc);
                             let closed = date_in_closed_grading_period(due, periods, self.view.p.now());
                             m.insert("in_closed_grading_period".into(), closed.into());
                             m.insert("can_edit".into(), (can_edit && !(closed && constrained)).into());
@@ -2482,10 +2482,10 @@ impl AssignmentView<'_> {
         };
         let asset_string = format!("{asset_prefix}_{}", a.id);
 
-        if !paces && unlock_at.is_some_and(|u| u > now) {
+        if !paces && unlock_at.is_some_and(|u| u > now.into()) {
             return Ok(Some(LockInfo {
                 asset_string,
-                unlock_at: unlock_at.map(Into::into),
+                unlock_at,
                 lock_at: None,
                 can_view: None,
                 context_module: None,
@@ -2496,11 +2496,11 @@ impl AssignmentView<'_> {
         if a.could_be_locked && let Some(lock) = self.module_item_lock(a, &asset_string)? {
             return Ok(Some(lock));
         }
-        if !paces && lock_at.is_some_and(|l| l < now) {
+        if !paces && lock_at.is_some_and(|l| l < now.into()) {
             return Ok(Some(LockInfo {
                 asset_string,
                 unlock_at: None,
-                lock_at: lock_at.map(Into::into),
+                lock_at,
                 can_view: Some(true),
                 context_module: None,
                 manually_locked: None,
@@ -2652,7 +2652,7 @@ impl AssignmentView<'_> {
         &self,
         a: &adb::Assignment,
         user: Option<i64>,
-    ) -> (Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>) {
+    ) -> (Option<WideTime>, Option<WideTime>, Option<WideTime>) {
         let Some(uid) = user else {
             return (a.unlock_at, a.lock_at, a.due_at);
         };
@@ -2697,11 +2697,11 @@ impl AssignmentView<'_> {
         let now = self.view.p.now();
 
         let pick_date = |ovs: Vec<&adb::AssignmentOverride>,
-                         base: Option<NaiveDateTime>,
+                         base: Option<WideTime>,
                          get: fn(&adb::AssignmentOverride) -> Option<NaiveDateTime>,
                          take_max: bool,
                          is_lock_at: bool|
-         -> Option<NaiveDateTime> {
+         -> Option<WideTime> {
             let (nonactive, active): (Vec<_>, Vec<_>) = ovs.into_iter().partition(|o| is_nonactive(o));
             let pool = if !active.is_empty() {
                 Some(active)
@@ -2726,7 +2726,7 @@ impl AssignmentView<'_> {
                 }
             });
             match selected {
-                Some(o) if !o.unassign_item => get(o),
+                Some(o) if !o.unassign_item => get(o).map(Into::into),
                 _ => base,
             }
         };
@@ -2783,7 +2783,7 @@ impl AssignmentView<'_> {
                     .iter()
                     .find(|o| o.set_type.as_deref() == Some("Course"))
                     .and_then(|o| o.due_at);
-                let base_or_course = course_ov_due.or(a.due_at);
+                let base_or_course = course_ov_due.map(Into::into).or(a.due_at);
                 due_at = match (base_or_course, due_at) {
                     (Some(x), Some(y)) => Some(x.max(y)),
                     _ => None,
@@ -2819,9 +2819,9 @@ impl AssignmentView<'_> {
             Some(u) if self.user_has_been_admin(a.context_id, u) => {
                 let mut dates: HashSet<_> = self.overrides_for_user(a, u, &all).iter()
                     .filter(|o| o.context_module_id.is_none())
-                    .map(|o| o.due_at.map(trunc_seconds)).collect();
+                    .map(|o| o.due_at.map(|d| d.and_utc().timestamp() as i128)).collect();
                 if !a.only_visible_to_overrides {
-                    dates.insert(a.due_at.map(trunc_seconds));
+                    dates.insert(a.due_at.map(WideTime::unix_seconds));
                 }
                 dates.len() > 1
             }
@@ -2833,20 +2833,18 @@ impl AssignmentView<'_> {
         }
         let due = self.overridden_dates_for(a, uid).2.or_else(|| {
             self.overrides_for_user(a, uid?, &all).into_iter()
-                .take_while(|o| !o.unassign_item).find_map(|o| o.due_at)
+                .take_while(|o| !o.unassign_item).find_map(|o| o.due_at).map(Into::into)
         });
         Ok(DueAtLabel::Single(due))
     }
 
     /// The `due_at`s of `dates_hash_visible_to(viewer)`, in its order.
-    pub fn visible_due_dates(&self, a: &adb::Assignment) -> Result<Vec<Option<NaiveDateTime>>, ProjectionError> {
+    pub fn visible_due_dates(&self, a: &adb::Assignment) -> Result<Vec<Option<WideTime>>, ProjectionError> {
         self.dates_hash_visible_to(a)?
             .iter()
             .map(|d| match d.get("due_at").and_then(Value::as_str) {
                 None => Ok(None),
-                Some(s) => NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ")
-                    .map(Some)
-                    .map_err(|_| ProjectionError::Missing("due_at date format")),
+                Some(s) => parse_iso_utc(s).map(Some).ok_or(ProjectionError::Missing("due_at date format")),
             })
             .collect()
     }
@@ -3360,7 +3358,7 @@ impl AssignmentView<'_> {
 
         let mut everyone_overrides: Vec<Map<String, Value>> = Vec::new();
         let mut section_override_ids: Vec<i64> = Vec::new();
-        let mut result: Vec<(Option<NaiveDateTime>, Map<String, Value>)> = Vec::new();
+        let mut result: Vec<(Option<WideTime>, Map<String, Value>)> = Vec::new();
 
         // DatesOverridable#get_overridden_assignees counts duplicates
         // before dropping unassignments. Only module targets lose ties.
@@ -3434,7 +3432,7 @@ impl AssignmentView<'_> {
             if o.set_type.as_deref() == Some("Course") {
                 everyone_overrides.push(m);
             } else {
-                result.push((o.due_at, m));
+                result.push((o.due_at.map(Into::into), m));
             }
         }
 
@@ -3504,7 +3502,7 @@ impl AssignmentView<'_> {
                         m.get("id").and_then(Value::as_i64)
                     };
                     let (due, unlock, lock) = match ov_id.and_then(|id| pr_ovs_by_parent.get(&id)) {
-                        Some(po) => (po.due_at, po.unlock_at, po.lock_at),
+                        Some(po) => (po.due_at.map(Into::into), po.unlock_at.map(Into::into), po.lock_at.map(Into::into)),
                         None => (pr_sub.due_at, pr_sub.unlock_at, pr_sub.lock_at),
                     };
                     m.insert(
@@ -3584,17 +3582,17 @@ pub fn assessment_launch_url(origin: &str, course_id: i64, assignment_id: i64) -
 }
 
 /// `Api::V1::AvailabilityStatus#calculate_availability_status(unlock_at, lock_at)`.
-pub fn availability_status(
-    unlock_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+pub fn availability_status<T: Into<WideTime> + Copy>(
+    unlock_at: Option<T>,
+    lock_at: Option<T>,
     now: NaiveDateTime,
 ) -> Option<Value> {
-    if let Some(u) = unlock_at.filter(|u| *u > now) {
+    if let Some(u) = unlock_at.map(Into::into).filter(|u| *u > now.into()) {
         let mut m = Map::new();
         m.insert("status".into(), Value::String("pending".into()));
         m.insert("date".into(), time(Some(u)));
         Some(Value::Object(m))
-    } else if lock_at.is_some_and(|l| l < now) {
+    } else if lock_at.is_some_and(|l| l.into() < now.into()) {
         let mut m = Map::new();
         m.insert("status".into(), Value::String("closed".into()));
         m.insert("date".into(), Value::Null);
@@ -3636,8 +3634,13 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-fn parse_iso_utc(s: &str) -> Option<NaiveDateTime> {
-    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ").ok()
+fn parse_iso_utc(s: &str) -> Option<WideTime> {
+    // Invert the UTC strings emitted by time(), including signed years.
+    let (year, rest) = s.split_at_checked(s.len().checked_sub("-01-01T00:00:00Z".len())?)?;
+    let year = year.parse().ok()?;
+    let clock = WideTime::clock_year(year);
+    let representative = NaiveDateTime::parse_from_str(&format!("{clock:+05}{rest}"), "%Y-%m-%dT%H:%M:%SZ").ok()?;
+    Some(WideTime { year, representative })
 }
 
 pub(crate) fn simple_val_to_json(v: SimpleVal) -> Value {

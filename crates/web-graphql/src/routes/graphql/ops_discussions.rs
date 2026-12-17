@@ -785,8 +785,8 @@ async fn compute_topic_lock_info(
     topic: &ddb::DiscussionTopicFullRow,
     root_topic: Option<&ddb::DiscussionTopicFullRow>,
     assignment: Option<&ddb::DiscussionAssignmentRow>,
-    overridden_dates: Option<(Option<NaiveDateTime>, Option<NaiveDateTime>)>,
-    root_overridden_dates: Option<(Option<NaiveDateTime>, Option<NaiveDateTime>)>,
+    overridden_dates: Option<(Option<crate::time_parse::WideTime>, Option<crate::time_parse::WideTime>)>,
+    root_overridden_dates: Option<(Option<crate::time_parse::WideTime>, Option<crate::time_parse::WideTime>)>,
     course_paces_enabled: bool,
     can_read_as_admin: bool,
     now: NaiveDateTime,
@@ -798,16 +798,16 @@ async fn compute_topic_lock_info(
     let (unlock_at, lock_at) = if let Some(dates) = overridden_dates {
         dates
     } else if let Some(asgn) = assignment {
-        (asgn.unlock_at, asgn.lock_at)
+        (asgn.unlock_at.map(Into::into), asgn.lock_at.map(Into::into))
     } else {
-        (topic.effective_delayed_post_at(), topic.lock_at)
+        (topic.effective_delayed_post_at().map(Into::into), topic.lock_at.map(Into::into))
     };
 
     let asset_string = format!("discussion_topic_{}", topic.id);
-    if !course_paces_enabled && unlock_at.is_some_and(|u| u > now) {
+    if !course_paces_enabled && unlock_at.is_some_and(|u| u > now.into()) {
         return Ok(Some(LockInfo {
             asset_string,
-            unlock_at: unlock_at.map(Into::into),
+            unlock_at,
             lock_at: None,
             can_view: None,
             context_module: None,
@@ -815,11 +815,11 @@ async fn compute_topic_lock_info(
             missing_permission: None,
         }));
     }
-    if !course_paces_enabled && lock_at.is_some_and(|l| l < now) {
+    if !course_paces_enabled && lock_at.is_some_and(|l| l < now.into()) {
         return Ok(Some(LockInfo {
             asset_string,
             unlock_at: None,
-            lock_at: lock_at.map(Into::into),
+            lock_at,
             can_view: Some(true),
             context_module: None,
             manually_locked: None,
@@ -1043,7 +1043,7 @@ pub(super) fn course_conditional_release(
     }
 }
 
-type AssignmentDates = (Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>);
+type AssignmentDates = (Option<crate::time_parse::WideTime>, Option<crate::time_parse::WideTime>, Option<crate::time_parse::WideTime>);
 
 /// Read and edit queries both use AssignmentOverrideApplicator. Fetch by
 /// its ids, which may include module overrides outside the direct rows.
@@ -3010,7 +3010,7 @@ pub(super) async fn discussion_node(
                 ).await?;
                 let cp_due_at = match student.as_ref().and_then(|m| m.get(&cp.id)) {
                     Some(selected) => selected.dates.2,
-                    None => compute_checkpoint_overridden_due_at(cp, &cp_ovs),
+                    None => compute_checkpoint_overridden_due_at(cp, &cp_ovs).map(Into::into),
                 };
                 let cp_ov_nodes =
                     serialize_post_assignment_overrides(pool, &cp_ovs, with_typename).await?;
@@ -3140,7 +3140,7 @@ pub(super) async fn discussion_node(
         );
         am.insert("_id".into(), Value::String(asgn.id.to_string()));
         let (unlock_at, lock_at, due_at) =
-            student_dates.unwrap_or((asgn.unlock_at, asgn.lock_at, asgn.due_at));
+            student_dates.unwrap_or((asgn.unlock_at.map(Into::into), asgn.lock_at.map(Into::into), asgn.due_at.map(Into::into)));
         am.insert("dueAt".into(), opt_iso8601(due_at));
         am.insert("lockAt".into(), opt_iso8601(lock_at));
         am.insert("unlockAt".into(), opt_iso8601(unlock_at));
@@ -4377,7 +4377,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
                     pool, cp.id, student.as_ref(), &cp_direct, &asgn_mod_ovs, cond_release_enabled,
                 ).await?;
                 let (unlock, lock, due) = student.as_ref().and_then(|m| m.get(&cp.id))
-                    .map_or((cp.unlock_at, cp.lock_at, cp.due_at), |v| v.dates);
+                    .map_or((cp.unlock_at.map(Into::into), cp.lock_at.map(Into::into), cp.due_at.map(Into::into)), |v| v.dates);
                 let cp_ov_nodes =
                     serialize_edit_overrides(pool, &cp_ovs, ctx.course.as_ref(), with_typename)
                         .await?;
@@ -4462,7 +4462,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
             "visibleToEveryone".into(),
             Value::Bool(asgn_visible_to_everyone),
         );
-        let (unlock, lock, due) = student_dates.unwrap_or((asgn.unlock_at, asgn.lock_at, asgn.due_at));
+        let (unlock, lock, due) = student_dates.unwrap_or((asgn.unlock_at.map(Into::into), asgn.lock_at.map(Into::into), asgn.due_at.map(Into::into)));
         am.insert("dueAt".into(), opt_iso8601(due));
         am.insert("unlockAt".into(), opt_iso8601(unlock));
         am.insert("lockAt".into(), opt_iso8601(lock));
@@ -5424,8 +5424,8 @@ async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -
     let available_for_user = if can_read_as_admin {
         true
     } else {
-        let own_locked = !course_paces_enabled && own_unlock.is_some_and(|u| u > now);
-        let root_locked = !own_locked && !course_paces_enabled && root_unlock.is_some_and(|u| u > now);
+        let own_locked = !course_paces_enabled && own_unlock.is_some_and(|u| u > now.into());
+        let root_locked = !own_locked && !course_paces_enabled && root_unlock.is_some_and(|u| u > now.into());
         !(own_locked || root_locked)
     };
 

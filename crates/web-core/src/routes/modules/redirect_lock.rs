@@ -164,7 +164,7 @@ impl Eval<'_, '_> {
         Ok(!matches!(outcome, ModuleLockOutcome::Unlocked))
     }
 
-    pub async fn assignment_dates(&mut self, id: i64) -> Result<(Option<NaiveDateTime>, Option<NaiveDateTime>), Fallback> {
+    pub async fn assignment_dates(&mut self, id: i64) -> Result<(Option<crate::time_parse::WideTime>, Option<crate::time_parse::WideTime>), Fallback> {
         if !self.perm.facts.coursework.assignments.contains_key(&id) {
             let scope = CourseworkScope {
                 assignments: vec![id],
@@ -207,20 +207,20 @@ impl Eval<'_, '_> {
         let (unlock_at, lock_at) = if a.overridden {
             self.assignment_dates(id).await?
         } else {
-            (a.unlock_at, a.lock_at)
+            (a.unlock_at.map(Into::into), a.lock_at.map(Into::into))
         };
         // `touch_on_unlock_if_necessary` enqueues a job
-        if let Some(u) = unlock_at.filter(|&u| unlocks_within_the_hour(Some(u), now)) {
+        if let Some(u) = unlock_at.and_then(|t| t.naive()).filter(|&u| unlocks_within_the_hour(Some(u), now)) {
             self.touch_on_unlock.push((id, u));
         }
         let paced = self.paced();
-        if unlock_at.is_some_and(|u| u > now) && !paced {
+        if unlock_at.is_some_and(|u| u > now.into()) && !paced {
             return Ok(true);
         }
         if a.could_be_locked && self.module_locked("Assignment", id).await? {
             return Ok(true);
         }
-        if lock_at.is_some_and(|l| l < now) && !paced {
+        if lock_at.is_some_and(|l| l < now.into()) && !paced {
             return Ok(true);
         }
         // `each_submission_type`: the submittable's own lock, `skip_assignment`
@@ -324,13 +324,13 @@ impl Eval<'_, '_> {
                 .await?
                 .ok_or(Fallback::NOT_FOUND)?
         } else {
-            (t.unlock_at, t.lock_at)
+            (t.unlock_at.map(Into::into), t.lock_at.map(Into::into))
         };
         let paced = t.in_course && self.paced();
-        if unlock_at.is_some_and(|u| u > now) && !paced {
+        if unlock_at.is_some_and(|u| u > now.into()) && !paced {
             return Ok(true);
         }
-        if lock_at.is_some_and(|l| l < now) && !paced {
+        if lock_at.is_some_and(|l| l < now.into()) && !paced {
             return Ok(true);
         }
         if t.could_be_locked && self.module_locked("DiscussionTopic", id).await? {
@@ -354,25 +354,26 @@ impl Eval<'_, '_> {
             if let Some(aid) = w.assignment_id {
                 self.assignment_dates(aid).await?
             } else {
-                self.item_dates(
+                let (u, l) = self.item_dates(
                     AvailabilityItem::WikiPage(id),
                     w.unlock_at,
                     w.lock_at,
                     w.only_visible_to_overrides,
                 )
-                .await?
+                .await?;
+                (u.map(Into::into), l.map(Into::into))
             }
         } else {
-            (w.unlock_at, w.lock_at)
+            (w.unlock_at.map(Into::into), w.lock_at.map(Into::into))
         };
         let paced = self.paced();
-        if unlock_at.is_some_and(|u| u > now) && !paced {
+        if unlock_at.is_some_and(|u| u > now.into()) && !paced {
             return Ok(true);
         }
         if w.could_be_locked && self.module_locked("WikiPage", id).await? {
             return Ok(true);
         }
-        Ok(lock_at.is_some_and(|l| l < now) && !paced)
+        Ok(lock_at.is_some_and(|l| l < now.into()) && !paced)
     }
 
     /// `Attachment#locked_for?`

@@ -39,13 +39,13 @@ pub async fn wiki_can_update_user_ids(
 pub async fn wiki_page_locked_for_students(
     pool: &PgPool,
     page_id: i64,
-    lock_at: Option<NaiveDateTime>,
-    unlock_at: Option<NaiveDateTime>,
+    lock_at: Option<crate::civil_date::WideTime>,
+    unlock_at: Option<crate::civil_date::WideTime>,
     publish_at: Option<crate::civil_date::WideTime>,
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
-    if unlock_at.is_some_and(|u| u > now)
-        || lock_at.is_some_and(|l| l < now)
+    if unlock_at.is_some_and(|u| u > now.into())
+        || lock_at.is_some_and(|l| l < now.into())
         || publish_at.is_some_and(|p| p > now.into())
     {
         return Ok(true);

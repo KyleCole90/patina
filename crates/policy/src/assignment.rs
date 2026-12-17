@@ -238,10 +238,10 @@ impl<'a> Policy<'a> {
             a.group_category_id,
         );
         let paces = self.course_enable_paces(c);
-        if !paces && unlock_at.is_some_and(|t| t > self.now()) {
+        if !paces && unlock_at.is_some_and(|t| t > self.now().into()) {
             return true;
         }
-        if !paces && lock_at.is_some_and(|t| t < self.now()) {
+        if !paces && lock_at.is_some_and(|t| t < self.now().into()) {
             return true;
         }
         if a.submission_types.as_deref() == Some("discussion_topic") {
@@ -287,9 +287,9 @@ impl<'a> Policy<'a> {
         a: &Assignment,
         user: Option<UserId>,
     ) -> (
-        Option<chrono::NaiveDateTime>,
-        Option<chrono::NaiveDateTime>,
-        Option<chrono::NaiveDateTime>,
+        Option<canvas_db::civil_date::WideTime>,
+        Option<canvas_db::civil_date::WideTime>,
+        Option<canvas_db::civil_date::WideTime>,
     ) {
         self.overridden_dates(
             OverrideTarget::Assignment(a.id),

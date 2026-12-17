@@ -383,6 +383,21 @@ pub fn all_day_interpretation(
     }
 }
 
+/// Assignment#interpret_due_date keeps the local calendar date, even for
+/// a timed assignment. Preserve a previously stored flag on unchanged dates.
+pub fn wide_all_day(
+    due_at: Option<crate::time_parse::WideTime>,
+    due_at_was: Option<crate::time_parse::WideTime>,
+    all_day_was: bool,
+    date_was: Option<crate::time_parse::CivilDate>,
+) -> (bool, Option<crate::time_parse::CivilDate>) {
+    match due_at {
+        Some(d) if Some(d) == due_at_was => (all_day_was, date_was),
+        Some(d) => (d.representative.hour() == 23 && d.representative.minute() == 59, Some(d.ruby_date())),
+        None => (false, None),
+    }
+}
+
 pub fn singularize_en(name: &str) -> String {
     if let Some(stem) = name.strip_suffix("ies") {
         if stem.len() > 1 {

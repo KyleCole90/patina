@@ -97,11 +97,11 @@ async fn pair(
     let next = if !a.automatic_peer_reviews {
         None
     } else if let Some(date) = a.peer_reviews_due_at {
-        (date > now).then_some(date)
+        (date > now.into()).then_some(date)
     } else {
-        store::active_overridden_due_dates(pool, asg_id).await?.into_iter()
+        store::active_overridden_due_dates(pool, asg_id).await?.into_iter().map(crate::time_parse::WideTime::from)
             .chain(a.due_at.filter(|_| !a.only_visible_to_overrides))
-            .filter(|d| *d > now).min()
+            .filter(|d| *d > now.into()).min()
     };
     let discussion = if a.submission_types.as_deref() == Some("discussion_topic") && (a.group_category_id.is_none() || intra) {
         sdb::peer_discussion_members(pool, asg_id).await?

@@ -43,9 +43,9 @@ pub async fn copy_checkpoints(
         let input = CheckpointInput {
             tag,
             points_possible: c.points_possible,
-            due_at,
-            unlock_at,
-            lock_at,
+            due_at: due_at.map(Into::into),
+            unlock_at: unlock_at.map(Into::into),
+            lock_at: lock_at.map(Into::into),
             replies_required: required_replies,
             only_visible: false,
             overrides: vec![],

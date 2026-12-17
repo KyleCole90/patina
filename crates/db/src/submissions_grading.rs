@@ -870,7 +870,7 @@ pub struct SubmissionFullRow {
     pub attempt: Option<i32>,
     pub media_object_id: Option<i64>,
     pub turnitin_data: Option<String>,
-    pub cached_due_date: Option<NaiveDateTime>,
+    pub cached_due_date: Option<crate::civil_date::WideTime>,
     pub excused: Option<bool>,
     pub graded_anonymously: Option<bool>,
     pub late_policy_status: Option<String>,
@@ -1273,7 +1273,7 @@ impl SubmissionFullRow {
             (Yaml::Str("attempt".into()), opt_i32(self.attempt)),
             (Yaml::Str("media_object_id".into()), opt_i64(self.media_object_id)),
             (Yaml::Str("turnitin_data".into()), turnitin_val),
-            (Yaml::Str("cached_due_date".into()), opt_time(self.cached_due_date)),
+            (Yaml::Str("cached_due_date".into()), self.cached_due_date.map_or(Yaml::Nil, crate::assignment_versions::yaml_time)),
             (Yaml::Str("excused".into()), opt_bool(self.excused)),
             (Yaml::Str("graded_anonymously".into()), opt_bool(self.graded_anonymously)),
             (Yaml::Str("late_policy_status".into()), opt_str(&self.late_policy_status)),
@@ -5346,7 +5346,7 @@ pub struct SubmitHomeworkOpts<'a> {
     pub eula_agreement_timestamp: Option<&'a str>,
     pub resource_link_lookup_uuid: Option<&'a str>,
     pub annotatable_attachment_id: Option<i64>,
-    pub effective_due_date: Option<NaiveDateTime>,
+    pub effective_due_date: Option<crate::civil_date::WideTime>,
     pub post_manually: bool,
     pub discussion_checkpoints_enabled: bool,
     pub encryption_key: &'a str,
@@ -5357,7 +5357,7 @@ pub struct SubmitHomeworkResult {
     pub primary_sub_id: i64,
     pub all_sub_ids: Vec<i64>,
     pub primary_late: bool,
-    pub primary_cached_due_date: Option<NaiveDateTime>,
+    pub primary_cached_due_date: Option<crate::civil_date::WideTime>,
 }
 
 /// BroadcastPolicies::SubmissionPolicy. The group save broadcasts only

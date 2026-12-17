@@ -62,9 +62,9 @@ pub struct Saved<'a> {
     pub course_id: i64,
     pub title: &'a str,
     pub description: Option<&'a str>,
-    pub due_at: Option<NaiveDateTime>,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub due_at: Option<crate::time_parse::WideTime>,
+    pub unlock_at: Option<crate::time_parse::WideTime>,
+    pub lock_at: Option<crate::time_parse::WideTime>,
     pub points_possible: Option<f64>,
     pub assignment_group_id: Option<i64>,
     pub published: bool,
@@ -90,9 +90,9 @@ pub enum Plan {
         old_assignment_group_id: Option<i64>,
         title: String,
         description: Option<String>,
-        due_at: Option<NaiveDateTime>,
-        unlock_at: Option<NaiveDateTime>,
-        lock_at: Option<NaiveDateTime>,
+        due_at: Option<crate::time_parse::WideTime>,
+        unlock_at: Option<crate::time_parse::WideTime>,
+        lock_at: Option<crate::time_parse::WideTime>,
         points_possible: Option<f64>,
         assignment_group_id: Option<i64>,
     },
@@ -180,7 +180,7 @@ pub async fn plan_quiz(
         let pts = if !a.published && !q.is_survey() { draft_points.or(a.points_possible) } else { a.points_possible };
         ((q.workflow_state != ws).then_some(None), pts, question_count)
     };
-    let dates_diff = q.due_at != a.due_at.map(Into::into) || q.unlock_at != a.unlock_at.map(Into::into) || q.lock_at != a.lock_at.map(Into::into);
+    let dates_diff = q.due_at != a.due_at || q.unlock_at != a.unlock_at || q.lock_at != a.lock_at;
     let dates_changed = a.dates_changed && dates_diff;
     let other_changed = publication.is_some() || q.title.as_deref() != Some(a.title)
         || q.description.as_deref() != a.description

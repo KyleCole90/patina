@@ -345,8 +345,8 @@ pub async fn page_version_yaml(
         ("root_account_id", i(page.root_account_id)),
         ("publish_at", page.publish_at.map_or(YVal::Nil, yaml_time)),
         ("current_lookup_id", i(page.current_lookup_id)),
-        ("unlock_at", t(page.unlock_at)),
-        ("lock_at", t(page.lock_at)),
+        ("unlock_at", page.unlock_at.map_or(YVal::Nil, yaml_time)),
+        ("lock_at", page.lock_at.map_or(YVal::Nil, yaml_time)),
         ("only_visible_to_overrides", YVal::Bool(page.only_visible_to_overrides)),
     ]
     .into_iter()

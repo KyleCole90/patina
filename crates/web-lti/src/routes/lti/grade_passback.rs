@@ -694,7 +694,7 @@ async fn replace_result(
                 eula_agreement_timestamp: None,
                 resource_link_lookup_uuid: None,
                 annotatable_attachment_id: None,
-                effective_due_date: existing.as_ref().and_then(|s| s.cached_due_date),
+                effective_due_date: existing.as_ref().and_then(|s| s.cached_due_date).map(Into::into),
                 post_manually: asg.post_manually.unwrap_or(false),
                 discussion_checkpoints_enabled: checkpoints,
                 encryption_key: &ek,

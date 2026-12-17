@@ -16,7 +16,7 @@ use super::checkpoints::{self as cp, CheckpointInput, CheckpointOverride, REPLY_
 use super::{CwPerm, parse_iso8601_utc, unauthorized};
 use crate::api::{Call, Fallback, Param};
 
-pub type Dates = (Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>);
+pub type Dates = (Option<crate::time_parse::WideTime>, Option<crate::time_parse::WideTime>, Option<crate::time_parse::WideTime>);
 
 pub async fn update_checkpointed_topic(
     call: &Call,
@@ -110,7 +110,7 @@ pub async fn update_checkpointed_topic(
     }
     let (mut unlock_at, mut lock_at) = (parent.unlock_at, parent.lock_at);
     if let Some((entry, dp)) = inputs.iter().zip(dates_present.iter().copied()).find(|(i, _)| i.tag == REPLY_TO_ENTRY) {
-        let secs = |t: Option<NaiveDateTime>| t.map(|t| t.and_utc().timestamp());
+        let secs = |t: Option<crate::time_parse::WideTime>| t.map(|t| t.unix_seconds());
         let target_unlock = if dp[1] { entry.unlock_at } else { entry_was.p_unlock_at };
         let target_lock = if dp[2] { entry.lock_at } else { entry_was.p_lock_at };
         let unlock_changed = secs(entry_was.unlock_at) != secs(target_unlock);
@@ -133,6 +133,7 @@ pub async fn update_checkpointed_topic(
     }
     cp::finish_checkpoint_overrides_slm(call, course.id, root_account_id, parent_id, &changed_override_cps, now).await.map_err(Fallback::after_write)?;
     cdb::aggregate_checkpoint_parent(pool, parent_id).await?;
+    store::touch_course(pool, course.id, now).await?;
     store::prefer_assignment_availability_dates_on_discussion(pool, topic_id, unlock_at.is_some(), lock_at.is_some(), now).await?;
     let mut mc_changed: Vec<&'static str> = Vec::new();
     if unlock_at != parent.unlock_at {
@@ -167,8 +168,8 @@ pub async fn update_checkpointed_topic(
 pub async fn sync_parent_dates(
     pool: &canvas_db::PgPool,
     parent_id: i64,
-    unlock_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
+    unlock_at: Option<crate::time_parse::WideTime>,
+    lock_at: Option<crate::time_parse::WideTime>,
     lead: &[&str],
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
@@ -182,12 +183,12 @@ pub async fn sync_parent_dates(
 }
 
 /// `params[key]` as a time in `Time.zone`, `None` for a blank or unparseable value.
-pub fn date(p: Option<&Param>, zone: &crate::routes::calendar::tz::CalTz, now: NaiveDateTime) -> Option<NaiveDateTime> {
+pub fn date(p: Option<&Param>, zone: &crate::routes::calendar::tz::CalTz, now: NaiveDateTime) -> Option<crate::time_parse::WideTime> {
     match p {
         None | Some(Param::Null) => None,
         Some(v) => match v.text() {
             None | Some("") => None,
-            Some(s) => parse_iso8601_utc(s).or_else(|| crate::time_parse::ar_cast(zone, s, now)),
+            Some(s) => parse_iso8601_utc(s).map(Into::into).or_else(|| crate::time_parse::wide_ar_cast(zone, s, now)),
         },
     }
 }

@@ -1757,11 +1757,11 @@ pub async fn create_action_as(call: Call, raw_course: String, lang: Option<Strin
                 submission_types: Some(submission_types_str.clone()),
                 workflow_state: workflow_state.to_string(),
                 position: explicit_position,
-                due_at,
-                unlock_at,
-                lock_at,
+                due_at: due_at.map(Into::into),
+                unlock_at: unlock_at.map(Into::into),
+                lock_at: lock_at.map(Into::into),
                 all_day,
-                all_day_date,
+                all_day_date: all_day_date.map(Into::into),
                 only_visible_to_overrides: ap.get("only_visible_to_overrides").is_some_and(param_to_bool),
                 omit_from_final_grade,
                 hide_in_gradebook,
@@ -1769,7 +1769,7 @@ pub async fn create_action_as(call: Call, raw_course: String, lang: Option<Strin
                 peer_reviews,
                 automatic_peer_reviews,
                 peer_review_count: Some(peer_review_count),
-                peer_reviews_due_at,
+                peer_reviews_due_at: peer_reviews_due_at.map(Into::into),
                 peer_reviews_assigned: false,
                 intra_group_peer_reviews,
                 anonymous_peer_reviews,
@@ -1857,9 +1857,9 @@ pub async fn create_action_as(call: Call, raw_course: String, lang: Option<Strin
                 account_id: course.account_id,
                 submission_types: &submission_types_str,
                 group_category_id,
-                due_at,
-                unlock_at,
-                lock_at,
+                due_at: due_at.map(Into::into),
+                unlock_at: unlock_at.map(Into::into),
+                lock_at: lock_at.map(Into::into),
             },
             None,
             pr_parsed,
@@ -1940,11 +1940,11 @@ pub async fn create_action_as(call: Call, raw_course: String, lang: Option<Strin
             grading_standard_id,
             submission_types: &submission_types_str,
             workflow_state,
-            due_at,
-            unlock_at,
-            lock_at,
+            due_at: due_at.map(Into::into),
+            unlock_at: unlock_at.map(Into::into),
+            lock_at: lock_at.map(Into::into),
             all_day,
-            all_day_date,
+            all_day_date: all_day_date.map(Into::into),
             only_visible_to_overrides: ap.get("only_visible_to_overrides").is_some_and(param_to_bool),
             omit_from_final_grade,
             hide_in_gradebook,
@@ -1952,7 +1952,7 @@ pub async fn create_action_as(call: Call, raw_course: String, lang: Option<Strin
             peer_reviews,
             automatic_peer_reviews,
             peer_review_count,
-            peer_reviews_due_at,
+            peer_reviews_due_at: peer_reviews_due_at.map(Into::into),
             intra_group_peer_reviews,
             anonymous_peer_reviews,
             group_category_id,
@@ -2080,7 +2080,7 @@ pub async fn create_action_as(call: Call, raw_course: String, lang: Option<Strin
                 peer_reviews,
                 automatic_peer_reviews,
                 peer_review_count: Some(peer_review_count),
-                peer_reviews_due_at,
+                peer_reviews_due_at: peer_reviews_due_at.map(Into::into),
                 peer_reviews_assigned: false,
                 intra_group_peer_reviews,
                 anonymous_peer_reviews,
@@ -2105,7 +2105,7 @@ pub async fn create_action_as(call: Call, raw_course: String, lang: Option<Strin
                         pool,
                         "PeerReviewSubAssignment",
                         sub_id,
-                        d,
+                        d.into(),
                         course.root_account_id,
                         now,
                     )
@@ -2137,9 +2137,9 @@ pub async fn create_action_as(call: Call, raw_course: String, lang: Option<Strin
                 assignment_id: new_id,
                 title,
                 description,
-                due_at,
-                unlock_at,
-                lock_at,
+                due_at: due_at.map(Into::into),
+                unlock_at: unlock_at.map(Into::into),
+                lock_at: lock_at.map(Into::into),
                 points_possible,
                 assignment_group_id: group_id,
                 now,
@@ -2177,7 +2177,7 @@ pub async fn create_action_as(call: Call, raw_course: String, lang: Option<Strin
             course_id: course.id,
             assignment_id: new_id,
             title: title.to_string(),
-            due_at,
+            due_at: due_at.map(Into::into),
         };
         send_note(&call, course.root_account_id, crate::notifications::AssignmentNote::Created, &msg, create_deprioritize_nonactive)
             .await.map_err(Fallback::after_write)?;
@@ -2764,7 +2764,7 @@ pub async fn update_action_as(
         && matches!(new_workflow_state.as_str(), "duplicating" | "failed_to_duplicate");
     let mut new_workflow_state = copy_workflow(pool, &rows, asg_id, alignments, ap, new_workflow_state).await?;
 
-    let parse_opt_date_update = |key: &str, cur: Option<chrono::NaiveDateTime>| -> Result<Option<chrono::NaiveDateTime>, Fallback> {
+    let parse_opt_date_update = |key: &str, cur: Option<crate::time_parse::WideTime>| -> Result<Option<crate::time_parse::WideTime>, Fallback> {
         if !ap.contains_key(key) {
             return Ok(cur);
         }
@@ -2774,20 +2774,20 @@ pub async fn update_action_as(
                 None | Some("") => Ok(None),
                 // the calendar's `@event.update(due_at:)` casts the attribute:
                 // `Time.zone.parse`, nil where it finds no date or raises
-                Some(s) if entry == UpdateEntry::Calendar => Ok(crate::time_parse::ar_cast(&zone, s, now)),
-                Some(s) => Ok(super::parse_api_time(&zone, s, now)),
+                Some(s) if entry == UpdateEntry::Calendar => Ok(crate::time_parse::wide_ar_cast(&zone, s, now)),
+                Some(s) => Ok(super::parse_api_time(&zone, s, now).map(Into::into)),
             },
         }
     };
-    let assigned = |mem, cur, fancy| assigned_date(&zone, mem, cur, fancy);
+    let assigned = |mem, cur, fancy| assigned_wide_date(&zone, mem, cur, fancy);
     // `infer_times` runs in `update_api_assignment`, not in the calendar's plain `update`
     let infer = entry != UpdateEntry::Calendar;
     let due_mem = assigned(parse_opt_date_update("due_at", existing.due_at)?, existing.due_at, infer);
     let unlock_mem = assigned(parse_opt_date_update("unlock_at", existing.unlock_at)?, existing.unlock_at, false);
     let lock_mem = assigned(parse_opt_date_update("lock_at", existing.lock_at)?, existing.lock_at, infer);
-    let new_due = due_mem.map(super::micros);
-    let new_unlock = unlock_mem.map(super::micros);
-    let new_lock = lock_mem.map(super::micros);
+    let new_due = due_mem.map(wide_micros);
+    let new_unlock = unlock_mem.map(wide_micros);
+    let new_lock = lock_mem.map(wide_micros);
     let precise = precise_times(&[("due_at", due_mem), ("unlock_at", unlock_mem), ("lock_at", lock_mem)]);
 
     // `due_date_ok?` (skipped once the assignment has overrides); `save!` raises,
@@ -3330,9 +3330,9 @@ pub async fn update_action_as(
             _ => zone.clone(),
         },
     };
-    let (all_day, all_day_date) = all_day_interpretation(
-        new_due.map(|d| edited_zone.utc_to_local(d)),
-        existing.due_at.map(|d| edited_zone.utc_to_local(d)),
+    let (all_day, all_day_date) = super::wide_all_day(
+        new_due.map(|d| d.with_clock(edited_zone.utc_to_local(d.representative))),
+        existing.due_at.map(|d| d.with_clock(edited_zone.utc_to_local(d.representative))),
         existing.all_day,
         existing.all_day_date,
     );
@@ -3642,8 +3642,8 @@ pub async fn update_action_as(
         if sendable
             && published
             && existing.workflow_state == "published"
-            && existing.due_at.map(|d| d.and_utc().timestamp().div_euclid(60))
-                != new_due.map(|d| d.and_utc().timestamp().div_euclid(60))
+            && existing.due_at.map(|d| d.unix_seconds().div_euclid(60))
+                != new_due.map(|d| d.unix_seconds().div_euclid(60))
             && canvas_db::quizzes_store::course_active_now(pool, course.id, now).await?
         {
             notes.push(crate::notifications::AssignmentNote::DueDateChanged);
@@ -3972,7 +3972,7 @@ pub async fn update_action_as(
                         pool,
                         "PeerReviewSubAssignment",
                         sub_id,
-                        d,
+                        d.into(),
                         course.root_account_id,
                         now,
                     )
@@ -4095,6 +4095,9 @@ pub async fn update_action_as(
         || new_only_visible != existing.only_visible_to_overrides
         || overrides_affected > 0;
     // `update_grading_period_grades` (an `after_save`, so before the recompute below)
+    if entry == UpdateEntry::Calendar && new_due != existing.due_at {
+        store::touch_course(pool, course.id, now).await?;
+    }
     if grading_periods && new_due != existing.due_at {
         let recomputes_anyway = new_points != existing.points_possible
             || new_workflow_state != existing.workflow_state
@@ -4244,7 +4247,7 @@ pub async fn preflight_note(
 
 pub async fn send_note(
     call: &Call, root: i64, note: crate::notifications::AssignmentNote,
-    msg: &crate::notifications::AssignmentMsg, deprioritize: bool,
+    msg: &crate::notifications::AssignmentMsg<crate::time_parse::WideTime>, deprioritize: bool,
 ) -> Result<(), Fallback> {
     use crate::notifications::AssignmentNote;
     let pool = call.ctx.app.db.default_pool();
@@ -4266,7 +4269,7 @@ pub async fn send_note(
         let mut multiple = std::collections::HashSet::new();
         let mut dates: Vec<_> = adb::overrides_for_assignments(pool, &[assignment], &[]).await?.into_iter()
             .filter(|ov| ov.workflow_state == "active" && !ov.unassign_item)
-            .map(|ov| if ov.due_at_overridden { ov.due_at } else { msg.due_at }).collect();
+            .map(|ov| if ov.due_at_overridden { ov.due_at.map(Into::into) } else { msg.due_at }).collect();
         if store::assignment_visible_to_everyone(pool, assignment).await? {
             dates.push(msg.due_at);
         }
@@ -4380,18 +4383,22 @@ pub async fn write_created_overrides(pool: &canvas_db::PgPool, asg_id: i64, zone
     Ok(())
 }
 
+pub fn wide_micros(t: crate::time_parse::WideTime) -> crate::time_parse::WideTime {
+    t.with_clock(super::micros(t.representative))
+}
+
 /// `CanvasTime.fancy_midnight` runs only for a changed due/lock time.
 /// Keep nanoseconds in memory until the database write.
-pub fn assigned_date(
+pub fn assigned_wide_date(
     zone: &crate::routes::calendar::tz::CalTz,
-    mem: Option<chrono::NaiveDateTime>,
-    current: Option<chrono::NaiveDateTime>,
+    mem: Option<crate::time_parse::WideTime>,
+    current: Option<crate::time_parse::WideTime>,
     fancy: bool,
-) -> Option<chrono::NaiveDateTime> {
-    if mem.map(super::micros) == current {
+) -> Option<crate::time_parse::WideTime> {
+    if mem.map(wide_micros) == current {
         current
     } else if fancy {
-        mem.map(|t| zone.local_to_utc(super::fancy_midnight_mem(zone.utc_to_local(t))))
+        mem.map(|t| t.with_clock(zone.local_to_utc(super::fancy_midnight_mem(zone.utc_to_local(t.representative)))))
     } else {
         mem
     }
@@ -4399,10 +4406,10 @@ pub fn assigned_date(
 
 /// The times a save assigned with more than the column's microseconds: the
 /// version records them as Ruby held them.
-pub fn precise_times(times: &[(&'static str, Option<chrono::NaiveDateTime>)]) -> Vec<(&'static str, canvas_core::yaml::Value)> {
+pub fn precise_times<T: Copy + Into<crate::time_parse::WideTime>>(times: &[(&'static str, Option<T>)]) -> Vec<(&'static str, canvas_core::yaml::Value)> {
     times
         .iter()
-        .filter_map(|(k, t)| t.filter(|t| super::micros(*t) != *t).map(|t| (*k, av::yaml_time(t))))
+        .filter_map(|(k, t)| t.map(Into::into).filter(|t| wide_micros(*t) != *t).map(|t| (*k, av::yaml_time(t))))
         .collect()
 }
 
@@ -4744,12 +4751,12 @@ pub async fn incoming_description(call: &Call, raw: &str) -> Result<String, Fall
 
 /// `AssignmentUtil.in_date_range?` failing for `due_date_ok?`: dates compare
 /// to the minute (`due_date_compare_value`), and only a set due date is checked.
-pub fn due_outside_availability(
-    due: Option<chrono::NaiveDateTime>,
-    unlock: Option<chrono::NaiveDateTime>,
-    lock: Option<chrono::NaiveDateTime>,
+pub fn due_outside_availability<T: Into<crate::time_parse::WideTime>>(
+    due: Option<T>,
+    unlock: Option<T>,
+    lock: Option<T>,
 ) -> bool {
-    let minute = |t: chrono::NaiveDateTime| t.and_utc().timestamp().div_euclid(60);
+    let minute = |t: T| t.into().unix_seconds().div_euclid(60);
     let Some(d) = due.map(minute) else { return false };
     unlock.map(minute).is_some_and(|u| d < u) || lock.map(minute).is_some_and(|l| d > l)
 }
@@ -5182,11 +5189,11 @@ pub async fn create_quizzes2_assignment(call: &Call, prep: &Quizzes2Prep, a: &Qu
             grading_standard_id: None,
             submission_types: "none",
             workflow_state: a.workflow_state,
-            due_at: a.due_at,
-            unlock_at: a.unlock_at,
-            lock_at: a.lock_at,
+            due_at: a.due_at.map(Into::into),
+            unlock_at: a.unlock_at.map(Into::into),
+            lock_at: a.lock_at.map(Into::into),
             all_day,
-            all_day_date,
+            all_day_date: all_day_date.map(Into::into),
             only_visible_to_overrides: false,
             omit_from_final_grade: false,
             hide_in_gradebook: false,
@@ -5293,7 +5300,7 @@ pub async fn schedule_auto_peer_review(call: &Call, course_id: i64, asg_id: i64,
     let run_at = match a.peer_reviews_due_at {
         Some(d) => Some(d),
         None => {
-            let mut dates = store::active_overridden_due_dates(pool, asg_id).await?;
+            let mut dates = store::active_overridden_due_dates(pool, asg_id).await?.into_iter().map(crate::time_parse::WideTime::from).collect::<Vec<_>>();
             if let Some(d) = a.due_at.filter(|_| !a.only_visible_to_overrides) {
                 dates.push(d);
             }
@@ -5307,16 +5314,16 @@ pub async fn schedule_auto_peer_review(call: &Call, course_id: i64, asg_id: i64,
 }
 
 pub async fn schedule_peer_review_at(
-    call: &Call, asg_id: i64, run_at: chrono::NaiveDateTime, now: chrono::NaiveDateTime,
+    call: &Call, asg_id: i64, run_at: impl Into<crate::time_parse::WideTime>, now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     schedule_peer_review_job(&call.ctx.app, asg_id, run_at, now).await
 }
 
 pub async fn schedule_peer_review_job(
-    app: &crate::AppState, asg_id: i64, run_at: chrono::NaiveDateTime, now: chrono::NaiveDateTime,
+    app: &crate::AppState, asg_id: i64, run_at: impl Into<crate::time_parse::WideTime>, now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = app.db.default_pool();
-    let run_at = run_at.max(now + chrono::Duration::minutes(1));
+    let run_at = run_at.into().max((now + chrono::Duration::minutes(1)).into());
     let sender = if app.test_mode {
         canvas_jobs::ruby::Sender::SelfObject
     } else {
@@ -5327,13 +5334,12 @@ pub async fn schedule_peer_review_job(
     );
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let opts = canvas_jobs::ruby::RubyOptions {
-        run_at: Some(run_at),
         singleton: Some(format!("assignment:auto_peer_review:{asg_id}")),
         shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard),
         ..canvas_jobs::ruby::RubyOptions::default()
     };
     let mut conn = pool.acquire().await?;
-    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+    canvas_jobs::ruby::enqueue_at(&mut conn, &job, &opts, run_at, now)
         .await
         .map_err(Fallback::after_write)?;
     Ok(())

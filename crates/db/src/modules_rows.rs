@@ -5336,7 +5336,7 @@ struct SlmEnrollmentCount {
 pub struct SlmEffectiveDueDate {
     pub assignment_id: i64,
     pub student_id: i64,
-    pub due_at: Option<NaiveDateTime>,
+    pub due_at: Option<crate::civil_date::WideTime>,
     pub grading_period_id: Option<i64>,
 }
 
@@ -5838,7 +5838,7 @@ pub(crate) async fn recompute_slm(
     }
 
     let mut processed_pairs: HashSet<(i64, i64)> = HashSet::new();
-    let mut values: Vec<(i64, i64, Option<NaiveDateTime>, Option<i64>, String, bool)> = Vec::new();
+    let mut values: Vec<(i64, i64, Option<crate::civil_date::WideTime>, Option<i64>, String, bool)> = Vec::new();
     for r in &edd_rows {
         if !processed_pairs.insert((r.assignment_id, r.student_id)) {
             continue;

@@ -1298,9 +1298,9 @@ pub fn upcoming_due(
     me: i64,
     now: NaiveDateTime,
     end_at: NaiveDateTime,
-) -> Result<Option<NaiveDateTime>, Fallback> {
+) -> Result<Option<crate::time_parse::WideTime>, Fallback> {
     let p = av.view.p;
-    let in_range = |due: &NaiveDateTime| *due >= now && *due <= end_at;
+    let in_range = |due: &crate::time_parse::WideTime| *due >= now.into() && *due <= end_at.into();
     let overrides = av.rows.overrides.iter()
         .any(|o| o.assignment_id == Some(a.id) && o.workflow_state == "active");
     if !overrides {

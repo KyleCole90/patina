@@ -675,7 +675,7 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
             eula_agreement_timestamp: None,
             resource_link_lookup_uuid: None,
             annotatable_attachment_id: None,
-            effective_due_date: existing_sub.as_ref().and_then(|s| s.cached_due_date),
+            effective_due_date: existing_sub.as_ref().and_then(|s| s.cached_due_date).map(Into::into),
             post_manually,
             discussion_checkpoints_enabled: checkpoints,
             encryption_key: &ek,

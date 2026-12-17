@@ -193,8 +193,8 @@ pub(crate) fn encode_version_yaml_in(page: &WikiPageRow, zone: &crate::routes::c
         (YVal::Str("root_account_id".into()), i(page.root_account_id)),
         (YVal::Str("publish_at".into()), page.publish_at.map_or(YVal::Nil, |dt| naive_to_time_with_zone(dt, zone))),
         (YVal::Str("current_lookup_id".into()), i(page.current_lookup_id)),
-        (YVal::Str("unlock_at".into()), tz(page.unlock_at)),
-        (YVal::Str("lock_at".into()), tz(page.lock_at)),
+        (YVal::Str("unlock_at".into()), page.unlock_at.map_or(YVal::Nil, |dt| naive_to_time_with_zone(dt, zone))),
+        (YVal::Str("lock_at".into()), page.lock_at.map_or(YVal::Nil, |dt| naive_to_time_with_zone(dt, zone))),
         (
             YVal::Str("only_visible_to_overrides".into()),
             YVal::Bool(page.only_visible_to_overrides),

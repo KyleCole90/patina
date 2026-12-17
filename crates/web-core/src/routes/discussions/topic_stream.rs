@@ -79,11 +79,22 @@ pub async fn participants_with_visibility(
     topic: &gdisc::DiscussionTopicFullRow,
     now: chrono::NaiveDateTime,
 ) -> Result<Vec<i64>, Fallback> {
+    participants_with_dates(pool, ctx, topic, now, topic.delayed_post_at.map(Into::into), topic.lock_at.map(Into::into)).await
+}
+
+pub async fn participants_with_dates(
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    topic: &gdisc::DiscussionTopicFullRow,
+    now: chrono::NaiveDateTime,
+    delayed: Option<crate::time_parse::WideTime>,
+    lock: Option<crate::time_parse::WideTime>,
+) -> Result<Vec<i64>, Fallback> {
     let course_id = super::module_action::context_course_id(ctx);
     let admins_only = matches!(ctx, ResolvedContext::Course(c) if c.workflow_state != "available"
         || topic.workflow_state == "unpublished"
-        || topic.delayed_post_at.is_some_and(|d| d > now)
-        || topic.lock_at.is_some_and(|d| d < now));
+        || delayed.is_some_and(|d| d > now.into())
+        || lock.is_some_and(|d| d < now.into()));
     let mut users = if let (true, Some(cid)) = (admins_only, course_id) {
         canvas_db::assignments_submittable::course_participating_admin_ids(pool, cid).await?
     } else {

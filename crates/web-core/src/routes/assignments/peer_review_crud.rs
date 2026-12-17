@@ -361,13 +361,13 @@ pub fn validate_pr_dates(
 }
 
 /// `validate_dates_within_parent_boundaries(is_override:)`.
-pub fn validate_dates_within_parent(
-    parent_unlock: Option<NaiveDateTime>,
-    parent_due: Option<NaiveDateTime>,
-    parent_lock: Option<NaiveDateTime>,
-    child_unlock: Option<NaiveDateTime>,
-    child_due: Option<NaiveDateTime>,
-    child_lock: Option<NaiveDateTime>,
+pub fn validate_dates_within_parent<T: Ord + Copy>(
+    parent_unlock: Option<T>,
+    parent_due: Option<T>,
+    parent_lock: Option<T>,
+    child_unlock: Option<T>,
+    child_due: Option<T>,
+    child_lock: Option<T>,
     is_override: bool,
 ) -> Result<(), &'static str> {
     if let (Some(pu), Some(pd)) = (parent_unlock, parent_due) {
@@ -504,9 +504,9 @@ pub struct ParentSnapshotForPr<'a> {
     pub account_id: i64,
     pub submission_types: &'a str,
     pub group_category_id: Option<i64>,
-    pub due_at: Option<NaiveDateTime>,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub due_at: Option<crate::time_parse::WideTime>,
+    pub unlock_at: Option<crate::time_parse::WideTime>,
+    pub lock_at: Option<crate::time_parse::WideTime>,
 }
 
 /// Validate and plan `PeerReviewSubAssignment` create/update and `peer_review_overrides`
@@ -541,7 +541,7 @@ pub async fn plan_peer_review_sync(
             FieldUpdate::NotProvided => None,
         };
         validate_pr_dates(d, u, l).map_err(|m| PrPlanError::Invalid(m.into()))?;
-        validate_dates_within_parent(parent.unlock_at, parent.due_at, parent.lock_at, u, d, l, false)
+        validate_dates_within_parent(parent.unlock_at, parent.due_at, parent.lock_at, u.map(Into::into), d.map(Into::into), l.map(Into::into), false)
             .map_err(|m| PrPlanError::Invalid(m.into()))?;
     }
 
@@ -864,7 +864,7 @@ pub struct ParentRowForPrSync<'a> {
     pub peer_reviews: bool,
     pub automatic_peer_reviews: bool,
     pub peer_review_count: Option<i32>,
-    pub peer_reviews_due_at: Option<NaiveDateTime>,
+    pub peer_reviews_due_at: Option<crate::time_parse::WideTime>,
     pub peer_reviews_assigned: bool,
     pub intra_group_peer_reviews: bool,
     pub anonymous_peer_reviews: bool,

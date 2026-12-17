@@ -92,7 +92,7 @@ pub(super) async fn child_topic(
     let title = format!("{} - {group_name}", topic.title.as_deref().unwrap_or_default());
     let stream = if topic.group_category_id.is_none() && topic.published()
         && topic.cloned_item_id.is_none()
-        && !topic.effective_delayed_post_at().is_some_and(|d| d > ctx.clock.now_naive())
+        && !topic.effective_delayed_post_at().is_some_and(|d| d > ctx.clock.now_naive().into())
     {
         let group = ddb::groups_by_ids(pool, &[group_id]).await?.pop().ok_or(Fallback::NOT_FOUND)?;
         let group_ctx = ResolvedContext::Group(group);
@@ -945,8 +945,8 @@ pub(crate) async fn create(
     let sort_by_rating = call.params.boolean("sort_by_rating");
 
     // workflow_state & locked matching process_future_date_parameters + process_lock_parameters + process_published_parameters
-    let should_not_post_yet = delayed_post_at.is_some_and(|d| d > now);
-    let should_lock_yet = lock_at.is_some_and(|d| d < now);
+    let should_not_post_yet = delayed_post_at.is_some_and(|d| d > now.into());
+    let should_lock_yet = lock_at.is_some_and(|d| d < now.into());
     let mut workflow_state = if delayed_post_at.is_some() || lock_at.is_some() {
         if should_not_post_yet {
             "post_delayed"
@@ -1808,7 +1808,7 @@ pub(crate) async fn update(
         let parsed = if prefer_date("lock_at") { None } else { parse_optional_dt(&zone, call.params.get("lock_at"), now) };
         // `discussion_topics_controller.rb:1744`: same second -> treat as unchanged
         let same_sec = match (parsed, topic.lock_at) {
-            (Some(a), Some(b)) => a.and_utc().timestamp() == b.and_utc().timestamp(),
+            (Some(a), Some(b)) => a.unix_seconds() == b.unix_seconds(),
             (None, None) => true,
             _ => false,
         };
@@ -1845,8 +1845,8 @@ pub(crate) async fn update(
     let mut new_last_reply_at: Option<chrono::NaiveDateTime> = None;
 
     let effective_delayed = new_unlock_at.or(new_delayed_post_at);
-    let should_not_post_yet = effective_delayed.is_some_and(|d| d > now);
-    let should_lock_yet = new_lock_at.is_some_and(|d| d < now);
+    let should_not_post_yet = effective_delayed.is_some_and(|d| d > now.into());
+    let should_lock_yet = new_lock_at.is_some_and(|d| d < now.into());
     if delayed_changed || lock_at_changed {
         new_ws = if should_not_post_yet {
             "post_delayed".to_string()
@@ -2059,7 +2059,7 @@ pub(crate) async fn update(
     // readers are restricted to administrators by an elapsed lock date.
     let stream_recips = if should_send_to_stream && (became_active || content_changed) {
         match &ctx {
-            ResolvedContext::Course(c) if new_lock_at.is_some_and(|l| l < now) => {
+            ResolvedContext::Course(c) if new_lock_at.is_some_and(|l| l < now.into()) => {
                 Some(canvas_db::assignments_submittable::course_participating_admin_ids(pool, c.id).await?)
             }
             _ => Some(super::topic_stream::topic_active_participants(
@@ -2102,9 +2102,7 @@ pub(crate) async fn update(
                 } else if graded.is_some() || canvas_db::graphql_wave7::has_active_overrides_for_topic(pool, topic.id).await? {
                     let mut published = canvas_db::graphql_discussions::find_topic(pool, topic.id).await?.ok_or(Fallback::NOT_FOUND)?;
                     published.workflow_state = new_ws.clone();
-                    published.delayed_post_at = new_delayed_post_at;
-                    published.lock_at = new_lock_at;
-                    Some(super::topic_stream::participants_with_visibility(pool, &ctx, &published, now).await?)
+                    Some(super::topic_stream::participants_with_dates(pool, &ctx, &published, now, new_delayed_post_at, new_lock_at).await?)
                 } else {
                     None
                 };
@@ -2367,8 +2365,8 @@ pub(crate) async fn update(
     } else if sync_attachment_locked {
         if let Some(att_id) = topic.attachment_id {
             let att_locked = new_ws == "unpublished"
-                || new_delayed_post_at.is_some_and(|d| d > now)
-                || new_lock_at.is_some_and(|d| d < now);
+                || new_delayed_post_at.is_some_and(|d| d > now.into())
+                || new_lock_at.is_some_and(|d| d < now.into());
             ddb::sync_attachment_publish_state(pool, att_id, att_locked, now).await?;
         }
     }
@@ -2563,16 +2561,16 @@ async fn render_saved_topic(
 
 /// A datetime attribute assigned a param: `Time.zone.parse` in the request's zone,
 /// nil for a blank or unreadable value.
-fn parse_optional_dt(zone: &crate::routes::calendar::tz::CalTz, raw: Option<&str>, now: chrono::NaiveDateTime) -> Option<chrono::NaiveDateTime> {
-    crate::time_parse::ar_cast(zone, raw?, now)
+fn parse_optional_dt(zone: &crate::routes::calendar::tz::CalTz, raw: Option<&str>, now: chrono::NaiveDateTime) -> Option<crate::time_parse::WideTime> {
+    crate::time_parse::wide_ar_cast(zone, raw?, now)
 }
 
 /// `before_save`: `self.lock_at = CanvasTime.fancy_midnight(lock_at&.in_time_zone(context.time_zone))`.
 async fn fancy_midnight_lock_at(
     call: &Call,
     ctx: &ResolvedContext,
-    lock_at: Option<chrono::NaiveDateTime>,
-) -> Result<Option<chrono::NaiveDateTime>, Fallback> {
+    lock_at: Option<crate::time_parse::WideTime>,
+) -> Result<Option<crate::time_parse::WideTime>, Fallback> {
     let Some(t) = lock_at else { return Ok(None) };
     let pool = call.ctx.app.db.default_pool();
     // `Group#time_zone` delegates to its course or account
@@ -2597,13 +2595,13 @@ async fn fancy_midnight_lock_at(
             crate::time_parse::account_zone(stored.as_deref())
         }
     };
-    let local = zone.utc_to_local(t);
+    let local = zone.utc_to_local(t.representative);
     if local.time() != chrono::NaiveTime::MIN {
         return Ok(Some(t));
     }
     // `end_of_day`, stored to the microsecond
     let eod = local.date().and_hms_micro_opt(23, 59, 59, 999_999).unwrap_or(local);
-    Ok(Some(zone.local_to_utc(eod)))
+    Ok(Some(t.with_clock(zone.local_to_utc(eod))))
 }
 
 /// `DiscussionTopic.maximum_long_text_length`, the topic message's length limit.
@@ -2781,7 +2779,7 @@ pub(crate) async fn destroy_topic(
     let subtopics_default = zone.local_to_utc(jan_2000);
     // Announcement#set_default_title counts as a content change on the save.
     let stream_recipients = if topic.is_announcement() && topic.title.is_none()
-        && topic.cloned_item_id.is_none() && !topic.effective_delayed_post_at().is_some_and(|d| d > now)
+        && topic.cloned_item_id.is_none() && !topic.effective_delayed_post_at().is_some_and(|d| d > now.into())
     {
         let row = canvas_db::graphql_discussions::find_topic(pool, topic.id).await?.ok_or(Fallback::NOT_FOUND)?;
         super::topic_stream::participants_with_visibility(pool, ctx, &row, now).await?
@@ -2878,7 +2876,7 @@ async fn soft_delete_topic_saves(
         pool, topic.id, context_type, context_id, class_name, call.ctx.app.test_mode, regenerated, now,
     ).await?;
     if let Some(att_id) = topic.attachment_id {
-        let locked = topic.delayed_post_at.is_some_and(|d| d > now) || topic.lock_at.is_some_and(|d| d < now);
+        let locked = topic.delayed_post_at.is_some_and(|d| d > now.into()) || topic.lock_at.is_some_and(|d| d < now.into());
         ddb::sync_attachment_publish_state(pool, att_id, locked, now).await?;
     }
     if !call.ctx.app.test_mode {
@@ -2992,7 +2990,7 @@ pub(crate) async fn duplicate(
     // People who can't moderate get the copy published (`new_topic.publish`)
     let (workflow_state, last_reply_at) = if can_moderate {
         ("unpublished", None)
-    } else if topic.delayed_post_at.is_some_and(|d| d > now) {
+    } else if topic.delayed_post_at.is_some_and(|d| d > now.into()) {
         ("post_delayed", Some(now))
     } else {
         ("active", Some(now))
@@ -3004,7 +3002,7 @@ pub(crate) async fn duplicate(
             None
         };
         match &ctx {
-            ResolvedContext::Course(c) if topic.lock_at.is_some_and(|l| l < now) => {
+            ResolvedContext::Course(c) if topic.lock_at.is_some_and(|l| l < now.into()) => {
                 Some(canvas_db::assignments_submittable::course_participating_admin_ids(pool, c.id).await?)
             }
             _ => Some(super::topic_stream::topic_active_participants(pool, &ctx, me, sids.as_deref(), now).await?),
@@ -3023,7 +3021,7 @@ pub(crate) async fn duplicate(
                 };
                 let scope = crate::notifications::TopicScope {
                     sections: sids.as_deref(),
-                    admins_only: topic.lock_at.is_some_and(|l| l < now),
+                    admins_only: topic.lock_at.is_some_and(|l| l < now.into()),
                 };
                 crate::notifications::plan_new_topic(pool, c.id, c.root_account_id, Some(me), topic.message.as_deref(), scope).await?
             }

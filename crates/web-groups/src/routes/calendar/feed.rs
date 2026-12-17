@@ -1059,7 +1059,7 @@ async fn atom_xml(
                     .pop()
                     .and_then(|c| c.1)
                     .unwrap_or_default();
-                let due = r.due_at.map(local);
+                let due = r.due_at.map(|d| d.with_clock(local(d.representative)));
                 let mut content = format!(
                     "Due: {}",
                     due.map(|d| datetime_string_event(d, local_now).replacen(" at ", " by ", 1)).unwrap_or_default()
@@ -1085,7 +1085,7 @@ async fn atom_xml(
                     "tag:{host},{}:/{kind}s/{kind}_{}_{}",
                     local(created).format("%Y-%m-%d"),
                     r.id,
-                    due.map_or_else(|| "none".into(), |d| d.format("%Y-%m-%d-%H-%M").to_string())
+                    due.map_or_else(|| "none".into(), |d| format!("{}-{}", d.iso_year(), d.representative.format("%m-%d-%H-%M")))
                 );
                 let link_id = link_id.map(|v| v.to_string()).unwrap_or_default();
                 let href = format!("http://{host}/courses/{}/assignments/{link_id}", r.context_id);

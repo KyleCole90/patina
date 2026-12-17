@@ -638,7 +638,7 @@ async fn plagiarism_assignment_show_action(call: ServiceCall, raw_id: String) ->
         return Ok(call.error(ApiError::Unauthenticated));
     }
 
-    let mut overridden_due_at: Option<Option<chrono::NaiveDateTime>> = None;
+    let mut overridden_due_at: Option<Option<canvas_db::civil_date::WideTime>> = None;
     // `user_related_to_assignment?`
     if let Some(raw_uid) = call.params.get("user_id").filter(|s| !s.is_empty()) {
         let user = find_lti_user(&call, raw_uid).await?;
@@ -666,7 +666,7 @@ async fn plagiarism_assignment_show_action(call: ServiceCall, raw_id: String) ->
                     .await?;
                     overridden_due_at = rows.first().map(|row| row.due_at);
                 }
-                Ok(Some(due)) => overridden_due_at = Some(due),
+                Ok(Some(due)) => overridden_due_at = Some(due.map(Into::into)),
                 Ok(None) => {}
             }
         }
@@ -695,7 +695,7 @@ async fn plagiarism_assignment_show_action(call: ServiceCall, raw_id: String) ->
             "id": assignment.id,
             "name": assignment.title,
             "description": assignment.description,
-            "due_at": overridden_due_at.unwrap_or(assignment.due_at).map(|t| api::json::time(t.and_utc())),
+            "due_at": overridden_due_at.unwrap_or_else(|| assignment.due_at.map(Into::into)).map(|t| t.utc_iso()),
             "points_possible": assignment.points_possible,
             "lti_id": assignment.lti_context_id,
             "lti_course_id": lti_course_id,

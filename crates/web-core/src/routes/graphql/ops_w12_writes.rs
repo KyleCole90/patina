@@ -199,11 +199,11 @@ pub struct GradedRemovePlan {
 /// destroyed its assignment. The earlier sync and destroy versions keep
 /// the original dates.
 pub struct RemovedAssignmentDates {
-    pub due: Option<NaiveDateTime>,
-    pub unlock: Option<NaiveDateTime>,
-    pub lock: Option<NaiveDateTime>,
+    pub due: Option<crate::time_parse::WideTime>,
+    pub unlock: Option<crate::time_parse::WideTime>,
+    pub lock: Option<crate::time_parse::WideTime>,
     pub all_day: bool,
-    pub all_day_date: Option<chrono::NaiveDate>,
+    pub all_day_date: Option<crate::time_parse::CivilDate>,
     pub only_visible: bool,
     pub zone_name: Option<String>,
     pub zone: crate::routes::calendar::tz::CalTz,
@@ -260,14 +260,14 @@ pub async fn plan_graded_remove(
         use crate::routes::assignments::{self, api_crud};
         let (zone, name) = assignments::assignment_zone(call).await?;
         let assigned = |key: &str, current, fancy| {
-            let input = ap.get(key).map_or(current, |v| date_time_input(Some(v)));
-            api_crud::assigned_date(&zone, input, current, fancy)
+            let input = ap.get(key).map_or(current, |v| date_time_input(Some(v)).map(Into::into));
+            api_crud::assigned_wide_date(&zone, input, current, fancy)
         };
         let due = assigned("due_at", asg_meta.due_at, true);
         let unlock = assigned("unlock_at", asg_meta.unlock_at, false);
         let lock = assigned("lock_at", asg_meta.lock_at, true);
-        let (all_day, all_day_date) = assignments::all_day_interpretation(
-            due.map(|t| zone.utc_to_local(t)), asg_meta.due_at.map(|t| zone.utc_to_local(t)),
+        let (all_day, all_day_date) = assignments::wide_all_day(
+            due.map(|t| t.with_clock(zone.utc_to_local(t.representative))), asg_meta.due_at.map(|t| t.with_clock(zone.utc_to_local(t.representative))),
             asg_meta.all_day, asg_meta.all_day_date,
         );
         let only_visible = ap.get("only_visible_to_overrides").and_then(Value::as_bool)
@@ -430,7 +430,7 @@ pub async fn finish_graded_remove(
         }
     }
     if let Some(dates) = &plan.dates {
-        use crate::routes::assignments::micros;
+        use crate::routes::assignments::api_crud::wide_micros as micros;
         canvas_db::assignments_store::update_assignment_dates_only(
             pool, plan.asg_id, dates.due.map(micros), dates.unlock.map(micros), dates.lock.map(micros),
             dates.all_day, dates.all_day_date, dates.only_visible, now,

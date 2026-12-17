@@ -9,7 +9,6 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::assignments_store as store;
-use canvas_db::assignment_versions as av;
 use canvas_db::serializer_assignment_rows as adb;
 use canvas_policy::coursework_facts::CourseworkScope;
 use canvas_policy::enrollment_facts::GroupScope;
@@ -885,7 +884,7 @@ impl OverrideBroadcast {
         };
         if let Some(b) = self.to_students {
             // `overridden_for(user).due_at`
-            let due: HashMap<i64, Option<NaiveDateTime>> =
+            let due: HashMap<i64, Option<crate::time_parse::WideTime>> =
                 canvas_db::modules_rows::effective_due_date_rows(pool, course_id, &[asg_id], &self.students, deprioritize)
                     .await
                     .map_err(Fallback::after_write)?
@@ -1112,7 +1111,7 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
             canvas_db::checkpoint_writes::upsert_override_smart_alert(
                 pool,
                 ov.id,
-                d,
+                d.into(),
                 asg.root_account_id.unwrap_or(course.root_account_id),
                 now,
             )
@@ -1377,7 +1376,7 @@ async fn update_action(
                 canvas_db::checkpoint_writes::upsert_override_smart_alert(
                     pool,
                     ov_id,
-                    d,
+                    d.into(),
                     asg.root_account_id.unwrap_or(course.root_account_id),
                     now,
                 )
@@ -1880,7 +1879,7 @@ async fn batch_create_write(
                 canvas_db::checkpoint_writes::upsert_override_smart_alert(
                     pool,
                     ov.id,
-                    d,
+                    d.into(),
                     asg.root_account_id.unwrap_or(course_root_account_id),
                     now,
                 )
@@ -2228,7 +2227,7 @@ async fn batch_update_write(
                     canvas_db::checkpoint_writes::upsert_override_smart_alert(
                         pool,
                         existing_ov.id,
-                        d,
+                        d.into(),
                         asg.root_account_id.unwrap_or(course_root_account_id),
                         now,
                     )
