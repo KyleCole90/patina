@@ -2690,6 +2690,28 @@ pub async fn insert_context_module(
     requirement_count: Option<i32>,
     now: NaiveDateTime,
 ) -> Result<ContextModuleRow, sqlx::Error> {
+    insert_context_module_with_state(
+        pool, course_id, root_account_id, name, position, unlock_at, require_sequential_progress,
+        prerequisites, completion_requirements, completion_events, requirement_count, "unpublished", now,
+    ).await
+}
+
+/// The API and web controllers override the model's initial active state.
+pub async fn insert_context_module_with_state(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    name: Option<&str>,
+    position: i32,
+    unlock_at: Option<crate::civil_date::WideTime>,
+    require_sequential_progress: Option<bool>,
+    prerequisites: Option<&str>,
+    completion_requirements: Option<&str>,
+    completion_events: Option<&str>,
+    requirement_count: Option<i32>,
+    state: &str,
+    now: NaiveDateTime,
+) -> Result<ContextModuleRow, sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
     let mut __res: ContextModuleRow = {
     sqlx::query_as(
@@ -2697,7 +2719,7 @@ pub async fn insert_context_module(
          (context_id, context_type, root_account_id, name, position, unlock_at,
           require_sequential_progress, prerequisites, completion_requirements,
           completion_events, requirement_count, workflow_state, created_at, updated_at)
-         VALUES ($1, 'Course', $2, $3, $4, $5, $6, $7, $8, $9, $10, 'unpublished', $11, $11)
+         VALUES ($1, 'Course', $2, $3, $4, $5, $6, $7, $8, $9, $10, $12, $11, $11)
          RETURNING id, context_id, context_type, name, position, prerequisites,
                    completion_requirements, created_at, updated_at, workflow_state, deleted_at,
                    unlock_at, require_sequential_progress, completion_events, requirement_count,
@@ -2714,6 +2736,7 @@ pub async fn insert_context_module(
     .bind(completion_events)
     .bind(requirement_count)
     .bind(now)
+    .bind(state)
     .fetch_one(&mut *scope.tx)
     .await
 
