@@ -3,6 +3,7 @@ mod alert;
 mod asset;
 mod autograde;
 mod outsvc;
+pub(super) mod scheduled;
 mod text;
 use super::Call;
 use canvas_db::{module_events as events, modules_rows as modules};
@@ -12,6 +13,9 @@ use canvas_web_core::Clock;
 use canvas_web_core::routes::modules::module_action::{self, ActionEnv};
 
 pub(super) const TAGS: &[&str] = &[
+    "ScheduledPost.process_scheduled_posts",
+    "Assignment#post_scheduled_submissions",
+    "Assignment#post_scheduled_comments",
     "Lti::AssetProcessorNotifier.notify_asset_processors",
     "AutoGradeOrchestrationService#run_auto_grader",
     "Assignment#call_outcome_alignment_service_clone",
@@ -35,6 +39,14 @@ pub(super) const TAGS: &[&str] = &[
 ];
 
 pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
+    if matches!(
+        call.tag.as_str(),
+        "ScheduledPost.process_scheduled_posts"
+            | "Assignment#post_scheduled_submissions"
+            | "Assignment#post_scheduled_comments"
+    ) {
+        return scheduled::perform(env, call).await;
+    }
     if matches!(
         call.tag.as_str(),
         "AutoGradeOrchestrationService#run_auto_grader"
@@ -459,7 +471,10 @@ async fn visibility(
         call.keyword("skip_content_participation_refresh"),
         Some(R::Bool(false))
     );
-    let posting = call.method == "post_submissions";
+    let posting = matches!(
+        call.method.as_str(),
+        "post_submissions" | "post_scheduled_submissions"
+    );
     if posting {
         let skip_muted = matches!(call.keyword("skip_muted_changed"), Some(R::Bool(true)));
         let notifications = grades::plan_posted_notifications(pool, assignment, course, now)
