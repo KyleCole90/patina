@@ -82,12 +82,12 @@ async fn partition(env: &Env<'_>, day: usize, yesterday: bool) -> Result<bool, J
         .is_some_and(|m| !m.is_empty());
     let roots = ripcord
         && sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM accounts WHERE root_account_id IS NULL AND workflow_state='active')",
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE root_account_id=0 AND id<>0 AND workflow_state<>'deleted')",
         )
         .fetch_one(env.pool)
         .await?;
     let filter = if roots {
-        "JOIN asset_user_accesses a ON a.id=l.asset_user_access_id JOIN accounts r ON r.id=a.root_account_id AND r.root_account_id IS NULL AND r.workflow_state='active' AND l.id>COALESCE(($3::jsonb->r.id::text->>$4)::bigint,$1)"
+        "JOIN asset_user_accesses a ON a.id=l.asset_user_access_id JOIN accounts r ON r.id=a.root_account_id AND r.root_account_id=0 AND r.id<>0 AND r.workflow_state<>'deleted' AND l.id>COALESCE(($3::jsonb->r.id::text->>$4)::bigint,$1)"
     } else {
         ""
     };
