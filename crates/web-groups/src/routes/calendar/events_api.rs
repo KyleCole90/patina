@@ -481,7 +481,12 @@ async fn render_events_for_user(
             } else {
                 errors.insert(
                     "start_date".into(),
-                    json!("Invalid date or invalid datetime for start_date"),
+                    json!(crate::i18n::t(
+                        crate::api::locale::current(),
+                        "calendar_events_api.invalid_date_or_time",
+                        "Invalid date or invalid datetime for %{attr}",
+                        &[("attr", "start_date")],
+                    )),
                 );
             }
         }
@@ -494,7 +499,12 @@ async fn render_events_for_user(
             } else {
                 errors.insert(
                     "end_date".into(),
-                    json!("Invalid date or invalid datetime for end_date"),
+                    json!(crate::i18n::t(
+                        crate::api::locale::current(),
+                        "calendar_events_api.invalid_date_or_time",
+                        "Invalid date or invalid datetime for %{attr}",
+                        &[("attr", "end_date")],
+                    )),
                 );
             }
         }
@@ -1359,7 +1369,13 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
             if c.workflow_state == "deleted" {
                 return Ok(call.error(ApiError::Json(
                     StatusCode::BAD_REQUEST,
-                    json!({ "error": "cannot create event for deleted course" }),
+                    json!({
+                        "error": crate::i18n::t_inferred(
+                            crate::api::locale::current(),
+                            "cannot create event for deleted course",
+                            &[],
+                        )
+                    }),
                 )));
             }
             (Some(c.root_account_id), LimitedAccessCtx::Account(c.account_id))
@@ -1499,7 +1515,13 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     if dup_count > 200 {
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
-            json!({ "message": "only a maximum of 200 events can be created" }),
+            json!({
+                "message": crate::i18n::t_inferred(
+                    crate::api::locale::current(),
+                    "only a maximum of %{limit} events can be created",
+                    &[("limit", "200")],
+                )
+            }),
         )));
     }
 
@@ -1556,7 +1578,13 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         if rrule_param.is_some() && !specs.is_empty() {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
-                json!({ "error": "recurring events cannot have child events" }),
+                json!({
+                "error": crate::i18n::t_inferred(
+                    crate::api::locale::current(),
+                    "recurring events cannot have child events",
+                    &[],
+                )
+            }),
             )));
         }
         match validate_child_event_specs(&call, pool, viewer_id, ctx, &[], specs).await? {
@@ -2440,7 +2468,13 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
                 if event.context_type == "AppointmentGroup" {
                     return Ok(call.error(ApiError::Json(
                         StatusCode::BAD_REQUEST,
-                        json!({ "message": "Cannot move Scheduler appointments between calendars" }),
+                        json!({
+                            "message": crate::i18n::t_inferred(
+                                crate::api::locale::current(),
+                                "Cannot move Scheduler appointments between calendars",
+                                &[],
+                            )
+                        }),
                     )));
                 }
                 let has_children = data.child_events.get(&event.id).is_some_and(|v| !v.is_empty());
@@ -2450,7 +2484,13 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
                 {
                     return Ok(call.error(ApiError::Json(
                         StatusCode::BAD_REQUEST,
-                        json!({ "message": "Cannot move events with section-specific times between calendars" }),
+                        json!({
+                            "message": crate::i18n::t_inferred(
+                                crate::api::locale::current(),
+                                "Cannot move events with section-specific times between calendars",
+                                &[],
+                            )
+                        }),
                     )));
                 }
             }
@@ -2618,7 +2658,13 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
             if which != "one" || converting {
                 return Ok(call.error(ApiError::Json(
                     StatusCode::BAD_REQUEST,
-                    json!({ "error": "recurring events cannot have child events" }),
+                    json!({
+                "error": crate::i18n::t_inferred(
+                    crate::api::locale::current(),
+                    "recurring events cannot have child events",
+                    &[],
+                )
+            }),
                 )));
             }
         }
@@ -2990,7 +3036,13 @@ async fn update_series_event(
     if !matches!(which, "one" | "all" | "following") {
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
-            json!({ "error": format!("Invalid parameter which='{which}'") }),
+            json!({
+                "error": crate::i18n::t_inferred(
+                    crate::api::locale::current(),
+                    "Invalid parameter which='%{which}'",
+                    &[("which", which)],
+                )
+            }),
         )));
     }
 
@@ -3043,7 +3095,13 @@ async fn update_series_event(
     if which == "one" && param_rrule_val.is_some() && rrule_changed {
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
-            json!({ "message": "You may not update one event with a new schedule." }),
+            json!({
+                "message": crate::i18n::t_inferred(
+                    crate::api::locale::current(),
+                    "You may not update one event with a new schedule.",
+                    &[],
+                )
+            }),
         )));
     }
 
@@ -3054,7 +3112,13 @@ async fn update_series_event(
         } else {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
-                json!({ "message": "You may not change the start date when changing all events in the series" }),
+                json!({
+                    "message": crate::i18n::t_inferred(
+                        crate::api::locale::current(),
+                        "You may not change the start date when changing all events in the series",
+                        &[],
+                    )
+                }),
             )));
         }
     }
@@ -3073,7 +3137,13 @@ async fn update_series_event(
         if target_event.workflow_state == "locked" {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
-                json!({ "message": "You may not update a locked event" }),
+                json!({
+                    "message": crate::i18n::t_inferred(
+                        crate::api::locale::current(),
+                        "You may not update a locked event",
+                        &[],
+                    )
+                }),
             )));
         }
         if invalid_conference {
@@ -3275,7 +3345,13 @@ async fn update_series_event(
         if !all_ok {
             return Ok(call.error(ApiError::Json(
                 StatusCode::UNAUTHORIZED,
-                json!({ "message": "Failed updating an event in the series, update not saved" }),
+                json!({
+                    "message": crate::i18n::t_inferred(
+                        crate::api::locale::current(),
+                        "Failed updating an event in the series, update not saved",
+                        &[],
+                    )
+                }),
             )));
         }
     }
@@ -3819,7 +3895,13 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
         if !matches!(which, "one" | "all" | "following") {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
-                json!({ "error": format!("Invalid parameter which='{which}'") }),
+                json!({
+                "error": crate::i18n::t_inferred(
+                    crate::api::locale::current(),
+                    "Invalid parameter which='%{which}'",
+                    &[("which", which)],
+                )
+            }),
             )));
         }
         return destroy_series_event(&call, event, series_uuid, which, viewer_id).await;
@@ -3857,7 +3939,13 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
         {
             return Ok(call.error(ApiError::Json(
                 StatusCode::FORBIDDEN,
-                json!({ "message": "Cannot create or change reservation for past appointment" }),
+                json!({
+                "message": crate::i18n::t_inferred(
+                    crate::api::locale::current(),
+                    "Cannot create or change reservation for past appointment",
+                    &[],
+                )
+            }),
             )));
         }
     }
@@ -3951,7 +4039,13 @@ async fn destroy_series_event(
         _ => {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
-                json!({ "error": format!("Invalid parameter which='{which}'") }),
+                json!({
+                "error": crate::i18n::t_inferred(
+                    crate::api::locale::current(),
+                    "Invalid parameter which='%{which}'",
+                    &[("which", which)],
+                )
+            }),
             )));
         }
     };
@@ -3989,7 +4083,13 @@ async fn destroy_series_event(
             {
                 return Ok(call.error(ApiError::Json(
                     StatusCode::FORBIDDEN,
-                    json!({ "message": "Cannot create or change reservation for past appointment" }),
+                    json!({
+                "message": crate::i18n::t_inferred(
+                    crate::api::locale::current(),
+                    "Cannot create or change reservation for past appointment",
+                    &[],
+                )
+            }),
                 )));
             }
         }
@@ -4367,7 +4467,13 @@ async fn reserve_action(
     if event.end_at.is_some_and(|e| e < now.into()) && !ag_r.is_some_and(|r| r.manage) {
         return Ok(call.error(ApiError::Json(
             StatusCode::FORBIDDEN,
-            json!({ "message": "Cannot create or change reservation for past appointment" }),
+            json!({
+                "message": crate::i18n::t_inferred(
+                    crate::api::locale::current(),
+                    "Cannot create or change reservation for past appointment",
+                    &[],
+                )
+            }),
         )));
     }
 
