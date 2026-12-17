@@ -23,17 +23,23 @@ def perform(job, record)
     puts "ISSUES #{record.migration_issues.map(&:attributes).to_json}"
     puts "IMPORTED #{[record.context.wiki_pages.active.pluck(:title), record.context.assignments.active.pluck(:title)].to_json}"
   end
-  files = [record.attachment]
-  files.push(record.exported_attachment, record.overview_attachment) if record.is_a?(ContentMigration)
-  files.compact.uniq.each do |att|
-    puts "FILE #{att.attributes.to_json}"
-    puts "BYTES #{Base64.strict_encode64(att.open.read)}"
-  end
   raise record.workflow_state if record.workflow_state == "failed"
   if record.is_a?(ContentMigration) && record.workflow_state == "imported"
     raise unless record.context.wiki_pages.active.pluck(:title) == ["Reading"]
     raise unless record.context.assignments.active.pluck(:title) == ["Essay"]
     raise unless record.migration_issues.empty?
+    assets = {
+      "AssignmentGroup" => record.context.assignment_groups.active.pluck(:migration_id, :id),
+      "WikiPage" => record.context.wiki_pages.active.pluck(:migration_id, :id),
+      "Assignment" => record.context.assignments.active.pluck(:migration_id, :id, :assignment_group_id)
+    }
+    puts "ASSETS #{assets.to_json}"
+  end
+  files = [record.attachment]
+  files.push(record.exported_attachment, record.overview_attachment) if record.is_a?(ContentMigration)
+  files.compact.uniq.each do |att|
+    puts "FILE #{att.attributes.to_json}"
+    puts "BYTES #{Base64.strict_encode64(att.open.read)}"
   end
   job.destroy
 end
