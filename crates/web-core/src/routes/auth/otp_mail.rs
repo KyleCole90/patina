@@ -175,7 +175,7 @@ pub async fn deliver_rendered(to: &str, text: &str) -> Result<(), Fallback> {
     // `sendmail` don't apply to a server
     match cfg.delivery_method.trim_start_matches(':') {
         "smtp" => smtp_send(cfg, &from_address(cfg), to, text).await,
-        "test" => Ok(()),
+        "test" => check_envelope_to(to),
         other => Err(Fallback::raised("ArgumentError", format!("Invalid delivery method :{other}"))),
     }
 }
@@ -364,6 +364,15 @@ async fn smtp_send(cfg: &Config, from: &str, to: &str, message: &str) -> Result<
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+/// `Mail::SmtpEnvelope`: every delivery method builds it, so a blank
+/// recipient raises for `:test` too, and for `:smtp` after connecting.
+fn check_envelope_to(to: &str) -> Result<(), Fallback> {
+    if to.trim().is_empty() {
+        return Err(Fallback::raised("ArgumentError", "SMTP To address may not be blank: []".into()));
+    }
+    Ok(())
+}
+
 /// AUTH, then `Net::SMTP#sendmail` and `QUIT`.
 async fn transaction<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut BufReader<S>,
@@ -386,6 +395,7 @@ async fn transaction<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
+    check_envelope_to(to)?;
     command(io, &format!("MAIL FROM:<{from}>"), b"2").await?;
     command(io, &format!("RCPT TO:<{to}>"), b"2").await?;
     command(io, "DATA", b"3").await?;

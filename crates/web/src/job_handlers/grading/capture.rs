@@ -3,7 +3,7 @@ use super::{Env, JobError};
 use canvas_core::yaml::{self, Value as Y};
 use canvas_web_core::api::error_report::{hostname, unknown_email};
 
-pub(super) async fn capture(
+pub(in crate::job_handlers) async fn capture(
     env: &Env<'_>,
     category: &str,
     message: &str,

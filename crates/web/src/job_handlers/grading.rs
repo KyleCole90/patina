@@ -5,7 +5,7 @@ mod asset;
 mod autograde;
 mod bulk;
 mod bulk_job;
-mod capture;
+pub(super) mod capture;
 mod contribution;
 mod course_callbacks;
 mod criteria;

@@ -125,7 +125,10 @@ fn upload_message(
             .and_then(|(_, v)| text(v))
             .ok_or_else(|| JobError::new(format!("missing email {key}")))
     };
-    let to = get("to")?;
+    let to = match ivars.iter().find(|(k, _)| text(k) == Some("to")) {
+        Some((_, R::Nil)) => "",
+        _ => get("to")?,
+    };
     let from = get("from_name")?;
     if to.contains(['\r', '\n']) || from.contains(['\r', '\n']) {
         return Err(JobError::new("invalid email address"));
@@ -142,20 +145,9 @@ fn upload_message(
     ))
 }
 
+/// `Mailer.deliver(Mailer.create_message(message))`. A student without
+/// an email address has a nil `to`, and Mail raises on the blank envelope.
 pub(super) async fn upload_failed(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
-    if let Some(R::Object { class, ivars }) = call.field("message")
-        && class == "OpenStruct"
-    {
-        match ivars
-            .iter()
-            .find(|(k, _)| text(k) == Some("to"))
-            .map(|(_, v)| v)
-        {
-            Some(R::Nil) => return Ok(()),
-            Some(R::Str(s)) if s.trim().is_empty() => return Ok(()),
-            _ => {}
-        }
-    }
     let (mail, name) = upload_message(call)?;
     let account = canvas_web_core::site_admin::default_at(super::super::app(), env.now())
         .await
@@ -163,7 +155,7 @@ pub(super) async fn upload_failed(env: &Env<'_>, call: &Call) -> Result<(), JobE
     let service = service_call(env, account.id).await?;
     canvas_web_core::routes::auth::otp_mail::deliver_from(&service.ctx, mail, Some(&name))
         .await
-        .map_err(job_error)
+        .map_err(super::dispatch::delivery_error)
 }
 
 #[test]
@@ -190,4 +182,18 @@ message: !ruby/object:OpenStruct
     assert_eq!(mail.subject, "Submission upload failed: Essay");
     assert!(mail.text.contains("Please re-submit"));
     assert!(!mail.auto_generated);
+}
+
+#[test]
+fn upload_failure_without_an_email_keeps_a_blank_recipient() {
+    let handler = "--- !ruby/struct:Services::SubmitHomeworkService::EmailWorker
+message: !ruby/object:OpenStruct
+  from_name: notifications@instructure.com
+  subject: 'Submission upload failed: Essay'
+  to:
+  body: Your file failed to upload.
+";
+    let call = Call::parse(1, None, "Services::SubmitHomeworkService::EmailWorker#perform", handler).unwrap();
+    let (mail, _) = upload_message(&call).unwrap();
+    assert_eq!(mail.to, "");
 }

@@ -305,10 +305,19 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
 }
 
 pub(super) async fn on_permanent_failure(
-    _: &Env<'_>,
-    _: &Call,
-    _: &JobError,
+    env: &Env<'_>,
+    call: &Call,
+    error: &JobError,
 ) -> Result<(), sqlx::Error> {
+    // EmailWorker#on_permanent_failure: Canvas::Errors.capture_exception(self.class.name, error)
+    if call.tag == "Services::SubmitHomeworkService::EmailWorker#perform" {
+        let class = "Services::SubmitHomeworkService::EmailWorker";
+        let fields = vec![
+            (Y::Str("inst.team".into()), Y::Str("unknown".into())),
+            (Y::Str("type".into()), Y::Str(class.into())),
+        ];
+        let _ = super::grading::capture::capture(env, class, &error.message, fields).await;
+    }
     Ok(())
 }
 
