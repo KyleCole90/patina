@@ -15,7 +15,18 @@ use crate::redirect::html_escape as h;
 #[derive(Clone, Copy, PartialEq)]
 pub enum Owner {
     Course,
+    Group,
     User,
+}
+
+impl Owner {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::User => "users",
+            Self::Group => "groups",
+            Self::Course => "courses",
+        }
+    }
 }
 
 /// What the view needs, read while the request is borrowed as a [`Call`].
@@ -112,7 +123,7 @@ pub async fn show_page_in_opts(
             let shell = page_shell(&req, owner).await?;
             let ctx = match v.owner {
                 Owner::Course => Some(CourseShell::load(&req, &shell, v.cid, &[]).await?),
-                Owner::User => None,
+                Owner::User | Owner::Group => None,
             };
             let zone = if v.lock.is_some() { Some(shell.zone()?) } else { None };
             let res = render(&req, &shell, ctx, zone, v).await?;
@@ -124,7 +135,7 @@ pub async fn show_page_in_opts(
             let shell = page_shell(&req, owner).await?;
             let ctx = match ev.owner {
                 Owner::Course => Some(CourseShell::load(&req, &shell, ev.cid, &[]).await?),
-                Owner::User => None,
+                Owner::User | Owner::Group => None,
             };
             let zone = shell.zone()?;
             let viewer = req.ctx.login.as_ref().map(|l| l.user.id);
@@ -196,6 +207,7 @@ pub async fn show_page_in_opts(
         Loaded::Deleted { att, cid } => {
             let ctx = match owner {
                 Owner::Course => DeletedIn::Course(cid),
+                Owner::Group => DeletedIn::Group(cid),
                 Owner::User => DeletedIn::User(cid),
             };
             deleted_file(&mut req, headers, ctx, &att).await
@@ -240,7 +252,7 @@ pub async fn no_context_response(ctx: &crate::ctx::Ctx, att: &fdb::AttachmentRow
 /// The layout: a user's files page also renders for nobody logged in (a
 /// verifier or public file grants read).
 pub async fn page_shell(req: &Req, owner: Owner) -> Result<Shell, Fallback> {
-    if owner == Owner::User && req.ctx.login.is_none() {
+    if owner != Owner::Course && req.ctx.login.is_none() {
         return Shell::load_anonymous(req).await;
     }
     Shell::load(req).await
@@ -304,6 +316,9 @@ pub async fn not_found(req: &Req, context: Option<(Owner, i64)>) -> Result<Respo
         Some((Owner::Course, cid)) => canvas_db::page_env_store::course_env(pool, cid).await?.filter(|c| c.workflow_state != "deleted").map(|_| cid),
         _ => None,
     };
+    if let Some((Owner::Group, gid)) = context {
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Group", gid, Some("files"))));
+    }
     if let Some((Owner::User, uid)) = context {
         // `get_context` found the user: `@context` with no `ContextEnv`
         if let Some(user) = fdb::find_user(pool, uid).await? {
@@ -462,8 +477,17 @@ pub async fn load(
         }
     }
     let verifier = call.params.get("verifier").filter(|v| !v.is_empty()).map(str::to_string);
-    let kind = if owner == Owner::User { "User" } else { "Course" };
-    let att_opt = if lookup_by_id || (owner == Owner::User && (viewer.is_none() || viewer == Some(cid))) {
+    let kind = match owner {
+        Owner::Course => "Course",
+        Owner::User => "User",
+        Owner::Group => {
+            if fdb::find_group(pool, cid).await?.is_none_or(|g| g.workflow_state == "deleted") {
+                return Ok(Loaded::NotFound(None));
+            }
+            "Group"
+        }
+    };
+    let att_opt = if lookup_by_id || (owner != Owner::Course && viewer.is_none()) || (owner == Owner::User && viewer == Some(cid)) {
         fdb::attachment_by_id(pool, id).await?
     } else {
         match fdb::attachment_or_replacement(pool, kind, cid, id).await? {
@@ -476,9 +500,9 @@ pub async fn load(
         return Ok(Loaded::NotFound(Some((owner, cid))));
     };
     // nobody logged in: `@context = nil` unless the file is the user's
-    let no_context = owner == Owner::User
+    let no_context = owner != Owner::Course
         && viewer.is_none()
-        && (att.context_type.as_deref() != Some("User") || att.context_id != Some(cid));
+        && (att.context_type.as_deref() != Some(kind) || att.context_id != Some(cid));
     if att.file_state.as_deref() == Some("deleted") {
         if no_context {
             return Ok(Loaded::DeletedNoContext { att: Box::new(att), owner: cid });
@@ -574,7 +598,7 @@ pub async fn load(
     if complex_lock.is_none() && owner == Owner::User && (!(inline_content || flash) || lock.is_some()) {
         return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None, canvadoc_url, module_read, lock, study: None }));
     }
-    let course = if owner == Owner::User {
+    let course = if owner != Owner::Course {
         None
     } else {
         match canvas_flags::Target::load(&perm.env, canvas_db::feature_flags::ContextRef::Course(cid))
@@ -613,7 +637,7 @@ pub async fn load(
     let (iframe, inline_redirect) = if inline_content || flash {
         let files_domain = perm.facts.accounts.get(&domain_root).and_then(|a| a.settings.str("files_domain"));
         let safer = super::safe_domain::safer_domain(call, files_domain)?;
-        let prefix = if owner == Owner::User { "users" } else { "courses" };
+        let prefix = owner.prefix();
         let ctx_matches = att.context_type.as_deref() == Some(kind) && att.context_id == Some(cid);
         let relative = ctx_matches.then_some((prefix, cid));
         match safer {
@@ -707,7 +731,7 @@ pub async fn render(
 ) -> Result<Response, Fallback> {
     let att = &v.att;
     let name = att.display_name.clone().unwrap_or_default();
-    let prefix = if v.owner == Owner::User { "users" } else { "courses" };
+    let prefix = v.owner.prefix();
     let base = format!("/{prefix}/{}/files/{}", v.cid, att.id);
     let vq = v.verifier.as_deref().map(|x| format!("verifier={}", urlencode(x)));
     let download = match &vq {
@@ -807,7 +831,7 @@ pub async fn render(
             "<div id=\"sequence_footer\" data-course-id=\"{}\" data-asset-id=\"{}\" data-asset-type=\"File\"></div>\n",
             v.cid, att.id
         ),
-        Owner::User => String::new(),
+        Owner::User | Owner::Group => String::new(),
     };
     // `render_attachment` sets up study assist before the view's bundles
     let mut js_bundles = Vec::new();
@@ -881,6 +905,19 @@ pub async fn render(
                 env: study_env,
                 action_features,
                 student_view_button,
+                ..Page::default()
+            })
+        }
+        None if v.owner == Owner::Group => {
+            let group = crate::page::GroupShell::load(req, shell, v.cid, &[]).await?;
+            let title = crate::i18n::join_title(l, &[&name, group.group.name.as_deref().unwrap_or("")]);
+            group.page(Page {
+                title: Some(format!("  {title}\n")),
+                js_bundles,
+                crumbs,
+                active_tab: Some("files".into()),
+                content,
+                js_env_from_view: true,
                 ..Page::default()
             })
         }

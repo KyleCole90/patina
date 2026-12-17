@@ -34,8 +34,7 @@ pub(super) async fn course_file_show_html(
     res
 }
 
-/// `GET /groups/:group_id/files/:id`: the inline ping, JSON preview and
-/// download forms; the HTML page isn't ported.
+/// `GET /groups/:group_id/files/:id` including the group files page.
 pub(super) async fn group_file_show(
     State(app): State<AppState>,
     Path((gid, fid)): Path<(String, String)>,
@@ -44,8 +43,11 @@ pub(super) async fn group_file_show(
     if super::inline_view::handles(&req) {
         return super::inline_view::dispatch(app, req, Some(("Group", gid)), fid).await;
     }
-    let (parts, body) = req.into_parts();
-    crate::proxy::forward_parts(&app, parts, body, "files#show HTML in a group").await
+    let headers = req.headers().clone();
+    let origin = headers.get(axum::http::header::ORIGIN).cloned();
+    let mut res = page::serve(app, req, move |r| show_page_in(r, Owner::Group, gid, fid, headers)).await;
+    super::apply_limited_cors(res.headers_mut(), origin.as_ref());
+    res
 }
 
 /// `GET /users/:user_id/files/:id` as HTML, for the owner.

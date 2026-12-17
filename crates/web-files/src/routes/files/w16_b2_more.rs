@@ -199,6 +199,18 @@ pub(super) async fn web_file_destroy(
     xhr: bool,
     activity: Option<crate::activity::ActivitySlot>,
 ) -> Result<Response, Fallback> {
+    destroy_in(call, ctx_spec, raw_id, wants_json, xhr, activity, None).await
+}
+
+pub(super) async fn destroy_in(
+    call: Call,
+    ctx_spec: Option<(&'static str, String)>,
+    raw_id: String,
+    wants_json: bool,
+    xhr: bool,
+    activity: Option<crate::activity::ActivitySlot>,
+    late_context: Option<(axum::http::request::Parts, Option<String>)>,
+) -> Result<Response, Fallback> {
     // `destroy` skips `require_context` (no `@context_enrollment` activity)
     // until the HTML answer calls it
     let pending = activity.as_ref().and_then(|slot| slot.take());
@@ -320,6 +332,20 @@ pub(super) async fn web_file_destroy(
             obj.insert("currently_locked".into(), json!(currently_locked));
         }
         call.json(json!({ "attachment": val }))
+    } else if let Some((parts, raw)) = late_context {
+        // These routes have no implicit file owner. A missing question or
+        // a quiz submission raises RecordNotFound *after* the file is gone.
+        let question = match raw {
+            Some(raw) => super::ctx_files::question(&call, &raw).await.map_err(Fallback::after_write)?,
+            None => None,
+        };
+        if let Some(id) = question {
+            crate::redirect::found(&format!("{}/assessment_questions/{id}/files", call.origin))
+        } else {
+            let req = crate::page::Req::from_parts(call.ctx, &parts);
+            return crate::page::error_pages::not_found_page(&req, &parts.headers, Some("files"))
+                .await.map_err(Fallback::after_write);
+        }
     } else {
         if let (Some(slot), Some(p)) = (&activity, pending) {
             slot.set(p);

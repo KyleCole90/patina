@@ -5702,7 +5702,17 @@ async fn preview_checks<'a>(
     let pool = call.ctx.app.db.default_pool();
     let id = parse_numeric_id(raw_id)?;
     // `get_context`'s `api_find` raises `RecordNotFound`
-    let rctx = resolve_context(call, kind, raw_cid).await?.map_err(|_| Fallback::NOT_FOUND)?;
+    let rctx = if kind == "AssessmentQuestion" {
+        let id = ctx_files::question(call, raw_cid).await?.ok_or(Fallback::NOT_FOUND)?;
+        ResolvedContext {
+            context_type: kind,
+            context_id: id,
+            root_account_id: call.ctx.domain_root_account.id,
+            usage_rights_required: false,
+        }
+    } else {
+        resolve_context(call, kind, raw_cid).await?.map_err(|_| Fallback::NOT_FOUND)?
+    };
     // `@context.attachments.not_deleted.find_by(id:)`
     let att = match fdb::attachment_by_id(pool, id).await? {
         Some(a)
@@ -5917,6 +5927,13 @@ async fn preview_context_page(
     rctx: &ResolvedContext,
     p: crate::page::Page,
 ) -> Result<crate::page::Page, Fallback> {
+    if kind == "AssessmentQuestion" {
+        return Ok(crate::page::Page {
+            context_asset: Some(format!("assessment_question_{}", rctx.context_id)),
+            context_in_env: true,
+            ..p
+        });
+    }
     if kind == "Course" {
         let cshell = crate::page::CourseShell::load(req, shell, rctx.context_id, &[]).await?;
         return Ok(cshell.page(crate::page::Page { context_in_env: true, ..p }));
@@ -5935,6 +5952,13 @@ async fn preview_bare_context(
     p: crate::page::Page,
 ) -> Result<crate::page::Page, Fallback> {
     let pool = req.ctx.app.db.default_pool();
+    if kind == "AssessmentQuestion" {
+        return Ok(crate::page::Page {
+            context_asset: Some(format!("assessment_question_{}", rctx.context_id)),
+            context_in_env: true,
+            ..p
+        });
+    }
     if kind == "Course" {
         let cshell = crate::page::CourseShell::load(req, shell, rctx.context_id, &[]).await?;
         let mut p = cshell.page(crate::page::Page { context_in_env: true, ..p });

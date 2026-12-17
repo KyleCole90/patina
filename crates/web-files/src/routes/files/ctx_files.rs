@@ -259,16 +259,16 @@ async fn update(State(app): State<AppState>, Path((raw, raw_file)): Path<(String
 }
 
 /// `destroy` reads the file by id alone (no `require_context`); only its
-/// HTML answer, a redirect into `@context`'s files, depends on the route.
-async fn destroy(State(app): State<AppState>, Path((_raw, raw_file)): Path<(String, String)>, req: Request, _kind: Kind) -> Response {
+/// HTML answer calls `require_context` after committing the deletion.
+async fn destroy(State(app): State<AppState>, Path((raw, raw_file)): Path<(String, String)>, req: Request, kind: Kind) -> Response {
     let json = is_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    if !json {
-        let (parts, body) = req.into_parts();
-        return crate::proxy::forward_parts(&app, parts, body, "files#destroy HTML outside a files context").await;
-    }
     let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
-    api::serve_json(app, req, move |call| super::w16_b2_more::web_file_destroy(call, None, raw_file, json, xhr, activity)).await
+    let (parts, body) = req.into_parts();
+    let question = (kind == Kind::Question).then_some(raw);
+    api::serve_json(app, Request::from_parts(parts.clone(), body), move |call| {
+        super::w16_b2_more::destroy_in(call, None, raw_file, json, xhr, activity, Some((parts, question)))
+    }).await
 }
 
 /// `show_relative`: `require_context`, then a question's own file by id
@@ -276,15 +276,21 @@ async fn destroy(State(app): State<AppState>, Path((_raw, raw_file)): Path<(Stri
 /// `@context.folders` (`NoMethodError`).
 async fn show_relative(
     State(app): State<AppState>,
-    Path((raw, _raw_file, file_path)): Path<(String, String, String)>,
+    Path((raw, raw_file, file_path)): Path<(String, String, String)>,
     req: Request,
     kind: Kind,
 ) -> Response {
-    // `files/:file_id/download.:type` and `file_preview` are routed before
-    // the glob; a format other than HTML renders its errors in that format
-    if (file_path.starts_with("download.") && !file_path.contains('/')) || file_path == "file_preview" {
-        let (parts, body) = req.into_parts();
-        return crate::proxy::forward_parts(&app, parts, body, "files download.:type or file_preview outside a files context").await;
+    if file_path.strip_prefix("download.").is_some_and(|ext| !ext.is_empty() && !ext.contains('/')) {
+        return show(State(app), Path((raw, raw_file)), req, kind, Show::Download).await;
+    }
+    if file_path == "file_preview" {
+        let headers = req.headers().clone();
+        return crate::page::serve(app, req, move |r| async move {
+            if kind == Kind::Nil {
+                return Err(Fallback::nil_method("attachments"));
+            }
+            super::file_preview_page(r, "AssessmentQuestion", raw, raw_file, headers).await
+        }).await;
     }
     api::serve(app, req, move |call| async move {
         let Some(aq) = (if kind == Kind::Nil { None } else { question(&call, &raw).await? }) else {
@@ -345,12 +351,15 @@ async fn file_show(app: AppState, req: Request, question_id: Option<String>, raw
         file_download_action(call, ctx_spec, Some(raw_file), fullpath, None).await
     })
     .await;
-    if let Some(m) = res.extensions_mut().get_mut::<ErrorAt>() {
-        m.ctx = None;
-        m.no_context = true;
-        m.tab = Some("files");
-    }
-    let mut res = render_unauthorized_marker(app, again, res).await;
+    let mut res = if let Some(mut at) = res.extensions_mut().remove::<ErrorAt>() {
+        at.ctx = None;
+        at.no_context = true;
+        at.tab = Some("files");
+        // Let render_unauthorized_action negotiate the download suffix.
+        crate::page::finish(app, again, axum::body::Body::empty(), Err(Fallback::unauthorized_at(at))).await
+    } else {
+        render_unauthorized_marker(app, again, res).await
+    };
     // `open_limited_cors` runs before the action
     if res.extensions().get::<crate::proxy::Proxied>().is_none() {
         super::apply_limited_cors(res.headers_mut(), origin.as_ref());
