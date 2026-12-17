@@ -44,6 +44,7 @@ for f in "$@"; do
     env_args=(-e SUPPRESS_OUTPUT=1 -e USE_OPTIMIZED_JS=true "${slot_args[@]}")
     [[ $mode == external ]] && env_args+=(-e "$server" --env-from-file rust/config/test-mode.env)
     [[ $mode == rust ]] && env_args+=(-e "$rust_server" --env-from-file rust/config/test-mode.env)
+    [[ ${RUST_JOBS_ONLY:-0} == 1 ]] && env_args+=(-e CANVAS_RUST_JOBS_ONLY=1)
     log="$OUT/$mode-$(basename "${f%%[*}" .rb).log"
     start=$(date +%s)
     docker compose run --rm -T "${env_args[@]}" web bin/rspec "$f" >"$log" 2>&1

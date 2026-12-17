@@ -15,6 +15,7 @@
 #   SLOTS="1 2 3" slot numbers to use instead of 1..N (N is their count)
 #   FILE_TIMEOUT=5400  seconds before a spec file is killed
 #   SUITE=rust/oracle/check-suite.txt  run only the example ids listed there
+#   RUST_JOBS_ONLY=1   run jobs only via the Rust worker (skip Rails Delayed::Testing.drain)
 #   CANVAS_BUILD_PROFILE=gate  cargo profile for the rust-mode binary (or release)
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit
@@ -115,6 +116,7 @@ setup_worker() {
     --env-from-file rust/config/test-mode.env)
   [[ $mode == rust ]] && envs+=(-e "CANVAS_EXTERNAL_SERVER=http://canvas-rust-test-server-$n:3000"
     --env-from-file rust/config/test-mode.env)
+  [[ ${RUST_JOBS_ONLY:-0} == 1 ]] && envs+=(-e CANVAS_RUST_JOBS_ONLY=1 -e "CANVAS_JOBS_AUDIT_LOG=$dir/jobs-audit-$n.tsv")
   # shellcheck disable=SC2086
   docker compose run -d --rm --name "canvas-spec-$n" "${envs[@]}" $mounts \
     -v "$PWD/rust/config/selenium.yml:/usr/src/app/config/selenium.yml:ro" \
@@ -189,10 +191,24 @@ if [[ $mode == rust && ! -x $dir/canvas-server ]]; then
   git rev-parse HEAD >"$dir/canvas-server.rev"
 fi
 
-# one template per invocation, so every worker starts from the same schema
-psql -c "DROP DATABASE IF EXISTS canvas_test_tmpl WITH (FORCE)" -c "CREATE DATABASE canvas_test_tmpl" &&
-  docker exec canvas-lms-postgres-1 sh -c 'pg_dump -U postgres canvas_test | psql -U postgres -q -v ON_ERROR_STOP=1 canvas_test_tmpl' >/dev/null ||
-  { echo "could not copy canvas_test" >&2; exit 1; }
+# one template per invocation, migrated directly with canvas-migrate (no Rails
+# db:test:prepare needed), so every worker starts from the same fresh schema
+pg_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' canvas-lms-postgres-1)
+pg_pw=$(docker exec canvas-lms-postgres-1 printenv POSTGRES_PASSWORD)
+migrate_bin=${CANVAS_MIGRATE_BIN:-}
+if [[ -z $migrate_bin ]]; then
+  profile=${CANVAS_BUILD_PROFILE:-gate}
+  migrate_bin="${CARGO_TARGET_DIR:-rust/target}/x86_64-unknown-linux-musl/$profile/canvas-migrate"
+  if [[ ! -x $migrate_bin ]]; then
+    (cd rust && CC_x86_64_unknown_linux_musl=gcc LIBZ_SYS_STATIC=1 \
+      scripts/cargo-slot.sh nice mise exec rust@stable -- \
+      cargo build --quiet --profile "$profile" --target x86_64-unknown-linux-musl -p canvas-migrate) ||
+      { echo "could not build canvas-migrate" >&2; exit 1; }
+  fi
+fi
+psql -c "DROP DATABASE IF EXISTS canvas_test_tmpl WITH (FORCE)" &&
+  DATABASE_URL="postgres://postgres:$pg_pw@$pg_ip:5432/canvas_test_tmpl" "$migrate_bin" test prepare >/dev/null ||
+  { echo "could not prepare canvas_test_tmpl with canvas-migrate" >&2; exit 1; }
 
 pids=()
 for n in "${slots[@]}"; do setup_worker "$n" & pids+=($!); done
@@ -207,6 +223,15 @@ start=$(date +%s)
 for n in "${slots[@]}"; do worker "$n" & done
 wait
 end=$(date +%s)
+if [[ ${RUST_JOBS_ONLY:-0} == 1 ]]; then
+  for n in "${slots[@]}"; do
+    psql -d "canvas_test_$n" -At -F $'\t' -c \
+      "SELECT 'DELAYED', queue, tag, count(*) FROM delayed_jobs GROUP BY 1,2,3
+       UNION ALL
+       SELECT 'FAILED', queue, tag, count(*) FROM failed_jobs GROUP BY 1,2,3" \
+      >"$dir/jobs-end-db-$n.tsv" 2>/dev/null || true
+  done
+fi
 teardown
 printf '%s\t%s\t%s\t%s\n' "$start" "$end" "$N" "$(wc -l <"$dir/queue")" >>"$dir/wall.tsv"
 
