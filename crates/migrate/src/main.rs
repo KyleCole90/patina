@@ -2,8 +2,7 @@
 use sqlx::{Connection, Executor, PgConnection, query, query_scalar};
 use std::{collections::HashSet, env, time::Instant};
 
-mod brand;
-mod cdn;
+use canvas_migrate::brand;
 
 mod data;
 mod extensions;

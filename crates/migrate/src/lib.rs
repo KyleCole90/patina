@@ -1,4 +1,6 @@
 //! Data fixes shared by canvas-migrate and the registered Canvas worker.
+pub mod brand;
+mod cdn;
 mod content;
 mod deployments;
 mod fixups;

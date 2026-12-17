@@ -53,86 +53,90 @@ fn shade(color: &str, percent: i32) -> Result<String> {
 }
 
 pub async fn regenerate(db: &mut PgConnection, environment: &str) -> Result<()> {
+    let rows: Vec<String> = sqlx::query_scalar("SELECT md5 FROM brand_configs ORDER BY md5")
+        .fetch_all(&mut *db)
+        .await?;
+    for id in rows {
+        save_files(db, environment, &id).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn save_files(db: &mut PgConnection, environment: &str, id: &str) -> Result<()> {
     let cdn = crate::cdn::Bucket::load(environment)?;
     let (digest, defaults): (String, Defaults) =
         serde_json::from_str(include_str!("../brand.json"))?;
     let root = PathBuf::from(
         std::env::var_os("CANVAS_BRAND_DIR").unwrap_or_else(|| "public/dist/brandable_css".into()),
     );
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT md5,coalesce(variables,'--- {}') FROM brand_configs ORDER BY md5")
-            .fetch_all(&mut *db)
-            .await?;
-    for (id, _) in rows {
-        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("Invalid brand digest".into());
-        }
-        let chain:Vec<String>=sqlx::query_scalar("WITH RECURSIVE configs AS (
-            SELECT md5,parent_md5,variables FROM brand_configs WHERE md5=$1 UNION
-            SELECT b.md5,b.parent_md5,b.variables FROM brand_configs b JOIN configs c ON b.md5=c.parent_md5)
-            SELECT variables FROM configs WHERE variables IS NOT NULL").bind(&id).fetch_all(&mut *db).await?;
-        let mut variables = HashMap::new();
-        for raw in chain {
-            let entries = match yaml::decode(&raw).map_err(|e| format!("{e:?}"))? {
-                Value::Hash(h) | Value::HashWithIndifferentAccess(h) => h,
-                _ => return Err("Invalid brand variables".into()),
-            };
-            for (k, v) in entries {
-                if let (Value::Str(k), Value::Str(v)) = (k, v) {
-                    variables.entry(k).or_insert(v);
-                }
-            }
-        }
-        let mut json = Vec::new();
-        let mut css = Vec::new();
-        let mut add = |key: &str, v: String, style: String| -> Result<()> {
-            json.push(format!(
-                "{}:{}",
-                serde_json::to_string(key)?,
-                serde_json::to_string(&v)?
-            ));
-            css.push(format!("--{key}: {style};"));
-            Ok(())
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid brand digest".into());
+    }
+    let chain:Vec<String>=sqlx::query_scalar("WITH RECURSIVE configs AS (
+        SELECT md5,parent_md5,variables FROM brand_configs WHERE md5=$1 UNION
+        SELECT b.md5,b.parent_md5,b.variables FROM brand_configs b JOIN configs c ON b.md5=c.parent_md5)
+        SELECT variables FROM configs WHERE variables IS NOT NULL").bind(id).fetch_all(&mut *db).await?;
+    let mut variables = HashMap::new();
+    for raw in chain {
+        let entries = match yaml::decode(&raw).map_err(|e| format!("{e:?}"))? {
+            Value::Hash(h) | Value::HashWithIndifferentAccess(h) => h,
+            _ => return Err("Invalid brand variables".into()),
         };
-        for (name, steps) in [
-            ("ic-brand-primary", &[-5, -10, -15, 5, 10, 15][..]),
-            ("ic-brand-button--primary-bgd", &[-5, -15]),
-            ("ic-brand-button--secondary-bgd", &[-5, -15]),
-            ("ic-brand-font-color-dark", &[15, 28]),
-            ("ic-link-color", &[-10, 10]),
-        ] {
-            for &step in steps {
-                let v = shade(&value(&defaults, &variables, name, false), step)?;
-                let kind = if step > 0 { "lightened" } else { "darkened" };
-                add(&format!("{name}-{kind}-{}", step.abs()), v.clone(), v)?;
+        for (k, v) in entries {
+            if let (Value::Str(k), Value::Str(v)) = (k, v) {
+                variables.entry(k).or_insert(v);
             }
         }
-        for (name, _, _) in &defaults {
-            add(
-                name,
-                value(&defaults, &variables, name, false),
-                value(&defaults, &variables, name, true),
-            )?;
+    }
+    let mut json = Vec::new();
+    let mut css = Vec::new();
+    let mut add = |key: &str, v: String, style: String| -> Result<()> {
+        json.push(format!(
+            "{}:{}",
+            serde_json::to_string(key)?,
+            serde_json::to_string(&v)?
+        ));
+        css.push(format!("--{key}: {style};"));
+        Ok(())
+    };
+    for (name, steps) in [
+        ("ic-brand-primary", &[-5, -10, -15, 5, 10, 15][..]),
+        ("ic-brand-button--primary-bgd", &[-5, -15]),
+        ("ic-brand-button--secondary-bgd", &[-5, -15]),
+        ("ic-brand-font-color-dark", &[15, 28]),
+        ("ic-link-color", &[-10, 10]),
+    ] {
+        for &step in steps {
+            let v = shade(&value(&defaults, &variables, name, false), step)?;
+            let kind = if step > 0 { "lightened" } else { "darkened" };
+            add(&format!("{name}-{kind}-{}", step.abs()), v.clone(), v)?;
         }
-        let dir = root.join(&id);
-        fs::create_dir_all(&dir)?;
-        let json = format!("{{{}}}", json.join(","))
-            .replace('&', "\\u0026")
-            .replace('<', "\\u003c")
-            .replace('>', "\\u003e");
-        let file = |ext: &str| dir.join(format!("variables-{digest}.{ext}"));
-        let js = format!("CANVAS_ACTIVE_BRAND_VARIABLES = {json};");
-        let css = format!(":root {{\n        {}\n      }}", css.join("\n"));
-        for (ext, mime, body) in [
-            ("json", "application/json", json),
-            ("js", "text/javascript", js),
-            ("css", "text/css; charset=utf-8", css),
-        ] {
-            let path = file(ext);
-            fs::write(&path, body)?;
-            if let Some(bucket) = &cdn {
-                bucket.upload(&path, &id, mime)?;
-            }
+    }
+    for (name, _, _) in &defaults {
+        add(
+            name,
+            value(&defaults, &variables, name, false),
+            value(&defaults, &variables, name, true),
+        )?;
+    }
+    let dir = root.join(id);
+    fs::create_dir_all(&dir)?;
+    let json = format!("{{{}}}", json.join(","))
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
+    let file = |ext: &str| dir.join(format!("variables-{digest}.{ext}"));
+    let js = format!("CANVAS_ACTIVE_BRAND_VARIABLES = {json};");
+    let css = format!(":root {{\n        {}\n      }}", css.join("\n"));
+    for (ext, mime, body) in [
+        ("json", "application/json", json),
+        ("js", "text/javascript", js),
+        ("css", "text/css; charset=utf-8", css),
+    ] {
+        let path = file(ext);
+        fs::write(&path, body)?;
+        if let Some(bucket) = &cdn {
+            bucket.upload(&path, id, mime)?;
         }
     }
     Ok(())

@@ -20,6 +20,7 @@ macro_rules! operations {
             "ContextExternalTool#update_unified_tool_id",
             "Lti::ToolConfiguration#update_unified_tool_id",
             "BrandConfig#clear_dependent_caches",
+            "BrandConfig#save_and_sync_to_s3!",
             "DataFixup::ClearEmptyArrayPublicJwkOnDeveloperKeys#delete_audit_attachment",
             "DataFixup::CleanLtiToolConfigurations#delete_audit_attachment",
             "DataFixup::Lti::SetRegistrationInactiveForOffBindings#delete_audit_attachment",
@@ -82,12 +83,16 @@ async fn perform(env: &Env<'_>, call: &Call) -> std::result::Result<(), JobError
             .map_err(|e| JobError::new(e.to_string()))?;
             return Ok(tx.commit().await?);
         }
-        "BrandConfig#clear_dependent_caches" => {
+        "BrandConfig#clear_dependent_caches" | "BrandConfig#save_and_sync_to_s3!" => {
             let R::ActiveRecordKey { key, .. } = &call.receiver else {
                 return Err(JobError::new("Missing brand digest"));
             };
-            brand_caches(&mut tx, key)
-                .await
+            if call.method == "save_and_sync_to_s3!" {
+                let environment = if env.local { "test" } else { "production" };
+                crate::brand::save_files(&mut tx, environment, key).await
+            } else {
+                brand_caches(&mut tx, key).await
+            }
                 .map_err(|e| JobError::new(e.to_string()))?;
             return Ok(tx.commit().await?);
         }
