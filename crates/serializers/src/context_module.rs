@@ -565,7 +565,9 @@ impl<'a> ModuleView<'a> {
             "items_url".into(),
             Value::String(format!(
                 "{}/api/v1/courses/{}/modules/{}/items",
-                self.origin, cm.context_id, cm.id
+                self.origin,
+                canvas_core::id::GlobalId(cm.context_id).to_param(),
+                canvas_core::id::GlobalId(cm.id).to_param()
             )),
         );
 
@@ -743,7 +745,7 @@ impl<'a> ModuleView<'a> {
                 let page_url = wiki_url_opt.unwrap_or("");
                 Some(format!(
                     "{}/api/v1/courses/{}/pages/{}",
-                    self.origin, cm.context_id, page_url
+                    self.origin, canvas_core::id::GlobalId(cm.context_id).to_param(), page_url
                 ))
             }
             "Attachment" => {

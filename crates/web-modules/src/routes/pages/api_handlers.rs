@@ -415,7 +415,7 @@ pub(crate) async fn index(
         insert_estimated_duration(pool, &ctx, v, pg.id).await?;
     }
 
-    let base_url = format!("{}/api/v1/{}/{}/pages", call.origin, ctx.path_prefix(), ctx.id());
+    let base_url = format!("{}/api/v1/{}/{}/pages", call.origin, ctx.path_prefix(), canvas_core::id::GlobalId(ctx.id()).to_param());
     let link = pager.link_header(&base_url, &call.params);
     call.log_index_access("pages", ctx.context_type(), ctx.id(), ctx.root_account_id()).await?;
     Ok(api::with_link(call.json(Value::Array(items)), &link))
@@ -493,7 +493,7 @@ pub(crate) async fn show(
             ctx.root_account_id(),
             &format!("wiki_page_{}", page.id),
             "wiki",
-            &format!("wiki_{}", wiki.id),
+            &format!("wiki_{}", canvas_core::id::GlobalId(wiki.id).local()),
             page.title.as_deref(),
             membership.as_deref(),
             call.ctx.clock.now_naive(),
@@ -1027,6 +1027,10 @@ async fn perform_save(
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
+    // Rails assigns `user_id = @current_user.id` as a bare integer, so a page
+    // on another shard stores the login-local id verbatim: on that shard it
+    // names the user with the same local id.
+    let saved_user_id = me_id.map(|id| canvas_db::shards::global_id(canvas_core::id::GlobalId(ctx.id()).shard(), id));
     let ucreq = crate::user_content::Req::from(call);
     // The response renders `api_user_content(body)`; check it before the write.
     super::json::resolve_page_body(
@@ -1071,7 +1075,7 @@ async fn perform_save(
         None
     };
     let mut mc_changed_cols: Vec<&'static str> = Vec::new();
-    let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
+    let mut tx = canvas_db::shards::begin_translated(pool, ctx.id()).await.map_err(crate::api::raised::db_err)?;
 
     let duration = if horizon(ctx) {
         plan_duration(&mut tx, existing.map(|p| p.id), params.value("wiki_page[estimated_duration_attributes]")).await?
@@ -1186,7 +1190,7 @@ async fn perform_save(
                     url: &final_url,
                     body: new_body.as_deref(),
                     workflow_state: &new_ws,
-                    user_id: me_id,
+                    user_id: saved_user_id,
                     editing_roles: Some(new_roles.as_deref().unwrap_or_else(|| ctx.default_roles())),
                     protected_editing: false,
                     todo_date: new_todo_date,
@@ -1227,7 +1231,7 @@ async fn perform_save(
                     url: &final_url,
                     body: new_body.as_deref(),
                     workflow_state: &new_ws,
-                    user_id: me_id.or(pg.user_id),
+                    user_id: saved_user_id.or(pg.user_id),
                     editing_roles: new_roles.as_deref(),
                     revised_at,
                     todo_date: new_todo_date,
@@ -1395,7 +1399,7 @@ async fn perform_save(
             ctx.root_account_id(),
             &format!("wiki_page_{}", saved.id),
             "wiki",
-            &format!("wiki_{}", wiki.id),
+            &format!("wiki_{}", canvas_core::id::GlobalId(wiki.id).local()),
             saved.title.as_deref(),
             membership.as_deref(),
             now,
@@ -1963,7 +1967,7 @@ pub(crate) async fn revert(
     } else {
         None
     };
-    let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
+    let mut tx = canvas_db::shards::begin_translated(pool, ctx.id()).await.map_err(crate::api::raised::db_err)?;
     let existing_urls =
         db::existing_urls_with_prefix(&mut tx, ctx.context_type(), ctx.id(), &rev_url, Some(page.id))
             .await?;
@@ -2196,14 +2200,14 @@ pub(crate) async fn accessibility_scan(
         match canvas_a11y::check_content(body_html) {
             Ok(c) => c,
             Err(u) => {
-                let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
+                let mut tx = canvas_db::shards::begin_translated(pool, course.id).await.map_err(crate::api::raised::db_err)?;
                 db::upsert_page_a11y_scan(&mut tx, course.id, course.root_account_id, &page, now).await?;
                 tx.commit().await.map_err(Fallback::after_write)?;
                 return Err(crate::routes::accessibility::check_raised(u));
             }
         }
     };
-    let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
+    let mut tx = canvas_db::shards::begin_translated(pool, course.id).await.map_err(crate::api::raised::db_err)?;
     let scan = db::upsert_page_a11y_scan(&mut tx, course.id, course.root_account_id, &page, now).await?;
 
     let (final_scan, issues) = if body_html.len() > MAX_A11Y_HTML_SIZE {

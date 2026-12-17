@@ -548,7 +548,7 @@ pub(super) async fn create_action(
     let mut pace_saves = Vec::new();
 
     let recompute = super::slm::Recompute::plan(&call, course.id, slm_ids).await?;
-    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    let mut tx = canvas_db::shards::begin_translated(pool, course.id).await.map_err(Fallback::after_write)?;
     for plan in plans {
         match plan {
             CreatePlan::Err { index, message } => {
@@ -996,7 +996,7 @@ pub(super) async fn update_action(
     if indent_err.is_some() && (!moving_module || cur_position.is_some()) {
         return Err(before_write(indent_err.take().expect("checked")));
     }
-    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    let mut tx = canvas_db::shards::begin_translated(pool, course.id).await.map_err(Fallback::after_write)?;
     if moving_module {
         mdb::tag_remove_from_list(&mut tx, old_cm_id, tag.id, cur_position, now).await?;
         cur_position = None;
@@ -1268,7 +1268,7 @@ pub async fn publish_scheduled(call: &Call, page: &WikiPageRow, root: i64) -> Re
     } else {
         None
     };
-    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    let mut tx = canvas_db::shards::begin_translated(pool, page.context_id).await.map_err(Fallback::after_write)?;
     write_page_publication(
         &mut tx,
         page.context_id,
@@ -1419,11 +1419,17 @@ async fn apply_comp_req_conn(
         });
     }
 
-    // Validate against non-deleted tags in module (`ContextModule#validate_completion_requirements`)
+    // Validate against non-deleted tags in module (`ContextModule#validate_completion_requirements`).
+    // The save runs on the module's shard, where `tags.index_by(&:id)` keys
+    // are local, so a requirement naming a tag in global form never matches.
+    let cm_shard = canvas_core::id::GlobalId(cm_id).shard();
     let tags: HashMap<i64, ContentTagRow> = mdb::module_non_deleted_tags_conn(tx, cm_id)
         .await?
         .into_iter()
-        .map(|t| (t.id, t))
+        .map(|t| match canvas_core::id::GlobalId(t.id) {
+            g if cm_shard != 0 && g.shard() == cm_shard => (g.local(), t),
+            _ => (t.id, t),
+        })
         .collect();
     let disc_ids: Vec<i64> = tags
         .values()
@@ -1452,7 +1458,7 @@ async fn apply_comp_req_conn(
     Ok(())
 }
 
-async fn reevaluate_stale_progressions(
+pub(super) async fn reevaluate_stale_progressions(
     pool: &canvas_db::PgPool,
     perm: &mut ModPerm<'_>,
     course: &CourseRow,

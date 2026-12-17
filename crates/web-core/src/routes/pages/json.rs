@@ -211,7 +211,7 @@ pub fn build_wiki_page_json_raw(
                 "{}/{}/{}/pages/{}",
                 origin,
                 ctx.path_prefix(),
-                ctx.id(),
+                canvas_core::id::GlobalId(ctx.id()).to_param(),
                 escape_url_segment(effective_url)
             )
         }),

@@ -29,7 +29,7 @@ pub async fn copy_checkpoints(
     let final_attrs = av::load_attrs(pool, new_parent).await.map_err(Fallback::after_write)?;
     let mut early = final_attrs.clone();
     early.set("duplicate_of_id", canvas_core::yaml::Value::Nil);
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, course.id).await?;
     av::insert_version(&mut tx, new_parent, &early.version_yaml(&[]), now).await?;
     tx.commit().await?;
     for c in checkpoints {
@@ -63,12 +63,12 @@ pub async fn copy_checkpoints(
         .await.map_err(Fallback::after_write)?;
         mdb::set_assignment_duplicate_of(pool, sub, c.id, now).await?;
         let attrs = av::load_attrs(pool, sub).await.map_err(Fallback::after_write)?;
-        let mut tx = pool.begin().await?;
+        let mut tx = canvas_db::shards::begin_translated(pool, course.id).await?;
         av::insert_version(&mut tx, sub, &attrs.version_yaml(&[]), now).await?;
         tx.commit().await?;
     }
     let attrs = av::load_attrs(pool, new_parent).await.map_err(Fallback::after_write)?;
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, course.id).await?;
     av::insert_version(&mut tx, new_parent, &attrs.version_yaml(&[]), now).await?;
     tx.commit().await?;
     Ok(())

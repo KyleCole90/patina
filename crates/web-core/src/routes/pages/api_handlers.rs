@@ -18,9 +18,9 @@ pub async fn delete_page_rows(
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
-    let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
+    let mut tx = canvas_db::shards::begin_translated(pool, context_id).await.map_err(crate::api::raised::db_err)?;
     // `has_many :versions, dependent: :destroy` runs in `before_destroy` inside `SoftDeletable#destroy`,
-    // then `save!` runs `set_revised_at` + `simply_versioned_create_version` creating version #1.
+    // then `save!` runs `set_revised_at` + `simply_versioned_create_version`.
     db::delete_versions_for_page(&mut tx, page.id).await?;
     let deleted = db::update_wiki_page(
         &mut tx,
@@ -42,8 +42,12 @@ pub async fn delete_page_rows(
     if !permanent_links {
         db::delete_lookups(&mut tx, deleted.id).await?;
     }
-    let yaml = super::json::page_version_yaml(&mut tx, &deleted, false, leading, &zone).await?;
-    db::insert_version(&mut tx, deleted.id, &yaml, now).await?;
+    // `simply_versioned when:` only `workflow_state` (excluded) changed
+    // unless `set_revised_at` moved `revised_at`.
+    if page.revised_at != Some(now) {
+        let yaml = super::json::page_version_yaml(&mut tx, &deleted, false, leading, &zone).await?;
+        db::insert_version(&mut tx, deleted.id, &yaml, now).await?;
+    }
     db::touch_wiki_and_context(&mut tx, page.wiki_id, context_type, context_id, now).await?;
     tx.commit().await?;
     crate::master_courses::mark_downstream_if_child(
@@ -97,7 +101,7 @@ pub async fn duplicate_page_with_assignment(
         ),
         None => None,
     };
-    let mut tx = pool.begin().await.map_err(|e| Fallback::after_write(crate::api::raised::db_err(e)))?;
+    let mut tx = canvas_db::shards::begin_translated(pool, ctx.id()).await.map_err(|e| Fallback::after_write(crate::api::raised::db_err(e)))?;
     let existing_urls =
         db::existing_urls_with_prefix(&mut tx, ctx.context_type(), ctx.id(), &base_url, None)
             .await?;

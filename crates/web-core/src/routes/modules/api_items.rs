@@ -336,7 +336,7 @@ pub async fn destroy_tag_db(
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
     let course_gid = canvas_db::shards::global_id(default_shard, course.id);
 
-    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    let mut tx = canvas_db::shards::begin_translated(pool, course.id).await.map_err(Fallback::after_write)?;
     mdb::update_module_completion_requirements(&mut tx, cm_id, new_reqs_yaml.as_deref(), now)
         .await?;
     let deleted = mdb::soft_delete_content_tag(&mut tx, tag.id, now).await?;

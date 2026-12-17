@@ -334,7 +334,7 @@ async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> O
     let page = Page::from_params(&call.params, mods.len())
         .ok_or(Fallback::INVALID_PAGE)?;
     let page_mods = page.slice(&mods);
-    let base_url = format!("{}/api/v1/courses/{}/modules", call.origin, course.id);
+    let base_url = format!("{}/api/v1/courses/{}/modules", call.origin, canvas_core::id::GlobalId(course.id).to_param());
     let link = page.link_header(&base_url, &call.params);
     crate::after_write::note_link(&link);
 
@@ -687,7 +687,7 @@ pub(crate) async fn destroy_module_db(
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
     let course_gid = canvas_db::shards::global_id(default_shard, course.id);
 
-    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    let mut tx = canvas_db::shards::begin_translated(pool, course.id).await.map_err(Fallback::after_write)?;
     // ContextModule#destroy runs the inline callback before saving
     // workflow_state. The deleted module is still a valid prerequisite
     // at this point. A deferred callback sees the committed deletion.
@@ -742,6 +742,17 @@ pub(crate) async fn destroy_module_db(
     }
 
     tx.commit().await?;
+    // `save!`'s `after_save :invalidate_progressions` evaluates them inline
+    // outside production
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(call, scope, None, &[cm.id], &[]).await.map_err(Fallback::after_write)?;
+    super::api_items_writes::reevaluate_stale_progressions(pool, &mut perm, course, cm.id, now)
+        .await
+        .map_err(Fallback::after_write)?;
     if let Some(r) = recompute {
         r.run(call, course.id, course.root_account_id).await?;
     }

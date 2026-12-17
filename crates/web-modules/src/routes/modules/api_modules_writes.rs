@@ -508,7 +508,7 @@ pub(super) async fn update_action(
         ));
     }
 
-    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    let mut tx = canvas_db::shards::begin_translated(pool, course.id).await.map_err(Fallback::after_write)?;
 
     // 1. Apply module workflow_state + tag/asset publish/unpublish (Rails runs this before @module.update)
     let wf_changed = new_wf_state != cm.workflow_state;
@@ -929,7 +929,7 @@ pub(super) async fn move_module_position(
     target_pos: i32,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
-    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    let mut tx = canvas_db::shards::begin_translated(pool, course_id).await.map_err(Fallback::after_write)?;
     mdb::module_insert_at(&mut tx, course_id, module_id, cur_pos, target_pos, now).await?;
     // Re-validate prerequisites of all non-deleted modules after reorder (`validate_prerequisites`)
     let mods = mdb::course_modules_not_deleted_conn(&mut tx, course_id).await?;
