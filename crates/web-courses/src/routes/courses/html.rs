@@ -295,9 +295,9 @@ async fn course_roster_page(mut req: Req, raw_course: String, headers: axum::htt
     let soft_concluded = if course.restrict_enrollments_to_course_dates.unwrap_or(false)
         && course.conclude_at.is_some()
     {
-        course.conclude_at.unwrap() < now
+        course.conclude_at.unwrap() < now.into()
     } else {
-        term_end_at.is_some_and(|e| e < now)
+        term_end_at.is_some_and(|e| e < now.into())
     };
     let concluded = completed || soft_concluded;
     let is_master_course = !cdb::master_course_ids(pool, &[cid]).await?.is_empty();
@@ -516,7 +516,7 @@ async fn course_roster_page(mut req: Req, raw_course: String, headers: axum::htt
         secs.into_iter()
             .filter(|s| {
                 if s.restrict_enrollments_to_section_dates.unwrap_or(false) && s.end_at.is_some() {
-                    s.end_at.unwrap() < now
+                    s.end_at.unwrap() < now.into()
                 } else {
                     true
                 }

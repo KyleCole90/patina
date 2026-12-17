@@ -819,8 +819,8 @@ pub(self) async fn api_find_user(call: &Call, raw: &str) -> Result<Result<UserRo
     }
 }
 
-pub(self) fn format_iso8601_opt(dt: Option<NaiveDateTime>) -> Value {
-    dt.map_or(Value::Null, |t| Value::String(t.format("%Y-%m-%dT%H:%M:%SZ").to_string()))
+pub(self) fn format_iso8601_opt(dt: Option<impl Into<crate::time_parse::WideTime>>) -> Value {
+    canvas_serializers::time(dt)
 }
 
 pub(self) fn parse_iso8601(s: &str) -> Option<NaiveDateTime> {

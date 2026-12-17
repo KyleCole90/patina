@@ -324,8 +324,8 @@ pub async fn enrollment_term_id(
         let terms = terms::list_terms(pool, root, Some(&["active".into()]), None).await.map_err(db_err)?;
         let mut current = terms.iter().filter(|term| {
             (term.start_at.is_some() || term.end_at.is_some())
-                && term.start_at.is_none_or(|start| start <= now)
-                && term.end_at.is_none_or(|end| end >= now)
+                && term.start_at.is_none_or(|start| start <= now.into())
+                && term.end_at.is_none_or(|end| end >= now.into())
         });
         return Ok(match (current.next(), current.next()) {
             (Some(term), None) => Some(term.id),

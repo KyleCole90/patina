@@ -45,7 +45,7 @@ pub(super) async fn term(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError>
     let mut dates = [None, None];
     for (i, key) in ["start_date", "end_date"].iter().enumerate() {
         if let Some(raw) = row.optional(key) {
-            match time_parse::chrono_zone_parse(&CalTz::utc(), raw, env.now()) {
+            match time_parse::zone_parse(&CalTz::utc(), raw, env.now()) {
                 Ok(v) => dates[i] = v,
                 Err(_) => {
                     row.warning(env, format!("Bad date format for term {id}")).await?;

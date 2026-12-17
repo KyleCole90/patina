@@ -156,8 +156,8 @@ pub struct EnrollmentRefresh {
     pub user: i64,
     pub root: i64,
     pub state: String,
-    pub start: Option<NaiveDateTime>,
-    pub until: Option<NaiveDateTime>,
+    pub start: Option<crate::time_parse::WideTime>,
+    pub until: Option<crate::time_parse::WideTime>,
     pub restricted: bool,
     pub touch: bool,
     pub missing: bool,
@@ -861,13 +861,13 @@ impl Api<'_> {
                 use canvas_db::enrollments_store as es;
                 let course = es::course_by_id(pool, e.course_id).await.map_err(db_err)?.ok_or(Fallback::NOT_FOUND)?;
                 let (state, start, until) = if let Some(s) = cached.filter(|_| !stale) {
-                    (s.state.clone().unwrap_or_default(), s.state_started_at, s.state_valid_until)
+                    (s.state.clone().unwrap_or_default(), s.state_started_at.map(Into::into), s.state_valid_until.map(Into::into))
                 } else {
                     let sec = es::section_by_id(pool, e.course_section_id).await.map_err(db_err)?.ok_or(Fallback::NOT_FOUND)?;
                     let term = es::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await.map_err(db_err)?;
                     let overrides = es::term_overrides(pool, &[course.enrollment_term_id]).await.map_err(db_err)?;
                     crate::routes::enrollments::compute_enrollment_state(
-                        &e.workflow_state, &e.kind, e.start_at, e.end_at, &course, &sec, term.as_ref(), &overrides, self.now,
+                        &e.workflow_state, &e.kind, e.start_at.map(Into::into), e.end_at.map(Into::into), &course, &sec, term.as_ref(), &overrides, self.now,
                     )
                 };
                 // Only Student and Observer enrollments are view-restrictable.

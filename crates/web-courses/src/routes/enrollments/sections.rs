@@ -568,7 +568,7 @@ fn no_store(mut res: Response) -> Response {
 
 /// `start_at=`/`end_at=` with a param: the time-zone-aware attribute cast
 /// in `Time.zone`.
-async fn parse_section_datetime(call: &Call, param: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
+async fn parse_section_datetime(call: &Call, param: Option<&Param>) -> Result<Option<crate::time_parse::WideTime>, Fallback> {
     match param {
         None | Some(Param::Null) => Ok(None),
         // StrongParameters drops non-scalar values.
@@ -576,7 +576,7 @@ async fn parse_section_datetime(call: &Call, param: Option<&Param>) -> Result<Op
             None => Ok(None),
             Some(s) => {
                 let zone = crate::time_parse::request_zone(&call.ctx).await?;
-                Ok(crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive()))
+                Ok(crate::time_parse::wide_ar_cast(&zone, s, call.ctx.clock.now_naive()))
             }
         },
     }
@@ -1972,7 +1972,7 @@ fn masked_csrf(token: &canvas_core::csrf::Raw) -> String {
     canvas_core::csrf::mask(token, pad)
 }
 
-fn friendly_datetime_html(_locale: &str, dt: NaiveDateTime, now: NaiveDateTime) -> String {
+fn friendly_datetime_html(_locale: &str, dt: crate::time_parse::WideTime, now: NaiveDateTime) -> String {
     let text = html_escape(&crate::page::dates::event(dt, now));
     let title = crate::page::dates::title(dt, now);
     format!("<time data-html-tooltip-title=\"{title}\" data-tooltip=\"top\">{text}</time>")
@@ -2156,11 +2156,11 @@ pub async fn web_show_html(
         || can_manage_sis;
     let start_iso = section
         .start_at
-        .map(|d| crate::api::json::time(d.and_utc()))
+        .map(|d| d.utc_iso())
         .unwrap_or_default();
     let end_iso = section
         .end_at
-        .map(|d| crate::api::json::time(d.and_utc()))
+        .map(|d| d.utc_iso())
         .unwrap_or_default();
     let checked_attr = if section.restrict_enrollments_to_section_dates.unwrap_or(false) {
         " checked=\"checked\""

@@ -11,8 +11,8 @@ pub struct Course {
     pub name: Option<String>,
     pub course_code: Option<String>,
     pub created_at: NaiveDateTime,
-    pub start_at: Option<NaiveDateTime>,
-    pub conclude_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub conclude_at: Option<crate::civil_date::WideTime>,
     pub default_view: Option<String>,
     pub enrollment_term_id: i64,
     pub is_public: Option<bool>,
@@ -86,8 +86,8 @@ pub struct Term {
     pub id: i64,
     pub root_account_id: i64,
     pub name: Option<String>,
-    pub start_at: Option<NaiveDateTime>,
-    pub end_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub end_at: Option<crate::civil_date::WideTime>,
     pub workflow_state: String,
     pub grading_period_group_id: Option<i64>,
     pub created_at: NaiveDateTime,
@@ -529,7 +529,7 @@ pub async fn course_nicknames(pool: &PgPool, user_id: i64, course_ids: &[i64]) -
 pub async fn term_date_overrides(
     pool: &PgPool,
     term_ids: &[i64],
-) -> Result<Vec<(i64, String, Option<chrono::NaiveDateTime>, Option<chrono::NaiveDateTime>)>, sqlx::Error> {
+) -> Result<Vec<(i64, String, Option<crate::civil_date::WideTime>, Option<crate::civil_date::WideTime>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT enrollment_term_id, enrollment_type, start_at, end_at FROM enrollment_dates_overrides
          WHERE enrollment_term_id = ANY($1) ORDER BY id",

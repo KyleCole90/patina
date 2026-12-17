@@ -6,6 +6,7 @@ use canvas_db::enrollments_store as store;
 use canvas_db::PgPool;
 use canvas_policy::facts::Settings;
 use chrono::NaiveDateTime;
+use crate::time_parse::WideTime;
 
 use crate::api::Fallback;
 
@@ -29,7 +30,7 @@ pub struct Stored<'a> {
     pub restricted_access: Option<bool>,
     pub state_is_current: Option<bool>,
     pub access_is_current: Option<bool>,
-    pub state_valid_until: Option<NaiveDateTime>,
+    pub state_valid_until: Option<WideTime>,
 }
 
 /// A current `enrollment_states` row.
@@ -67,7 +68,7 @@ impl Current {
 pub fn needs_recalculation(s: &Stored<'_>, now: NaiveDateTime) -> bool {
     s.state_is_current != Some(true)
         || s.access_is_current != Some(true)
-        || s.state_valid_until.is_some_and(|until| until < now)
+        || s.state_valid_until.is_some_and(|until| until < now.into())
 }
 
 /// `Enrollment#state_based_on_date` and the `enrollment_state` row it leaves.
@@ -119,7 +120,7 @@ pub async fn recalculate(
     now: NaiveDateTime,
     force: bool,
     expire: bool,
-) -> Result<(Current, Option<NaiveDateTime>, Option<NaiveDateTime>), Fallback> {
+) -> Result<(Current, Option<WideTime>, Option<WideTime>), Fallback> {
     let stored = Stored {
         state: e.state.as_deref(),
         restricted_access: e.restricted_access,
@@ -140,7 +141,7 @@ pub async fn recalculate(
     let mut access_is_current = !force && e.access_is_current == Some(true);
     let mut expired = false;
     let state_stale = force || e.state.is_none() || e.state_is_current != Some(true)
-        || e.state_valid_until.is_some_and(|until| until < now);
+        || e.state_valid_until.is_some_and(|until| until < now.into());
     if state_stale {
         let section = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback::NOT_FOUND)?;
         let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;

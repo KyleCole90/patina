@@ -1229,7 +1229,7 @@ async fn run_course_update(
     }
     // the audit data is `changes.to_json`: the times in `Time.zone`
     let audit_zone = crate::time_parse::request_zone(&call.ctx).await?;
-    let fmt_dt = |d: Option<chrono::NaiveDateTime>| d.map(|t| crate::time_parse::oj_time(&audit_zone, t));
+    let fmt_dt = |d: Option<crate::time_parse::WideTime>| d.map(|t| crate::page::env_helpers::iso8601_in(&audit_zone, t));
     if start_changed {
         audit_changes.insert("start_at".into(), json!([fmt_dt(course.start_at), fmt_dt(fields.start_at)]));
     }
@@ -1819,7 +1819,7 @@ async fn run_course_update(
                             conclude_course(&call, &course, me, source, false).await?;
                             fields.workflow_state = "completed".into();
                             if course.conclude_at.is_none() {
-                                audit_changes.insert("conclude_at".into(), json!([fmt_dt(Some(now)), fmt_dt(fields.conclude_at)]));
+                                audit_changes.insert("conclude_at".into(), json!([fmt_dt(Some(now.into())), fmt_dt(fields.conclude_at)]));
                             }
                         }
                         "delete" => {
@@ -2883,8 +2883,8 @@ pub(super) async fn web_course_json(call: &Call, course_id: i64, include_methods
         ("account_id", json!(r.account_id)),
         ("group_weighting_scheme", json!(r.group_weighting_scheme)),
         ("workflow_state", json!(r.workflow_state)),
-        ("start_at", json!(ts(r.start_at))),
-        ("conclude_at", json!(ts(r.conclude_at))),
+        ("start_at", json!(r.start_at.map(|t| t.utc_iso()))),
+        ("conclude_at", json!(r.conclude_at.map(|t| t.utc_iso()))),
         ("grading_standard_id", json!(r.grading_standard_id)),
         ("is_public", json!(r.is_public)),
         ("allow_student_wiki_edits", json!(r.allow_student_wiki_edits)),
@@ -4021,8 +4021,8 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
                 self_enrollment,
                 self_enrollment_code,
                 restrict_enrollments_to_course_dates: restrict_dates,
-                start_at: start_at.map(Into::into),
-                conclude_at: conclude_at.map(Into::into),
+                start_at,
+                conclude_at,
                 default_view,
                 syllabus_body: new_syllabus.as_ref().map(|(_, html)| html.clone()),
                 public_description,
@@ -6004,12 +6004,12 @@ fn parse_strict_bool(p: Option<&Param>) -> Option<bool> {
 
 /// `start_at=`/`conclude_at=` with a param: the time-zone-aware attribute
 /// cast in `Time.zone`.
-async fn parse_course_timestamp(call: &Call, p: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
+async fn parse_course_timestamp(call: &Call, p: Option<&Param>) -> Result<Option<crate::time_parse::WideTime>, Fallback> {
     match p {
         None | Some(Param::Null) => Ok(None),
         Some(Param::Str(s)) => {
             let zone = crate::time_parse::request_zone(&call.ctx).await?;
-            Ok(crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive()))
+            Ok(crate::time_parse::wide_ar_cast(&zone, s, call.ctx.clock.now_naive()))
         }
         _ => Ok(None),
     }
@@ -6114,12 +6114,11 @@ pub async fn invite_uninvited_students(ctx: &crate::ctx::Ctx, course_id: i64) ->
                     .sender(ruby_jobs::Sender::SelfObject),
             );
             let opts = RubyOptions {
-                run_at: Some(at),
                 singleton: Some(format!("send_enrollment_invitations_{gid}")),
                 shard_id: shard_id_from_default(shard),
                 ..RubyOptions::default()
             };
-            ruby_jobs::enqueue(&mut tx, &job, &opts, now).await.map_err(Fallback::after_write)?;
+            ruby_jobs::enqueue_at(&mut tx, &job, &opts, at, now).await.map_err(Fallback::after_write)?;
         }
         sends.push((e.id, broadcast));
     }

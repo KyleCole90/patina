@@ -21,7 +21,6 @@ use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
@@ -191,12 +190,13 @@ fn html_escape(s: &str) -> String {
     out
 }
 
-fn iso8601(dt: NaiveDateTime) -> String {
-    dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+fn iso8601(dt: impl Into<crate::time_parse::WideTime>) -> String {
+    dt.into().utc_iso()
 }
 
-fn format_date_long(dt: NaiveDateTime) -> String {
-    dt.format("%b %-d, %Y").to_string()
+fn format_date_long(dt: impl Into<crate::time_parse::WideTime>) -> String {
+    let dt = dt.into();
+    format!("{}, {}", dt.representative.format("%b %-d"), dt.iso_year())
 }
 
 fn format_due_time_tiny(hms: &str) -> String {
@@ -2270,8 +2270,8 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     content.push_str("    </div>\n    </form>\n  </div>\n");
 
     // `#tab-sections-mount`
-    let c_start_str = course.start_at.map(|t| format_date_long(zone.utc_to_local(t))).unwrap_or_else(|| "(no date)".into());
-    let c_end_str = course.conclude_at.map(|t| format_date_long(zone.utc_to_local(t))).unwrap_or_else(|| "(no date)".into());
+    let c_start_str = course.start_at.map(|t| format_date_long(t.with_clock(zone.utc_to_local(t.representative)))).unwrap_or_else(|| "(no date)".into());
+    let c_end_str = course.conclude_at.map(|t| format_date_long(t.with_clock(zone.utc_to_local(t.representative)))).unwrap_or_else(|| "(no date)".into());
     let t_start_str = term_info.as_ref().and_then(|t| t.start_at).map(|t| format_date_long(zone.utc_to_local(t))).unwrap_or_else(|| "(no date)".into());
     let t_end_str = term_info.as_ref().and_then(|t| t.end_at).map(|t| format_date_long(zone.utc_to_local(t))).unwrap_or_else(|| "(no date)".into());
     let _ = write!(

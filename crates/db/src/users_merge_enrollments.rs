@@ -9,8 +9,8 @@ pub struct Recalc {
     pub enrollment_id: i64,
     pub root_account_id: i64,
     pub state: String,
-    pub started_at: Option<NaiveDateTime>,
-    pub valid_until: Option<NaiveDateTime>,
+    pub started_at: Option<crate::civil_date::WideTime>,
+    pub valid_until: Option<crate::civil_date::WideTime>,
     pub restricted: bool,
 }
 

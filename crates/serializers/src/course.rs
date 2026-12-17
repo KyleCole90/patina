@@ -644,7 +644,7 @@ impl View<'_> {
             Some(at) if c.restrict_enrollments_to_course_dates == Some(true) => Some(at),
             _ => self.rows.terms[&c.enrollment_term_id].end_at,
         };
-        end.is_some_and(|end| end < self.p.now())
+        end.is_some_and(|end| end < self.p.now().into())
     }
 
     /// `Course#storage_quota`'s account fallback: `Account#default_storage_quota`.

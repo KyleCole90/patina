@@ -7,6 +7,7 @@
 
 use canvas_db::enrollments_store::{self as store, CourseRow, EnrollmentRow, SectionRow};
 use chrono::NaiveDateTime;
+use crate::time_parse::WideTime;
 
 use crate::api::Fallback;
 
@@ -44,7 +45,7 @@ pub struct Linked {
     /// `None` builds a new observer enrollment.
     pub existing: Option<EnrollmentRow>,
     pub observer_id: i64,
-    pub state: (String, Option<NaiveDateTime>, Option<NaiveDateTime>),
+    pub state: (String, Option<WideTime>, Option<WideTime>),
     pub restricted: bool,
     pub role_id: i64,
 }
@@ -72,7 +73,7 @@ pub fn own_state(
     term: Option<&store::TermRow>,
     overrides: &[store::TermOverrideRow],
     now: NaiveDateTime,
-) -> (String, Option<NaiveDateTime>, Option<NaiveDateTime>) {
+) -> (String, Option<WideTime>, Option<WideTime>) {
     super::compute_enrollment_state(to, &e.kind, e.start_at, e.end_at, course, sec, term, overrides, now)
 }
 

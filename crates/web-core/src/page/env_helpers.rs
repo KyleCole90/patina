@@ -649,8 +649,12 @@ mod tests {
 
 /// `TimeWithZone#as_json` in `Time.zone`: `Z` in UTC, else the local time
 /// with its offset, the way `js_env` writes a `Time` attribute.
-pub fn iso8601_in(zone: &crate::routes::calendar::tz::CalTz, utc: NaiveDateTime) -> String {
-    let local = zone.utc_to_local(utc).format("%Y-%m-%dT%H:%M:%S");
+pub fn iso8601_in(zone: &crate::routes::calendar::tz::CalTz, time: impl Into<crate::time_parse::WideTime>) -> String {
+    let time = time.into();
+    let utc = time.representative;
+    let wall = time.with_clock(zone.utc_to_local(utc));
+    // strftime counts the BCE sign in the four-column year.
+    let local = format!("{:04}-{}", wall.year, wall.representative.format("%m-%dT%H:%M:%S"));
     if zone.is_utc() {
         return format!("{local}Z");
     }

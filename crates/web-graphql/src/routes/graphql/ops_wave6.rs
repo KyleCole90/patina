@@ -1549,7 +1549,7 @@ async fn enrollment_state_based_on_date(
         restricted_access: es_restricted,
         state_is_current: es_state_is_current,
         access_is_current: es_access_is_current,
-        state_valid_until: es_state_valid_until,
+        state_valid_until: es_state_valid_until.map(Into::into),
     };
     state_based_on_date(req.call.ctx.app.db.default_pool(), enrollment_id, wf_state, stored, now).await
 }

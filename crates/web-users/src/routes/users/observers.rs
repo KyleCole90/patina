@@ -820,7 +820,7 @@ pub(super) async fn create_linked_enrollments(
         let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
         let workflow = if e.workflow_state == "invited" { "active" } else { &e.workflow_state };
         let state = crate::routes::enrollments::api::compute_enrollment_state(
-            workflow, "ObserverEnrollment", e.start_at, e.end_at, &course, &section, term.as_ref(), &overrides, now,
+            workflow, "ObserverEnrollment", e.start_at.map(Into::into), e.end_at.map(Into::into), &course, &section, term.as_ref(), &overrides, now,
         );
         let role = store::built_in_role(pool, "ObserverEnrollment", e.root_account_id)
             .await?.ok_or_else(|| Fallback::nil_method("id"))?;
@@ -848,8 +848,8 @@ pub(super) async fn create_linked_enrollments(
                     associated_user_id: Some(student_id),
                     self_enrolled: None,
                     limit_privileges_to_course_section: false,
-                    start_at: e.start_at,
-                    end_at: e.end_at,
+                    start_at: e.start_at.map(Into::into),
+                    end_at: e.end_at.map(Into::into),
                     temporary_enrollment_source_user_id: None,
                     temporary_enrollment_pairing_id: None,
                 },

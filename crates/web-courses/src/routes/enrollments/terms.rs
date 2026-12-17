@@ -384,21 +384,21 @@ async fn load_account_for_terms_write(
 
 /// `start_at=`/`end_at=` with a param: the time-zone-aware attribute cast
 /// in `Time.zone`.
-fn parse_optional_datetime(zone: &CalTz, now: NaiveDateTime, param: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
+fn parse_optional_datetime(zone: &CalTz, now: NaiveDateTime, param: Option<&Param>) -> Result<Option<crate::time_parse::WideTime>, Fallback> {
     match param {
         None | Some(Param::Null) => Ok(None),
         // StrongParameters drops non-scalar values.
         Some(p) => match p.text() {
             None => Ok(None),
-            Some(s) => Ok(crate::time_parse::ar_cast(zone, s, now)),
+            Some(s) => Ok(crate::time_parse::wide_ar_cast(zone, s, now)),
         },
     }
 }
 
 struct ParsedOverride {
     enrollment_type: &'static str,
-    start_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
+    start_at: Option<crate::time_parse::WideTime>,
+    end_at: Option<crate::time_parse::WideTime>,
 }
 
 fn parse_overrides(call: &Call, zone: &CalTz, now: NaiveDateTime) -> Result<Result<Vec<ParsedOverride>, Response>, Fallback> {
@@ -824,8 +824,8 @@ fn render_bold_md(raw: &str) -> String {
 fn render_timespan(
     out: &mut String,
     l: &str,
-    start_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
+    start_at: Option<crate::time_parse::WideTime>,
+    end_at: Option<crate::time_parse::WideTime>,
     now: NaiveDateTime,
     key: &str,
     start_tooltip: &str,

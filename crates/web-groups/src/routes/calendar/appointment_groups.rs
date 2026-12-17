@@ -618,7 +618,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                 let section = canvas_db::enrollments_store::section_by_id(pool, *sid).await?
                     .ok_or_else(|| Fallback::nil_method("concluded?"))?;
                 if let Some(end) = section.end_at.filter(|_| section.restrict_enrollments_to_section_dates == Some(true)) {
-                    end < now
+                    end < now.into()
                 } else {
                     let course = cdb::courses_by_ids(pool, &[section.course_id]).await?.pop()
                         .ok_or_else(|| Fallback::nil_method("concluded?"))?;

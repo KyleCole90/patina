@@ -49,8 +49,9 @@ pub fn date(dt: NaiveDateTime, now: NaiveDateTime) -> String {
     crate::i18n::date_string(&locale(), local(dt), local(now))
 }
 
-pub fn event(dt: NaiveDateTime, now: NaiveDateTime) -> String {
-    crate::i18n::datetime_string_event(&locale(), local(dt), local(now))
+pub fn event(dt: impl Into<crate::time_parse::WideTime>, now: NaiveDateTime) -> String {
+    let dt = dt.into();
+    crate::i18n::datetime_string_event(&locale(), dt.with_clock(local(dt.representative)), local(now))
 }
 
 pub fn due(dt: NaiveDateTime, now: NaiveDateTime) -> String {
@@ -61,11 +62,12 @@ pub fn due(dt: NaiveDateTime, now: NaiveDateTime) -> String {
 
 /// `context_sensitive_datetime_title`. Both labels are escaped before
 /// appending Rails' safe line break.
-pub fn title(dt: NaiveDateTime, now: NaiveDateTime) -> String {
+pub fn title(dt: impl Into<crate::time_parse::WideTime>, now: NaiveDateTime) -> String {
+    let dt = dt.into();
     let l = locale();
     let local = event(dt, now);
     if let Some(zone) = DATES.try_with(|d| d.borrow().course.clone()).ok().flatten() {
-        let course = crate::i18n::datetime_string_event(&l, zone.utc_to_local(dt), zone.utc_to_local(now));
+        let course = crate::i18n::datetime_string_event(&l, dt.with_clock(zone.utc_to_local(dt.representative)), zone.utc_to_local(now));
         if local != course {
             let here = crate::i18n::t(&l, "helpers.local", "Local", &[]);
             let there = crate::i18n::t(&l, "helpers.course", "Course", &[]);

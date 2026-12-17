@@ -685,7 +685,7 @@ async fn show_page(
             restricted_access: e.restricted_access,
             state_is_current: e.state_is_current,
             access_is_current: e.access_is_current,
-            state_valid_until: e.state_valid_until,
+            state_valid_until: e.state_valid_until.map(Into::into),
         };
         let cur = cs::current(pool, e.id, stored, now)
             .await

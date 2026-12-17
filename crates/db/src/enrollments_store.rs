@@ -24,8 +24,8 @@ pub struct CourseRow {
     pub grading_standard_id: Option<i64>,
     pub settings: Option<String>,
     pub locale: Option<String>,
-    pub start_at: Option<NaiveDateTime>,
-    pub conclude_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub conclude_at: Option<crate::civil_date::WideTime>,
     pub restrict_enrollments_to_course_dates: Option<bool>,
     pub enrollment_term_id: i64,
     pub template: Option<bool>,
@@ -294,8 +294,8 @@ pub struct SectionRow {
     pub default_section: Option<bool>,
     pub accepting_enrollments: Option<bool>,
     pub can_manually_enroll: Option<bool>,
-    pub start_at: Option<NaiveDateTime>,
-    pub end_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub end_at: Option<crate::civil_date::WideTime>,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
     pub workflow_state: String,
@@ -581,8 +581,8 @@ pub struct NewSection<'a> {
     pub name: &'a str,
     pub sis_source_id: Option<&'a str>,
     pub integration_id: Option<&'a str>,
-    pub start_at: Option<NaiveDateTime>,
-    pub end_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub end_at: Option<crate::civil_date::WideTime>,
     pub restrict_enrollments_to_section_dates: Option<bool>,
     pub default_section: Option<bool>,
 }
@@ -652,8 +652,8 @@ pub struct UpdateSection<'a> {
     pub name: &'a str,
     pub sis_source_id: Option<&'a str>,
     pub integration_id: Option<&'a str>,
-    pub start_at: Option<NaiveDateTime>,
-    pub end_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub end_at: Option<crate::civil_date::WideTime>,
     pub restrict_enrollments_to_section_dates: Option<bool>,
     /// `set_sis_stickiness`'s sorted list, when it changed.
     pub stuck_sis_fields: Option<&'a str>,
@@ -766,8 +766,8 @@ pub struct TermRow {
     pub term_code: Option<String>,
     pub sis_source_id: Option<String>,
     pub sis_batch_id: Option<i64>,
-    pub start_at: Option<NaiveDateTime>,
-    pub end_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub end_at: Option<crate::civil_date::WideTime>,
     pub accepting_enrollments: Option<bool>,
     pub can_manually_enroll: Option<bool>,
     pub created_at: NaiveDateTime,
@@ -789,8 +789,8 @@ pub struct TermOverrideRow {
     pub enrollment_type: Option<String>,
     pub context_id: i64,
     pub context_type: Option<String>,
-    pub start_at: Option<NaiveDateTime>,
-    pub end_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub end_at: Option<crate::civil_date::WideTime>,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
     pub root_account_id: Option<i64>,
@@ -961,8 +961,8 @@ pub async fn insert_term(
     root_account_id: i64,
     name: Option<&str>,
     sis_source_id: Option<&str>,
-    start_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
+    start_at: Option<crate::civil_date::WideTime>,
+    end_at: Option<crate::civil_date::WideTime>,
     now: NaiveDateTime,
 ) -> Result<TermRow, sqlx::Error> {
     sqlx::query_as(&format!(
@@ -988,8 +988,8 @@ pub async fn update_term(
     id: i64,
     name: Option<&str>,
     sis_source_id: Option<&str>,
-    start_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
+    start_at: Option<crate::civil_date::WideTime>,
+    end_at: Option<crate::civil_date::WideTime>,
     now: NaiveDateTime,
 ) -> Result<TermRow, sqlx::Error> {
     sqlx::query_as(&format!(
@@ -1023,11 +1023,11 @@ pub async fn upsert_term_override(
     root_account_id: i64,
     context_id: i64,
     enrollment_type: &str,
-    start_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
+    start_at: Option<crate::civil_date::WideTime>,
+    end_at: Option<crate::civil_date::WideTime>,
     now: NaiveDateTime,
 ) -> Result<TermOverrideRow, sqlx::Error> {
-    let existing: Option<(i64, Option<NaiveDateTime>, Option<NaiveDateTime>, Option<String>)> = sqlx::query_as(
+    let existing: Option<(i64, Option<crate::civil_date::WideTime>, Option<crate::civil_date::WideTime>, Option<String>)> = sqlx::query_as(
         "SELECT id, start_at, end_at, stuck_sis_fields FROM public.enrollment_dates_overrides
          WHERE enrollment_term_id = $1 AND enrollment_type = $2
          ORDER BY id LIMIT 1",
@@ -1354,8 +1354,8 @@ pub struct EnrollmentRow {
     pub associated_user_id: Option<i64>,
     pub self_enrolled: Option<bool>,
     pub limit_privileges_to_course_section: bool,
-    pub start_at: Option<NaiveDateTime>,
-    pub end_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub end_at: Option<crate::civil_date::WideTime>,
     pub completed_at: Option<NaiveDateTime>,
     pub sis_batch_id: Option<i64>,
     pub sis_pseudonym_id: Option<i64>,
@@ -1421,8 +1421,8 @@ pub struct EnrollmentKey {
     #[sqlx(rename = "type")]
     pub kind: String,
     pub sortable_name: Option<String>,
-    pub start_at: Option<NaiveDateTime>,
-    pub end_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub end_at: Option<crate::civil_date::WideTime>,
 }
 
 /// Temporary enrollment status sets for `user_ids`, optionally scoped to `account_id`.
@@ -1672,8 +1672,8 @@ pub async fn has_enrollment_write_side_effects(
 pub struct InvitationAcceptance {
     pub enrollment: EnrollmentRow,
     pub state: String,
-    pub started_at: Option<NaiveDateTime>,
-    pub valid_until: Option<NaiveDateTime>,
+    pub started_at: Option<crate::civil_date::WideTime>,
+    pub valid_until: Option<crate::civil_date::WideTime>,
     pub conferences: Vec<i64>,
 }
 
@@ -1727,8 +1727,8 @@ pub struct NewEnrollment<'a> {
     pub associated_user_id: Option<i64>,
     pub self_enrolled: Option<bool>,
     pub limit_privileges_to_course_section: bool,
-    pub start_at: Option<NaiveDateTime>,
-    pub end_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub end_at: Option<crate::civil_date::WideTime>,
     pub temporary_enrollment_source_user_id: Option<i64>,
     pub temporary_enrollment_pairing_id: Option<i64>,
 }
@@ -1814,8 +1814,8 @@ pub async fn update_enrollment_reused(
     workflow_state: &str,
     limit_privileges: bool,
     self_enrolled: Option<bool>,
-    start_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
+    start_at: Option<crate::civil_date::WideTime>,
+    end_at: Option<crate::civil_date::WideTime>,
     temp_source: Option<i64>,
     temp_pairing: Option<i64>,
     clear_sis_batch: bool,
@@ -1885,8 +1885,8 @@ pub async fn upsert_enrollment_state(
     enrollment_id: i64,
     root_account_id: i64,
     state: &str,
-    state_started_at: Option<NaiveDateTime>,
-    state_valid_until: Option<NaiveDateTime>,
+    state_started_at: Option<crate::civil_date::WideTime>,
+    state_valid_until: Option<crate::civil_date::WideTime>,
     restricted_access: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
@@ -2809,8 +2809,8 @@ pub struct SectionEnrollmentForRecalc {
     pub workflow_state: String,
     #[sqlx(rename = "type")]
     pub kind: String,
-    pub start_at: Option<NaiveDateTime>,
-    pub end_at: Option<NaiveDateTime>,
+    pub start_at: Option<crate::civil_date::WideTime>,
+    pub end_at: Option<crate::civil_date::WideTime>,
     pub temporary_enrollment_pairing_id: Option<i64>,
     pub current_state: Option<String>,
 }
@@ -3110,8 +3110,8 @@ pub async fn update_linked_from(
     section_id: i64,
     root_account_id: i64,
     workflow_state: &str,
-    start_at: Option<NaiveDateTime>,
-    end_at: Option<NaiveDateTime>,
+    start_at: Option<crate::civil_date::WideTime>,
+    end_at: Option<crate::civil_date::WideTime>,
     sis_batch_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {

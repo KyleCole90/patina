@@ -488,7 +488,7 @@ async fn course_show_k5_subject(
 
     // `grading_standard_or_default`
     let course_concluded = course.workflow_state == "completed"
-        || course.conclude_at.is_some_and(|dt| dt < now);
+        || course.conclude_at.is_some_and(|dt| dt < now.into());
     let gs_id = course.grading_standard_id.or_else(|| {
         if course_concluded {
             None

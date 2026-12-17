@@ -4,6 +4,7 @@
 use canvas_db::enrollments_store as store;
 use canvas_db::enrollments_store::{CourseRow, NewEnrollment, SectionRow};
 use chrono::NaiveDateTime;
+use crate::time_parse::WideTime;
 
 use super::random_uuid;
 use crate::api::Fallback;
@@ -12,14 +13,14 @@ use crate::api::Fallback;
 pub fn compute_enrollment_state(
     wf_state: &str,
     kind: &str,
-    e_start: Option<NaiveDateTime>,
-    e_end: Option<NaiveDateTime>,
+    e_start: Option<WideTime>,
+    e_end: Option<WideTime>,
     course: &CourseRow,
     sec: &SectionRow,
     term: Option<&store::TermRow>,
     overrides: &[store::TermOverrideRow],
     now: NaiveDateTime,
-) -> (String, Option<NaiveDateTime>, Option<NaiveDateTime>) {
+) -> (String, Option<WideTime>, Option<WideTime>) {
     if !matches!(wf_state, "invited" | "active") {
         return (wf_state.to_string(), None, None);
     }
@@ -27,7 +28,8 @@ pub fn compute_enrollment_state(
         return ("completed".to_string(), None, None);
     }
     let is_admin = matches!(kind, "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment");
-    let term_range = || -> (Option<NaiveDateTime>, Option<NaiveDateTime>) {
+    let now = WideTime::from(now);
+    let term_range = || -> (Option<WideTime>, Option<WideTime>) {
         let Some(t) = term else { return (None, None) };
         let ov = overrides.iter().find(|o| o.enrollment_type.as_deref() == Some(kind));
         let s = ov.and_then(|o| o.start_at).or(if is_admin { None } else { t.start_at });

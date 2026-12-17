@@ -1694,7 +1694,7 @@ pub async fn bulk_temp_status(call: Call, lang: Option<String>) -> Outcome {
 
 /// `start_at=`/`end_at=` with a param: the time-zone-aware attribute cast
 /// in `Time.zone`.
-async fn parse_opt_dt(call: &Call, param: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
+async fn parse_opt_dt(call: &Call, param: Option<&Param>) -> Result<Option<crate::time_parse::WideTime>, Fallback> {
     match param {
         None | Some(Param::Null) => Ok(None),
         // StrongParameters drops non-scalar values.
@@ -1702,7 +1702,7 @@ async fn parse_opt_dt(call: &Call, param: Option<&Param>) -> Result<Option<Naive
             None => Ok(None),
             Some(s) => {
                 let zone = crate::time_parse::request_zone(&call.ctx).await?;
-                Ok(crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive()))
+                Ok(crate::time_parse::wide_ar_cast(&zone, s, call.ctx.clock.now_naive()))
             }
         },
     }
@@ -1884,7 +1884,7 @@ pub async fn create(
         let allowed_move = match &section {
             Some(sec) => {
                 let sec_concluded = sec.restrict_enrollments_to_section_dates == Some(true)
-                    && sec.end_at.is_some_and(|e| e < now);
+                    && sec.end_at.is_some_and(|e| e < now.into());
                 let sec_open = if sec.restrict_enrollments_to_section_dates == Some(true) && sec.end_at.is_some() {
                     !sec_concluded
                 } else {
@@ -2190,7 +2190,7 @@ async fn create_self_enrollment(
     let now = call.ctx.clock.now_naive();
     let is_sec_concluded = |s: &SectionRow| -> bool {
         s.restrict_enrollments_to_section_dates == Some(true)
-            && s.end_at.is_some_and(|e| e < now)
+            && s.end_at.is_some_and(|e| e < now.into())
     };
     if section.is_none() {
         if let Some(ds) = store::default_section(pool, course.id).await? {
@@ -2323,7 +2323,7 @@ fn is_course_concluded(c: &CourseRow, now: NaiveDateTime) -> bool {
         return true;
     }
     if c.restrict_enrollments_to_course_dates == Some(true) {
-        return c.conclude_at.is_some_and(|e| e < now);
+        return c.conclude_at.is_some_and(|e| e < now.into());
     }
     false
 }

@@ -339,8 +339,8 @@ use crate::routes::assignments::NewAssignmentSave;
 struct EnrollmentState {
     user: i64,
     state: String,
-    start: Option<NaiveDateTime>,
-    end: Option<NaiveDateTime>,
+    start: Option<crate::time_parse::WideTime>,
+    end: Option<crate::time_parse::WideTime>,
 }
 
 struct Restore {
@@ -486,7 +486,7 @@ impl Restore {
                 let section = store::section_by_id(pool, section_id).await?.ok_or(Fallback::NOT_FOUND)?;
                 let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
                 let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
-                let time = |key: &str| row[key].as_str().and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").ok());
+                let time = |key: &str| row[key].as_str().and_then(|s| crate::time_parse::db_cast(s).ok().flatten());
                 let (state, start, end) = crate::routes::enrollments::compute_enrollment_state(
                     "active", row["type"].as_str().unwrap_or_default(), time("start_at"), time("end_at"),
                     &course, &section, term.as_ref(), &overrides, now,

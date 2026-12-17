@@ -12,7 +12,6 @@ use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use chrono::NaiveDateTime;
 use serde_json::{Map, Value};
 
 pub mod account;
@@ -176,7 +175,7 @@ pub struct Rows {
     pub terms: HashMap<i64, cdb::Term>,
     /// Each term-with-overrides' `enrollment_dates_overrides`:
     /// `(enrollment_type, start_at, end_at)` in id order.
-    pub term_overrides: HashMap<i64, Vec<(String, Option<chrono::NaiveDateTime>, Option<chrono::NaiveDateTime>)>>,
+    pub term_overrides: HashMap<i64, Vec<(String, Option<canvas_db::civil_date::WideTime>, Option<canvas_db::civil_date::WideTime>)>>,
     /// Every loaded account's `account_json` columns, when any course or
     /// account json is needed.
     pub account_details: HashMap<i64, cdb::Account>,
@@ -632,8 +631,8 @@ impl View<'_> {
 }
 
 /// A time as API JSON writes it: UTC, whole seconds.
-pub fn time(t: Option<NaiveDateTime>) -> Value {
-    t.map_or(Value::Null, |t| Value::String(t.format("%Y-%m-%dT%H:%M:%SZ").to_string()))
+pub fn time(t: Option<impl Into<canvas_db::civil_date::WideTime>>) -> Value {
+    t.map_or(Value::Null, |t| Value::String(t.into().utc_iso()))
 }
 
 fn opt<T: Into<Value>>(v: Option<T>) -> Value {

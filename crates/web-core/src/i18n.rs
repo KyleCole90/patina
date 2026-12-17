@@ -836,11 +836,12 @@ pub fn date_format(locale: &str, dt: NaiveDateTime, format_name: &str, default_f
 
 /// `Utils::DatePresenter.new(dt.to_date, zone).as_string(:no_words)`:
 /// `date.formats.short` in `now`'s year, `date.formats.medium` otherwise.
-pub fn date_string(locale: &str, dt: NaiveDateTime, now: NaiveDateTime) -> String {
-    if dt.year() == now.year() {
-        date_format(locale, dt, "short", "%b %-d")
+pub fn date_string(locale: &str, date: impl Into<crate::time_parse::WideTime>, now: NaiveDateTime) -> String {
+    let date = date.into();
+    if date.year == i64::from(now.year()) {
+        date_format(locale, date.representative, "short", "%b %-d")
     } else {
-        date_format(locale, dt, "medium", "%b %-d, %Y")
+        medium_date(locale, date)
     }
 }
 
@@ -858,15 +859,29 @@ pub fn time_string(locale: &str, dt: NaiveDateTime) -> String {
 
 /// `datetime_string(dt)` (`Utils::DatetimeRangePresenter` with `:event`):
 /// `I18n.t("time.event", "%{date} at %{time}", date:, time:)`.
-pub fn datetime_string_event(locale: &str, dt: NaiveDateTime, now: NaiveDateTime) -> String {
-    let d = date_string(locale, dt, now);
+pub fn datetime_string_event(locale: &str, time: impl Into<crate::time_parse::WideTime>, now: NaiveDateTime) -> String {
+    let time = time.into();
+    let dt = time.representative;
+    let d = date_string(locale, time, now);
     let tm = time_string(locale, dt);
     t(locale, "time.event", "%{date} at %{time}", &[("date", &d), ("time", &tm)])
 }
 
+fn medium_date(locale: &str, time: crate::time_parse::WideTime) -> String {
+    let dt = time.representative;
+    let date = date_format(locale, dt, "medium", "%b %-d, %Y");
+    if time.year == i64::from(dt.year()) && (0..=9999).contains(&time.year) {
+        date
+    } else {
+        date.replace(&dt.format("%Y").to_string(), &time.iso_year())
+    }
+}
+
 /// `datetime_string(dt, :verbose)`: always `date.formats.medium` + `time_string`.
-pub fn datetime_string_verbose(locale: &str, dt: NaiveDateTime) -> String {
-    let d = date_format(locale, dt, "medium", "%b %-d, %Y");
+pub fn datetime_string_verbose(locale: &str, time: impl Into<crate::time_parse::WideTime>) -> String {
+    let time = time.into();
+    let dt = time.representative;
+    let d = medium_date(locale, time);
     let tm = time_string(locale, dt);
     t(locale, "time.event", "%{date} at %{time}", &[("date", &d), ("time", &tm)])
 }

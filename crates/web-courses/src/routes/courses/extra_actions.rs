@@ -781,8 +781,8 @@ async fn course_copy_page(mut req: Req, raw_course: String, headers: axum::http:
 
     // `datetime_string(date, :verbose)` in `Time.zone`
     let zone = shell.zone()?;
-    let old_start = course.start_at.map(|d| crate::i18n::datetime_string_verbose(l, zone.utc_to_local(d)));
-    let old_end = course.conclude_at.map(|d| crate::i18n::datetime_string_verbose(l, zone.utc_to_local(d)));
+    let old_start = course.start_at.map(|d| crate::i18n::datetime_string_verbose(l, d.with_clock(zone.utc_to_local(d.representative))));
+    let old_end = course.conclude_at.map(|d| crate::i18n::datetime_string_verbose(l, d.with_clock(zone.utc_to_local(d.representative))));
 
     let mut env = Map::new();
     if !warnings.is_empty() {

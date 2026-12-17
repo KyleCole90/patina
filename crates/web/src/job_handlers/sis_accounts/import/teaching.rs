@@ -8,11 +8,11 @@ fn stuck(row: &Row<'_>, fields: Option<&str>, field: &str) -> bool {
     !row.enabled("override_sis_stickiness") && fields.unwrap_or_default().split(',').any(|f| f == field)
 }
 
-pub(super) async fn dates(env: &Env<'_>, row: &Row<'_>, label: &str) -> Result<[Option<NaiveDateTime>; 2], JobError> {
+pub(super) async fn dates(env: &Env<'_>, row: &Row<'_>, label: &str) -> Result<[Option<time_parse::WideTime>; 2], JobError> {
     let mut values = [None, None];
     for (i, key) in ["start_date", "end_date"].iter().enumerate() {
         if let Some(raw) = row.optional(key).filter(|s| *s != "<delete>") {
-            match time_parse::chrono_zone_parse(&CalTz::utc(), raw, env.now()) {
+            match time_parse::zone_parse(&CalTz::utc(), raw, env.now()) {
                 Ok(t) => values[i] = t,
                 Err(_) => {
                     row.warning(env, format!("Bad date format for {label}")).await?;
