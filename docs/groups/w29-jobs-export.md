@@ -33,7 +33,7 @@ work and is outside this area.
 ## Gates
 
 - Rails-vs-Rust archive parity, with harnesses in
-  `/scratch/wave29/jobs-export/` (deleted when the wave closed):
+  `/scratch/wave29/jobs-export/`:
   - Part A: 8 of 8 scenarios match.
   - Part B: 3 of 3 scenarios match. These are the module-sorted ePub,
     the content-sorted ePub, and the web zip with `course-data.js`.
