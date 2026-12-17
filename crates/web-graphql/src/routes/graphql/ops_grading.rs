@@ -4799,6 +4799,59 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
 // 7. GradebookSubmissionCommentsQuery
 // ============================================================================
 
+pub(super) async fn comment_author(
+    req: &GqlRequest, sid: i64, comment: &canvas_db::submissions_rows::SubmissionCommentRow,
+) -> Result<Value, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(sub) = ggdb::find_submission_for_comments(pool, sid).await.map_err(super::raised::db_err)? else {
+        return Ok(Value::Null);
+    };
+    let access = load_comment_access(req, &sub).await?;
+    let Some(author) = comment.author_id else { return Ok(Value::Null) };
+    if !access.author_visible(req.user_id, &sub, author, comment.anonymous.unwrap_or(false)) {
+        return Ok(Value::Null);
+    }
+    let user = canvas_db::users_rows::find_user(pool, author).await.map_err(super::raised::db_err)?;
+    Ok(user.map_or(Value::Null, |u| json!({
+        "__typename":"User", "_id":author.to_string(), "id":super::helpers::encode_relay_id("User",author),
+        "name":u.name, "shortName":u.short_name.or_else(||u.name.clone())
+    })))
+}
+
+pub(super) async fn comment_read(req: &GqlRequest, sid: i64, cid: i64) -> Result<bool, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let sub = ggdb::find_submission_for_comments(pool, sid).await.map_err(super::raised::db_err)?.ok_or(Fallback::NOT_FOUND)?;
+    let comments = ggdb::submission_comments_for_submission(pool, sid, req.user_id).await.map_err(super::raised::db_err)?;
+    Ok(submission_read(req, &sub, &comments).await?
+        || !ggdb::viewed_submission_comment_ids(pool, req.user_id, &[cid]).await.map_err(super::raised::db_err)?.is_empty())
+}
+
+async fn submission_read(
+    req: &GqlRequest, sub: &ggdb::SubmissionForCommentsRow, comments: &[ggdb::SubmissionCommentRow],
+) -> Result<bool, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    // `Submission#read?(current_user)`
+    let part_state = ggdb::submission_participation_state(pool, sub.submission_id, req.user_id)
+        .await
+        .map_err(super::raised::db_err)?;
+    let sub_is_read = if let Some(st) = part_state.filter(|s| !s.is_empty()) {
+        st == "read"
+    } else if sub.submission_posted_at.is_none() {
+        true
+    } else if sub.submission_grade.is_some() || sub.submission_score.is_some() {
+        false
+    } else {
+        !comments.iter().any(|c| {
+            !c.draft
+                && !c.hidden
+                && !c.teacher_only_comment
+                && c.author_id != Some(sub.submission_user_id)
+        })
+    };
+
+    Ok(sub_is_read)
+}
+
 struct CommentAccess {
     comments: Vec<ggdb::SubmissionCommentRow>,
     rights: CommentRights,
@@ -4812,13 +4865,17 @@ impl CommentAccess {
     /// SubmissionComment#can_read_author? checks anonymity and rights.
     fn can_read_author(&self, viewer: i64, sub: &ggdb::SubmissionForCommentsRow, comment: &ggdb::SubmissionCommentRow) -> bool {
         let Some(author) = comment.author_id else { return false };
+        self.author_visible(viewer, sub, author, comment.anonymous)
+    }
+
+    fn author_visible(&self, viewer: i64, sub: &ggdb::SubmissionForCommentsRow, author: i64, anonymous: bool) -> bool {
         if sub.moderated_grading && viewer != sub.submission_user_id {
             return false;
         }
         if author != viewer && author == sub.submission_user_id && self.anonymize_students {
             return false;
         }
-        author == viewer || (!comment.anonymous && !sub.anonymous_peer_reviews)
+        author == viewer || (!anonymous && !sub.anonymous_peer_reviews)
             || self.viewer_can_grade || self.grader_authors.get(&author).copied().unwrap_or(false)
     }
 }
@@ -7365,25 +7422,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
 
     let media_map = super::media::load(req, &all_media_ids, super::media::Fragment::Submission, with_typename).await?;
 
-    // `Submission#read?(current_user)`
-    let part_state = ggdb::submission_participation_state(pool, sub.submission_id, req.user_id)
-        .await
-        .map_err(super::raised::db_err)?;
-    let sub_is_read = if let Some(st) = part_state.filter(|s| !s.is_empty()) {
-        st == "read"
-    } else if sub.submission_posted_at.is_none() {
-        true
-    } else if sub.submission_grade.is_some() || sub.submission_score.is_some() {
-        false
-    } else {
-        !access.comments.iter().any(|c| {
-            !c.draft
-                && !c.hidden
-                && !c.teacher_only_comment
-                && c.author_id != Some(sub.submission_user_id)
-        })
-    };
-
+    let sub_is_read = submission_read(req, &sub, &access.comments).await?;
     let viewed_ids: HashSet<i64> = if !sub_is_read && !page.edges.is_empty() {
         let cids: Vec<i64> = page.edges.iter().map(|(_, c)| c.id).collect();
         ggdb::viewed_submission_comment_ids(pool, req.user_id, &cids)

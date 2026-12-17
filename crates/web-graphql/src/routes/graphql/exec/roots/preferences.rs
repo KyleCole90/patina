@@ -1,4 +1,5 @@
 //! Preferences and read-state mutations for inbox and grade summary clients.
+mod comments;
 mod messages;
 mod score;
 mod thread;
@@ -50,6 +51,7 @@ fn shape(field: &Sel) -> bool {
                             matches!(s.name.as_str(), "__typename" | "_id" | "id" | "name")
                         })
                 }
+                "submissionComment" => comments::supported(c),
                 "standardGradeStatus" => shape(c),
                 "postPolicy" => {
                     c.sub
@@ -265,6 +267,14 @@ fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
             "UpdateSpeedGraderSettingsInput!",
             &[("gradeByQuestion", "Boolean!")],
         ),
+        "deleteSubmissionComment" => (
+            "DeleteSubmissionCommentInput!",
+            &[("submissionCommentId", "ID!")],
+        ),
+        "postDraftSubmissionComment" => (
+            "PostDraftSubmissionCommentInput!",
+            &[("submissionCommentId", "ID!")],
+        ),
         "deleteConversationMessages" => ("DeleteConversationMessagesInput!", &[("ids", "[ID!]!")]),
         "dismissAccountNotification" => (
             "DismissAccountNotificationInput!",
@@ -372,6 +382,11 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
         json!({"__typename":super::super::field_type("Mutation",&field.name),"errors":null});
     let mut saved_scale = None;
     match field.name.as_str() {
+        "deleteSubmissionComment" | "postDraftSubmissionComment" => {
+            if let Err(response) = comments::apply(req, field, &input, &mut payload).await {
+                return response;
+            }
+        }
         "deleteConversationMessages" => {
             if let Err(response) = messages::delete(req, field, &input, &mut payload).await {
                 return response;
