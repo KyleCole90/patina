@@ -266,6 +266,38 @@ impl Proxy {
         next
     }
 
+    /// PrefixProxy.set_keys(global: true). Key rotation must publish all
+    /// three positions in one Consul transaction or leave them unchanged.
+    pub async fn set_global_keys(&self, test_mode: bool, values: &[(&str, String)]) -> Result<(), ConsulError> {
+        let cfg = ensure_loaded(test_mode).0.ok_or_else(|| ConsulError("Consul is not configured".into()))?;
+        let service = self.service.as_deref().unwrap_or(&cfg.default_service);
+        let ops: Vec<_> = values.iter().map(|(name, value)| {
+            let key = join_parts(&[Some("global"), Some(&self.tree), Some(service),
+                cfg.environment.as_deref(), self.prefix.as_deref(), Some(name)]);
+            serde_json::json!({"KV":{"Verb":"set","Key":key,
+                "Value":base64::engine::general_purpose::STANDARD.encode(value)}})
+        }).collect();
+        let scheme = if cfg.ssl { "https" } else { "http" };
+        let mut url = format!("{scheme}://{}:{}/v1/txn", cfg.host, cfg.port);
+        if let Some(dc) = cfg.global_dc.as_deref().filter(|dc| !dc.is_empty()) {
+            url.push_str("?dc=");
+            url.push_str(&encode_kv_path(dc));
+        }
+        let mut headers = vec![("Content-Type", "application/json")];
+        if let Some(token) = cfg.acl_token.as_deref() {
+            headers.push(("X-Consul-Token", token));
+        }
+        let body = serde_json::to_vec(&ops).map_err(|_| ConsulError("Invalid Consul transaction".into()))?;
+        let result = tokio::time::timeout(cfg.timeout, crate::canvas_http::service_request("PUT", &url, &headers, &body))
+            .await.map_err(|_| ConsulError("Consul transaction timed out".into()))?
+            .map_err(|_| ConsulError("Consul transaction failed".into()))?;
+        if result.status != 200 {
+            return Err(ConsulError(format!("Consul transaction HTTP {}", result.status)));
+        }
+        reset_cache();
+        Ok(())
+    }
+
     /// `proxy.fetch(key, failsafe: nil)`: returns `None` on Consul error.
     pub async fn get_failsafe(&self, pool: Option<&PgPool>, test_mode: bool, key: &str) -> Option<String> {
         self.fetch(pool, test_mode, key, Some(None)).await.ok().flatten()

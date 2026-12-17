@@ -4,8 +4,6 @@ use super::Call;
 use canvas_jobs::worker::{Env, JobError};
 
 const INCOMING: &[&str] = &["periodic: IncomingMailProcessor::Instrumentation#process"];
-const LIVE: &[&str] = &["periodic: Canvas::LiveEvents#heartbeat"];
-
 pub(super) fn registered() -> Vec<&'static [&'static str]> {
     let root =
         std::path::PathBuf::from(std::env::var_os("CANVAS_ROOT").unwrap_or_else(|| ".".into()))
@@ -15,13 +13,6 @@ pub(super) fn registered() -> Vec<&'static [&'static str]> {
         vec![&["Assignment.clean_up_importing_assignments"]];
     if absent("incoming_mail") {
         tags.push(INCOMING);
-    }
-    // LiveEvents can also be configured privately in Consul or DynamicSettings.
-    if absent("live_events")
-        && absent("dynamic_settings")
-        && !crate::dynamic_settings::use_consul(super::app().test_mode)
-    {
-        tags.push(LIVE);
     }
     tags
 }

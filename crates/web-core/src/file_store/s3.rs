@@ -123,6 +123,17 @@ impl Bucket {
         now: NaiveDateTime,
         ttl: i64,
     ) -> String {
+        self.signed_url("GET", key, Some((display, inline)), now, ttl, None)
+    }
+
+    /// A server-side copy signs its source header as well as the destination.
+    pub fn maintenance_url(&self, key: &str, now: NaiveDateTime, source: Option<&str>) -> (String, Option<String>) {
+        let source = source.map(|k| format!("/{}/{}", self.name, k.split('/').map(encode).collect::<Vec<_>>().join("/")));
+        let method = if source.is_some() { "PUT" } else { "DELETE" };
+        (self.signed_url(method, key, None, now, 300, source.as_deref()), source)
+    }
+
+    fn signed_url(&self, method: &str, key: &str, download: Option<(&str,bool)>, now: NaiveDateTime, ttl: i64, source: Option<&str>) -> String {
         let path = key.split('/').map(encode).collect::<Vec<_>>().join("/");
         let url = format!("{}/{path}", self.url);
         let (host, path) = url
@@ -131,12 +142,12 @@ impl Bucket {
             .unwrap_or_default();
         let timestamp = now.format("%Y%m%dT%H%M%SZ").to_string();
         let scope = format!("{}/{}/s3/aws4_request", &timestamp[..8], self.region);
-        let disposition = if inline { "inline" } else { "attachment" };
-        let mut query = vec![
-            format!(
-                "response-content-disposition={}",
-                encode(&format!("{disposition}; {}", disposition_filename(display)))
-            ),
+        let mut query = Vec::new();
+        if let Some((display, inline)) = download {
+            let disposition = if inline { "inline" } else { "attachment" };
+            query.push(format!("response-content-disposition={}", encode(&format!("{disposition}; {}", disposition_filename(display)))));
+        }
+        query.extend([
             "X-Amz-Algorithm=AWS4-HMAC-SHA256".into(),
             format!(
                 "X-Amz-Credential={}",
@@ -144,15 +155,19 @@ impl Bucket {
             ),
             format!("X-Amz-Date={timestamp}"),
             format!("X-Amz-Expires={ttl}"),
-        ];
+        ]);
         if let Some(token) = &self.token {
             query.push(format!("X-Amz-Security-Token={}", encode(token)));
         }
-        query.push("X-Amz-SignedHeaders=host".into());
+        let (signed, extra) = match source {
+            Some(src) => ("host;x-amz-copy-source", format!("x-amz-copy-source:{src}\n")),
+            None => ("host", String::new()),
+        };
+        query.push(format!("X-Amz-SignedHeaders={}", encode(signed)));
         let target = format!("{url}?{}", query.join("&"));
         query.sort();
         let canonical = format!(
-            "GET\n/{path}\n{}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD",
+            "{method}\n/{path}\n{}\nhost:{host}\n{extra}\n{signed}\nUNSIGNED-PAYLOAD",
             query.join("&")
         );
         let data = format!(

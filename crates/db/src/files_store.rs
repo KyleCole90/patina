@@ -3550,6 +3550,24 @@ pub async fn first_attachment_child(pool: &PgPool, id: i64) -> Result<Option<i64
         .bind(id).fetch_optional(pool).await
 }
 
+/// Promote one copy before the root file is removed by purge or expiration.
+pub async fn promote_attachment(
+    tx: &mut sqlx::PgConnection, id: i64, child: i64,
+    instfs: Option<&str>, filename: Option<&str>, now: NaiveDateTime,
+) -> Result<(i64, Option<String>, Option<i64>, bool), sqlx::Error> {
+        let promoted = sqlx::query_as("UPDATE public.attachments a
+            SET root_attachment_id=NULL, filename=COALESCE($5,src.filename,a.filename),
+                size=src.size,md5=src.md5,content_type=COALESCE(a.content_type,src.content_type),
+                instfs_uuid=$3,workflow_state='processed',updated_at=$4
+            FROM public.attachments src WHERE src.id=$1 AND a.id=$2 AND a.root_attachment_id=src.id
+            RETURNING a.id,a.context_type,a.context_id,COALESCE(a.encoding IS NULL AND a.content_type LIKE '%text%'
+              AND a.context_type<>'SisBatch',false)")
+            .bind(id).bind(child).bind(instfs).bind(now).bind(filename).fetch_one(&mut *tx).await?;
+        sqlx::query("UPDATE public.attachments SET root_attachment_id=$2 WHERE root_attachment_id=$1")
+            .bind(id).bind(child).execute(&mut *tx).await?;
+    Ok(promoted)
+}
+
 /// Hard deletion of generated files. Preserve the children and remove the
 /// dependent media tracks, estimated duration and asset reports in one save.
 pub async fn purge_generated_attachment(
@@ -3562,16 +3580,7 @@ pub async fn purge_generated_attachment(
         sqlx::query("UPDATE public.attachments SET root_attachment_id=NULL,file_state='broken'
                      WHERE root_attachment_id=$1").bind(id).execute(&mut *tx).await?;
     } else if let Some(child) = promote {
-        promoted = Some(sqlx::query_as("UPDATE public.attachments a
-            SET root_attachment_id=NULL, filename=COALESCE($5,src.filename,a.filename),
-                size=src.size,md5=src.md5,content_type=COALESCE(a.content_type,src.content_type),
-                instfs_uuid=$3,workflow_state='processed',updated_at=$4
-            FROM public.attachments src WHERE src.id=$1 AND a.id=$2 AND a.root_attachment_id=src.id
-            RETURNING a.id,a.context_type,a.context_id,COALESCE(a.encoding IS NULL AND a.content_type LIKE '%text%'
-              AND a.context_type<>'SisBatch',false)")
-            .bind(id).bind(child).bind(instfs).bind(now).bind(filename).fetch_one(&mut *tx).await?);
-        sqlx::query("UPDATE public.attachments SET root_attachment_id=$2 WHERE root_attachment_id=$1")
-            .bind(id).bind(child).execute(&mut *tx).await?;
+        promoted = Some(promote_attachment(&mut tx, id, child, instfs, filename, now).await?);
     }
     for sql in [
         "UPDATE public.attachments a SET position=a.position-1 FROM public.attachments removed

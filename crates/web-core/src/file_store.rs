@@ -77,6 +77,10 @@ pub struct StoredFile {
 }
 
 impl LocalStore {
+    pub fn s3_object(&self, row: &AttachmentRow) -> Option<(&s3::Bucket, String)> {
+        self.bucket.as_ref().map(|bucket| (bucket, s3::Bucket::key(row, &self.path_prefix)))
+    }
+
     /// Resolves the local file store from `config/file_store.yml` (or
     /// `rust/config/file_store.yml` in parallel test slots when `PARALLEL_INDEX`
     /// is set). S3 uses the same metadata and a signed form instead of a local path.

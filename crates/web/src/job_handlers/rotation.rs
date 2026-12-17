@@ -1,5 +1,4 @@
-//! CanvasSecurity::KeyStorage for the database-backed DynamicSettings store.
-//! Consul deployments do not register these callbacks.
+//! CanvasSecurity::KeyStorage for the database and Consul DynamicSettings stores.
 use super::Call;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use canvas_jobs::worker::{Env, JobError};
@@ -51,14 +50,18 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         .bind(call.tag.as_str())
         .execute(&mut *tx)
         .await?;
+    let consul = dynamic_settings::use_consul(env.local);
     let mut keys = Vec::new();
     for name in KEY_NAMES {
         // A failed settings read must never look like an empty key store.
-        let persisted: Option<Option<String>> =
+        let persisted: Option<Option<String>> = if consul {
+            None
+        } else {
             sqlx::query_scalar("SELECT value FROM public.settings WHERE name=$1 FOR UPDATE")
                 .bind(format!("dynamic_settings:store/canvas/{prefix}/{name}"))
                 .fetch_optional(&mut *tx)
-                .await?;
+                .await?
+        };
         let raw = match persisted {
             Some(value) => value,
             None => proxy
@@ -95,6 +98,19 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     })
     .await
     .map_err(|_| JobError::new("Key generation interrupted"))??;
+    if consul {
+        let entries: Vec<_> = KEY_NAMES
+            .into_iter()
+            .zip(rotated)
+            .map(|(k, v)| (k, v.to_string()))
+            .collect();
+        proxy
+            .set_global_keys(env.local, &entries)
+            .await
+            .map_err(|e| JobError::new(e.0))?;
+        tx.commit().await?;
+        return Ok(());
+    }
     for (name, value) in KEY_NAMES.into_iter().zip(rotated) {
         sqlx::query(
             "INSERT INTO public.settings (name, value, created_at, updated_at) VALUES ($1,$2,$3,$3)

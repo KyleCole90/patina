@@ -5,6 +5,8 @@ use canvas_jobs::registry::{Call, WebHandlers, register_web};
 mod courses;
 mod grading;
 mod messaging;
+mod live;
+mod periodic;
 mod microsoft_sync;
 pub mod reports;
 mod rotation;
@@ -34,6 +36,9 @@ pub fn register(state: crate::AppState) {
             area!(courses),
             area!(grading),
             area!(messaging),
+            area!(live),
+            area!(rotation),
+            area!(periodic),
             area!(microsoft_sync),
             area!(reports),
             area!(sis_accounts),
@@ -41,9 +46,6 @@ pub fn register(state: crate::AppState) {
         ];
         if courses::converter_absent() {
             handlers.push(WebHandlers { tags: &[courses::QTI], ..area!(courses) });
-        }
-        if !crate::dynamic_settings::use_consul(app().test_mode) {
-            handlers.push(area!(rotation));
         }
         for tags in services::registered() {
             handlers.push(WebHandlers {

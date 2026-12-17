@@ -1326,7 +1326,7 @@ fn apply_provider_params(
 
 /// Only accept metadata after the complete document and all signing keys
 /// have been validated. A failed refresh must leave the current IdP intact.
-fn assign_saml(ap: &mut AuthProviderRow, xml: &str, source: &str) -> Result<(), String> {
+pub fn assign_saml(ap: &mut AuthProviderRow, xml: &str, source: &str) -> Result<(), String> {
     use canvas_xmlsec::metadata::{self, HTTP_REDIRECT, choose_endpoint};
     use rsa::pkcs8::{EncodePublicKey, LineEnding};
 
@@ -1422,7 +1422,7 @@ fn verify_federation(ctx: &crate::ctx::Ctx, xml: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn effective_uri(ctx: &crate::ctx::Ctx, ap: &AuthProviderRow) -> Result<String, String> {
+pub async fn effective_uri(ctx: &crate::ctx::Ctx, ap: &AuthProviderRow) -> Result<String, String> {
     let uri = ap.metadata_uri.as_deref().unwrap_or_default();
     if uri == UK_FEDERATION {
         if ap.idp_entity_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
@@ -1438,6 +1438,16 @@ async fn effective_uri(ctx: &crate::ctx::Ctx, ap: &AuthProviderRow) -> Result<St
         .map_err(|_| "Missing federation endpoint")?.unwrap_or_else(|| "https://mdq.incommon.org/".into());
     let entity = ap.idp_entity_id.as_deref().filter(|s| !s.is_empty()).ok_or("can't be blank")?;
     Ok(format!("{}/entities/{}", endpoint.trim_end_matches('/'), super::saml_binding::www_form_escape(entity)))
+}
+
+pub fn assign_discovery(ap: &mut AuthProviderRow, settings: &mut Map<String, Value>, doc: &Map<String, Value>) {
+    let value = |k: &str| doc.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string);
+    ap.idp_entity_id = value("issuer");
+    ap.log_in_url = value("authorization_endpoint");
+    ap.auth_base = value("token_endpoint");
+    ap.log_out_url = value("end_session_endpoint");
+    settings.insert("userinfo_endpoint".into(), json!(value("userinfo_endpoint")));
+    settings.insert("jwks_uri".into(), json!(value("jwks_uri")));
 }
 
 async fn apply_metadata(
@@ -1484,14 +1494,8 @@ async fn apply_metadata(
                     serde_json::from_str::<Map<String, Value>>(&s).map_err(|_| "Invalid JSON".to_string()));
                 match discovery {
                     Ok(doc) => {
-                        let value = |k: &str| doc.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string);
                         ap.metadata_uri = Some(url);
-                        ap.idp_entity_id = value("issuer");
-                        ap.log_in_url = value("authorization_endpoint");
-                        ap.auth_base = value("token_endpoint");
-                        ap.log_out_url = value("end_session_endpoint");
-                        settings.insert("userinfo_endpoint".into(), json!(value("userinfo_endpoint")));
-                        settings.insert("jwks_uri".into(), json!(value("jwks_uri")));
+                        assign_discovery(ap, &mut settings, &doc);
                     }
                     Err(msg) if explicit => return Err(invalid("discovery_url", &msg)),
                     Err(_) => {}

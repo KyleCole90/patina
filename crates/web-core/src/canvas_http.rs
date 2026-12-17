@@ -400,14 +400,26 @@ pub fn verified_tls() -> TlsConnector {
 pub async fn service_request(
     method: &'static str, url: &str, headers: &[(&str, &str)], body: &[u8],
 ) -> Result<HttpFullResponse, HttpError> {
+    service_request_inner(method, url, headers, body, None).await
+}
+
+/// IdP metadata is account-configurable. Check the actual addresses we connect
+/// to and validate the peer certificate before accepting new signing keys.
+pub async fn provider_get(url: &str, headers: &[(&str, &str)], test_mode: bool) -> Result<HttpFullResponse, HttpError> {
+    service_request_inner("GET", url, headers, &[], Some(test_mode)).await
+}
+
+async fn service_request_inner(
+    method: &'static str, url: &str, headers: &[(&str, &str)], body: &[u8], provider: Option<bool>,
+) -> Result<HttpFullResponse, HttpError> {
     const TIMEOUT: Duration = Duration::from_secs(60);
     if url.bytes().any(|b| b.is_ascii_control() || b == b' ') ||
-        !matches!(method, "GET" | "POST" | "PATCH" | "DELETE") {
+        !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
         return Err(HttpError::Url);
     }
     let u = parse(url, None).ok_or(HttpError::Url)?;
     let mut head = format!("{method} {} HTTP/1.1\r\nAccept-Encoding: identity\r\nAccept: */*\r\nUser-Agent: Ruby\r\n", u.path);
-    if matches!(method, "POST" | "PATCH") {
+    if matches!(method, "POST" | "PUT" | "PATCH") {
         head.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     for (name, value) in headers {
@@ -421,6 +433,18 @@ pub async fn service_request(
     let addrs: Vec<_> = tokio::net::lookup_host((u.host.as_str(), u.port))
         .await.map_err(|_| HttpError::Unresolvable)?.collect();
     if addrs.is_empty() { return Err(HttpError::Unresolvable); }
+    if let Some(test_mode) = provider {
+        if addrs.iter().any(|a| {
+            let ip = a.ip().to_canonical();
+            if ip.is_loopback() { return !test_mode; }
+            ip.is_unspecified() || ip.is_multicast() || BLOCKED.iter().any(|(base, n)| in_range(ip, base, *n))
+                || match ip {
+                    IpAddr::V4(v) => v.is_private() || v.is_link_local(),
+                    IpAddr::V6(v) => v.is_unique_local() || v.is_unicast_link_local(),
+                }
+        }) { return Err(HttpError::Insecure); }
+        if circuit_tripped(url, test_mode) { return Err(HttpError::CircuitOpen); }
+    }
     let (status, _, headers, body) = send_with_tls(&u, &addrs, head, body, TIMEOUT, TIMEOUT, verified_tls, false).await?;
     Ok(HttpFullResponse { status, headers, body })
 }
