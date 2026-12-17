@@ -8,8 +8,8 @@ use canvas_jobs::{
 };
 use sqlx::{PgConnection, query_scalar};
 
-fn cluster() -> String {
-    std::env::var("CANVAS_DATABASE_SERVER_ID").unwrap_or_else(|_| "production".into())
+async fn cluster(db: &mut PgConnection) -> Result<String> {
+    jobs::server_id(db).await
 }
 
 async fn next(
@@ -53,6 +53,7 @@ pub async fn assets(db: &mut PgConnection) -> Result<()> {
                 R::Class(model.into()),
                 R::Symbol(field.into()),
             ]);
+            let strand_cluster = cluster(db).await?;
             jobs::send(
                 db,
                 pm,
@@ -60,7 +61,7 @@ pub async fn assets(db: &mut PgConnection) -> Result<()> {
                     priority: 20,
                     strand: Strand::N(
                         "DataFixup::AddAttachmentAssociationsToAssets".into(),
-                        Some(cluster()),
+                        Some(strand_cluster),
                     ),
                     ..Default::default()
                 },
@@ -175,7 +176,7 @@ pub async fn schedule(db: &mut PgConnection, version: &str, call: &Call) -> Resu
             .args(vec![R::Int(lo), R::Int(hi)])
             .permanent_fail_cb("fail_with_error!");
         let strand = Strand::N(
-            format!("{}/clusters/{}", jobs::operation_name(class), cluster()),
+            format!("{}/clusters/{}", jobs::operation_name(class), cluster(db).await?),
             None,
         );
         jobs::send(

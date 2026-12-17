@@ -6,7 +6,31 @@ use canvas_jobs::{
     ruby::{self, PerformableMethod as Method, RubyJob, RubyOptions, RubyValue as R},
     worker::{Env, JobError},
 };
-use sqlx::{PgConnection, query_scalar};
+use sqlx::{PgConnection, PgPool, postgres::PgPoolOptions, query_scalar};
+use std::sync::OnceLock;
+use tokio::sync::Mutex;
+
+static JOBS_POOL: OnceLock<Mutex<Option<(String, PgPool)>>> = OnceLock::new();
+
+async fn remote_jobs_pool(db: &mut PgConnection) -> Result<Option<PgPool>> {
+    let url: Option<String> =
+        query_scalar("SELECT nullif(current_setting('canvas.migrate_jobs_url', true), '')")
+            .fetch_one(&mut *db)
+            .await?;
+    let Some(url) = url else {
+        return Ok(None);
+    };
+    let lock = JOBS_POOL.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().await;
+    if let Some((cached, pool)) = guard.as_ref()
+        && cached == &url
+    {
+        return Ok(Some(pool.clone()));
+    }
+    let pool = PgPoolOptions::new().max_connections(2).connect(&url).await?;
+    *guard = Some((url, pool.clone()));
+    Ok(Some(pool))
+}
 
 macro_rules! operations {
     ($($version:literal => $class:literal),*) => {
@@ -59,6 +83,12 @@ pub const HANDLERS: WebHandlers = WebHandlers {
 
 async fn perform(env: &Env<'_>, call: &Call) -> std::result::Result<(), JobError> {
     let mut tx = env.pool.begin().await?;
+    if let Some(sid) = call.shard_id {
+        sqlx::query("SELECT set_config('canvas.migrate_shard_id', $1, true)")
+            .bind(sid.to_string())
+            .execute(&mut *tx)
+            .await?;
+    }
     let mut bounds = (i64::MIN, i64::MAX);
     let version = match call.tag.as_str() {
         "DeveloperKey#manage_external_tools_on_shard"
@@ -190,8 +220,29 @@ async fn perform(env: &Env<'_>, call: &Call) -> std::result::Result<(), JobError
 }
 
 pub async fn shard(db: &mut PgConnection) -> Result<i64> {
+    if let Some(id) = query_scalar::<_, Option<i64>>(
+        "SELECT nullif(current_setting('canvas.migrate_shard_id', true), '')::bigint",
+    )
+    .fetch_one(&mut *db)
+    .await?
+    {
+        return Ok(id);
+    }
     Ok(query_scalar("SELECT id FROM public.switchman_shards WHERE (current_schema()='public' AND \"default\") OR name=current_schema() ORDER BY id LIMIT 1").fetch_one(db).await?)
 }
+
+pub async fn server_id(db: &mut PgConnection) -> Result<String> {
+    if let Some(id) = query_scalar::<_, Option<String>>(
+        "SELECT nullif(current_setting('canvas.migrate_server_id', true), '')",
+    )
+    .fetch_one(&mut *db)
+    .await?
+    {
+        return Ok(id);
+    }
+    Ok(std::env::var("CANVAS_DATABASE_SERVER_ID").unwrap_or_else(|_| "production".into()))
+}
+
 pub fn record(class: &str, id: i64) -> R {
     R::ActiveRecord {
         class: class.into(),
@@ -199,17 +250,34 @@ pub fn record(class: &str, id: i64) -> R {
     }
 }
 
+pub async fn enqueue_job(
+    db: &mut PgConnection,
+    job: &RubyJob,
+    opts: &RubyOptions,
+    now: chrono::NaiveDateTime,
+) -> Result<()> {
+    if let Some(pool) = remote_jobs_pool(db).await? {
+        let mut conn = pool.acquire().await?;
+        ruby::enqueue(&mut *conn, job, opts, now)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+    } else {
+        ruby::enqueue(db, job, opts, now)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    Ok(())
+}
+
 pub async fn send(db: &mut PgConnection, method: Method, mut opts: RubyOptions) -> Result<()> {
     opts.shard_id = Some(shard(db).await?);
-    ruby::enqueue(
+    enqueue_job(
         db,
         &RubyJob::PerformableMethod(method),
         &opts,
         chrono::Utc::now().naive_utc(),
     )
     .await
-    .map_err(|e| format!("{e:?}"))?;
-    Ok(())
 }
 
 pub fn operation_name(class: &str) -> String {
@@ -272,22 +340,40 @@ pub async fn schedule(db: &mut PgConnection, version: &str) -> Result<bool> {
             let tag = format!("shards/{shard}/time/{time}/data_fixup/{name}");
             let p = progress::create(db, &tag, "Account", account, None, now).await?;
             let pm = operation(class, shard, Some(account), time, Some(p.id), "run");
-            ruby::progress_process_job(
-                db,
-                &p,
-                pm.object,
-                "run",
-                vec![],
-                vec![],
-                RubyOptions {
-                    priority: 20,
-                    ..opts
-                },
-                false,
-                now,
-            )
-            .await
-            .map_err(|e| format!("{e:?}"))?;
+            let job_opts = RubyOptions {
+                priority: 20,
+                ..opts
+            };
+            if let Some(pool) = remote_jobs_pool(db).await? {
+                let mut conn = pool.acquire().await?;
+                ruby::progress_process_job(
+                    &mut *conn,
+                    &p,
+                    pm.object,
+                    "run",
+                    vec![],
+                    vec![],
+                    job_opts,
+                    false,
+                    now,
+                )
+                .await
+                .map_err(|e| format!("{e:?}"))?;
+            } else {
+                ruby::progress_process_job(
+                    db,
+                    &p,
+                    pm.object,
+                    "run",
+                    vec![],
+                    vec![],
+                    job_opts,
+                    false,
+                    now,
+                )
+                .await
+                .map_err(|e| format!("{e:?}"))?;
+            }
         } else {
             send(
                 db,
@@ -324,12 +410,7 @@ pub async fn schedule(db: &mut PgConnection, version: &str) -> Result<bool> {
     opts.strand = match version {
         "20260219210047" => Strand::N("long_datafixups".into(), None),
         "20260331183954" => Strand::None,
-        _ => Strand::N(
-            module.into(),
-            Some(
-                std::env::var("CANVAS_DATABASE_SERVER_ID").unwrap_or_else(|_| "production".into()),
-            ),
-        ),
+        _ => Strand::N(module.into(), Some(server_id(db).await?)),
     };
     if version == "20260327005556" {
         let mut last = 0i64;
@@ -352,9 +433,7 @@ pub async fn schedule(db: &mut PgConnection, version: &str) -> Result<bool> {
 pub async fn initial(db: &mut PgConnection) -> Result<()> {
     let shard = shard(db).await?;
     let (job, opts) = ruby::course_recompute_student_scores(0, 0, None, None, true, Some(shard));
-    ruby::enqueue(db, &job, &opts, chrono::Utc::now().naive_utc())
-        .await
-        .map_err(|e| format!("{e:?}"))?;
+    enqueue_job(db, &job, &opts, chrono::Utc::now().naive_utc()).await?;
     let brands: Vec<String> =
         query_scalar("SELECT brand_config_md5 FROM shared_brand_configs ORDER BY id")
             .fetch_all(&mut *db)

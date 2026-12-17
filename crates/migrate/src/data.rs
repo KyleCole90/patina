@@ -6,6 +6,7 @@ pub async fn run(
     version: &str,
     environment: &str,
     schema: &str,
+    is_default: bool,
 ) -> Result<()> {
     if version == "20260203134857" && environment == "development" {
         crate::setup::account(db, false).await?;
@@ -30,7 +31,7 @@ pub async fn run(
                 SELECT 0,'Dummy Root Account',now(),now(),'deleted',0,true,uuid,'name',uuid || ':canvas-lms' FROM token
                 ON CONFLICT (id) DO NOTHING;
                 SET CONSTRAINTS fk_rails_5de7ad5dec IMMEDIATE;").await?;
-            if schema == "public" {
+            if is_default {
                 db.execute("INSERT INTO switchman_shards(\"default\",created_at,updated_at)
                 SELECT true,now(),now() WHERE NOT EXISTS(SELECT FROM switchman_shards WHERE \"default\")").await?;
             }
@@ -59,7 +60,7 @@ pub async fn run(
         "937157303960263479" | "937157303960263480" => {
             crate::brand::regenerate(db, environment).await?
         }
-        "20260331180231" | "20260427000000" if environment != "test" && schema == "public" => {
+        "20260331180231" | "20260427000000" if environment != "test" && is_default => {
             let name = if version == "20260331180231" {
                 "Pseudonym Suspended After Failed Login"
             } else {
