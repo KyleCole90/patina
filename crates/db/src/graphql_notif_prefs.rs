@@ -100,19 +100,19 @@ pub async fn create_policy(
     frequency: &str,
     now: NaiveDateTime,
 ) -> Result<Option<Policy>, sqlx::Error> {
-    let row: Option<Policy> = { let mut scope = crate::shards::WriteScope::for_parent(pool, cc_id).await?; let __r = sqlx::query_as(
+    let row: Option<Policy> = { let mut scope = crate::shards::WriteScope::for_parent(pool, cc_id).await?; let mut __r: Option<Policy> = sqlx::query_as(
         "INSERT INTO notification_policies
          (notification_id, communication_channel_id, frequency, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $4)
          ON CONFLICT DO NOTHING
          RETURNING id, notification_id, communication_channel_id, frequency",
     )
-    .bind(scope.stored(notification_id)?)
+    .bind(notification_id)
     .bind(scope.stored(cc_id)?)
     .bind(frequency)
     .bind(now)
     .fetch_optional(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; __r };
+    .await?; if let Some(ref mut p) = __r { p.id = scope.returned(p.id)?; p.communication_channel_id = scope.returned(p.communication_channel_id)?; } scope.tx.commit().await?; __r };
     match row {
         Some(r) => Ok(Some(r)),
         None => policy_for(pool, cc_id, notification_id).await,

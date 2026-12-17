@@ -5990,15 +5990,16 @@ pub async fn register_service(
     };
     sqlx::query("DELETE FROM user_services WHERE user_id=$1 AND service=$2 AND id<>$3")
         .bind(scope.stored(user)?).bind(s.service).bind(id).execute(&mut *scope.tx).await?;
+    let ret_id = scope.returned(id)?;
     let attrs = sqlx::query_scalar(
         r#"SELECT row_to_json(v)::text FROM (
-             SELECT id,user_id,protocol,service,to_char(created_at,'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
+             SELECT $2::bigint AS id, $3::bigint AS user_id, protocol,service,to_char(created_at,'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
                to_char(updated_at,'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at,service_user_url,service_user_id,
                service_user_name,service_domain,workflow_state,last_result_id,
                to_char(refresh_at,'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS refresh_at,visible
              FROM user_services WHERE id=$1
            ) v"#,
-    ).bind(id).fetch_one(&mut *scope.tx).await?;
+    ).bind(id).bind(ret_id).bind(user).fetch_one(&mut *scope.tx).await?;
     scope.tx.commit().await?;
     touch_user(pool, user, now).await?;
     Ok(attrs)

@@ -6685,14 +6685,14 @@ pub async fn copy_attachment_to_folder(
             .fetch_one(&mut *scope.tx)
             .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; __r };
             { let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?; let __r = sqlx::query("UPDATE attachments SET cloned_item_id = $1 WHERE id = $2")
-                .bind(c)
+                .bind(scope.stored(c)?)
                 .bind(scope.stored(source_id)?)
                 .execute(&mut *scope.tx)
                 .await?; scope.tx.commit().await?; __r };
             c
         }
     };
-    { let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?; let __r = sqlx::query_scalar(
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?; let __raw = sqlx::query_scalar(
         "INSERT INTO attachments \
            (context_id, context_type, size, folder_id, content_type, filename, uuid, display_name, \
             created_at, updated_at, workflow_state, user_id, locked, file_state, deleted_at, position, \
@@ -6718,12 +6718,12 @@ pub async fn copy_attachment_to_folder(
     .bind(uuid)
     .bind(now)
     .bind(usage_rights_required)
-    .bind(cloned_item_id)
+    .bind(scope.stored(cloned_item_id)?)
     .bind(migration_key)
     .bind(scope.stored(root_account_id)?)
     .bind(context_type)
     .fetch_one(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; Ok(__r) }
+    .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; Ok(__r) }
 }
 
 /// `assignment.annotatable_attachment = copy` before the create's save.

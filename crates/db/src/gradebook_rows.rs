@@ -1026,7 +1026,7 @@ pub async fn create_late_policy(
     now: NaiveDateTime,
 ) -> Result<LatePolicyRow, sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
-    let __res = {
+    let mut __res: LatePolicyRow = {
     sqlx::query_as(
         "INSERT INTO late_policies (
             course_id, root_account_id,
@@ -1059,6 +1059,9 @@ pub async fn create_late_policy(
     .await
 
     }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.course_id = scope.returned(__res.course_id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
     scope.tx.commit().await?;
     Ok(__res)
 }
@@ -1076,7 +1079,7 @@ pub async fn update_late_policy(
     now: NaiveDateTime,
 ) -> Result<LatePolicyRow, sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
-    let __res = {
+    let mut __res: LatePolicyRow = {
     sqlx::query_as(
         "UPDATE late_policies SET
             missing_submission_deduction_enabled = $2,
@@ -1110,6 +1113,9 @@ pub async fn update_late_policy(
     .await
 
     }?;
+    __res.id = scope.returned(__res.id)?;
+    __res.course_id = scope.returned(__res.course_id)?;
+    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
     scope.tx.commit().await?;
     Ok(__res)
 }

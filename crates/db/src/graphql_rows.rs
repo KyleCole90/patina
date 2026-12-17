@@ -1948,10 +1948,10 @@ pub async fn inbox_preferences(pool: &PgPool, root: i64, user: &str, now: NaiveD
     if let Some(row) = existing {
         return Ok(row);
     }
-    { let mut scope = crate::shards::WriteScope::for_parent(pool, root).await?; let __r = sqlx::query_as(
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, root).await?; let mut __r: InboxPreferences = sqlx::query_as(
         "INSERT INTO inbox_settings (root_account_id, user_id, created_at, updated_at)
          VALUES ($1, $2, $3, $3) RETURNING *"
-    ).bind(scope.stored(root)?).bind(user).bind(now).fetch_one(&mut *scope.tx).await?; scope.tx.commit().await?; Ok(__r) }
+    ).bind(scope.stored(root)?).bind(user).bind(now).fetch_one(&mut *scope.tx).await?; __r.id = scope.returned(__r.id)?; __r.root_account_id = scope.returned(__r.root_account_id)?; scope.tx.commit().await?; Ok(__r) }
 }
 
 #[derive(FromRow)]

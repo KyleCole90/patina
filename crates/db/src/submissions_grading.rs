@@ -5264,7 +5264,7 @@ pub async fn get_or_create_submissions_folder(
     } else {
         let pos = crate::files_store::next_folder_position(pool, root.id).await?;
         let full_name = format!("{root_full}/Submissions");
-        { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __raw = sqlx::query_scalar(
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?; let __raw = sqlx::query_scalar(
             "INSERT INTO folders
                 (name, full_name, context_type, context_id, parent_folder_id,
                  submission_context_code, root_account_id, workflow_state, position, created_at, updated_at)
@@ -5274,7 +5274,7 @@ pub async fn get_or_create_submissions_folder(
         .bind(&full_name)
         .bind(context_type)
         .bind(scope.stored(context_id)?)
-        .bind(root.id)
+        .bind(scope.stored(root.id)?)
         .bind(scope.stored(root_account_id)?)
         .bind(pos)
         .bind(now)
@@ -5310,7 +5310,7 @@ pub async fn get_or_create_submissions_folder(
         course_name.to_string()
     };
     let full_name = format!("{root_full}/Submissions/{name}");
-    { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query_scalar(
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?; let __raw = sqlx::query_scalar(
         "INSERT INTO folders
             (name, full_name, context_type, context_id, parent_folder_id,
              submission_context_code, root_account_id, workflow_state, position, created_at, updated_at)
@@ -5320,13 +5320,13 @@ pub async fn get_or_create_submissions_folder(
     .bind(&name)
     .bind(&full_name)
     .bind(scope.stored(context_id)?)
-    .bind(subs_root_id)
+    .bind(scope.stored(subs_root_id)?)
     .bind(&code)
     .bind(scope.stored(root_account_id)?)
     .bind(pos)
     .bind(now)
     .fetch_one(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; Ok(__r) }
+    .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; Ok(__r) }
 }
 
 /// Port of `Lti::V1p1::Asset.opaque_identifier_for(student)` for a `User`.

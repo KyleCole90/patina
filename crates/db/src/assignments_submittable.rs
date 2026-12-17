@@ -218,7 +218,7 @@ pub async fn insert_wiki_page_assignment(
         Some(id) => Some(crate::assignments_store::next_assignment_position(pool, id).await?),
         None => None,
     };
-    { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query_scalar(
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __raw = sqlx::query_scalar(
         "INSERT INTO assignments (title, grading_type, submission_types, context_id, context_type, created_at, updated_at,
            muted, lti_context_id, root_account_id, workflow_state, assignment_group_id, position)
          VALUES ($1, 'not_graded', 'wiki_page', $2, 'Course', $3, $3, TRUE, $4, $5, $6, $7, $8) RETURNING id",
@@ -232,15 +232,17 @@ pub async fn insert_wiki_page_assignment(
     .bind(scope.stored_opt(group)?)
     .bind(position)
     .fetch_one(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; Ok(__r) }
+    .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; Ok(__r) }
 }
 
 /// Submittable#restore_old_assignment only reuses a deleted assignment.
 pub async fn restore_page_assignment(pool: &PgPool, id: i64, course: i64, now: NaiveDateTime) -> Result<bool, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course).await?;
     let result = sqlx::query(
         "UPDATE assignments SET workflow_state = 'published', updated_at = $3
          WHERE id = $1 AND context_type = 'Course' AND context_id = $2 AND workflow_state = 'deleted'",
-    ).bind(id).bind(course).bind(now).execute(pool).await?;
+    ).bind(scope.stored(id)?).bind(scope.stored(course)?).bind(now).execute(&mut *scope.tx).await?;
+    scope.tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 

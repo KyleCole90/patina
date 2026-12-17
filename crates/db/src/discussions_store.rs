@@ -5696,22 +5696,22 @@ pub async fn upsert_summary_feedback(
     now: NaiveDateTime,
 ) -> Result<SummaryFeedbackRow, sqlx::Error> {
     if let Some(existing) = find_summary_feedback(pool, summary_id, user_id).await? {
-        { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?; let __r = sqlx::query_as(
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?; let mut __r: SummaryFeedbackRow = sqlx::query_as(
             "UPDATE discussion_topic_summary_feedback \
              SET liked = $2, disliked = $3, summary_disabled = $4, comment = $5, updated_at = $6 \
              WHERE id = $1 \
              RETURNING id, liked, disliked, summary_disabled, comment",
         )
-        .bind(existing.id)
+        .bind(scope.stored(existing.id)?)
         .bind(liked)
         .bind(disliked)
         .bind(summary_disabled)
         .bind(comment)
         .bind(now)
         .fetch_one(&mut *scope.tx)
-        .await?; scope.tx.commit().await?; Ok(__r) }
+        .await?; __r.id = scope.returned(__r.id)?; scope.tx.commit().await?; Ok(__r) }
     } else {
-        { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?; let __r = sqlx::query_as(
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?; let mut __r: SummaryFeedbackRow = sqlx::query_as(
             "INSERT INTO discussion_topic_summary_feedback \
              (root_account_id, discussion_topic_summary_id, user_id, liked, disliked, summary_disabled, comment, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) \
@@ -5726,7 +5726,7 @@ pub async fn upsert_summary_feedback(
         .bind(comment)
         .bind(now)
         .fetch_one(&mut *scope.tx)
-        .await?; scope.tx.commit().await?; Ok(__r) }
+        .await?; __r.id = scope.returned(__r.id)?; scope.tx.commit().await?; Ok(__r) }
     }
 }
 

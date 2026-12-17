@@ -4129,7 +4129,7 @@ pub async fn bookmark_bank_for_user(
     {
         return Ok(existing);
     }
-    { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query_as(
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let mut __r: AssessmentQuestionBankUserRow = sqlx::query_as(
         "INSERT INTO assessment_question_bank_users \
            (assessment_question_bank_id, user_id, created_at, updated_at) \
          VALUES ($1, $2, $3, $3) \
@@ -4139,7 +4139,11 @@ pub async fn bookmark_bank_for_user(
     .bind(scope.stored(user_id)?)
     .bind(now)
     .fetch_one(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; Ok(__r) }
+    .await?;
+    __r.id = scope.returned(__r.id)?;
+    __r.assessment_question_bank_id = scope.returned(__r.assessment_question_bank_id)?;
+    __r.user_id = scope.returned(__r.user_id)?;
+    scope.tx.commit().await?; Ok(__r) }
 }
 
 pub async fn unbookmark_bank_for_user(
@@ -5290,7 +5294,7 @@ pub async fn start_preview_quiz_submission(
 ) -> Result<i64, sqlx::Error> {
     let empty = "--- !ruby/hash:ActiveSupport::HashWithIndifferentAccess {}\n";
     if let Some(s) = existing {
-        { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id.unwrap_or(0)).await?; let __r = sqlx::query(
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, quiz_id).await?; let __r = sqlx::query(
             "UPDATE quiz_submissions \
              SET workflow_state = 'preview', attempt = COALESCE(attempt, 0) + 1, quiz_version = $2, \
                  quiz_data = $3, quiz_points_possible = $4, started_at = $5, end_at = $6, \
@@ -5299,7 +5303,7 @@ pub async fn start_preview_quiz_submission(
                  updated_at = $5 \
              WHERE id = $1",
         )
-        .bind(s.id)
+        .bind(scope.stored(s.id)?)
         .bind(quiz_version)
         .bind(quiz_data_yaml)
         .bind(quiz_points_possible)
@@ -5310,7 +5314,7 @@ pub async fn start_preview_quiz_submission(
         .await?; scope.tx.commit().await?; __r };
         return Ok(s.id);
     }
-    { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id.unwrap_or(0)).await?; let __r = sqlx::query_scalar(
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, quiz_id).await?; let __raw = sqlx::query_scalar(
         "INSERT INTO quiz_submissions ( \
            quiz_id, temporary_user_code, workflow_state, attempt, quiz_version, \
            quiz_data, submission_data, quiz_points_possible, validation_token, \
@@ -5331,7 +5335,7 @@ pub async fn start_preview_quiz_submission(
     .bind(end_at)
     .bind(scope.stored_opt(root_account_id)?)
     .fetch_one(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; Ok(__r) }
+    .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; Ok(__r) }
 }
 
 /// `quiz.context_module_tags + assignment.context_module_tags`: (tag id, module id).
@@ -5395,7 +5399,7 @@ pub async fn save_progression_requirements_met(
     requirements_met: &str,
     now: NaiveDateTime,
 ) -> Result<crate::modules_rows::ProgressionRow, sqlx::Error> {
-    { let mut scope = crate::shards::WriteScope::for_parent(pool, progression_id).await?; let __r = sqlx::query_as(
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, progression_id).await?; let __raw: crate::modules_rows::ProgressionRow = sqlx::query_as(
         "UPDATE context_module_progressions \
          SET requirements_met = $2, current = false, lock_version = lock_version + 1, updated_at = $3 \
          WHERE id = $1 \
@@ -5407,7 +5411,7 @@ pub async fn save_progression_requirements_met(
     .bind(requirements_met)
     .bind(now)
     .fetch_one(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; Ok(__r) }
+    .await?; let __r = crate::modules_rows::returned_progression(&scope, __raw)?; scope.tx.commit().await?; Ok(__r) }
 }
 
 /// `QuizSubmission#update_submission_version`: rewrite one version in place.

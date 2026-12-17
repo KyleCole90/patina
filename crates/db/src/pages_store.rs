@@ -2119,8 +2119,7 @@ pub async fn create_block_template(
     now: NaiveDateTime,
 ) -> Result<String, sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, course).await?;
-    let __res = {
-    sqlx::query_scalar(
+    let (raw_id, raw_ctx, raw_root, raw_json): (i64, Option<i64>, Option<i64>, String) = sqlx::query_as(
         "INSERT INTO block_editor_templates AS t
             (id, root_account_id, context_type, context_id, name, description, node_tree,
              editor_version, template_type, thumbnail, workflow_state, created_at, updated_at)
@@ -2128,11 +2127,22 @@ pub async fn create_block_template(
                 p.name, p.description, p.node_tree, p.editor_version, p.template_type, p.thumbnail,
                 p.workflow_state, $4, $4
            FROM jsonb_populate_record(NULL::block_editor_templates, $3::jsonb) p
-         RETURNING row_to_json(t)::text",
+         RETURNING t.id, t.context_id, t.root_account_id, row_to_json(t)::text",
     )
-    .bind(scope.stored(course)?).bind(scope.stored(root)?).bind(attrs).bind(now).fetch_one(&mut *scope.tx).await
-
-    }?;
+    .bind(scope.stored(course)?).bind(scope.stored(root)?).bind(attrs).bind(now).fetch_one(&mut *scope.tx).await?;
+    let __res = if scope.active_shard() != scope.login_shard() {
+        sqlx::query_scalar(
+            "SELECT (to_jsonb($1::json) || jsonb_build_object('id', $2::bigint, 'context_id', $3::bigint, 'root_account_id', $4::bigint))::text",
+        )
+        .bind(&raw_json)
+        .bind(scope.returned(raw_id)?)
+        .bind(scope.returned_opt(raw_ctx)?)
+        .bind(scope.returned_opt(raw_root)?)
+        .fetch_one(&mut *scope.tx)
+        .await?
+    } else {
+        raw_json
+    };
     scope.tx.commit().await?;
     Ok(__res)
 }
@@ -2145,18 +2155,28 @@ pub async fn update_block_template(
     now: NaiveDateTime,
 ) -> Result<String, sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
-    let __res = {
-    sqlx::query_scalar(
+    let (raw_id, raw_ctx, raw_root, raw_json): (i64, Option<i64>, Option<i64>, String) = sqlx::query_as(
         "UPDATE block_editor_templates AS t
             SET (name, description, node_tree, editor_version, template_type, thumbnail, workflow_state, updated_at) =
                 (SELECT p.name, p.description, p.node_tree, p.editor_version, p.template_type, p.thumbnail,
                         p.workflow_state, $4 FROM jsonb_populate_record(t, $3::jsonb) p)
           WHERE context_type = 'Course' AND context_id = $1 AND id = $2
-          RETURNING row_to_json(t)::text",
+          RETURNING t.id, t.context_id, t.root_account_id, row_to_json(t)::text",
     )
-    .bind(scope.stored(course)?).bind(scope.stored(id)?).bind(attrs).bind(now).fetch_one(&mut *scope.tx).await
-
-    }?;
+    .bind(scope.stored(course)?).bind(scope.stored(id)?).bind(attrs).bind(now).fetch_one(&mut *scope.tx).await?;
+    let __res = if scope.active_shard() != scope.login_shard() {
+        sqlx::query_scalar(
+            "SELECT (to_jsonb($1::json) || jsonb_build_object('id', $2::bigint, 'context_id', $3::bigint, 'root_account_id', $4::bigint))::text",
+        )
+        .bind(&raw_json)
+        .bind(scope.returned(raw_id)?)
+        .bind(scope.returned_opt(raw_ctx)?)
+        .bind(scope.returned_opt(raw_root)?)
+        .fetch_one(&mut *scope.tx)
+        .await?
+    } else {
+        raw_json
+    };
     scope.tx.commit().await?;
     Ok(__res)
 }

@@ -23,7 +23,7 @@ pub async fn user_unfiled_folder(pool: &PgPool, user_id: i64, now: NaiveDateTime
     let root = match sqlx::query_as::<_, FolderRow>(&find_root).bind(user_id).fetch_optional(pool).await? {
         Some(f) => f,
         None => {
-            let ins = { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query_as::<_, FolderRow>(&format!(
+            let ins = { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __raw = sqlx::query_as::<_, FolderRow>(&format!(
                 "INSERT INTO folders (name, full_name, workflow_state, context_id, context_type, root_account_id, created_at, updated_at)
                  VALUES ('my files', 'my files', 'visible', $1, 'User', 0, $2, $2)
                  ON CONFLICT DO NOTHING RETURNING {FOLDER_COLS}"
@@ -31,7 +31,7 @@ pub async fn user_unfiled_folder(pool: &PgPool, user_id: i64, now: NaiveDateTime
             .bind(scope.stored(user_id)?)
             .bind(now)
             .fetch_optional(&mut *scope.tx)
-            .await?; scope.tx.commit().await?; __r };
+            .await?; let __r = __raw.map(|f| crate::files_store::returned_folder(&scope, f)).transpose()?; scope.tx.commit().await?; __r };
             match ins {
                 Some(f) => {
                     created = true;
@@ -54,18 +54,18 @@ pub async fn user_unfiled_folder(pool: &PgPool, user_id: i64, now: NaiveDateTime
         return Ok((f, created));
     }
     let pos = next_folder_position(pool, root.id).await?;
-    let f = { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query_as::<_, FolderRow>(&format!(
+    let f = { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __raw = sqlx::query_as::<_, FolderRow>(&format!(
         "INSERT INTO folders (name, full_name, workflow_state, context_id, context_type, parent_folder_id,
             position, root_account_id, created_at, updated_at)
          VALUES ('unfiled', $1, 'visible', $2, 'User', $3, $4, 0, $5, $5) RETURNING {FOLDER_COLS}"
     ))
     .bind(format!("{}/unfiled", root.full_name.as_deref().unwrap_or("my files")))
     .bind(scope.stored(user_id)?)
-    .bind(root.id)
+    .bind(scope.stored(root.id)?)
     .bind(pos)
     .bind(now)
     .fetch_one(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; __r };
+    .await?; let __r = crate::files_store::returned_folder(&scope, __raw)?; scope.tx.commit().await?; __r };
     Ok((f, true))
 }
 

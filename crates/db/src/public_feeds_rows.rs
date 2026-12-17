@@ -99,12 +99,12 @@ pub async fn upsert_plugin_setting(
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     if let Some(id) = existing_id {
-        { let mut scope = crate::shards::WriteScope::for_parent(pool, existing_id.unwrap_or(0)).await?; let __r = sqlx::query(
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?; let __r = sqlx::query(
             "UPDATE plugin_settings
              SET settings = $2, disabled = $3, updated_at = $4
              WHERE id = $1",
         )
-        .bind(id)
+        .bind(scope.stored(id)?)
         .bind(settings)
         .bind(disabled)
         .bind(now)
@@ -112,7 +112,7 @@ pub async fn upsert_plugin_setting(
         .await?; scope.tx.commit().await?; __r };
         Ok(id)
     } else {
-        { let mut scope = crate::shards::WriteScope::for_parent(pool, existing_id.unwrap_or(0)).await?; let __r = sqlx::query_scalar(
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, 0).await?; let __raw = sqlx::query_scalar(
             "INSERT INTO plugin_settings (name, settings, disabled, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $4)
              RETURNING id",
@@ -122,7 +122,7 @@ pub async fn upsert_plugin_setting(
         .bind(disabled)
         .bind(now)
         .fetch_one(&mut *scope.tx)
-        .await?; scope.tx.commit().await?; Ok(__r) }
+        .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; Ok(__r) }
     }
 }
 

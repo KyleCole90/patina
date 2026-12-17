@@ -1190,7 +1190,7 @@ pub async fn find_or_create_role_category(
         return Ok(existing);
     }
 
-    { let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?; let __r = sqlx::query_as(&format!(
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?; let mut __r: GroupCategoryRow = sqlx::query_as(&format!(
         "INSERT INTO group_categories \
          (context_type, context_id, name, role, root_account_id, non_collaborative, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, false, $6, $6) RETURNING {GROUP_CAT_COLS}"
@@ -1202,7 +1202,12 @@ pub async fn find_or_create_role_category(
     .bind(scope.stored(root_account_id)?)
     .bind(now)
     .fetch_one(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; Ok(__r) }
+    .await?;
+    __r.id = scope.returned(__r.id)?;
+    __r.context_id = scope.returned_opt(__r.context_id)?;
+    __r.root_account_id = scope.returned(__r.root_account_id)?;
+    __r.sis_batch_id = scope.returned_opt(__r.sis_batch_id)?;
+    scope.tx.commit().await?; Ok(__r) }
 }
 
 pub async fn category_name_in_use(

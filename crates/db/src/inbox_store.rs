@@ -975,7 +975,7 @@ pub async fn create_media_object_for_user(
         )
         .bind(scope.stored(user_id)?)
         .bind(scope.stored(root_account_id)?)
-        .bind(folder.id)
+        .bind(scope.stored(folder.id)?)
         .bind(media_type)
         .bind(media_id)
         .bind(pos)
@@ -985,7 +985,7 @@ pub async fn create_media_object_for_user(
         Some(att_id)
     };
 
-    { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?; let __r = sqlx::query_as(
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?; let mut __r: MediaObjectRow = sqlx::query_as(
         "INSERT INTO media_objects \
          (media_id, media_type, user_id, context_type, context_id, root_account_id, \
           attachment_id, workflow_state, created_at, updated_at) \
@@ -997,10 +997,16 @@ pub async fn create_media_object_for_user(
     .bind(media_type)
     .bind(scope.stored(user_id)?)
     .bind(scope.stored(root_account_id)?)
-    .bind(attachment_id)
+    .bind(scope.stored_opt(attachment_id)?)
     .bind(now)
     .fetch_one(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; Ok(__r) }
+    .await?;
+    __r.id = scope.returned(__r.id)?;
+    __r.user_id = scope.returned_opt(__r.user_id)?;
+    __r.context_id = scope.returned_opt(__r.context_id)?;
+    __r.root_account_id = scope.returned_opt(__r.root_account_id)?;
+    __r.attachment_id = scope.returned_opt(__r.attachment_id)?;
+    scope.tx.commit().await?; Ok(__r) }
 }
 
 /// `Users` by IDs.

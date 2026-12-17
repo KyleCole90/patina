@@ -4528,7 +4528,7 @@ pub async fn update_group_comment_siblings_draft(
     draft: bool,
     now: NaiveDateTime,
 ) -> Result<Vec<(i64, i64, bool, Option<i64>)>, sqlx::Error> {
-    { let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?; let __r = sqlx::query_as(
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?; let __raw: Vec<(i64, i64, bool, Option<i64>)> = sqlx::query_as(
         "UPDATE submission_comments sc \
          SET draft = $4, updated_at = $5 \
          FROM submissions s \
@@ -4542,7 +4542,12 @@ pub async fn update_group_comment_siblings_draft(
     .bind(draft)
     .bind(now)
     .fetch_all(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; Ok(__r) }
+    .await?;
+    let __r = __raw
+        .into_iter()
+        .map(|(id, sub_id, hidden, pg_id)| Ok((scope.returned(id)?, scope.returned(sub_id)?, hidden, scope.returned_opt(pg_id)?)))
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    scope.tx.commit().await?; Ok(__r) }
 }
 
 pub async fn delete_group_comment_siblings(
@@ -4551,7 +4556,7 @@ pub async fn delete_group_comment_siblings(
     group_comment_id: &str,
     exclude_id: i64,
 ) -> Result<Vec<(i64, i64, bool, Option<i64>)>, sqlx::Error> {
-    { let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?; let __r = sqlx::query_as(
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?; let __raw: Vec<(i64, i64, bool, Option<i64>)> = sqlx::query_as(
         "DELETE FROM submission_comments sc \
          USING submissions s \
          WHERE sc.submission_id = s.id AND s.assignment_id = $1 \
@@ -4562,7 +4567,12 @@ pub async fn delete_group_comment_siblings(
     .bind(group_comment_id)
     .bind(scope.stored(exclude_id)?)
     .fetch_all(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; Ok(__r) }
+    .await?;
+    let __r = __raw
+        .into_iter()
+        .map(|(id, sub_id, hidden, pg_id)| Ok((scope.returned(id)?, scope.returned(sub_id)?, hidden, scope.returned_opt(pg_id)?)))
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    scope.tx.commit().await?; Ok(__r) }
 }
 
 pub async fn insert_anonymous_or_moderation_event(

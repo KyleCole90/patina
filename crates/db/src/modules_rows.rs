@@ -3689,13 +3689,24 @@ pub async fn find_progression(
 
 /// `create_and_ignore_on_duplicate`, which writes `NOW()` (the database's
 /// clock, not the request's) into both timestamps.
+pub(crate) fn returned_progression(
+    scope: &crate::shards::WriteScope,
+    mut r: ProgressionRow,
+) -> Result<ProgressionRow, sqlx::Error> {
+    r.id = scope.returned(r.id)?;
+    r.context_module_id = scope.returned_opt(r.context_module_id)?;
+    r.user_id = scope.returned_opt(r.user_id)?;
+    r.root_account_id = scope.returned_opt(r.root_account_id)?;
+    Ok(r)
+}
+
 pub async fn create_progression_if_missing(
     pool: &PgPool,
     module_id: i64,
     user_id: i64,
     root_account_id: i64,
 ) -> Result<ProgressionRow, sqlx::Error> {
-    let inserted: Option<ProgressionRow> = { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?; let __r = sqlx::query_as(
+    let inserted: Option<ProgressionRow> = { let mut scope = crate::shards::WriteScope::for_parent(pool, module_id).await?; let __raw: Option<ProgressionRow> = sqlx::query_as(
         "INSERT INTO context_module_progressions \
             (context_module_id, user_id, workflow_state, created_at, updated_at, \
              lock_version, root_account_id) \
@@ -3709,7 +3720,7 @@ pub async fn create_progression_if_missing(
     .bind(scope.stored(user_id)?)
     .bind(scope.stored(root_account_id)?)
     .fetch_optional(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; __r };
+    .await?; let __r = __raw.map(|r| returned_progression(&scope, r)).transpose()?; scope.tx.commit().await?; __r };
 
     // `create_and_ignore_on_duplicate` runs create callbacks only: no `after_save :touch_user`
     if let Some(row) = inserted {
@@ -3725,7 +3736,7 @@ pub async fn save_evaluated_progression(
     row: &ProgressionRow,
     now: NaiveDateTime,
 ) -> Result<ProgressionRow, sqlx::Error> {
-    let updated: ProgressionRow = { let mut scope = crate::shards::WriteScope::for_parent(pool, row.id).await?; let __r = sqlx::query_as(
+    let updated: ProgressionRow = { let mut scope = crate::shards::WriteScope::for_parent(pool, row.id).await?; let __raw: ProgressionRow = sqlx::query_as(
         "UPDATE context_module_progressions \
          SET workflow_state = $2, \
              requirements_met = $3, \
@@ -3751,7 +3762,7 @@ pub async fn save_evaluated_progression(
     .bind(row.evaluated_at)
     .bind(now)
     .fetch_one(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; __r };
+    .await?; let __r = returned_progression(&scope, __raw)?; scope.tx.commit().await?; __r };
 
     if let Some(uid) = updated.user_id {
         touch_user(pool, uid, now).await?;
@@ -7373,7 +7384,8 @@ pub async fn duplicate_module_tag(
     copy: Option<(i64, &str)>,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
+    let mut scope = crate::shards::WriteScope::for_parent(pool, module_id).await?;
+    let raw: i64 = sqlx::query_scalar(
         "INSERT INTO content_tags
            (content_id, content_type, context_id, context_type, url, new_tab, title, tag_type,
             position, indent, learning_outcome_id, context_code, mastery_score, workflow_state,
@@ -7383,13 +7395,16 @@ pub async fn duplicate_module_tag(
                 mastery_score, 'unpublished', '', $2, root_account_id, $5, $5
          FROM content_tags WHERE id = $1 RETURNING id",
     )
-    .bind(source_id)
-    .bind(module_id)
-    .bind(copy.map(|c| c.0))
+    .bind(scope.stored(source_id)?)
+    .bind(scope.stored(module_id)?)
+    .bind(scope.stored_opt(copy.map(|c| c.0))?)
     .bind(copy.map(|c| c.1))
     .bind(now)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *scope.tx)
+    .await?;
+    let ret = scope.returned(raw)?;
+    scope.tx.commit().await?;
+    Ok(ret)
 }
 
 /// ContentTag#duplicate_able? for the Assignment content type.

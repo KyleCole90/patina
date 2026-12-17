@@ -1622,6 +1622,20 @@ pub async fn find_rubric_assessment_by_key(
     }
 }
 
+fn returned_sg_rubric_assessment(
+    scope: &crate::shards::WriteScope,
+    mut r: SgRubricAssessment,
+) -> Result<SgRubricAssessment, sqlx::Error> {
+    r.id = scope.returned(r.id)?;
+    r.user_id = scope.returned_opt(r.user_id)?;
+    r.rubric_id = scope.returned(r.rubric_id)?;
+    r.rubric_association_id = scope.returned_opt(r.rubric_association_id)?;
+    r.artifact_id = scope.returned(r.artifact_id)?;
+    r.assessor_id = scope.returned(r.assessor_id)?;
+    r.root_account_id = scope.returned_opt(r.root_account_id)?;
+    Ok(r)
+}
+
 pub async fn insert_rubric_assessment(
     pool: &PgPool,
     user_id: i64,
@@ -1638,7 +1652,7 @@ pub async fn insert_rubric_assessment(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<SgRubricAssessment, sqlx::Error> {
-    let row = { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?; let __r = sqlx::query_as::<_, SgRubricAssessment>(
+    let row = { let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?; let __raw = sqlx::query_as::<_, SgRubricAssessment>(
         "INSERT INTO rubric_assessments
             (user_id, rubric_id, rubric_association_id, score, data, artifact_id, artifact_type,
              assessment_type, assessor_id, artifact_attempt, hide_points, root_account_id,
@@ -1662,7 +1676,7 @@ pub async fn insert_rubric_assessment(
     .bind(scope.stored(root_account_id)?)
     .bind(now)
     .fetch_one(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; __r };
+    .await?; let __r = returned_sg_rubric_assessment(&scope, __raw)?; scope.tx.commit().await?; __r };
     version_rubric_assessment(pool, row.id, None, now).await?;
     Ok(row)
 }
@@ -1682,7 +1696,7 @@ pub async fn update_rubric_assessment(
     now: NaiveDateTime,
 ) -> Result<SgRubricAssessment, sqlx::Error> {
     let before = rubric_assessment_attrs(pool, id).await?;
-    let row = { let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?; let __r = sqlx::query_as::<_, SgRubricAssessment>(
+    let row = { let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?; let __raw = sqlx::query_as::<_, SgRubricAssessment>(
         "UPDATE rubric_assessments
          SET assessor_id = $1, score = $2, data = $3, artifact_attempt = $4,
              hide_points = $5, updated_at = $6
@@ -1699,7 +1713,7 @@ pub async fn update_rubric_assessment(
     .bind(now)
     .bind(scope.stored(id)?)
     .fetch_one(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; __r };
+    .await?; let __r = returned_sg_rubric_assessment(&scope, __raw)?; scope.tx.commit().await?; __r };
     // `check_if_changes_are_worth_versioning` runs before `htmlify_rating_comments`,
     // so assigned ratings with comments differ from the stored ones (which
     // carry `comments_html`).
@@ -2026,9 +2040,8 @@ pub async fn upsert_rubric_outcome_result(
     existing_id: Option<i64>,
     r: &RubricOutcomeResultInput<'_>,
 ) -> Result<i64, sqlx::Error> {
-    let context_code = format!("{}_{}", r.context_type.to_lowercase(), r.context_id);
     if let Some(id) = existing_id {
-        { let mut scope = crate::shards::WriteScope::for_parent(pool, existing_id.unwrap_or(0)).await?; let __r = sqlx::query(
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, r.context_id).await?; let local_ctx = scope.stored(r.context_id)?; let context_code = format!("{}_{}", r.context_type.to_lowercase(), local_ctx); let __r = sqlx::query(
             "UPDATE learning_outcome_results
              SET workflow_state = 'active',
                  learning_outcome_id = $2,
@@ -2055,12 +2068,12 @@ pub async fn upsert_rubric_outcome_result(
                  updated_at = $19
              WHERE id = $1",
         )
-        .bind(id)
+        .bind(scope.stored(id)?)
         .bind(scope.stored(r.learning_outcome_id)?)
         .bind(r.user_uuid)
         .bind(r.title)
         .bind(r.context_type)
-        .bind(scope.stored(r.context_id)?)
+        .bind(local_ctx)
         .bind(&context_code)
         .bind(scope.stored(r.artifact_id)?)
         .bind(r.score)
@@ -2078,7 +2091,7 @@ pub async fn upsert_rubric_outcome_result(
         .await?; scope.tx.commit().await?; __r };
         Ok(id)
     } else {
-        { let mut scope = crate::shards::WriteScope::for_parent(pool, existing_id.unwrap_or(0)).await?; let __r = sqlx::query_scalar::<_, i64>(
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, r.context_id).await?; let local_ctx = scope.stored(r.context_id)?; let context_code = format!("{}_{}", r.context_type.to_lowercase(), local_ctx); let __raw = sqlx::query_scalar::<_, i64>(
             "INSERT INTO learning_outcome_results (
                  content_tag_id, learning_outcome_id, user_id, user_uuid, title,
                  context_type, context_id, context_code,
@@ -2108,7 +2121,7 @@ pub async fn upsert_rubric_outcome_result(
         .bind(r.user_uuid)
         .bind(r.title)
         .bind(r.context_type)
-        .bind(scope.stored(r.context_id)?)
+        .bind(local_ctx)
         .bind(&context_code)
         .bind(scope.stored(r.association_id)?)
         .bind(scope.stored(r.artifact_id)?)
@@ -2124,7 +2137,7 @@ pub async fn upsert_rubric_outcome_result(
         .bind(scope.stored(r.root_account_id)?)
         .bind(r.now)
         .fetch_one(&mut *scope.tx)
-        .await?; scope.tx.commit().await?; Ok(__r) }
+        .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; Ok(__r) }
     }
 }
 

@@ -34,18 +34,20 @@ pub async fn upsert_outcome_proficiency(
     ratings: &[RatingInput],
     now: NaiveDateTime,
 ) -> Result<(OutcomeProficiencyRow, Vec<OutcomeProficiencyRatingRow>), Error> {
-    let mut tx: Transaction<'_, Postgres> = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
+    let local_ctx = scope.stored(context_id)?;
+    let local_root = scope.stored(root_account_id)?;
     let existing: Option<OutcomeProficiencyRow> = sqlx::query_as(
         "SELECT id, context_type, context_id, root_account_id, workflow_state \
          FROM outcome_proficiencies \
          WHERE context_type = $1 AND context_id = $2 LIMIT 1",
     )
     .bind(context_type)
-    .bind(context_id)
-    .fetch_optional(&mut *tx)
+    .bind(local_ctx)
+    .fetch_optional(&mut *scope.tx)
     .await?;
 
-    let prof: OutcomeProficiencyRow = match existing {
+    let mut prof: OutcomeProficiencyRow = match existing {
         Some(p) if p.workflow_state == "active" => p,
         Some(p) => {
             sqlx::query_as(
@@ -55,7 +57,7 @@ pub async fn upsert_outcome_proficiency(
             )
             .bind(p.id)
             .bind(now)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *scope.tx)
             .await?
         }
         None => {
@@ -66,10 +68,10 @@ pub async fn upsert_outcome_proficiency(
                  RETURNING id, context_type, context_id, root_account_id, workflow_state",
             )
             .bind(context_type)
-            .bind(context_id)
-            .bind(root_account_id)
+            .bind(local_ctx)
+            .bind(local_root)
             .bind(now)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *scope.tx)
             .await?
         }
     };
@@ -82,7 +84,7 @@ pub async fn upsert_outcome_proficiency(
          ORDER BY points DESC, id ASC",
     )
     .bind(prof.id)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *scope.tx)
     .await?;
 
     for (idx, r) in ratings.iter().enumerate() {
@@ -104,7 +106,7 @@ pub async fn upsert_outcome_proficiency(
             .bind(r.mastery)
             .bind(&r.color)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
         } else {
             sqlx::query(
@@ -118,9 +120,9 @@ pub async fn upsert_outcome_proficiency(
             .bind(r.points)
             .bind(r.mastery)
             .bind(&r.color)
-            .bind(root_account_id)
+            .bind(local_root)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
         }
     }
@@ -128,21 +130,28 @@ pub async fn upsert_outcome_proficiency(
         let drop_ids: Vec<i64> = existing_ratings[ratings.len()..].iter().map(|r| r.id).collect();
         sqlx::query("DELETE FROM outcome_proficiency_ratings WHERE id = ANY($1)")
             .bind(&drop_ids)
-            .execute(&mut *tx)
+            .execute(&mut *scope.tx)
             .await?;
     }
 
-    let final_ratings: Vec<OutcomeProficiencyRatingRow> = sqlx::query_as(
+    let mut final_ratings: Vec<OutcomeProficiencyRatingRow> = sqlx::query_as(
         "SELECT id, outcome_proficiency_id, description, points, mastery, color, workflow_state \
          FROM outcome_proficiency_ratings \
          WHERE outcome_proficiency_id = $1 AND workflow_state <> 'deleted' \
          ORDER BY points DESC, id ASC",
     )
     .bind(prof.id)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *scope.tx)
     .await?;
 
-    tx.commit().await?;
+    prof.id = scope.returned(prof.id)?;
+    prof.context_id = scope.returned(prof.context_id)?;
+    prof.root_account_id = scope.returned(prof.root_account_id)?;
+    for r in &mut final_ratings {
+        r.id = scope.returned(r.id)?;
+        r.outcome_proficiency_id = scope.returned(r.outcome_proficiency_id)?;
+    }
+    scope.tx.commit().await?;
     Ok((prof, final_ratings))
 }
 
@@ -391,38 +400,39 @@ pub async fn soft_delete_outcome_link(
     destroy_outcome_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, tag_id).await?;
     sqlx::query("UPDATE content_tags SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
-        .bind(tag_id)
+        .bind(scope.stored(tag_id)?)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
     if let Some(oid) = destroy_outcome_id {
+        let local_oid = scope.stored(oid)?;
         sqlx::query(
             "UPDATE content_tags SET workflow_state = 'deleted', updated_at = $2 \
              WHERE tag_type = 'learning_outcome_association' AND content_id = $1 AND workflow_state <> 'deleted'",
         )
-        .bind(oid)
+        .bind(local_oid)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
         sqlx::query(
             "UPDATE content_tags SET workflow_state = 'deleted', updated_at = $2 \
              WHERE tag_type = 'learning_outcome' AND learning_outcome_id = $1 AND workflow_state <> 'deleted'",
         )
-        .bind(oid)
+        .bind(local_oid)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
         sqlx::query(
             "UPDATE learning_outcomes SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
         )
-        .bind(oid)
+        .bind(local_oid)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
     }
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -431,13 +441,15 @@ pub async fn soft_delete_outcome_group(
     group_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, group_id).await?;
     sqlx::query(
         "UPDATE learning_outcome_groups SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
     )
-    .bind(group_id)
+    .bind(scope.stored(group_id)?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *scope.tx)
     .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -450,11 +462,14 @@ pub async fn set_lmgb_outcome_ordering(
     course_id: i64,
     entries: &[(i64, i32)],
 ) -> Result<(), Error> {
-    let mut tx = pool.begin().await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    let local_user = scope.stored(user_id)?;
+    let local_course = scope.stored(course_id)?;
+    let local_root = scope.stored(root_account_id)?;
     sqlx::query("DELETE FROM user_lmgb_outcome_orderings WHERE user_id = $1 AND course_id = $2")
-        .bind(user_id)
-        .bind(course_id)
-        .execute(&mut *tx)
+        .bind(local_user)
+        .bind(local_course)
+        .execute(&mut *scope.tx)
         .await?;
     for &(outcome_id, position) in entries {
         sqlx::query(
@@ -463,15 +478,15 @@ pub async fn set_lmgb_outcome_ordering(
              VALUES ($1, $2, $3, $4, $5, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC') \
              ON CONFLICT (user_id, course_id, learning_outcome_id) DO NOTHING",
         )
-        .bind(root_account_id)
-        .bind(user_id)
-        .bind(course_id)
-        .bind(outcome_id)
+        .bind(local_root)
+        .bind(local_user)
+        .bind(local_course)
+        .bind(scope.stored(outcome_id)?)
         .bind(position)
-        .execute(&mut *tx)
+        .execute(&mut *scope.tx)
         .await?;
     }
-    tx.commit().await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -481,12 +496,14 @@ pub async fn update_user_preferences(
     preferences_yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
     sqlx::query("UPDATE users SET preferences = $2, updated_at = $3 WHERE id = $1")
-        .bind(user_id)
+        .bind(scope.stored(user_id)?)
         .bind(preferences_yaml)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *scope.tx)
         .await?;
+    scope.tx.commit().await?;
     Ok(())
 }
 
@@ -536,31 +553,41 @@ pub async fn upsert_live_assessment(
 
     match existing {
         Some(a) => {
-            sqlx::query_as(
+            let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
+            let mut row: LiveAssessmentRow = sqlx::query_as(
                 "UPDATE live_assessments_assessments SET title = $2, updated_at = $3 \
                  WHERE id = $1 \
                  RETURNING id, key, title, context_id, context_type, created_at, updated_at",
             )
-            .bind(a.id)
+            .bind(scope.stored(a.id)?)
             .bind(title)
             .bind(now)
-            .fetch_one(pool)
-            .await
+            .fetch_one(&mut *scope.tx)
+            .await?;
+            row.id = scope.returned(row.id)?;
+            row.context_id = scope.returned(row.context_id)?;
+            scope.tx.commit().await?;
+            Ok(row)
         }
         None => {
-            sqlx::query_as(
+            let mut scope = crate::shards::WriteScope::for_parent(pool, context_id).await?;
+            let mut row: LiveAssessmentRow = sqlx::query_as(
                 "INSERT INTO live_assessments_assessments \
                  (context_type, context_id, key, title, created_at, updated_at) \
                  VALUES ($1, $2, $3, $4, $5, $5) \
                  RETURNING id, key, title, context_id, context_type, created_at, updated_at",
             )
             .bind(context_type)
-            .bind(context_id)
+            .bind(scope.stored(context_id)?)
             .bind(key)
             .bind(title)
             .bind(now)
-            .fetch_one(pool)
-            .await
+            .fetch_one(&mut *scope.tx)
+            .await?;
+            row.id = scope.returned(row.id)?;
+            row.context_id = scope.returned(row.context_id)?;
+            scope.tx.commit().await?;
+            Ok(row)
         }
     }
 }
@@ -760,12 +787,12 @@ pub async fn upsert_live_assessment_submission(
 
     match existing {
         Some(id) => {
-            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query(
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, assessment_id).await?; let __r = sqlx::query(
                 "UPDATE live_assessments_submissions \
                  SET possible = $2, score = $3, assessed_at = $4, updated_at = $5 \
                  WHERE id = $1",
             )
-            .bind(id)
+            .bind(scope.stored(id)?)
             .bind(possible)
             .bind(score)
             .bind(assessed_at)
@@ -775,7 +802,7 @@ pub async fn upsert_live_assessment_submission(
             Ok(id)
         }
         None => {
-            { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query_scalar(
+            { let mut scope = crate::shards::WriteScope::for_parent(pool, assessment_id).await?; let __raw = sqlx::query_scalar(
                 "INSERT INTO live_assessments_submissions \
                  (assessment_id, user_id, possible, score, assessed_at, created_at, updated_at) \
                  VALUES ($1, $2, $3, $4, $5, $6, $6) \
@@ -788,7 +815,7 @@ pub async fn upsert_live_assessment_submission(
             .bind(assessed_at)
             .bind(now)
             .fetch_one(&mut *scope.tx)
-            .await?; scope.tx.commit().await?; Ok(__r) }
+            .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; Ok(__r) }
         }
     }
 }
@@ -2337,7 +2364,6 @@ pub async fn align_live_assessment_outcome(
     mastery_score: Option<f64>,
     now: NaiveDateTime,
 ) -> Result<i64, Error> {
-    let context_code = format!("course_{course_id}");
     let existing: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM content_tags
          WHERE content_type = 'LiveAssessments::Assessment'
@@ -2361,14 +2387,14 @@ pub async fn align_live_assessment_outcome(
              SET tag = 'none', mastery_score = COALESCE($2, mastery_score), updated_at = $3
              WHERE id = $1",
         )
-        .bind(tag_id)
+        .bind(scope.stored(tag_id)?)
         .bind(mastery_score)
         .bind(now)
         .execute(&mut *scope.tx)
         .await?; scope.tx.commit().await?; __r };
         Ok(tag_id)
     } else {
-        { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query_scalar(
+        { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let local_course = scope.stored(course_id)?; let context_code = format!("course_{local_course}"); let __raw = sqlx::query_scalar(
             "INSERT INTO content_tags
                (content_id, content_type, context_id, context_type, title, tag,
                 tag_type, learning_outcome_id, context_code, mastery_score,
@@ -2379,7 +2405,7 @@ pub async fn align_live_assessment_outcome(
              RETURNING id",
         )
         .bind(scope.stored(assessment_id)?)
-        .bind(scope.stored(course_id)?)
+        .bind(local_course)
         .bind(title)
         .bind(scope.stored(outcome_id)?)
         .bind(&context_code)
@@ -2387,7 +2413,7 @@ pub async fn align_live_assessment_outcome(
         .bind(scope.stored(root_account_id)?)
         .bind(now)
         .fetch_one(&mut *scope.tx)
-        .await?; scope.tx.commit().await?; Ok(__r) }
+        .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; Ok(__r) }
     }
 }
 

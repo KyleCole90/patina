@@ -595,7 +595,7 @@ pub async fn restore_auth_provider(
     .fetch_one(pool)
     .await
     .unwrap_or(1);
-    { let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?; let __r = sqlx::query_as(
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, account_id).await?; let mut __r: crate::auth_rows::AuthProviderRow = sqlx::query_as(
         "UPDATE authentication_providers
          SET workflow_state = 'active', position = $3, updated_at = $4
          WHERE id = $1 AND account_id = $2
@@ -611,7 +611,7 @@ pub async fn restore_auth_provider(
     .bind(next_pos)
     .bind(now)
     .fetch_one(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; Ok(__r) }
+    .await?; __r.id = scope.returned(__r.id)?; __r.account_id = scope.returned(__r.account_id)?; scope.tx.commit().await?; Ok(__r) }
 }
 
 pub async fn active_account_domain_hosts(pool: &PgPool, root_id: i64) -> Vec<String> {

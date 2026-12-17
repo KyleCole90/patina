@@ -619,7 +619,7 @@ pub async fn upsert_assignment_post_policy(
     post_manually: bool,
     now: NaiveDateTime,
 ) -> Result<(i64, bool), sqlx::Error> {
-    let (id, pm, touched): (i64, bool, bool) = { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query_as(
+    let (id, pm, touched): (i64, bool, bool) = { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let mut __r: (i64, bool, bool) = sqlx::query_as(
         "INSERT INTO post_policies
             (course_id, assignment_id, root_account_id, post_manually, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $5)
@@ -636,7 +636,7 @@ pub async fn upsert_assignment_post_policy(
     .bind(post_manually)
     .bind(now)
     .fetch_one(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; __r };
+    .await?; __r.0 = scope.returned(__r.0)?; scope.tx.commit().await?; __r };
     if touched {
         // `PostPolicy`: `belongs_to :assignment, touch: true`
         { let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?; let __r = sqlx::query("UPDATE assignments SET updated_at = $2 WHERE id = $1")

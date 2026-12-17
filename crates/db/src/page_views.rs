@@ -160,10 +160,10 @@ pub async fn user_profile_id(pool: &PgPool, user_id: i64) -> Result<i64, sqlx::E
     if let Some(id) = existing_user_profile_id(pool, user_id).await? {
         return Ok(id);
     }
-    { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __r = sqlx::query_scalar("INSERT INTO user_profiles (user_id) VALUES ($1) RETURNING id")
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let __raw = sqlx::query_scalar("INSERT INTO user_profiles (user_id) VALUES ($1) RETURNING id")
         .bind(scope.stored(user_id)?)
         .fetch_one(&mut *scope.tx)
-        .await?; scope.tx.commit().await?; Ok(__r) }
+        .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; Ok(__r) }
 }
 
 /// The row `find_for_update` loads.
