@@ -41,12 +41,12 @@ pub async fn wiki_page_locked_for_students(
     page_id: i64,
     lock_at: Option<NaiveDateTime>,
     unlock_at: Option<NaiveDateTime>,
-    publish_at: Option<NaiveDateTime>,
+    publish_at: Option<crate::civil_date::WideTime>,
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
     if unlock_at.is_some_and(|u| u > now)
         || lock_at.is_some_and(|l| l < now)
-        || publish_at.is_some_and(|p| p > now)
+        || publish_at.is_some_and(|p| p > now.into())
     {
         return Ok(true);
     }

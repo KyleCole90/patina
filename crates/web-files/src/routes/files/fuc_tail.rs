@@ -98,8 +98,8 @@ pub(super) async fn reorder(
         super::w16_b2_more::fix_pg_timestamps(&mut val);
         let obj = val.as_object_mut().expect("row_to_json is an object");
         let currently_locked = att.locked.unwrap_or(false)
-            || att.lock_at.is_some_and(|d| d <= now)
-            || att.unlock_at.is_some_and(|d| d > now);
+            || att.lock_at.is_some_and(|d| d <= now.into())
+            || att.unlock_at.is_some_and(|d| d > now.into());
         obj.insert("readable_size".into(), json!(crate::file_store::number_to_human_size(att.size.unwrap_or(0))));
         obj.insert("mime_class".into(), json!(canvas_serializers::attachment::mime_class(att.content_type.as_deref())));
         obj.insert("currently_locked".into(), json!(currently_locked));

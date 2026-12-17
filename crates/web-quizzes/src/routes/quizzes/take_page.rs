@@ -198,7 +198,7 @@ pub(crate) fn effective_dates_for_user(
     ov_students: &HashMap<i64, Vec<i64>>,
     student_secs: &[i64],
     me: i64,
-) -> (Option<WideTime>, Option<NaiveDateTime>, Option<WideTime>) {
+) -> (Option<WideTime>, Option<WideTime>, Option<WideTime>) {
     let matching: Vec<&QuizOverrideRow> = q_ovs
         .iter()
         .copied()
@@ -224,7 +224,7 @@ pub(crate) fn effective_dates_for_user(
         .filter(|o| o.unlock_at_overridden)
         .filter_map(|o| o.unlock_at)
         .min()
-        .or(quiz.unlock_at);
+        .map(Into::into).or(quiz.unlock_at);
     let lock_at = matching
         .iter()
         .filter(|o| o.lock_at_overridden)
@@ -235,7 +235,7 @@ pub(crate) fn effective_dates_for_user(
 }
 
 pub(crate) fn quiz_is_date_locked(
-    unlock_at: Option<NaiveDateTime>,
+    unlock_at: Option<WideTime>,
     lock_at: Option<WideTime>,
     sub: Option<&QuizSubmissionRow>,
     in_paced: bool,
@@ -244,7 +244,7 @@ pub(crate) fn quiz_is_date_locked(
     if sub.is_some_and(|s| s.manually_unlocked.unwrap_or(false)) || in_paced {
         return false;
     }
-    if unlock_at.is_some_and(|u| u > now) {
+    if unlock_at.is_some_and(|u| u > now.into()) {
         return true;
     }
     if lock_at.is_some_and(|l| l <= now.into()) {

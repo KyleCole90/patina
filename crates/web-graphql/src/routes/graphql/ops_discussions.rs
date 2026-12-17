@@ -807,7 +807,7 @@ async fn compute_topic_lock_info(
     if !course_paces_enabled && unlock_at.is_some_and(|u| u > now) {
         return Ok(Some(LockInfo {
             asset_string,
-            unlock_at,
+            unlock_at: unlock_at.map(Into::into),
             lock_at: None,
             can_view: None,
             context_module: None,
@@ -819,7 +819,7 @@ async fn compute_topic_lock_info(
         return Ok(Some(LockInfo {
             asset_string,
             unlock_at: None,
-            lock_at,
+            lock_at: lock_at.map(Into::into),
             can_view: Some(true),
             context_module: None,
             manually_locked: None,
@@ -879,7 +879,7 @@ async fn compute_topic_lock_info(
                     context_type: first.context_type.clone(),
                     context_id: first.context_id,
                     workflow_state: first.workflow_state.clone(),
-                    unlock_at: first.unlock_at,
+                    unlock_at: first.unlock_at.map(Into::into),
                 }),
                 manually_locked: None,
                 missing_permission: None,
@@ -958,7 +958,7 @@ fn topic_lock_explanation_utc(
         let name = cm.name.as_deref().unwrap_or("");
         let mut html = if cm.workflow_state == "unpublished" {
             "This topic is part of an unpublished module and is not available yet.".to_string()
-        } else if let Some(u) = cm.unlock_at.filter(|u| *u > now) {
+        } else if let Some(u) = cm.unlock_at.filter(|u| *u > now.into()) {
             let unlock_time = datetime_string_event(u, now);
             let esc_name = html_escape_lock(name);
             format!(

@@ -1349,17 +1349,19 @@ pub async fn build_module_file_details(
 }
 
 pub fn datetime_string_in(
-    dt: chrono::NaiveDateTime,
+    dt: impl Into<crate::time_parse::WideTime>,
     now: chrono::NaiveDateTime,
     tz: &crate::routes::calendar::tz::CalTz,
 ) -> String {
     use chrono::{Datelike, Timelike};
-    let dt = tz.utc_to_local(dt);
+    let time = dt.into();
+    let dt = tz.utc_to_local(time.representative);
+    let year = time.with_clock(dt).year;
     let now = tz.utc_to_local(now);
-    let date_part = if dt.year() == now.year() {
+    let date_part = if year == i64::from(now.year()) {
         dt.format("%b %-d").to_string()
     } else {
-        dt.format("%b %-d, %Y").to_string()
+        format!("{}, {year}", dt.format("%b %-d"))
     };
     let time_part = if dt.minute() == 0 {
         dt.format("%-l%P").to_string()

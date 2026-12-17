@@ -110,7 +110,7 @@ pub(crate) async fn create_module_action(
         Some(v) if is_default_module_param("unlock_at", v) => None,
         Some(Param::Str(t)) => {
             let zone = crate::time_parse::request_zone(&call.ctx).await?;
-            crate::time_parse::ar_cast(&zone, t, call.ctx.clock.now_naive())
+            crate::time_parse::wide_ar_cast(&zone, t, call.ctx.clock.now_naive())
         }
         Some(Param::Null) => None,
     };
@@ -868,7 +868,7 @@ pub(crate) async fn update_module_action(
         Some(v) if is_default_module_param("unlock_at", v) => None,
         Some(Param::Str(t)) => {
             let zone = crate::time_parse::request_zone(&call.ctx).await?;
-            crate::time_parse::ar_cast(&zone, t, call.ctx.clock.now_naive())
+            crate::time_parse::wide_ar_cast(&zone, t, call.ctx.clock.now_naive())
         }
         Some(Param::Null) => None,
     };

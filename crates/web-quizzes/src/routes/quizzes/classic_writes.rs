@@ -657,7 +657,7 @@ async fn classic_quizzes_create_action(
     };
     let unlock_at = qhash
         .get("unlock_at")
-        .and_then(|p| parse_quiz_datetime_in(p, &zone, now).and_then(WideTime::naive));
+        .and_then(|p| parse_quiz_datetime_in(p, &zone, now));
     let show_correct_answers_at = qhash
         .get("show_correct_answers_at")
         .and_then(|p| parse_quiz_datetime_in(p, &zone, now));
@@ -1660,7 +1660,7 @@ async fn classic_quizzes_update_action(
     let suppress = crate::page::env_helpers::account_inherited_bool(&chain, "suppress_assignments", false)
         .then(|| call.params.get("suppress_assignment") == Some("1"));
     let new_unlock_at = match qhash.get("unlock_at") {
-        Some(p) => parse_quiz_datetime_in(p, &zone, now).and_then(WideTime::naive),
+        Some(p) => parse_quiz_datetime_in(p, &zone, now),
         None => quiz.unlock_at,
     };
     let new_lock_at = if param_str_opt(qhash, "do_lock_at").as_deref() == Some("false") {
@@ -1676,7 +1676,7 @@ async fn classic_quizzes_update_action(
     // and the rescue answers `render json: @quiz.errors` (the quiz's own, empty)
     if let Some(aid) = quiz.assignment_id {
         let minute = |d: Option<WideTime>| d.map(|d| d.unix_seconds().div_euclid(60));
-        let (due, start, end) = (minute(new_due_at), minute(new_unlock_at.map(Into::into)), minute(new_lock_at));
+        let (due, start, end) = (minute(new_due_at), minute(new_unlock_at), minute(new_lock_at));
         let out_of_range = (start.is_some() || end.is_some())
             && due.is_some()
             && !(start.is_none_or(|s| due >= Some(s)) && end.is_none_or(|e| due <= Some(e)));

@@ -970,7 +970,7 @@ pub(super) async fn external_url_page(
     // `tag.locked_for?(@current_user)` -> `ContextModule#low_level_locked_for?`.
     let locked = if module_admin {
         false
-    } else if !cm.active() || cm.unlock_at.is_some_and(|u| u > now) {
+    } else if !cm.active() || cm.unlock_at.is_some_and(|u| u > now.into()) {
         true
     } else {
         let item = super::progression::ItemTag {
@@ -1116,9 +1116,10 @@ pub(super) async fn lock_explanation_page(
             &[],
             &[],
         )
-    } else if let Some(unlock) = cm.unlock_at.filter(|time| *time > now) {
+    } else if let Some(unlock) = cm.unlock_at.filter(|time| *time > now.into()) {
         let zone = crate::time_parse::request_zone(&req.ctx).await?;
-        let time = datetime_string_event(locale, zone.utc_to_local(unlock), zone.utc_to_local(now));
+        let local = zone.utc_to_local(unlock.representative);
+        let time = datetime_string_event(locale, unlock.with_clock(local), zone.utc_to_local(now));
         t_wrapped(
             locale,
             "messages.content_module_time_locked",

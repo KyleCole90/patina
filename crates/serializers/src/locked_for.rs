@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 
+use canvas_db::civil_date::WideTime;
 use chrono::{Datelike, NaiveDateTime, Timelike};
 use serde_json::{Map, Value};
 
@@ -45,15 +46,15 @@ pub struct ContextModuleLock {
     pub context_type: String,
     pub context_id: i64,
     pub workflow_state: String,
-    pub unlock_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<WideTime>,
 }
 
 /// The Ruby hash `LockedFor#locked_for?` returns when an object is locked.
 #[derive(Clone, Debug)]
 pub struct LockInfo {
     pub asset_string: String,
-    pub unlock_at: Option<NaiveDateTime>,
-    pub lock_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<WideTime>,
+    pub lock_at: Option<WideTime>,
     pub can_view: Option<bool>,
     pub context_module: Option<ContextModuleLock>,
     pub manually_locked: Option<bool>,
@@ -65,10 +66,10 @@ impl LockInfo {
     pub fn to_json(&self) -> Map<String, Value> {
         let mut m = Map::new();
         if let Some(u) = self.unlock_at {
-            m.insert("unlock_at".into(), time(Some(u)));
+            m.insert("unlock_at".into(), u.utc_iso().into());
         }
         if let Some(l) = self.lock_at {
-            m.insert("lock_at".into(), time(Some(l)));
+            m.insert("lock_at".into(), l.utc_iso().into());
         }
         if let Some(cv) = self.can_view {
             m.insert("can_view".into(), cv.into());
@@ -168,7 +169,7 @@ fn explanation(
     now: NaiveDateTime,
 ) -> String {
     if let Some(lock_at) = info.lock_at {
-        let at = datetime_string_event(lock_at, now);
+        let at = wide_datetime_string_event(lock_at, now);
         return match item_type {
             "quiz" => format!("This quiz was locked {at}."),
             "assignment" => format!("This assignment was locked {at}."),
@@ -179,7 +180,7 @@ fn explanation(
         };
     }
     if let Some(unlock_at) = info.unlock_at {
-        let date = datetime_string_event(unlock_at, now);
+        let date = wide_datetime_string_event(unlock_at, now);
         return match item_type {
             "quiz" => format!("This quiz is locked until {date}."),
             "assignment" => format!("This assignment is locked until {date}."),
@@ -200,8 +201,8 @@ fn explanation(
                 "page" => "This page is part of an unpublished module and is not available yet.".to_string(),
                 _ => "This content is part of an unpublished module and is not available yet.".to_string(),
             }
-        } else if let Some(u) = cm.unlock_at.filter(|u| *u > now) {
-            let unlock_time = datetime_string_event(u, now);
+        } else if let Some(u) = cm.unlock_at.filter(|u| *u > now.into()) {
+            let unlock_time = wide_datetime_string_event(u, now);
             let esc_name = html_escape(name);
             match item_type {
                 "quiz" => format!("This quiz is part of the module <b>{esc_name}</b>, which is locked until {unlock_time}."),
@@ -248,17 +249,22 @@ fn explanation(
 /// `TextHelper#datetime_string(dt, :event)` in English, in the [`in_zone`]
 /// zone. Matches `Utils::DatetimeRangePresenter` with
 /// `Utils::DatePresenter(:no_words)` and `Utils::TimePresenter`.
-pub fn datetime_string_event(dt: NaiveDateTime, now: NaiveDateTime) -> String {
-    let (dt, now) = (local(dt), local(now));
+pub fn datetime_string_event(dt: impl Into<WideTime>, now: NaiveDateTime) -> String {
+    wide_datetime_string_event(dt.into(), now)
+}
+
+fn wide_datetime_string_event(time: WideTime, now: NaiveDateTime) -> String {
+    let (dt, now) = (local(time.representative), local(now));
+    let year = time.with_clock(dt).year;
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let mon = MONTHS[(dt.month() - 1) as usize];
     let day = dt.day();
-    let date = if dt.year() == now.year() {
+    let date = if year == i64::from(now.year()) {
         format!("{mon} {day}")
     } else {
-        format!("{mon} {day}, {}", dt.year())
+        format!("{mon} {day}, {year}")
     };
     let hour24 = dt.hour();
     let (hour12, ampm) = match hour24 {

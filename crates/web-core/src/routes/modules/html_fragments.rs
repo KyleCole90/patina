@@ -35,12 +35,14 @@ pub fn html_escape(s: &str) -> String {
 }
 
 pub fn datetime_string_verbose_in(
-    dt: NaiveDateTime,
+    dt: impl Into<crate::time_parse::WideTime>,
     tz: &crate::routes::calendar::tz::CalTz,
 ) -> String {
     use chrono::Timelike;
-    let dt = tz.utc_to_local(dt);
-    let date_part = dt.format("%b %-d, %Y").to_string();
+    let time = dt.into();
+    let dt = tz.utc_to_local(time.representative);
+    let year = time.with_clock(dt).year;
+    let date_part = format!("{}, {year}", dt.format("%b %-d"));
     let time_part = if dt.minute() == 0 {
         dt.format("%-l%P").to_string()
     } else {
@@ -997,7 +999,7 @@ pub fn render_context_module_next(
 
     if !fc.can_view {
         if let Some(m) = cm {
-            let to_be_unlocked = m.unlock_at.is_some_and(|u| u > fc.now);
+            let to_be_unlocked = m.unlock_at.is_some_and(|u| u > fc.now.into());
             let locked_title = if to_be_unlocked {
                 let u_str = m
                     .unlock_at
@@ -1229,7 +1231,7 @@ pub fn render_context_module_next(
         );
     }
 
-    let to_be_unlocked = cm.and_then(|m| m.unlock_at).is_some_and(|u| u > fc.now);
+    let to_be_unlocked = cm.and_then(|m| m.unlock_at).is_some_and(|u| u > fc.now.into());
     let unlock_style = if to_be_unlocked { "" } else { "display: none;" };
     let unlock_verbose = cm
         .and_then(|m| m.unlock_at)

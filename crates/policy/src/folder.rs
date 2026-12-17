@@ -121,8 +121,8 @@ impl Policy<'_> {
     pub fn folder_locked(&self, f: &Folder) -> bool {
         let now = self.now();
         if f.locked
-            || f.lock_at.is_some_and(|t| now > t)
-            || f.unlock_at.is_some_and(|t| now < t)
+            || f.lock_at.is_some_and(|t| t < now.into())
+            || f.unlock_at.is_some_and(|t| t > now.into())
         {
             return true;
         }

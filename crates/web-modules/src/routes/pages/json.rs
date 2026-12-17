@@ -154,7 +154,7 @@ pub(crate) fn encode_version_yaml(page: &WikiPageRow) -> String {
 
 /// [`encode_version_yaml`] with its times in `Time.zone`.
 pub(crate) fn encode_version_yaml_in(page: &WikiPageRow, zone: &crate::routes::calendar::tz::CalTz) -> String {
-    let naive_to_time_with_zone = |dt: NaiveDateTime| naive_to_time_with_zone(dt, zone);
+    let naive_time = |dt: NaiveDateTime| naive_to_time_with_zone(dt, zone);
     let s = |o: &Option<String>| match o {
         Some(v) => YVal::Str(v.clone()),
         None => YVal::Nil,
@@ -168,7 +168,7 @@ pub(crate) fn encode_version_yaml_in(page: &WikiPageRow, zone: &crate::routes::c
         None => YVal::Nil,
     };
     let tz = |o: Option<NaiveDateTime>| match o {
-        Some(dt) => naive_to_time_with_zone(dt),
+        Some(dt) => naive_time(dt),
         None => YVal::Nil,
     };
     let pairs = vec![
@@ -177,8 +177,8 @@ pub(crate) fn encode_version_yaml_in(page: &WikiPageRow, zone: &crate::routes::c
         (YVal::Str("title".into()), s(&page.title)),
         (YVal::Str("body".into()), s(&page.body)),
         (YVal::Str("user_id".into()), i(page.user_id)),
-        (YVal::Str("created_at".into()), naive_to_time_with_zone(page.created_at)),
-        (YVal::Str("updated_at".into()), naive_to_time_with_zone(page.updated_at)),
+        (YVal::Str("created_at".into()), naive_time(page.created_at)),
+        (YVal::Str("updated_at".into()), naive_time(page.updated_at)),
         (YVal::Str("url".into()), s(&page.url)),
         (YVal::Str("protected_editing".into()), b(page.protected_editing)),
         (YVal::Str("revised_at".into()), tz(page.revised_at)),
@@ -187,11 +187,11 @@ pub(crate) fn encode_version_yaml_in(page: &WikiPageRow, zone: &crate::routes::c
         (YVal::Str("migration_id".into()), s(&page.migration_id)),
         (YVal::Str("assignment_id".into()), i(page.assignment_id)),
         (YVal::Str("old_assignment_id".into()), i(page.old_assignment_id)),
-        (YVal::Str("todo_date".into()), tz(page.todo_date)),
+        (YVal::Str("todo_date".into()), page.todo_date.map_or(YVal::Nil, |dt| naive_to_time_with_zone(dt, zone))),
         (YVal::Str("context_id".into()), YVal::Int(page.context_id)),
         (YVal::Str("context_type".into()), YVal::Str(page.context_type.clone())),
         (YVal::Str("root_account_id".into()), i(page.root_account_id)),
-        (YVal::Str("publish_at".into()), tz(page.publish_at)),
+        (YVal::Str("publish_at".into()), page.publish_at.map_or(YVal::Nil, |dt| naive_to_time_with_zone(dt, zone))),
         (YVal::Str("current_lookup_id".into()), i(page.current_lookup_id)),
         (YVal::Str("unlock_at".into()), tz(page.unlock_at)),
         (YVal::Str("lock_at".into()), tz(page.lock_at)),
@@ -204,9 +204,11 @@ pub(crate) fn encode_version_yaml_in(page: &WikiPageRow, zone: &crate::routes::c
     yaml::encode(&YVal::Hash(pairs))
 }
 
-fn naive_to_time_with_zone(dt: NaiveDateTime, zone: &crate::routes::calendar::tz::CalTz) -> YVal {
+fn naive_to_time_with_zone(instant: impl Into<crate::time_parse::WideTime>, zone: &crate::routes::calendar::tz::CalTz) -> YVal {
+    let instant = instant.into();
+    let dt = instant.representative;
     let time = |dt: NaiveDateTime| yaml::Time {
-        year: dt.year(),
+        year: instant.with_clock(dt).year as i32,
         month: dt.month() as u8,
         day: dt.day() as u8,
         hour: dt.hour() as u8,

@@ -4,6 +4,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::NaiveDateTime;
+use canvas_db::civil_date::WideTime;
 use sqlx::{FromRow, PgPool};
 use yaml_rust2::{Yaml, YamlLoader};
 
@@ -85,8 +86,8 @@ pub struct Folder {
     pub parent_folder_id: Option<i64>,
     pub workflow_state: String,
     pub locked: bool,
-    pub lock_at: Option<NaiveDateTime>,
-    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<WideTime>,
+    pub unlock_at: Option<WideTime>,
     pub submission_context_code: Option<String>,
 }
 
@@ -99,8 +100,8 @@ impl Folder {
     /// `Folder#currently_locked?`
     pub fn currently_locked(&self, now: NaiveDateTime) -> bool {
         self.locked
-            || self.lock_at.is_some_and(|t| now > t)
-            || self.unlock_at.is_some_and(|t| now < t)
+            || self.lock_at.is_some_and(|t| t < now.into())
+            || self.unlock_at.is_some_and(|t| t > now.into())
             || self.workflow_state == "hidden"
     }
 }
@@ -113,8 +114,8 @@ pub struct Attachment {
     pub user_id: Option<UserId>,
     pub file_state: String,
     pub locked: bool,
-    pub lock_at: Option<NaiveDateTime>,
-    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<WideTime>,
+    pub unlock_at: Option<WideTime>,
     pub could_be_locked: bool,
     pub visibility_level: String,
 }
@@ -140,7 +141,7 @@ pub struct ModuleTagInfo {
     pub course_id: CourseId,
     pub module_name: Option<String>,
     pub module_workflow_state: String,
-    pub module_unlock_at: Option<NaiveDateTime>,
+    pub module_unlock_at: Option<WideTime>,
     pub has_prerequisites: bool,
     pub require_sequential_progress: bool,
     pub has_completion_requirements: bool,
@@ -150,8 +151,8 @@ pub struct ModuleTagInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttachmentLock {
     ManuallyLocked,
-    UnlockAt(NaiveDateTime),
-    LockAt(NaiveDateTime),
+    UnlockAt(WideTime),
+    LockAt(WideTime),
     /// Locked by an unpublished or future-`unlock_at` context module.
     ContextModule {
         id: i64,
@@ -159,7 +160,7 @@ pub enum AttachmentLock {
         context_type: &'static str,
         context_id: i64,
         workflow_state: String,
-        unlock_at: Option<NaiveDateTime>,
+        unlock_at: Option<WideTime>,
         /// True when prerequisites or sequential progress require full progression checks.
         complex: bool,
     },
@@ -173,8 +174,8 @@ struct FolderRow {
     parent_folder_id: Option<i64>,
     workflow_state: String,
     locked: Option<bool>,
-    lock_at: Option<NaiveDateTime>,
-    unlock_at: Option<NaiveDateTime>,
+    lock_at: Option<WideTime>,
+    unlock_at: Option<WideTime>,
     submission_context_code: Option<String>,
 }
 
@@ -187,8 +188,8 @@ struct AttachmentRow {
     user_id: Option<i64>,
     file_state: Option<String>,
     locked: Option<bool>,
-    lock_at: Option<NaiveDateTime>,
-    unlock_at: Option<NaiveDateTime>,
+    lock_at: Option<WideTime>,
+    unlock_at: Option<WideTime>,
     could_be_locked: Option<bool>,
     visibility_level: String,
 }
@@ -202,7 +203,7 @@ struct ModuleTagRow {
     context_id: i64,
     name: Option<String>,
     workflow_state: String,
-    unlock_at: Option<NaiveDateTime>,
+    unlock_at: Option<WideTime>,
     prerequisites: Option<String>,
     require_sequential_progress: Option<bool>,
     completion_requirements: Option<String>,

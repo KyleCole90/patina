@@ -250,7 +250,7 @@ async fn overrides_action(
         for (a, a_ovs) in page.slice(&visible) {
             let base = BaseDates {
                 due_at: a.due_at.map(Into::into),
-                unlock_at: a.unlock_at,
+                unlock_at: a.unlock_at.map(Into::into),
                 lock_at: a.lock_at.map(Into::into),
                 only_visible_to_overrides: a.only_visible_to_overrides,
             };

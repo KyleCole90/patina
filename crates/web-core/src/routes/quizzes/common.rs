@@ -720,7 +720,7 @@ pub async fn quiz_submission_grants_right(
 
 pub struct BaseDates {
     pub due_at: Option<WideTime>,
-    pub unlock_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<WideTime>,
     pub lock_at: Option<WideTime>,
     pub only_visible_to_overrides: bool,
 }
@@ -729,7 +729,7 @@ pub struct BaseDates {
 pub struct ResolvedDate {
     pub id: Option<i64>,
     pub due_at: Option<WideTime>,
-    pub unlock_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<WideTime>,
     pub lock_at: Option<WideTime>,
     pub title: String,
     pub base: bool,
@@ -947,7 +947,7 @@ pub fn resolve_dates_visible_to(
         let rd = ResolvedDate {
             id: Some(o.id),
             due_at: o.due_at.map(Into::into),
-            unlock_at: o.unlock_at,
+            unlock_at: o.unlock_at.map(Into::into),
             lock_at: o.lock_at.map(Into::into),
             title,
             base: false,
@@ -1246,7 +1246,7 @@ pub async fn serialize_quiz_json_parts(
         };
         if unlocked_manually {
             None
-        } else if !in_paced_course && eff_unlock.is_some_and(|u| u > now) {
+        } else if !in_paced_course && eff_unlock.is_some_and(|u| u > now.into()) {
             Some(LockInfo {
                 asset_string: format!("quizzes:quiz_{}", quiz.id),
                 unlock_at: eff_unlock,
@@ -1260,7 +1260,7 @@ pub async fn serialize_quiz_json_parts(
             Some(LockInfo {
                 asset_string: format!("quizzes:quiz_{}", quiz.id),
                 unlock_at: None,
-                lock_at: eff_lock.and_then(WideTime::naive),
+                lock_at: eff_lock,
                 can_view: Some(true),
                 context_module: None,
                 manually_locked: None,

@@ -43,12 +43,12 @@ fn value_to_bool(v: &Param) -> bool {
 }
 
 /// `unlock_at=` with a param: the attribute cast in `Time.zone`.
-async fn parse_unlock_at(call: &Call, v: &Param) -> Result<Option<NaiveDateTime>, Fallback> {
+async fn parse_unlock_at(call: &Call, v: &Param) -> Result<Option<crate::time_parse::WideTime>, Fallback> {
     match v {
         Param::Null | Param::Num(_) | Param::Bool(_) | Param::List(_) | Param::Hash(_) => Ok(None),
         Param::Str(t) => {
             let zone = crate::time_parse::request_zone(&call.ctx).await?;
-            Ok(crate::time_parse::ar_cast(&zone, t, call.ctx.clock.now_naive()))
+            Ok(crate::time_parse::wide_ar_cast(&zone, t, call.ctx.clock.now_naive()))
         }
     }
 }

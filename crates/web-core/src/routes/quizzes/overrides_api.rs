@@ -36,7 +36,7 @@ pub async fn serialize_new_quiz_json(
 ) -> Result<Value, Fallback> {
     let base = BaseDates {
         due_at: nq.due_at.map(Into::into),
-        unlock_at: nq.unlock_at,
+        unlock_at: nq.unlock_at.map(Into::into),
         lock_at: nq.lock_at.map(Into::into),
         only_visible_to_overrides: nq.only_visible_to_overrides,
     };
@@ -79,7 +79,7 @@ pub async fn serialize_new_quiz_json(
         cp.manage_assignments_delete && (cp.account_membership_allows || !in_closed_gp);
 
     let date_locked = !in_paced
-        && (eff_unlock.is_some_and(|u| u > now) || eff_lock.is_some_and(|l| l <= now.into()));
+        && (eff_unlock.is_some_and(|u| u > now.into()) || eff_lock.is_some_and(|l| l <= now.into()));
     let excused = if published && cp.participate_as_student {
         if let Some(uid) = me {
             qdb::submission_excused_for_student(pool, nq.id, uid).await?

@@ -42,7 +42,7 @@ pub async fn load_with_lock(
     let modules = mdb::context_modules_by_ids(pool, &module_ids).await?;
     // `available_for?` is false for an unpublished module before any progression
     let unpublished: Vec<i64> = modules.iter().filter(|m| m.workflow_state != "active").map(|m| m.id).collect();
-    let pending = modules.iter().any(|m| m.workflow_state == "active" && m.unlock_at.is_some_and(|u| u > now));
+    let pending = modules.iter().any(|m| m.workflow_state == "active" && m.unlock_at.is_some_and(|u| u > now.into()));
     if unpublished.is_empty() && !pending && !canvas_db::quizzes_store::modules_can_lock(pool, &module_ids, now).await? {
         return Ok((out, None));
     }

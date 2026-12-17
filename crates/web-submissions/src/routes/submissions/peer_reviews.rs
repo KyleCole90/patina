@@ -717,7 +717,8 @@ async fn allocate_action(
             canvas_db::gradebook_rows::user_and_root_time_zones(pool, viewer, ctx.course.root_account_id).await?;
         let chosen = user_tz.as_deref().filter(|z| !z.trim().is_empty()).or(root_tz.as_deref());
         let tz = crate::routes::calendar::tz::CalTz::for_request(user_tz.as_deref(), root_tz.as_deref())?;
-        let shown = fmt_twz(t, chosen, &tz);
+        let local = tz.utc_to_local(t.representative);
+        let shown = fmt_twz(t.representative, chosen, &tz).replace(&local.format("%Y").to_string(), &t.with_clock(local).iso_year());
         return Ok(call.error(ApiError::Json(
             StatusCode::FORBIDDEN,
             json!({ "errors": { "base": format!("{prefix} {shown}") } }),

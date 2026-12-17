@@ -228,12 +228,12 @@ impl Policy<'_> {
         }
         let now = self.now();
         if let Some(unlock_at) = a.unlock_at {
-            if now < unlock_at {
+            if unlock_at > now.into() {
                 return Some(AttachmentLock::UnlockAt(unlock_at));
             }
         }
         if let Some(lock_at) = a.lock_at {
-            if now > lock_at {
+            if lock_at < now.into() {
                 return Some(AttachmentLock::LockAt(lock_at));
             }
         }
@@ -249,7 +249,7 @@ impl Policy<'_> {
                             .get(&tag.course_id)
                             .is_some_and(|c| self.grants(c, user, "read_as_admin"));
                         let unpublished = tag.module_workflow_state != "active";
-                        let future_unlock = tag.module_unlock_at.is_some_and(|t| t > now);
+                        let future_unlock = tag.module_unlock_at.is_some_and(|t| t > now.into());
                         let gated = tag.has_prerequisites
                             || (tag.require_sequential_progress && tag.has_completion_requirements);
                         let resolved = self.facts.files.gated_tag_locks.get(&tag.tag_id).copied();

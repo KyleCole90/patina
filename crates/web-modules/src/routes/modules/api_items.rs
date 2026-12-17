@@ -993,7 +993,7 @@ async fn progression_item_action(
             if !can_read_as_admin {
                 // Only reject if locked; for content shared across multiple modules, fall back
                 // to Rails' `content.locked_for?` when this module is locked.
-                let this_mod_locked = if cm.unpublished() || cm.unlock_at.is_some_and(|u| u > now) {
+                let this_mod_locked = if cm.unpublished() || cm.unlock_at.is_some_and(|u| u > now.into()) {
                     true
                 } else if let Some(p) =
                     super::progression::evaluate_for(pool, &mut perm, &course, &cm, uid, now)

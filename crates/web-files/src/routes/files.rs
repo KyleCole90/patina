@@ -994,10 +994,10 @@ async fn single_attachment_obj(
 }
 
 /// `lock_at=`/`unlock_at=` with a param: the attribute cast in `Time.zone`.
-async fn parse_optional_datetime(call: &Call, raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback> {
+async fn parse_optional_datetime(call: &Call, raw: Option<&str>) -> Result<Option<crate::time_parse::WideTime>, Fallback> {
     let Some(s) = raw else { return Ok(None) };
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
-    Ok(crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive()))
+    Ok(crate::time_parse::wide_ar_cast(&zone, s, call.ctx.clock.now_naive()))
 }
 
 // ===========================================================================
@@ -3588,6 +3588,17 @@ async fn files_api_update_inner(call: Call, raw_id: String) -> Outcome {
         )
         .await?;
 
+        if updated.encoding.is_none()
+            && updated.content_type.as_deref().is_some_and(|c| c.contains("text"))
+            && updated.context_type.as_deref() != Some("SisBatch")
+        {
+            let shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
+            let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+            file_store::enqueue_infer_encoding(&mut conn, updated.id, shard, now).await?;
+        }
+        if let (Some(ct), Some(cid)) = (updated.context_type.as_deref(), updated.context_id) {
+            fdb::touch_context(pool, ct, cid, now).await.map_err(Fallback::after_write)?;
+        }
         if let Some(mode) = on_dup_mode {
             file_store::handle_duplicates(pool, &updated, mode, None, now).await.map_err(Fallback::after_write)?;
         }

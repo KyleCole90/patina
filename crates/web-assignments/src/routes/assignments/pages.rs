@@ -1609,8 +1609,10 @@ impl ShowZones {
     }
 
     /// `datetime_string(t)`
-    fn datetime(&self, t: NaiveDateTime) -> String {
-        local_datetime_string(&self.locale, self.local(t), self.local(self.now))
+    fn datetime(&self, time: impl Into<crate::time_parse::WideTime>) -> String {
+        let time = time.into();
+        let local = self.local(time.representative);
+        local_datetime_string(&self.locale, local, self.local(self.now)).replace(&local.format("%Y").to_string(), &time.with_clock(local).iso_year())
     }
 
     /// `date_string(t)`, or `date_string(t, :no_words)`
@@ -2248,7 +2250,7 @@ async fn show_assignment_inner(
     if let Some(uid) = me {
         use crate::routes::modules::progression;
         if lock.as_ref().and_then(|l| l.context_module.as_ref())
-            .is_some_and(|cm| cm.workflow_state != "unpublished" && cm.unlock_at.is_some_and(|t| t > now))
+            .is_some_and(|cm| cm.workflow_state != "unpublished" && cm.unlock_at.is_some_and(|t| t > now.into()))
         {
             // available_for? checks the pending module's progression even
             // when the date alone tells the serializer it is locked.
@@ -2510,7 +2512,7 @@ async fn show_assignment_inner(
                 Some(l) if l.unlock_at.is_some() && l.context_module.is_some() => Value::Object(l.to_json()),
                 Some(l) if l.unlock_at.is_some() => {
                     let mut m = Map::new();
-                    m.insert("unlock_at".into(), json!(l.unlock_at.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())));
+                    m.insert("unlock_at".into(), json!(l.unlock_at.map(|t| t.utc_iso())));
                     m.insert("asset_string".into(), json!(l.asset_string));
                     Value::Object(m)
                 }
@@ -3561,7 +3563,7 @@ fn assignment_lock_explanation(
             "This assignment is part of an unpublished module and is not available yet.", &[], &[]);
     }
     let name = cm.name.as_deref().unwrap_or_default();
-    let mut html = if let Some(unlock) = cm.unlock_at.filter(|t| *t > zones.now) {
+    let mut html = if let Some(unlock) = cm.unlock_at.filter(|t| *t > zones.now.into()) {
         t_wrapped(l, "messages.assignment_module_time_locked",
             "This assignment is part of the module *%{module}*, which is locked until %{time}.",
             &[("module", name), ("time", &zones.datetime(unlock))], &["<b>\\1</b>"])
@@ -5840,6 +5842,9 @@ async fn render_classic_edit_or_new(
                 }),
             );
             m.insert("allowed_attempts".into(), json!(-1));
+            if course_setting_bool(course_env.settings.as_deref(), "enable_course_paces") {
+                m.insert("in_paced_course".into(), json!(true));
+            }
             m.insert("in_closed_grading_period".into(), json!(false));
             m.insert("graded_submissions_exist".into(), json!(false));
             m.insert("omit_from_final_grade".into(), json!(false));
@@ -5888,19 +5893,8 @@ async fn render_classic_edit_or_new(
             } else {
                 let tz = crate::routes::calendar::tz::CalTz::resolve(shell.user.time_zone.as_deref())
                     .unwrap_or_else(|_| crate::routes::calendar::tz::CalTz::resolve(None).unwrap());
-                let dt = parse_prefill_datetime(raw_due)
-                    .or_else(|| crate::time_parse::ar_cast(&tz, raw_due, now));
-                match dt {
-                    Some(dt) => {
-                        m.insert(
-                            "due_at".into(),
-                            Value::String(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
-                        );
-                    }
-                    None => {
-                        m.insert("due_at".into(), Value::Null);
-                    }
-                }
+                let dt = crate::time_parse::wide_ar_cast(&tz, raw_due, now);
+                m.insert("due_at".into(), json!(dt.map(|t| crate::page::env_helpers::iso8601_in(&tz, t))));
             }
         }
         if let Some(raw_pts) = req.params.get("points_possible") {
@@ -6834,28 +6828,6 @@ fn yaml_list_has_item_type(raw: &str, item_id: i64, req_type: &str) -> bool {
         }
     }
     false
-}
-
-fn parse_prefill_datetime(raw: &str) -> Option<NaiveDateTime> {
-    let s = raw.trim();
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return Some(dt.naive_utc());
-    }
-    for fmt in [
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d %H:%M:%S UTC",
-        "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d %H:%M",
-    ] {
-        if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {
-            return Some(dt);
-        }
-    }
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return d.and_hms_opt(0, 0, 0);
-    }
-    None
 }
 
 async fn rubric_inner(

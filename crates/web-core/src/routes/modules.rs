@@ -122,8 +122,8 @@ pub fn progression_is_outdated(
             }
             match cm.unlock_at {
                 None => return false,
-                Some(u) if u > now => return false,
-                Some(u) => return ev < u,
+                Some(u) if u > now.into() => return false,
+                Some(u) => return u > ev.into(),
             }
         }
     }

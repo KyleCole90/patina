@@ -1009,7 +1009,7 @@ impl<'a> DiscussionView<'a> {
         if !paced && unlock_at.is_some_and(|u| u > now) {
             return Ok(Some(LockInfo {
                 asset_string,
-                unlock_at,
+                unlock_at: unlock_at.map(Into::into),
                 lock_at: None,
                 can_view: None,
                 context_module: None,
@@ -1021,7 +1021,7 @@ impl<'a> DiscussionView<'a> {
             return Ok(Some(LockInfo {
                 asset_string,
                 unlock_at: None,
-                lock_at,
+                lock_at: lock_at.map(Into::into),
                 can_view: Some(true),
                 context_module: None,
                 manually_locked: None,
@@ -1047,7 +1047,7 @@ impl<'a> DiscussionView<'a> {
                             context_type: m.context_type,
                             context_id: m.context_id,
                             workflow_state: m.workflow_state,
-                            unlock_at: m.unlock_at,
+                            unlock_at: m.unlock_at.map(Into::into),
                         }),
                         manually_locked: None,
                         missing_permission: None,

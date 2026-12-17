@@ -2485,7 +2485,7 @@ impl AssignmentView<'_> {
         if !paces && unlock_at.is_some_and(|u| u > now) {
             return Ok(Some(LockInfo {
                 asset_string,
-                unlock_at,
+                unlock_at: unlock_at.map(Into::into),
                 lock_at: None,
                 can_view: None,
                 context_module: None,
@@ -2500,7 +2500,7 @@ impl AssignmentView<'_> {
             return Ok(Some(LockInfo {
                 asset_string,
                 unlock_at: None,
-                lock_at,
+                lock_at: lock_at.map(Into::into),
                 can_view: Some(true),
                 context_module: None,
                 manually_locked: None,
@@ -2524,7 +2524,7 @@ impl AssignmentView<'_> {
             if dt.delayed_post_at.is_some_and(|d| d > now) {
                 return Ok(Some(LockInfo {
                     asset_string: dt_asset,
-                    unlock_at: dt.delayed_post_at,
+                    unlock_at: dt.delayed_post_at.map(Into::into),
                     lock_at: None,
                     can_view: None,
                     context_module: None,
@@ -2536,7 +2536,7 @@ impl AssignmentView<'_> {
                 return Ok(Some(LockInfo {
                     asset_string: dt_asset,
                     unlock_at: None,
-                    lock_at: dt.lock_at,
+                    lock_at: dt.lock_at.map(Into::into),
                     can_view: Some(true),
                     context_module: None,
                     manually_locked: None,
@@ -2553,7 +2553,7 @@ impl AssignmentView<'_> {
             if !paces && q.unlock_at.is_some_and(|u| u > now) {
                 return Ok(Some(LockInfo {
                     asset_string: q_asset,
-                    unlock_at: q.unlock_at,
+                    unlock_at: q.unlock_at.map(Into::into),
                     lock_at: None,
                     can_view: None,
                     context_module: None,
@@ -2565,7 +2565,7 @@ impl AssignmentView<'_> {
                 return Ok(Some(LockInfo {
                     asset_string: q_asset,
                     unlock_at: None,
-                    lock_at: q.lock_at,
+                    lock_at: q.lock_at.map(Into::into),
                     can_view: Some(true),
                     context_module: None,
                     manually_locked: None,
@@ -2637,7 +2637,7 @@ impl AssignmentView<'_> {
                         context_type: cm.context_type.clone(),
                         context_id: cm.context_id,
                         workflow_state: cm.workflow_state.clone(),
-                        unlock_at: cm.unlock_at,
+                        unlock_at: cm.unlock_at.map(Into::into),
                     }),
                     manually_locked: None,
                     missing_permission: None,

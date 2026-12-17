@@ -101,7 +101,7 @@ pub fn build_wiki_page_json_raw(
                 unlock_at,
             } => Some(LockInfo {
                 asset_string,
-                unlock_at: Some(unlock_at),
+                unlock_at: Some(unlock_at.into()),
                 lock_at: None,
                 can_view: None,
                 context_module: None,
@@ -114,7 +114,7 @@ pub fn build_wiki_page_json_raw(
             } => Some(LockInfo {
                 asset_string,
                 unlock_at: None,
-                lock_at: Some(lock_at),
+                lock_at: Some(lock_at.into()),
                 can_view: None,
                 context_module: None,
                 manually_locked: None,
@@ -134,7 +134,7 @@ pub fn build_wiki_page_json_raw(
                     context_type: module.context_type,
                     context_id: module.context_id,
                     workflow_state: module.workflow_state,
-                    unlock_at: module.unlock_at,
+                    unlock_at: module.unlock_at.map(Into::into),
                 }),
                 manually_locked: None,
                 missing_permission: None,
@@ -339,11 +339,11 @@ pub async fn page_version_yaml(
         ("migration_id", s(&page.migration_id)),
         ("assignment_id", i(page.assignment_id)),
         ("old_assignment_id", i(page.old_assignment_id)),
-        ("todo_date", t(page.todo_date)),
+        ("todo_date", page.todo_date.map_or(YVal::Nil, yaml_time)),
         ("context_id", YVal::Int(page.context_id)),
         ("context_type", YVal::Str(page.context_type.clone())),
         ("root_account_id", i(page.root_account_id)),
-        ("publish_at", t(page.publish_at)),
+        ("publish_at", page.publish_at.map_or(YVal::Nil, yaml_time)),
         ("current_lookup_id", i(page.current_lookup_id)),
         ("unlock_at", t(page.unlock_at)),
         ("lock_at", t(page.lock_at)),
@@ -364,8 +364,8 @@ pub fn opt_str(s: Option<&str>) -> Value {
     s.map_or(Value::Null, |v| Value::String(v.to_string()))
 }
 
-pub fn opt_time(t: Option<NaiveDateTime>) -> Value {
-    t.map_or(Value::Null, |dt| Value::String(iso8601(dt)))
+pub fn opt_time(t: Option<impl Into<crate::time_parse::WideTime>>) -> Value {
+    canvas_serializers::time(t)
 }
 
 /// Percent-encodes a URL path segment matching Rails `ActionDispatch::Journey::Router::Utils.escape_segment`.

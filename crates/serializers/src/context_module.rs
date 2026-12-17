@@ -923,7 +923,7 @@ impl<'a> ModuleView<'a> {
             context_module: Some(match evaluated.and_then(Option::as_ref) {
                 Some(m) => ContextModuleLock {
                     id: m.id, name: m.name.clone(), context_type: m.context_type.clone(),
-                    context_id: m.context_id, workflow_state: m.workflow_state.clone(), unlock_at: m.unlock_at,
+                    context_id: m.context_id, workflow_state: m.workflow_state.clone(), unlock_at: m.unlock_at.map(Into::into),
                 },
                 None => ContextModuleLock {
                     id: cm.id, name: cm.name.clone(), context_type: cm.context_type.clone(),
@@ -935,10 +935,10 @@ impl<'a> ModuleView<'a> {
         };
         let paced = self.p.facts.courses.get(&CourseId(cm.context_id))
             .is_some_and(|c| c.settings.truthy("enable_course_paces"));
-        let date_lock = |asset_string, unlock_at, lock_at, can_view| LockInfo {
+        let date_lock = |asset_string, unlock_at: Option<chrono::NaiveDateTime>, lock_at: Option<chrono::NaiveDateTime>, can_view| LockInfo {
             asset_string,
-            unlock_at,
-            lock_at,
+            unlock_at: unlock_at.map(Into::into),
+            lock_at: lock_at.map(Into::into),
             can_view,
             context_module: None,
             manually_locked: None,
@@ -1022,10 +1022,10 @@ impl<'a> ModuleView<'a> {
                     details.insert("thumbnail_url".into(), thumb);
                     // `Attachment#locked_for?(user, check_policies: true)`
                     let asset = format!("attachment_{cid}");
-                    let plain = |unlock_at, lock_at, manually_locked| LockInfo {
+                    let plain = |unlock_at: Option<chrono::NaiveDateTime>, lock_at: Option<chrono::NaiveDateTime>, manually_locked| LockInfo {
                         asset_string: asset.clone(),
-                        unlock_at,
-                        lock_at,
+                        unlock_at: unlock_at.map(Into::into),
+                        lock_at: lock_at.map(Into::into),
                         can_view: None,
                         context_module: None,
                         manually_locked,
@@ -1045,7 +1045,7 @@ impl<'a> ModuleView<'a> {
                             Some(false) => None,
                             Some(true) => {
                                 let mut li = module_lock(asset.clone());
-                                li.unlock_at = li.context_module.as_ref().and_then(|m| m.unlock_at).filter(|u| *u > self.now);
+                                li.unlock_at = li.context_module.as_ref().and_then(|m| m.unlock_at).filter(|u| *u > self.now.into());
                                 Some(li)
                             }
                         }
@@ -1150,7 +1150,7 @@ impl<'a> ModuleView<'a> {
                     } else if !paced && q_unlock.is_some_and(|u| u > self.now) {
                         Some(LockInfo {
                             asset_string: q_asset,
-                            unlock_at: q_unlock,
+                            unlock_at: q_unlock.map(Into::into),
                             lock_at: None,
                             can_view: None,
                             context_module: None,
@@ -1161,7 +1161,7 @@ impl<'a> ModuleView<'a> {
                         Some(LockInfo {
                             asset_string: q_asset,
                             unlock_at: None,
-                            lock_at: q_lock,
+                            lock_at: q_lock.map(Into::into),
                             can_view: Some(true),
                             context_module: None,
                             manually_locked: None,
@@ -1364,7 +1364,7 @@ impl<'a> ModuleView<'a> {
             .map_err(|e| ProjectionError::ModuleYaml(Box::new(e)))?;
         let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
             .map_err(|e| ProjectionError::ModuleYaml(Box::new(e)))?;
-        let to_be_unlocked = cm.unlock_at.is_some_and(|u| u > self.now);
+        let to_be_unlocked = cm.unlock_at.is_some_and(|u| u > self.now.into());
         let active_prereqs = prereqs
             .iter()
             .any(|p| p.kind == "context_module" && self.rows.module_names.contains_key(&p.id));

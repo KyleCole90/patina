@@ -323,8 +323,8 @@ pub(super) async fn destroy_in(
         fix_pg_timestamps(&mut val);
         if let Some(obj) = val.as_object_mut() {
             let currently_locked = att.locked.unwrap_or(false)
-                || att.lock_at.is_some_and(|d| d <= now)
-                || att.unlock_at.is_some_and(|d| d > now);
+                || att.lock_at.is_some_and(|d| d <= now.into())
+                || att.unlock_at.is_some_and(|d| d > now.into());
             obj.insert(
                 "mime_class".into(),
                 json!(canvas_serializers::attachment::mime_class(att.content_type.as_deref())),
@@ -519,8 +519,8 @@ pub(super) async fn web_file_update(
         }
         if let Some(obj) = val.as_object_mut() {
             let currently_locked = locked
-                || lock_at.is_some_and(|d| d <= now)
-                || unlock_at.is_some_and(|d| d > now);
+                || lock_at.is_some_and(|d| d <= now.into())
+                || unlock_at.is_some_and(|d| d > now.into());
             let readable = crate::file_store::number_to_human_size(att.size.unwrap_or(0));
             obj.insert("readable_size".into(), json!(readable));
             obj.insert(

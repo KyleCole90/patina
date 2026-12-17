@@ -1022,7 +1022,7 @@ fn render_lock_info(
             cm.insert("workflow_state".into(), workflow_state.clone().into());
             cm.insert("unlock_at".into(), time(*unlock_at));
             info.insert("context_module".into(), Value::Object(cm));
-            let future_unlock = unlock_at.filter(|t| *t > now);
+            let future_unlock = unlock_at.filter(|t| *t > now.into());
             if let Some(t) = future_unlock {
                 info.insert("unlock_at".into(), time(Some(t)));
                 let dt = format_canvas_datetime(t, now);
@@ -1050,16 +1050,17 @@ fn render_lock_info(
 }
 
 /// `TextHelper#datetime_string(t, :event)` in English UTC.
-fn format_canvas_datetime(t: NaiveDateTime, now: NaiveDateTime) -> String {
+fn format_canvas_datetime(time: canvas_db::civil_date::WideTime, now: NaiveDateTime) -> String {
+    let t = time.representative;
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let mon = MONTHS[(t.month() - 1) as usize];
     let day = t.day();
-    let date = if t.year() == now.year() {
+    let date = if time.year == i64::from(now.year()) {
         format!("{mon} {day}")
     } else {
-        format!("{mon} {day}, {}", t.year())
+        format!("{mon} {day}, {}", time.year)
     };
     let (is_pm, hour12) = t.hour12();
     let ampm = if is_pm { "pm" } else { "am" };

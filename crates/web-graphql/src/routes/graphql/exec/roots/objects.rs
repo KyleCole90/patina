@@ -219,8 +219,8 @@ async fn folder(req: &GqlRequest, id: i64) -> Result<Value, Fallback> {
         .await?
         .unwrap_or_default();
     let locked = row.locked.unwrap_or(false)
-        || row.lock_at.is_some_and(|t| now > t)
-        || row.unlock_at.is_some_and(|t| now < t)
+        || row.lock_at.is_some_and(|t| t < now.into())
+        || row.unlock_at.is_some_and(|t| t > now.into())
         || row.workflow_state == "hidden";
     let full_name = if let Some(name) = row.full_name {
         name

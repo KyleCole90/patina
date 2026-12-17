@@ -109,7 +109,7 @@ fn admin_overridden_dates(
     quiz: &QuizRow,
     ovs: &[&QuizOverrideRow],
     now: NaiveDateTime,
-) -> (Option<WideTime>, Option<NaiveDateTime>, Option<WideTime>) {
+) -> (Option<WideTime>, Option<WideTime>, Option<WideTime>) {
     // `select_override`: adhoc first, then any nil value, then min/max.
     fn pick<'a>(
         cands: Vec<&'a QuizOverrideRow>,
@@ -155,7 +155,7 @@ fn admin_overridden_dates(
         false,
         true,
     ))
-    .map_or(quiz.unlock_at, |o| o.unlock_at);
+    .map_or(quiz.unlock_at, |o| o.unlock_at.map(Into::into));
     let lock = chosen(pick(ovs.iter().copied().filter(|o| o.lock_at_overridden).collect(), |o| o.lock_at, true, false))
         .map_or(quiz.lock_at, |o| o.lock_at.map(Into::into));
     (due, unlock, lock)
@@ -398,7 +398,7 @@ pub(super) fn submission_needs_grading(
 /// Evaluate `Quizzes::Quiz#locked_for?` (date lock + quiz.locked? + course conclusion; falls back for module locks).
 fn eval_quiz_lock(
     quiz: &QuizRow,
-    eff_unlock_at: Option<NaiveDateTime>,
+    eff_unlock_at: Option<WideTime>,
     eff_lock_at: Option<WideTime>,
     sub: Option<&QuizSubmissionRow>,
     can_update: bool,
@@ -413,7 +413,7 @@ fn eval_quiz_lock(
     }
     if !in_paced {
         if let Some(u) = eff_unlock_at {
-            if u > now {
+            if u > now.into() {
                 return Some(LockInfo {
                     asset_string: format!("quizzes:quiz_{}", quiz.id),
                     unlock_at: Some(u),
@@ -425,8 +425,8 @@ fn eval_quiz_lock(
                 });
             }
         }
-        if let Some(l) = eff_lock_at.and_then(WideTime::naive) {
-            if l <= now {
+        if let Some(l) = eff_lock_at {
+            if l <= now.into() {
                 return Some(LockInfo {
                     asset_string: format!("quizzes:quiz_{}", quiz.id),
                     unlock_at: eff_unlock_at,
@@ -1691,7 +1691,7 @@ struct ShowContentArgs<'a> {
     adhoc_counts: &'a HashMap<i64, i64>,
     has_active_overrides: bool,
     eff_due_at: Option<WideTime>,
-    eff_unlock_at: Option<NaiveDateTime>,
+    eff_unlock_at: Option<WideTime>,
     eff_lock_at: Option<WideTime>,
     multiple_due_dates_for_student: bool,
     submission: Option<&'a QuizSubmissionRow>,
@@ -1776,7 +1776,7 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
         .zip(q.published_at)
         .is_some_and(|(e, p)| e > p);
     let needs_unpub_warning = can_publish && (!q.is_published() || unpublished_changes);
-    let quiz_is_locked_now = q.unlock_at.is_some_and(|u| u > a.now)
+    let quiz_is_locked_now = q.unlock_at.is_some_and(|u| u > a.now.into())
         || q.lock_at.is_some_and(|l| l <= a.now.into());
 
     let mut out = String::with_capacity(4096);
@@ -1866,7 +1866,7 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
                 } else if quiz_is_locked_now {
                     let lock_val = q
                         .lock_at
-                        .map(|dt| format_quiz_date(dt.into(), a.now, datetime_string_local))
+                        .map(|dt| format_quiz_date(dt, a.now, datetime_string_local))
                         .unwrap_or_default();
                     let qos_unlock = if q.is_survey() {
                         "Let Students Take this Survey Now"
@@ -2362,22 +2362,22 @@ fn render_teacher_details(out: &mut String, a: &ShowContentArgs<'_>) {
 
             let due_display = match d.due_at {
                 Some(dt) if is_fancy_midnight(dt.representative) => format_quiz_date(dt, a.now, date_string_local),
-                Some(dt) => format_quiz_date(dt.into(), a.now, datetime_string_local),
+                Some(dt) => format_quiz_date(dt, a.now, datetime_string_local),
                 None => "-".to_string(),
             };
             let unlock_display = match d.unlock_at {
-                Some(dt) => format_quiz_date(dt.into(), a.now, datetime_string_local),
+                Some(dt) => format_quiz_date(dt, a.now, datetime_string_local),
                 None => "-".to_string(),
             };
             let lock_display = match d.lock_at {
-                Some(dt) => format_quiz_date(dt.into(), a.now, datetime_string_local),
+                Some(dt) => format_quiz_date(dt, a.now, datetime_string_local),
                 None => "-".to_string(),
             };
 
             out.push_str("<tr>\n");
             render_date_td(out, d.due_at, &due_display, a.now);
             let _ = write!(out, "<td>{}</td>\n", html_escape(&due_for));
-            render_date_td(out, d.unlock_at.map(Into::into), &unlock_display, a.now);
+            render_date_td(out, d.unlock_at, &unlock_display, a.now);
             render_date_td(out, d.lock_at, &lock_display, a.now);
             out.push_str("</tr>\n");
         }
@@ -2463,11 +2463,11 @@ fn render_student_details(out: &mut String, a: &ShowContentArgs<'_>) {
         out.push_str("<li>\n<span class=\"title\">Available</span>\n<span class=\"value\">\n");
         match (a.eff_unlock_at, a.eff_lock_at) {
             (Some(u), Some(l)) => {
-                let secs = l.seconds_since(u.into());
+                let secs = l.seconds_since(u);
                 let _ = write!(
                     out,
                     "{} - {}",
-                    datetime_string_local(u, a.now),
+                    format_quiz_date(u, a.now, datetime_string_local),
                     format_quiz_date(l, a.now, datetime_string_local)
                 );
                 if secs <= 86_400 {
@@ -2482,7 +2482,7 @@ fn render_student_details(out: &mut String, a: &ShowContentArgs<'_>) {
                 let _ = write!(out, "until {}", format_quiz_date(l, a.now, datetime_string_local));
             }
             (Some(u), None) => {
-                let _ = write!(out, "after {}", datetime_string_local(u, a.now));
+                let _ = write!(out, "after {}", format_quiz_date(u, a.now, datetime_string_local));
             }
             (None, None) => {}
         }

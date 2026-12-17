@@ -83,11 +83,11 @@ pub struct WikiPageRow {
     pub migration_id: Option<String>,
     pub assignment_id: Option<i64>,
     pub old_assignment_id: Option<i64>,
-    pub todo_date: Option<NaiveDateTime>,
+    pub todo_date: Option<crate::civil_date::WideTime>,
     pub context_id: i64,
     pub context_type: String,
     pub root_account_id: Option<i64>,
-    pub publish_at: Option<NaiveDateTime>,
+    pub publish_at: Option<crate::civil_date::WideTime>,
     pub current_lookup_id: Option<i64>,
     pub unlock_at: Option<NaiveDateTime>,
     pub lock_at: Option<NaiveDateTime>,
@@ -1144,8 +1144,8 @@ pub struct NewWikiPage<'a> {
     pub user_id: Option<i64>,
     pub editing_roles: Option<&'a str>,
     pub protected_editing: bool,
-    pub todo_date: Option<NaiveDateTime>,
-    pub publish_at: Option<NaiveDateTime>,
+    pub todo_date: Option<crate::civil_date::WideTime>,
+    pub publish_at: Option<crate::civil_date::WideTime>,
     pub now: NaiveDateTime,
 }
 
@@ -1268,8 +1268,8 @@ pub struct UpdateWikiPage<'a> {
     pub user_id: Option<i64>,
     pub editing_roles: Option<&'a str>,
     pub revised_at: Option<NaiveDateTime>,
-    pub todo_date: Option<NaiveDateTime>,
-    pub publish_at: Option<NaiveDateTime>,
+    pub todo_date: Option<crate::civil_date::WideTime>,
+    pub publish_at: Option<crate::civil_date::WideTime>,
     pub now: NaiveDateTime,
 }
 

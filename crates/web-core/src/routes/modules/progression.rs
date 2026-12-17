@@ -291,7 +291,7 @@ pub async fn check_prerequisites(
     uid: i64,
     now: NaiveDateTime,
 ) -> Result<bool, Fallback> {
-    if cm.unlock_at.is_some_and(|u| u > now) {
+    if cm.unlock_at.is_some_and(|u| u > now.into()) {
         return Ok(false);
     }
     if prog.workflow_state == "locked" {
@@ -981,7 +981,7 @@ pub async fn tag_locks(
     // Rails' `context_module_tags.all? { locked_for? }` stops at the first open tag.
     for t in tags {
         let Some(cm) = modules.get(&t.context_module_id) else { break };
-        let pending = cm.unlock_at.is_some_and(|u| u > now);
+        let pending = cm.unlock_at.is_some_and(|u| u > now.into());
         if !cm.active() || (pending && !include_pending) {
             continue;
         }

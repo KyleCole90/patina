@@ -125,9 +125,9 @@ pub(super) async fn quiz_locks(
         let info = if q.manually_unlocked == Some(true) {
             None
         } else if !paced && q.unlock_at.is_some_and(|u| u > now) {
-            Some(LockInfo { unlock_at: q.unlock_at, ..blank })
+            Some(LockInfo { unlock_at: q.unlock_at.map(Into::into), ..blank })
         } else if !paced && q.lock_at.is_some_and(|l| l <= now) {
-            Some(LockInfo { lock_at: q.lock_at, can_view: Some(true), ..blank })
+            Some(LockInfo { lock_at: q.lock_at.map(Into::into), can_view: Some(true), ..blank })
         } else if let Some(asg) = quiz_assignment_lock(call, course_id, me, q.assignment_id, touches).await? {
             Some(asg)
         } else {
@@ -145,7 +145,7 @@ pub(super) async fn quiz_locks(
                 ModuleLockOutcome::Locked(m) => Some(LockInfo {
                     context_module: Some(ContextModuleLock {
                         id: m.id, name: m.name, context_id: m.context_id, context_type: m.context_type,
-                        workflow_state: m.workflow_state, unlock_at: m.unlock_at,
+                        workflow_state: m.workflow_state, unlock_at: m.unlock_at.map(Into::into),
                     }),
                     ..blank
                 }),

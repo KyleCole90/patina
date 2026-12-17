@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+canvas-db = { path = "../db" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "chrono", "macros"] }
 yaml-rust2 = "0.10"

@@ -84,7 +84,7 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
     let item = super::super::progression::ItemTag { tag_id: tag.id, context_module_id: cm.id, position: tag.position };
     let locked = if module_admin {
         false
-    } else if !cm.active() || cm.unlock_at.is_some_and(|u| u > now) {
+    } else if !cm.active() || cm.unlock_at.is_some_and(|u| u > now.into()) {
         true
     } else {
         super::super::progression::gated_tag_locks(&req.ctx, cid, me, std::slice::from_ref(&item))

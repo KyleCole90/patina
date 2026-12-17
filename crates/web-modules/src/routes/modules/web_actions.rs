@@ -717,7 +717,7 @@ async fn progressions_action(
     let out: Vec<Value> = active_mods
         .iter()
         .map(|m| {
-            let state = if m.unlock_at.is_some_and(|u| u > now) {
+            let state = if m.unlock_at.is_some_and(|u| u > now.into()) {
                 "locked"
             } else {
                 "unlocked"

@@ -757,7 +757,7 @@ async fn perform_save(
     let publish_at_param = params.has("wiki_page[publish_at]");
     // `publish_at=` and `todo_date=` with a param: the attribute cast in `Time.zone`
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
-    let cast = |s: &str| crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive());
+    let cast = |s: &str| crate::time_parse::wide_ar_cast(&zone, s, call.ctx.clock.now_naive());
     let publish_at_val = if publish_at_param {
         params.get("wiki_page[publish_at]").and_then(cast)
     } else {
@@ -940,7 +940,7 @@ async fn perform_save(
         .unwrap_or_else(|| draft.workflow_state.clone());
 
     let mut new_publish_at = publish_at_val;
-    let mut schedule_publication_at: Option<chrono::NaiveDateTime> = None;
+    let mut schedule_publication_at: Option<crate::time_parse::WideTime> = None;
     let publish_at_changed = match existing {
         Some(p) => p.publish_at != new_publish_at,
         None => new_publish_at.is_some(),
@@ -951,7 +951,7 @@ async fn perform_save(
     } else if publish_at_param && scheduled_pub_enabled && publish_at_changed {
         match new_publish_at {
             None => new_ws = "unpublished".to_string(),
-            Some(dt) if dt > call.ctx.clock.now_naive() => {
+            Some(dt) if dt > call.ctx.clock.now_naive().into() => {
                 new_ws = "unpublished".to_string();
                 schedule_publication_at = Some(dt);
             }
@@ -1246,11 +1246,10 @@ async fn perform_save(
                 .sender(canvas_jobs::ruby::Sender::SelfObject),
         );
         let opts = canvas_jobs::ruby::RubyOptions {
-            run_at: Some(run_at),
             shard_id: default_shard_id.and_then(canvas_jobs::ruby::shard_id_from_default),
             ..canvas_jobs::ruby::RubyOptions::default()
         };
-        canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
+        canvas_jobs::ruby::enqueue_at(&mut tx, &job, &opts, run_at, now)
             .await
             .map_err(Fallback::after_write)?;
     }
@@ -1279,10 +1278,24 @@ async fn perform_save(
         // an update's `attributes` list what it read or assigned before the save first
         let assigned = [("title", title_assigned), ("body", body_assigned)];
         let mut leading = vec!["wiki_id", "context_id", "context_type"];
+        if can_edit_todo && (params.has("wiki_page[student_todo_at]")
+            || (params.has("wiki_page[student_planner_checkbox]")
+                && !params.boolean("wiki_page[student_planner_checkbox]")))
+        {
+            leading.push("todo_date");
+        }
         leading.extend(assigned.iter().filter(|a| a.1).map(|a| a.0));
-        leading.extend(["user_id", "url", "publish_at"]);
+        if publish_at_param {
+            leading.push("publish_at");
+        }
+        leading.extend(["user_id", "url"]);
+        if !publish_at_param {
+            leading.push("publish_at");
+        }
         leading.extend(assigned.iter().filter(|a| !a.1).map(|a| a.0));
-        leading.push("revised_at");
+        if title_assigned || body_assigned {
+            leading.push("revised_at");
+        }
         let leading = if existing.is_some() { leading } else { vec![] };
         let yaml = super::json::page_version_yaml(&mut tx, &saved, existing.is_none(), &leading, &zone).await?;
         db::insert_version(&mut tx, saved.id, &yaml, now).await?;

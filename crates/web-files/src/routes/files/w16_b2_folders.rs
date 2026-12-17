@@ -52,9 +52,8 @@ fn in_context_nf(ctx_type: &'static str, cid: i64) -> Fallback {
     Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(ctx_type, cid, None))
 }
 
-fn ts_opt(t: Option<chrono::NaiveDateTime>) -> Value {
-    t.map(|dt| Value::String(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()))
-        .unwrap_or(Value::Null)
+fn ts_opt(t: Option<impl Into<crate::time_parse::WideTime>>) -> Value {
+    canvas_serializers::time(t)
 }
 
 fn folder_permissions_json(
@@ -556,8 +555,8 @@ pub(super) async fn web_folder_update(
     let mut res = if wants_json {
         let mut body = folder_as_json(&updated, perms);
         let cur_locked = updated.locked.unwrap_or(false)
-            || updated.lock_at.is_some_and(|d| now >= d)
-            || updated.unlock_at.is_some_and(|d| now < d);
+            || updated.lock_at.is_some_and(|d| d <= now.into())
+            || updated.unlock_at.is_some_and(|d| d > now.into());
         if let Some(obj) = body.get_mut("folder").and_then(Value::as_object_mut) {
             obj.insert("currently_locked".into(), json!(cur_locked));
         }

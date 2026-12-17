@@ -535,7 +535,7 @@ async fn create_action(
     }
     let unlock_at = obj
         .get("unlock_at")
-        .and_then(|p| parse_quiz_datetime_in(p, &zone, now).and_then(WideTime::naive));
+        .and_then(|p| parse_quiz_datetime_in(p, &zone, now));
 
     // Determine quiz_type (blank/null -> "assignment")
     let raw_quiz_type_opt = obj.get("quiz_type").and_then(|p| match p {
@@ -1382,17 +1382,17 @@ async fn update_action(
         quiz.lock_at = fancy_midnight_in(&zone, quiz.lock_at);
     }
     if let Some(p) = obj.get("unlock_at") {
-        quiz.unlock_at = parse_quiz_datetime_in(p, &zone, now).and_then(WideTime::naive);
+        quiz.unlock_at = parse_quiz_datetime_in(p, &zone, now);
     }
     // `Quiz#locked=`
     if let Some(p) = obj.get("locked") {
         if param_bool_opt(p).unwrap_or(false) {
             quiz.lock_at = Some(now.into());
             if let Some(u) = quiz.unlock_at {
-                quiz.unlock_at = Some(u.min(now));
+                quiz.unlock_at = Some(u.min(now.into()));
             }
         } else {
-            quiz.unlock_at = Some(now);
+            quiz.unlock_at = Some(now.into());
         }
     }
     if let Some(p) = obj.get("assignment_group_id") {
@@ -1669,7 +1669,14 @@ async fn update_action(
         }
     }
 
-    if !obj.is_empty() {
+    // An invalid timestamp casts to NULL. ActiveRecord skips the UPDATE
+    // when assigning the same value, preserving updated_at.
+    let unchanged_unlock = obj.len() == 1 && obj.contains_key("unlock_at")
+        && quiz.unlock_at == orig_quiz.unlock_at;
+    if unchanged_unlock {
+        // The after_save course touch still runs on a clean quiz.
+        canvas_db::assignments_store::touch_course(pool, course.id, now).await?;
+    } else if !obj.is_empty() {
         let mut mc_changed: Vec<&'static str> = Vec::new();
         if quiz.title != orig_quiz.title { mc_changed.push("title"); }
         if quiz.description != orig_quiz.description { mc_changed.push("description"); }
@@ -1798,7 +1805,8 @@ async fn update_action(
         // that order, including which timestamp declares the zone anchor.
         let mut leading: Vec<&str> = assignment_change.version_order().to_vec();
         if leading.is_empty() && quiz.assignment_id.is_none()
-            && (obj.contains_key("show_correct_answers_at") || obj.contains_key("hide_correct_answers_at"))
+            && (obj.contains_key("unlock_at") || obj.contains_key("show_correct_answers_at")
+                || obj.contains_key("hide_correct_answers_at"))
         {
             leading.push("context_id");
             let mut assigned: Vec<_> = obj.keys().map(String::as_str).collect();

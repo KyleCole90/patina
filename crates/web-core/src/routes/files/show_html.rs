@@ -1091,7 +1091,7 @@ pub fn lock_info(att_id: i64, l: &AttachmentLock, now: chrono::NaiveDateTime) ->
                 unlock_at: *unlock_at,
             });
             // `locked[:unlock_at] = ...` when the module unlocks later
-            info.unlock_at = unlock_at.filter(|t| *t > now);
+            info.unlock_at = unlock_at.filter(|t| *t > now.into());
             module = Some(workflow_state.clone());
         }
     }
