@@ -256,6 +256,7 @@ pub(super) async fn section(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobErr
     let mut courses = vec![target.id];
     let mut tx = env.pool.begin().await?;
     let is_new = old.is_none();
+    let mut invalidate = false;
     let id = if let Some(section) = old {
         let sticky = |k| stuck(row, section.stuck_sis_fields.as_deref(), k);
         if section.course_id != target.id && section.nonxlist_course_id != Some(target.id) && !sticky("course_id") {
@@ -267,6 +268,13 @@ pub(super) async fn section(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobErr
             start = section.start_at;
             end = section.end_at;
         }
+        let restrict = if sticky("restrict_enrollments_to_section_dates") {
+            section.restrict_enrollments_to_section_dates
+        } else {
+            Some(start.is_some() || end.is_some())
+        };
+        invalidate = section.restrict_enrollments_to_section_dates != restrict
+            || (restrict == Some(true) && (start != section.start_at || end != section.end_at));
         sqlx::query("UPDATE course_sections SET name=coalesce($2,name),integration_id=coalesce($3,integration_id),start_at=$4,end_at=$5,
             restrict_enrollments_to_section_dates=coalesce($6,restrict_enrollments_to_section_dates),
             default_section=CASE WHEN workflow_state='deleted' AND $7='active' AND EXISTS(SELECT FROM course_sections s
@@ -307,6 +315,32 @@ pub(super) async fn section(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobErr
     .await?;
     tx.commit().await?;
     canvas_jobs::registry::update_course_associations(env, &courses, false).await?;
+    if invalidate {
+        use super::super::{RubyOptions, Strand, ruby};
+        let job = RubyJob::PerformableMethod(
+            PerformableMethod::on_class("EnrollmentState", "invalidate_states_for_course_or_section").arg(
+                R::ActiveRecord {
+                    class: "CourseSection".into(),
+                    id,
+                },
+            ),
+        );
+        let shard = ruby::shard_id_from_default(canvas_db::default_shard_id(env.pool).await?);
+        if env.local {
+            Call::parse(0, shard, &job.tag(), &job.handler())?.perform(env).await?;
+        } else {
+            let opts = RubyOptions {
+                strand: Strand::N("invalidate_enrollment_states".into(), Some(row.root.to_string())),
+                shard_id: shard,
+                ..Default::default()
+            };
+            let mut tx = canvas_db::shards::job_transaction(env.pool).await?;
+            ruby::enqueue(&mut tx, &job, &opts, now)
+                .await
+                .map_err(|e| JobError::new(format!("{e:?}")))?;
+            tx.commit().await?;
+        }
+    }
     if state == "deleted" {
         let ids: Vec<i64> = sqlx::query_scalar(
             "SELECT id FROM enrollments WHERE course_section_id=$1 AND workflow_state='active' ORDER BY id",

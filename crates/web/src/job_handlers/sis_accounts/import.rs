@@ -1,11 +1,14 @@
 //! SIS::CSV::ImportRefactored. Each segment reads rows by their zero-based
 //! index in one attachment. Diagnostics use one-based CSV line numbers.
+mod cleanup;
 mod csv_file;
 mod enrollment;
 mod files;
 mod groups;
 mod identity;
+pub(super) mod parallel;
 mod structure;
+mod tags;
 mod teaching;
 use super::{Call, Env, JobError, PerformableMethod, R, RubyJob};
 use canvas_core::yaml::{self, Value as V};
@@ -110,7 +113,9 @@ impl Row<'_> {
 
     async fn apply(&self, env: &Env<'_>, favorites: &mut Vec<i64>) -> Result<bool, JobError> {
         match self.file.kind {
-            "group_category" | "group" => groups::group(env, self).await,
+            "group_category" | "group" | "differentiation_tag" | "differentiation_tag_set" => {
+                groups::group(env, self).await
+            }
             "user" | "login" => identity::user(env, self).await,
             "admin" => identity::admin(env, self).await,
             "user_observer" => identity::observer(env, self).await,
@@ -119,9 +124,12 @@ impl Row<'_> {
             "section" => teaching::section(env, self).await,
             "xlist" => teaching::xlist(env, self).await,
             "enrollment" => enrollment::apply(env, self, favorites).await,
-            "group_membership" => groups::membership(env, self).await,
+            "group_membership" | "differentiation_tag_membership" => groups::membership(env, self).await,
             "account" => structure::account(env, self).await,
             "term" => structure::term(env, self).await,
+            "institutional_tag_category" | "institutional_tag" | "institutional_tag_association" => {
+                tags::apply(env, self).await
+            }
             "grade_publishing_results" => structure::grade(env, self).await,
             kind => Err(JobError::new(format!("Unknown SIS importer {kind}"))),
         }
@@ -182,6 +190,7 @@ impl Batch {
 
     async fn finish(&mut self, env: &Env<'_>, success: bool) -> Result<(), JobError> {
         use super::restore::{put, statistics};
+        let aborted = success && self.cleanup(env).await?;
         let mut counts = self.data.get("counts").cloned().unwrap_or(V::Hash(vec![]));
         let mut messages = [None, None];
         let mut totals = [0, 0];
@@ -219,19 +228,23 @@ impl Batch {
         }
         let success = success && totals[0] == 0;
         let has_messages = totals != [0, 0];
-        let state = match (success, has_messages) {
-            (true, false) => "imported",
-            (true, true) => "imported_with_messages",
-            (false, true) => "failed_with_messages",
-            (false, false) => "failed",
+        let state = if aborted {
+            "aborted"
+        } else {
+            match (success, has_messages) {
+                (true, false) => "imported",
+                (true, true) => "imported_with_messages",
+                (false, true) => "failed_with_messages",
+                (false, false) => "failed",
+            }
         };
         put(&mut self.data, "counts", counts)?;
         let mut tx = env.pool.begin().await?;
         statistics(&mut tx, self.id, &mut self.data, false).await?;
         let changed = sqlx::query(
-            "UPDATE sis_batches SET workflow_state=$2, data=$3, updated_at=$4, ended_at=$4,
+            "UPDATE sis_batches SET workflow_state=$2, data=$3, updated_at=CASE WHEN workflow_state='cleanup_batch' AND progress=100 THEN updated_at ELSE $4 END, ended_at=$4,
             progress=CASE WHEN $5 THEN 100 ELSE progress END, processing_errors=$6, processing_warnings=$7
-            WHERE id=$1 AND workflow_state<>'aborted'",
+            WHERE id=$1 AND (workflow_state<>'aborted' OR $2='aborted')",
         )
         .bind(self.id)
         .bind(state)
@@ -269,6 +282,16 @@ impl Batch {
             }
         }
         tx.commit().await?;
+        if self.data.get("running_immediately") == Some(&V::Bool(false))
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM sis_batches WHERE account_id=$1 AND workflow_state='created')",
+            )
+            .bind(self.root)
+            .fetch_one(env.pool)
+            .await?
+        {
+            parallel::requeue(env, self.root).await?;
+        }
         Ok(())
     }
 
@@ -342,9 +365,15 @@ impl Batch {
             return self.finish(env, true).await;
         };
         let mut supplied = Vec::new();
+        let mut segments = Vec::new();
         let mut counts = V::Hash(vec![]);
         let mut completed = Vec::new();
         let total = 1 + files.iter().map(|(_, _, f)| f.rows.len()).sum::<usize>();
+        let immediate = total
+            <= canvas_db::settings::get(env.pool, "sis_batch_parallelism_count_threshold")
+                .await?
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(50);
         let setting = canvas_db::settings::get(env.pool, "sis_batch_rows_for_parallel").await?;
         let bounds: Vec<usize> = setting
             .as_deref()
@@ -359,6 +388,7 @@ impl Batch {
         for &(kind, _) in csv_file::TYPES {
             let mut count = 0;
             let mut present = false;
+            let mut ids = Vec::new();
             for (att, name, file) in files.iter().filter(|(_, _, file)| file.kind == kind) {
                 present = true;
                 for index in (0..file.rows.len()).step_by(size) {
@@ -375,31 +405,41 @@ impl Batch {
                     .bind(env.now())
                     .fetch_one(env.pool)
                     .await?;
-                    count += self.segment(env, segment, name, file, index, size).await?;
-                    completed.push(V::Symbol(kind.into()));
+                    if immediate {
+                        count += self.segment(env, segment, name, file, index, size).await?;
+                        completed.push(V::Symbol(kind.into()));
+                    } else {
+                        ids.push(R::Int(segment));
+                    }
                 }
             }
             if present {
                 supplied.push(V::Symbol(kind.into()));
             }
-            let plural = match kind {
-                "group_category" => "group_categories".into(),
-                "institutional_tag_category" => "institutional_tag_categories".into(),
-                "grade_publishing_results" => kind.into(),
-                _ => format!("{kind}s"),
-            };
+            if !ids.is_empty() {
+                segments.push((R::Symbol(kind.into()), R::Array(ids)));
+            }
+            let plural = parallel::plural(kind);
             put(&mut counts, &plural, V::Int(count))?;
         }
         put(&mut self.data, "supplied_batches", V::Array(supplied))?;
         put(&mut self.data, "counts", counts)?;
-        put(&mut self.data, "running_immediately", V::Bool(true))?;
+        put(&mut self.data, "running_immediately", V::Bool(immediate))?;
         put(&mut self.data, "completed_importers", V::Array(completed))?;
+        if !immediate {
+            return self.schedule(env, &files, total, size, segments).await;
+        }
         self.finish(env, true).await
     }
 }
 
 async fn process_account(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     let account = super::bulk::record(call.args.first(), "Account")?;
+    let start = env.now();
+    let limit = canvas_db::settings::get(env.pool, "max_time_per_sis_batch")
+        .await?
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
     loop {
         let next:Option<(i64,Option<String>,Option<String>,Option<i64>)>=sqlx::query_as(
             "UPDATE sis_batches SET workflow_state='importing',progress=0,started_at=$2,updated_at=$2,
@@ -436,6 +476,12 @@ async fn process_account(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
         batch
             .process(env, att.ok_or_else(|| JobError::not_found("Attachment"))?)
             .await?;
+        if batch.data.get("running_immediately") == Some(&V::Bool(false)) {
+            return Ok(());
+        }
+        if (env.now() - start).num_seconds() > limit {
+            return parallel::requeue(env, account).await;
+        }
     }
 }
 
@@ -447,7 +493,7 @@ async fn import_matches_rails_rows_and_files() {
     let output = std::fs::read_to_string(std::env::var("SIS_IMPORT_ORACLE").unwrap()).unwrap();
     let tables: std::collections::BTreeMap<String, String> =
         serde_json::from_str(output.lines().find_map(|s| s.strip_prefix("RESULT=")).unwrap()).unwrap();
-    let jobs: Vec<(i64, String)> =
+    let mut jobs: Vec<(i64, String)> =
         serde_json::from_str(output.lines().find_map(|s| s.strip_prefix("JOBS=")).unwrap()).unwrap();
     let (pool, app) = super::tests::test_app(true).await;
     let env = Env {
@@ -456,15 +502,21 @@ async fn import_matches_rails_rows_and_files() {
         local: true,
         now: &|| "2026-12-01T00:00:00".parse().unwrap(),
     };
+    for line in output.lines().filter_map(|s| s.strip_prefix("FOLLOWUP=")) {
+        jobs.push(serde_json::from_str(line).unwrap());
+    }
+    let start = chrono::Utc::now().naive_utc();
     for (id, tag) in jobs {
         let row: canvas_jobs::queue::JobRow = sqlx::query_as("SELECT * FROM delayed_jobs WHERE id=$1")
             .bind(id)
             .fetch_one(&pool)
             .await
             .unwrap();
-        let call = Call::parse(id, row.shard_id, &tag, row.handler.as_deref().unwrap()).unwrap();
-        process_account(&env, &call).await.unwrap();
-        canvas_jobs::queue::destroy(&pool, id).await.unwrap();
+        assert_eq!(row.tag.as_deref(), Some(tag.as_str()));
+        assert_eq!(
+            canvas_jobs::worker::perform(&env, row).await.unwrap(),
+            canvas_jobs::worker::Outcome::Completed
+        );
     }
     for (table, expected) in tables {
         assert!(table.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
@@ -475,6 +527,12 @@ async fn import_matches_rails_rows_and_files() {
         let want = expected.as_array().unwrap();
         assert_eq!(actual.len(), want.len(), "{table}");
         for (row, reference) in actual.iter_mut().zip(want) {
+            if table == "sis_batches" && row["updated_at"] != reference["updated_at"] {
+                let stamp: chrono::NaiveDateTime = row["updated_at"].as_str().unwrap().parse().unwrap();
+                assert!((start..=chrono::Utc::now().naive_utc()).contains(&stamp));
+                assert_ne!(reference["updated_at"], "2026-12-01T00:00:00");
+                row["updated_at"] = reference["updated_at"].clone();
+            }
             let generated: &[&str] = match table.as_str() {
                 "users" => &["uuid", "lti_id"],
                 "pseudonyms" => &[

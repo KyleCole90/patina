@@ -45,8 +45,19 @@ Timecop.freeze(Time.utc(2026, 12, 1)) do
       enrollment = course.enroll_user(student, "StudentEnrollment", enrollment_state: "active")
       files[:grades] = "enrollment_id,grade_publishing_status,message\n#{enrollment.id},published,OK"
     end
+    if modes.include?("tags")
+      account.enable_feature!(:institutional_tags)
+      account.settings[:allow_assign_to_differentiation_tags] = { value: true }
+      account.save!
+      files[:tag_sets] = "tag_set_id,course_id,set_name,status\nTS,D,Small teams,active"
+      files[:tags] = "tag_id,tag_set_id,course_id,name,status\nDT,TS,D,Blue,available"
+      files[:members] = "tag_id,user_id,status\nDT,U,accepted"
+      files[:categories] = "category_id,name,description,status\nIC,Programs,Program names,active"
+      files[:institutional] = "institutional_tag_id,category_id,name,description,status\nIT,IC,Computing,CS students,active"
+      files[:associations] = "institutional_tag_id,user_id,status\nIT,U,active"
+    end
     if modes.include?("parallel")
-      files[:parallel] = "term_id,name,status\n" + (1..55).map { |i| "P#{i},Parallel #{i},active" }.join("\n")
+      files[:parallel] = "term_id,name,status\n" + (1..(modes.include?("split") ? 105 : 55)).map { |i| "P#{i},Parallel #{i},active" }.join("\n")
     end
     if modes.include?("cleanup")
       prior = account.sis_batches.create!(workflow_state: "imported", data: { import_type: "instructure_csv" })
@@ -69,6 +80,10 @@ Timecop.freeze(Time.utc(2026, 12, 1)) do
         File.write(path, "#{contents}\n")
         file = Canvas::UploadedFile.new(path, "text/csv")
         batch = SisBatch.create_with_attachment(account, "instructure_csv", file) do |b|
+          if name == :parallel && modes.include?("end_work")
+            b.batch_mode = true
+            b.batch_mode_term = account.default_enrollment_term
+          end
           if name.to_s.start_with?("cleanup_")
             b.batch_mode = true
             b.batch_mode_term = term
@@ -108,7 +123,7 @@ Timecop.freeze(Time.utc(2026, 12, 1)) do
   tables = %w[accounts account_users users pseudonyms communication_channels abstract_courses courses course_sections enrollment_terms
               enrollments enrollment_states scores groups group_categories group_memberships user_observers
               user_account_associations course_account_associations attachments sis_batches parallel_importers
-              sis_batch_roll_back_data sis_batch_errors progresses delayed_jobs failed_jobs messages]
+              sis_batch_roll_back_data sis_batch_errors institutional_tags institutional_tag_categories institutional_tag_associations progresses delayed_jobs failed_jobs messages]
   result = tables.to_h do |table|
     conn = %w[delayed_jobs failed_jobs].include?(table) ? Delayed::Job.connection : ApplicationRecord.connection
     [table, conn.select_value("SELECT COALESCE(jsonb_agg(t ORDER BY to_jsonb(t)),'[]') FROM public.#{table} t")]

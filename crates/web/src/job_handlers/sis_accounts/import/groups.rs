@@ -1,9 +1,28 @@
 use super::*;
 use canvas_db::groups_collab_store as db;
 
+async fn tags_disabled(env: &Env<'_>, course: i64) -> Result<Option<i64>, JobError> {
+    let account: i64 = sqlx::query_scalar("SELECT account_id FROM courses WHERE id=$1")
+        .bind(course)
+        .fetch_one(env.pool)
+        .await?;
+    let chain = canvas_db::page_env_store::account_chain_settings(env.pool, account).await?;
+    Ok((!canvas_web_core::page::env_helpers::account_inherited_bool(
+        &chain,
+        "allow_assign_to_differentiation_tags",
+        false,
+    ))
+    .then_some(account))
+}
+
 pub(super) async fn group(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError> {
-    let category = row.file.kind == "group_category";
-    let (label, key, name) = if category {
+    let tag = row.file.kind.starts_with("differentiation_tag");
+    let category = matches!(row.file.kind, "group_category" | "differentiation_tag_set");
+    let (label, key, name) = if tag && category {
+        ("differentiation tag set", row.get("tag_set_id"), row.get("set_name"))
+    } else if tag {
+        ("differentiation tag", row.get("tag_id"), row.get("name"))
+    } else if category {
         ("group category", row.get("group_category_id"), row.get("category_name"))
     } else {
         ("group", row.get("group_id"), row.get("name"))
@@ -89,15 +108,27 @@ pub(super) async fn group(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError
         _ => None,
     };
     let now = env.now();
+    if tag && category && context.is_none() {
+        return row.warning(env, format!("No course_id given for {label} {key}")).await;
+    }
+    if tag
+        && let Some((_, course)) = &context
+        && let Some(id) = tags_disabled(env, *course).await?
+    {
+        return row
+            .warning(env, format!("Differentiation Tags are not enabled for Account {id}."))
+            .await;
+    }
     if category {
         let (kind, ctx) = context.unwrap_or(("Account".into(), row.root));
         let mut tx = env.pool.begin().await?;
         let old: Option<(i64, String, i64, bool)> = sqlx::query_as(
             "SELECT id, context_type,context_id,deleted_at IS NOT NULL FROM group_categories
-            WHERE root_account_id=$1 AND sis_source_id=$2 AND NOT non_collaborative FOR UPDATE",
+            WHERE root_account_id=$1 AND sis_source_id=$2 AND non_collaborative=$3 FOR UPDATE",
         )
         .bind(row.root)
         .bind(key)
+        .bind(tag)
         .fetch_optional(&mut *tx)
         .await?;
         let (id, before) = if let Some((id, was, parent, inactive)) = old {
@@ -131,7 +162,7 @@ pub(super) async fn group(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError
                     auto_leader: None,
                     root_account_id: row.root,
                     sis_source_id: Some(key),
-                    non_collaborative: false,
+                    non_collaborative: tag,
                     now,
                 },
             )
@@ -153,10 +184,10 @@ pub(super) async fn group(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError
         return Ok(true);
     }
     let mut category_id = None;
-    if let Some(code) = row.optional("group_category_id") {
+    if let Some(code) = row.optional(if tag { "tag_set_id" } else { "group_category_id" }) {
         let cat = db::find_active_group_category_by_sis(env.pool, row.root, code).await?;
         let Some(cat) = cat.filter(|c| {
-            !c.non_collaborative
+            c.non_collaborative == tag
                 && context
                     .as_ref()
                     .is_none_or(|(k, id)| Some(*id) == c.context_id && Some(k.as_str()) == c.context_type.as_deref())
@@ -180,11 +211,42 @@ pub(super) async fn group(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError
     }
     let mut tx = env.pool.begin().await?;
     let old:Option<(i64,String,i64,String,Option<String>)>=sqlx::query_as(
-        "SELECT id,context_type,context_id,workflow_state,stuck_sis_fields FROM groups WHERE root_account_id=$1 AND sis_source_id=$2 AND NOT non_collaborative FOR UPDATE")
-        .bind(row.root).bind(key).fetch_optional(&mut *tx).await?;
+        "SELECT id,context_type,context_id,workflow_state,stuck_sis_fields FROM groups WHERE root_account_id=$1 AND sis_source_id=$2 AND non_collaborative=$3 FOR UPDATE")
+        .bind(row.root).bind(key).bind(tag).fetch_optional(&mut *tx).await?;
     let (kind, ctx) = context
         .or_else(|| old.as_ref().map(|g| (g.1.clone(), g.2)))
         .unwrap_or(("Account".into(), row.root));
+    if tag && kind != "Course" {
+        return row.warning(env,format!("No tag_set_id or course_id given for differentiation tag {key}. At least one is required for new tags.")).await;
+    }
+    if tag && let Some(id) = tags_disabled(env, ctx).await? {
+        return row
+            .warning(env, format!("Differentiation Tags are not enabled for Account {id}."))
+            .await;
+    }
+    if tag && category_id.is_none() {
+        category_id = Some(
+            db::insert_group_category(
+                &mut tx,
+                &db::NewGroupCategory {
+                    context_type: &kind,
+                    context_id: ctx,
+                    name,
+                    role: None,
+                    self_signup: None,
+                    self_signup_end_at: None,
+                    group_limit: None,
+                    auto_leader: None,
+                    root_account_id: row.root,
+                    sis_source_id: None,
+                    non_collaborative: true,
+                    now,
+                },
+            )
+            .await?
+            .id,
+        );
+    }
     let account = if kind == "Course" {
         sqlx::query_scalar("SELECT account_id FROM courses WHERE id=$1")
             .bind(ctx)
@@ -227,7 +289,7 @@ pub(super) async fn group(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError
                 max_membership: None,
                 storage_quota: None,
                 sis_source_id: Some(key),
-                non_collaborative: false,
+                non_collaborative: tag,
                 uuid: &file_store::generate_uuid(),
                 now,
             },
@@ -267,7 +329,8 @@ pub(super) async fn group(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError
 }
 
 pub(super) async fn membership(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError> {
-    let key = row.get("group_id");
+    let tag = row.file.kind == "differentiation_tag_membership";
+    let key = row.get(if tag { "tag_id" } else { "group_id" });
     let user_key = row.get("user_id");
     let status = row.get("status");
     if key.is_empty() {
@@ -293,13 +356,18 @@ pub(super) async fn membership(env: &Env<'_>, row: &Row<'_>) -> Result<bool, Job
             .warning(env, format!("User {user_key} didn't exist for group user"))
             .await;
     };
-    let group:Option<(i64,String,i64)>=sqlx::query_as("SELECT id,context_type,context_id FROM groups WHERE root_account_id=$1 AND sis_source_id=$2 AND NOT non_collaborative")
-        .bind(row.root).bind(key).fetch_optional(env.pool).await?;
+    let group:Option<(i64,String,i64)>=sqlx::query_as("SELECT id,context_type,context_id FROM groups WHERE root_account_id=$1 AND sis_source_id=$2 AND non_collaborative=$3")
+        .bind(row.root).bind(key).bind(tag).fetch_optional(env.pool).await?;
     let Some((id, kind, ctx)) = group else {
         return row
             .warning(env, format!("Group {key} didn't exist for group user"))
             .await;
     };
+    if tag && let Some(id) = tags_disabled(env, ctx).await? {
+        return row
+            .warning(env, format!("Differentiation Tags are not enabled for Account {id}."))
+            .await;
+    }
     if kind=="Course" && !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM enrollments WHERE course_id=$1 AND user_id=$2 AND type<>'StudentViewEnrollment' AND workflow_state<>'deleted')")
         .bind(ctx).bind(user).fetch_one(env.pool).await?{
         return row.warning(env,format!("User {user_key} doesn't have an enrollment in the course of group {key}.")).await;

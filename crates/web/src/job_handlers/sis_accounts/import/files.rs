@@ -23,12 +23,23 @@ pub(super) fn entries(name: &str, bytes: Vec<u8>) -> Result<Vec<(String, Vec<u8>
     if !name.to_lowercase().ends_with(".zip") {
         return Ok(vec![(name.to_owned(), bytes)]);
     }
+    // CanvasUnzip.default_limits counts the whole archive, including files
+    // that will be skipped by SIS header detection.
+    let mut remaining = (bytes.len() as u64).saturating_mul(100).min(50 << 30);
+    let mut files = 0usize;
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(err)?;
     let mut output = Vec::new();
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(err)?;
         if entry.is_dir() || entry.is_symlink() {
             continue;
+        }
+        files += 1;
+        if files > 100_000 {
+            return Err(JobError::new("CanvasUnzip::FileLimitExceeded"));
+        }
+        if entry.size() > remaining {
+            return Err(JobError::new("CanvasUnzip::SizeLimitExceeded"));
         }
         let Some(path) = entry.enclosed_name() else { continue };
         let name = path.to_string_lossy().into_owned();
@@ -41,7 +52,14 @@ pub(super) fn entries(name: &str, bytes: Vec<u8>) -> Result<Vec<(String, Vec<u8>
             continue;
         }
         let mut contents = Vec::new();
-        entry.read_to_end(&mut contents).map_err(err)?;
+        entry
+            .by_ref()
+            .take(remaining + 1)
+            .read_to_end(&mut contents)
+            .map_err(err)?;
+        remaining = remaining
+            .checked_sub(contents.len() as u64)
+            .ok_or_else(|| JobError::new("CanvasUnzip::SizeLimitExceeded"))?;
         output.push((name, contents));
     }
     output.sort_by(|a, b| a.0.cmp(&b.0));
@@ -88,13 +106,14 @@ impl Batch {
         mut downloads: Option<&mut Vec<V>>,
     ) -> Result<Vec<Input>, JobError> {
         let mut files = vec![];
+        let institutional = tags::enabled(env, self.root).await?;
         for (mut name, bytes) in entries {
             if !name.to_lowercase().ends_with(".csv") {
                 self.error(env, Some(&name), "Skipping unknown file type", false)
                     .await?;
                 continue;
             }
-            let mut file = match File::parse(&bytes, false) {
+            let mut file = match File::parse(&bytes, institutional) {
                 Ok(Some(file)) => file,
                 Ok(None) => continue,
                 Err(message) => {

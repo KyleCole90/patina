@@ -6,7 +6,7 @@ use canvas_web_core::{
     ctx::{Clock, Ctx},
 };
 
-fn field<'a>(object: &'a R, name: &str) -> Option<&'a R> {
+pub(super) fn field<'a>(object: &'a R, name: &str) -> Option<&'a R> {
     let pairs = match object {
         R::Object { ivars, .. } => ivars,
         R::HashWithIndifferentAccess(pairs) | R::Hash(pairs) => pairs,
