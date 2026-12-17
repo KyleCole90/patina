@@ -4183,7 +4183,39 @@ async fn learning_outcomes_find_groups(req: &GqlRequest, apollo: bool) -> Outcom
 // 6. SearchGroupOutcomesQuery (65 reqs) & GroupDetailWithSearchQuery (4 reqs)
 // ============================================================================
 
-fn map_canvas_pg_locale(locale: &str) -> Option<&'static str> {
+pub(super) fn link_can_destroy(
+    r: &gio::SearchOutcomeLinkRow,
+    link_counts: &HashMap<(String, i64, i64), i64>,
+    alignments: &[(i64, String, i64)],
+) -> bool {
+    let count = link_counts
+        .get(&(
+            r.tag_context_type.clone(),
+            r.tag_context_id,
+            r.outcome_id,
+        ))
+        .copied()
+        .unwrap_or(0);
+    if count > 1 {
+        true
+    } else {
+        let native = r.outcome_context_type.as_deref()
+            == Some(r.tag_context_type.as_str())
+            && r.outcome_context_id == Some(r.tag_context_id);
+        let has_alignment = if native {
+            alignments.iter().any(|(oid, _, _)| *oid == r.outcome_id)
+        } else {
+            alignments.iter().any(|(oid, ct, cid)| {
+                *oid == r.outcome_id
+                    && ct == &r.tag_context_type
+                    && *cid == r.tag_context_id
+            })
+        };
+        !has_alignment
+    }
+}
+
+pub(super) fn map_canvas_pg_locale(locale: &str) -> Option<&'static str> {
     match locale {
         "ar" => Some("arabic"),
         "ca" | "es" => Some("spanish"),
@@ -4697,33 +4729,7 @@ async fn search_group_outcomes(req: &GqlRequest, apollo: bool, is_detail_query: 
                 }
                 _ => false,
             };
-            let can_destroy = {
-                let count = link_counts
-                    .get(&(
-                        r.tag_context_type.clone(),
-                        r.tag_context_id,
-                        r.outcome_id,
-                    ))
-                    .copied()
-                    .unwrap_or(0);
-                if count > 1 {
-                    true
-                } else {
-                    let native = r.outcome_context_type.as_deref()
-                        == Some(r.tag_context_type.as_str())
-                        && r.outcome_context_id == Some(r.tag_context_id);
-                    let has_alignment = if native {
-                        alignments.iter().any(|(oid, _, _)| *oid == r.outcome_id)
-                    } else {
-                        alignments.iter().any(|(oid, ct, cid)| {
-                            *oid == r.outcome_id
-                                && ct == &r.tag_context_type
-                                && *cid == r.tag_context_id
-                        })
-                    };
-                    !has_alignment
-                }
-            };
+            let can_destroy = link_can_destroy(r, &link_counts, &alignments);
             let can_unlink = can_manage_tag && can_destroy;
 
             let mut em = Map::new();

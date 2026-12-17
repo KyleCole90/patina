@@ -729,6 +729,8 @@ pub struct DirectAlignmentRow {
 
 #[derive(Clone, Debug, FromRow)]
 pub struct OutcomeAlignmentRow {
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
     pub id: i64,
     pub alignment_type: String,
     pub learning_outcome_id: i64,
@@ -755,6 +757,16 @@ pub async fn all_outcome_alignments(
     outcome_ids: &[i64],
     external: &[(i64, i64)],
 ) -> Result<Vec<OutcomeAlignmentRow>, sqlx::Error> {
+    outcome_alignments_in(pool, "Course", course_id, outcome_ids, external).await
+}
+
+pub async fn outcome_alignments_in(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    outcome_ids: &[i64],
+    external: &[(i64, i64)],
+) -> Result<Vec<OutcomeAlignmentRow>, sqlx::Error> {
     if outcome_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -766,18 +778,18 @@ pub async fn all_outcome_alignments(
            FROM public.assignments a
            LEFT JOIN public.discussion_topics dt ON dt.assignment_id = a.id AND dt.root_topic_id IS NULL
            LEFT JOIN public.quizzes q ON q.assignment_id = a.id
-           WHERE a.context_type = 'Course' AND a.context_id = $1 AND a.type = 'Assignment'
+           WHERE a.context_type = $5 AND a.context_id = $1 AND a.type = 'Assignment'
              AND a.workflow_state <> 'deleted'),
          mods AS (
            SELECT cm.id AS module_id, cm.name AS module_name, cm.workflow_state AS module_workflow_state,
                   mt.content_id AS assignment_content_id, mt.content_type AS assignment_content_type
            FROM public.context_modules cm
            JOIN public.content_tags mt ON mt.context_module_id = cm.id
-           WHERE cm.context_type = 'Course' AND cm.context_id = $1 AND cm.workflow_state <> 'deleted'
+           WHERE cm.context_type = $5 AND cm.context_id = $1 AND cm.workflow_state <> 'deleted'
              AND mt.workflow_state <> 'deleted'),
          direct AS (
            SELECT ct.id, 'direct'::text AS alignment_type, ct.learning_outcome_id, ct.content_id,
-                  ct.content_type, ct.context_id, ct.context_type,
+                  ct.content_type, ct.context_id, ct.context_type, ct.created_at, ct.updated_at,
                   CASE
                     WHEN ct.content_type = 'AssessmentQuestionBank' THEN qb.title
                     WHEN ct.content_type = 'Rubric' THEN r.title
@@ -793,27 +805,27 @@ pub async fn all_outcome_alignments(
                           OR (asg.discussion_id = mods.assignment_content_id AND mods.assignment_content_type = 'DiscussionTopic')
                           OR (asg.assignment_id = mods.assignment_content_id AND mods.assignment_content_type = 'Assignment')
            WHERE ct.tag_type = 'learning_outcome' AND ct.workflow_state <> 'deleted'
-             AND ct.context_type = 'Course' AND ct.context_id = $1
+             AND ct.context_type = $5 AND ct.context_id = $1
              AND ct.learning_outcome_id = ANY($2)
              AND ct.content_type IN ('Rubric', 'Assignment', 'AssessmentQuestionBank')
          ),
          indirect AS (
            SELECT DISTINCT a.id, 'indirect'::text AS alignment_type, ct.learning_outcome_id, a.id AS content_id,
-                  'Assignment'::text AS content_type, a.context_id, a.context_type, q.title AS title,
+                  'Assignment'::text AS content_type, a.context_id, a.context_type, a.created_at, a.updated_at, q.title AS title,
                   a.id AS assignment_id, a.submission_types AS assignment_submission_types,
                   a.workflow_state AS assignment_workflow_state, NULL::bigint AS discussion_id, q.id AS quiz_id,
                   mods.module_id, mods.module_name, mods.module_workflow_state
            FROM public.content_tags ct
            JOIN public.assessment_question_banks b ON b.id = ct.content_id AND b.workflow_state <> 'deleted'
-             AND b.context_type = 'Course' AND b.context_id = $1
+             AND b.context_type = $5 AND b.context_id = $1
            JOIN public.assessment_questions aq ON aq.assessment_question_bank_id = b.id AND aq.workflow_state <> 'deleted'
            JOIN public.quiz_questions qq ON qq.assessment_question_id = aq.id AND qq.workflow_state <> 'deleted'
            JOIN public.quizzes q ON q.id = qq.quiz_id AND q.workflow_state <> 'deleted'
            JOIN public.assignments a ON a.id = q.assignment_id AND a.workflow_state <> 'deleted'
-             AND a.context_type = 'Course' AND a.context_id = $1 AND a.type = 'Assignment'
+             AND a.context_type = $5 AND a.context_id = $1 AND a.type = 'Assignment'
            LEFT JOIN mods ON q.id = mods.assignment_content_id AND mods.assignment_content_type = 'Quizzes::Quiz'
            WHERE ct.tag_type = 'learning_outcome' AND ct.workflow_state <> 'deleted'
-             AND ct.context_type = 'Course' AND ct.context_id = $1
+             AND ct.context_type = $5 AND ct.context_id = $1
              AND ct.content_type = 'AssessmentQuestionBank'
              AND ct.learning_outcome_id = ANY($2)
          )
@@ -821,19 +833,20 @@ pub async fn all_outcome_alignments(
          UNION
          SELECT * FROM indirect
          UNION
-         SELECT a.id, 'external', os.outcome_id, a.id, 'Assignment', a.context_id, a.context_type,
+         SELECT a.id, 'external', os.outcome_id, a.id, 'Assignment', a.context_id, a.context_type, a.created_at, a.updated_at,
                 a.title, a.id, a.submission_types, a.workflow_state, NULL, NULL,
                 mods.module_id, mods.module_name, mods.module_workflow_state
          FROM unnest($3::bigint[], $4::bigint[]) os(outcome_id, quiz_id)
          JOIN public.assignments a ON a.id = os.quiz_id
          LEFT JOIN mods ON mods.assignment_content_id = a.id AND mods.assignment_content_type = 'Assignment'
-         WHERE a.context_type = 'Course' AND a.context_id = $1 AND a.type = 'Assignment'
+         WHERE a.context_type = $5 AND a.context_id = $1 AND a.type = 'Assignment'
            AND a.workflow_state <> 'deleted'",
     )
-    .bind(course_id)
+    .bind(context_id)
     .bind(outcome_ids)
     .bind(outcomes)
     .bind(quizzes)
+    .bind(context_type)
     .fetch_all(pool)
     .await
 }
@@ -943,16 +956,21 @@ pub async fn direct_alignments(
 /// Outcome ids with an alignment tag of any supported type in the course, and
 /// whether any of them is a question bank alignment.
 pub async fn course_aligned_outcome_ids(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, bool)>, sqlx::Error> {
+    aligned_outcome_ids(pool, "Course", course_id).await
+}
+
+pub async fn aligned_outcome_ids(pool: &PgPool, kind: &str, id: i64) -> Result<Vec<(i64, bool)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT learning_outcome_id, BOOL_OR(content_type = 'AssessmentQuestionBank')
          FROM public.content_tags
          WHERE tag_type = 'learning_outcome' AND workflow_state <> 'deleted'
-           AND context_type = 'Course' AND context_id = $1
+           AND context_type = $2 AND context_id = $1
            AND content_type IN ('Rubric', 'Assignment', 'AssessmentQuestionBank')
            AND learning_outcome_id IS NOT NULL
          GROUP BY learning_outcome_id",
     )
-    .bind(course_id)
+    .bind(id)
+    .bind(kind)
     .fetch_all(pool)
     .await
 }
@@ -1714,4 +1732,22 @@ pub async fn submission_originality_reports(
     .bind(submission_id)
     .fetch_all(pool)
     .await
+}
+
+
+#[derive(sqlx::FromRow)]
+pub struct FriendlyDescription {
+    pub id: i64,
+    pub context_type: String,
+    pub context_id: i64,
+    pub workflow_state: String,
+    pub description: String,
+    pub created_at: chrono::NaiveDateTime,
+    pub updated_at: chrono::NaiveDateTime,
+}
+
+pub async fn friendly_description(pool: &PgPool, id: i64) -> Result<Option<FriendlyDescription>, sqlx::Error> {
+    sqlx::query_as("SELECT id, context_type, context_id, workflow_state, description, created_at, updated_at
+        FROM outcome_friendly_descriptions WHERE id = $1")
+        .bind(id).fetch_optional(pool).await
 }

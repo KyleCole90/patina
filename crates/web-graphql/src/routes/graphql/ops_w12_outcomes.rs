@@ -343,12 +343,12 @@ fn prepared_opt(
 
 /// Resolved context for an outcome or outcome group: `Account`, `Course`, `Global` (when
 /// `context_type`/`context_id` are nil or `LearningOutcomeGroup`), or `Missing` (dangling FK).
-enum LoadedCtx {
+pub(super) enum LoadedCtx {
     Found(ContextObj),
     Missing,
 }
 
-async fn load_ctx(
+pub(super) async fn load_ctx(
     req: &GqlRequest,
     context_type: Option<&str>,
     context_id: Option<i64>,
@@ -376,7 +376,7 @@ pub(super) async fn find_ctx(req: &GqlRequest, context_type: &str, id: i64) -> R
 
 /// `context.grants_right?(current_user, session, :manage_outcomes)` for Account/Course,
 /// or `Account.site_admin.grants_right?(current_user, session, :manage_global_outcomes)` for Global.
-async fn manage<'a>(req: &'a GqlRequest, ctx: &ContextObj) -> Result<(Perm<'a>, bool), Fallback> {
+pub(super) async fn manage<'a>(req: &'a GqlRequest, ctx: &ContextObj) -> Result<(Perm<'a>, bool), Fallback> {
     let me = Some(UserId(req.user_id));
     let mut perm =
         Perm::load(&req.call, scope_for_context(ctx, me), &OutcomesRubricsScope::default()).await?;
@@ -675,7 +675,7 @@ fn has_criterion(data: Option<&str>) -> bool {
     data.is_some_and(|d| d.contains("rubric_criterion"))
 }
 
-fn outcome_json(o: &LearningOutcomeRow, alms: bool) -> Result<Value, Fallback> {
+pub(super) fn outcome_json(o: &LearningOutcomeRow, alms: bool) -> Result<Value, Fallback> {
     let mut m = Map::new();
     m.insert("_id".into(), Value::String(o.id.to_string()));
     m.insert("title".into(), Value::String(o.short_description.clone()));

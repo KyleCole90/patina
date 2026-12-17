@@ -78,7 +78,7 @@ def mask(table, cols, row):
         # Object addresses vary across Ruby processes.
         for column in ("message", "data"):
             j = names.index(column)
-            fields[j] = re.sub(r"(#<Inbox::Entities::InboxSettings:)0x[0-9a-f]+", r"\1<address>", fields[j])
+            fields[j] = re.sub(r"(#<(?:Inbox::Entities::InboxSettings|ContentTag):)0x[0-9a-f]+", r"\1<address>", fields[j])
         i = names.index("data")
         fields[i] = re.sub(r"(\\n  hash: )-?\d+", r"\1<hash>", fields[i])
         fields[i] = re.sub(r"(\\nhostname: )[a-f0-9]+", r"\1<host>", fields[i])

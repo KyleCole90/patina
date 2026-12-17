@@ -1,6 +1,10 @@
 //! Scalar fields on object roots. Check the entire selection before
 //! loading anything, then reuse the same node permissions as projections.
 
+mod audit;
+mod grading_settings;
+mod learning;
+mod outcome_groups;
 mod objects;
 mod outcomes;
 mod preferences;
@@ -26,7 +30,21 @@ struct Root<'a> {
     id: String,
 }
 
+fn argument(req: &GqlRequest, op: &Op, value: &GValue) -> Option<Value> {
+    match value {
+        GValue::Variable(n) => req.variables.get(n.as_str())
+            .or(op.vars.get(n.as_str())?.1.as_ref()).cloned(),
+        _ => value.clone().into_json().ok(),
+    }
+}
+
 fn supported(kind: &str, field: &Sel) -> bool {
+    if kind == "LearningOutcomeGroup" {
+        return outcome_groups::supported(field);
+    }
+    if kind == "LearningOutcome" {
+        return learning::supported(field);
+    }
     if outcomes::supported(kind, field) || objects::supported(kind, field) {
         return true;
     }
@@ -45,6 +63,9 @@ fn supported(kind: &str, field: &Sel) -> bool {
 }
 
 fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<Root<'a>> {
+    if field.name == "auditLogs" && audit::supported(field) {
+        return Some(Root { field, kind: "AuditLogs".into(), id: String::new() });
+    }
     if field.name == "internalSettings"
         && field.args.is_empty()
         && field.sub
@@ -245,6 +266,9 @@ async fn resolve(
     errors: &mut Vec<Value>,
 ) -> Result<Value, Fallback> {
     let Root { field, kind, id } = root;
+    if kind == "AuditLogs" {
+        return audit::resolve(req, op, field, errors).await;
+    }
     if field.name == "internalSettings" {
         return settings::list(req, field).await;
     }
@@ -342,6 +366,12 @@ async fn resolve(
             let node = helpers::other_node(req, kind, id, false).await?;
             if node.is_null() {
                 return Ok(Value::Null);
+            }
+            if kind == "LearningOutcomeGroup" {
+                return outcome_groups::resolve(req, op, id, field, errors).await;
+            }
+            if kind == "LearningOutcome" {
+                return learning::resolve(req, op, id, field, errors).await;
             }
             if matches!(kind, "OutcomeProficiency" | "OutcomeCalculationMethod") {
                 return outcomes::resolve(req, op, kind, id, field).await;

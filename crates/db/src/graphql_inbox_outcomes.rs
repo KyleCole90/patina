@@ -308,6 +308,8 @@ pub async fn distinct_outcome_ids_in_groups(
 #[derive(Clone, Debug, FromRow)]
 pub struct SearchOutcomeLinkRow {
     pub tag_id: i64,
+    pub tag_created_at: NaiveDateTime,
+    pub tag_updated_at: NaiveDateTime,
     pub tag_context_id: i64,
     pub tag_context_type: String,
     pub group_id: i64,
@@ -369,7 +371,7 @@ pub async fn search_group_outcomes(
             return Ok(vec![]);
         }
         sqlx::query_as(
-            "SELECT ct.id AS tag_id, \
+            "SELECT ct.id AS tag_id, ct.created_at AS tag_created_at, ct.updated_at AS tag_updated_at, \
                     ct.context_id AS tag_context_id, \
                     ct.context_type AS tag_context_type, \
                     logs.id AS group_id, \
@@ -409,7 +411,7 @@ pub async fn search_group_outcomes(
         .await
     } else {
         sqlx::query_as(
-            "SELECT ct.id AS tag_id, \
+            "SELECT ct.id AS tag_id, ct.created_at AS tag_created_at, ct.updated_at AS tag_updated_at, \
                     ct.context_id AS tag_context_id, \
                     ct.context_type AS tag_context_type, \
                     logs.id AS group_id, \

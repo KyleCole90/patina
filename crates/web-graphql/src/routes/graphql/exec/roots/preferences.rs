@@ -38,11 +38,43 @@ fn shape(field: &Sel) -> bool {
                 "institutionalTag" | "institutionalTagCategory" | "institutionalTagAssociation" => {
                     super::tags::supported(c)
                 }
+                "learningOutcomeGroup" => {
+                    c.sub && c.children.iter().all(super::outcome_groups::supported)
+                }
                 "allocationRules" | "allocationErrors" => shape(c),
                 "assessor" | "assessee" => {
                     shape(c)
                         && c.children.iter().all(|s| {
                             matches!(s.name.as_str(), "__typename" | "_id" | "id" | "name")
+                        })
+                }
+                "standardGradeStatus" => shape(c),
+                "postPolicy" => {
+                    c.sub
+                        && c.children.iter().all(|k| {
+                            k.args.is_empty()
+                                && match k.name.as_str() {
+                                    "assignment" => k.sub,
+                                    "course" => {
+                                        shape(k)
+                                            && k.children.iter().all(|x| {
+                                                matches!(
+                                                    x.name.as_str(),
+                                                    "__typename" | "id" | "_id" | "name"
+                                                )
+                                            })
+                                    }
+                                    _ => !k.sub,
+                                }
+                        })
+                }
+                "submission" if field.name == "updateSubmissionSticker" => {
+                    shape(c)
+                        && c.children.iter().all(|k| {
+                            matches!(
+                                k.name.as_str(),
+                                "__typename" | "id" | "_id" | "sticker" | "anonymousId"
+                            )
                         })
                 }
                 "submission" => c.sub,
@@ -79,6 +111,22 @@ fn shape(field: &Sel) -> bool {
 
 fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
     let (ty, args): (&str, &[(&str, &str)]) = match field.name.as_str() {
+        "upsertStandardGradeStatus" => (
+            "UpsertStandardGradeStatusInput!",
+            &[("id", "ID"), ("color", "String!"), ("name", "String!")],
+        ),
+        "setCoursePostPolicy" => (
+            "SetCoursePostPolicyInput!",
+            &[("courseId", "ID!"), ("postManually", "Boolean!")],
+        ),
+        "updateSubmissionSticker" => (
+            "UpdateSubmissionStickerInput!",
+            &[
+                ("assignmentId", "ID!"),
+                ("anonymousId", "ID!"),
+                ("sticker", "Sticker"),
+            ],
+        ),
         "createAllocationRule" | "updateAllocationRule" => {
             let (ty, id) = if field.name == "createAllocationRule" {
                 ("CreateAllocationRuleInput!", "assignmentId")
@@ -138,6 +186,16 @@ fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
         "deleteOutcomeCalculationMethod" => {
             ("DeleteOutcomeCalculationMethodInput!", &[("id", "ID!")])
         }
+        "updateLearningOutcomeGroup" => (
+            "UpdateLearningOutcomeGroupInput!",
+            &[
+                ("id", "ID!"),
+                ("description", "String"),
+                ("parentOutcomeGroupId", "ID"),
+                ("title", "String"),
+                ("vendorGuid", "String"),
+            ],
+        ),
         "deleteSubmissionDraft" => ("DeleteSubmissionDraftInput!", &[("submissionId", "ID!")]),
         "updateSubmissionStudentEnteredScore" => (
             "UpdateSubmissionStudentEnteredScoreInput!",
@@ -192,6 +250,12 @@ fn prepare_input(
     let GValue::Object(obj) = input else {
         return settings::input_value(op, vars, input, ty);
     };
+    if obj
+        .keys()
+        .any(|key| !args.iter().any(|(name, _)| *name == key.as_str()))
+    {
+        return None;
+    }
     let mut fields = Map::new();
     for &(key, ty) in args {
         if let Some(v) = obj.get(key) {
@@ -203,12 +267,21 @@ fn prepare_input(
             } else {
                 settings::input_value(op, vars, v, ty)?
             };
+            // A missing nullable variable leaves its input member absent.
+            // Explicit null, including a null default, is a supplied value.
+            if !ty.ends_with('!')
+                && let GValue::Variable(name) = v
+                && !vars.contains_key(name.as_str())
+                && op.vars.get(name.as_str())?.1.is_none()
+            {
+                continue;
+            }
             fields.insert(key.into(), val);
         } else if ty.ends_with('!') {
             return None;
         }
     }
-    (fields.len() == obj.len()).then_some(Value::Object(fields))
+    Some(Value::Object(fields))
 }
 
 pub(super) async fn execute(req: &GqlRequest, op: &Op) -> Option<Outcome> {
@@ -251,6 +324,30 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
         json!({"__typename":super::super::field_type("Mutation",&field.name),"errors":null});
     let mut saved_scale = None;
     match field.name.as_str() {
+        "upsertStandardGradeStatus" => {
+            if let Err(response) =
+                super::grading_settings::standard(req, field, &input, &mut payload).await
+            {
+                return response;
+            }
+        }
+        "setCoursePostPolicy" => {
+            if let Err(response) =
+                super::grading_settings::policy(req, field, &input, &mut payload).await
+            {
+                return response;
+            }
+        }
+        "updateSubmissionSticker" => {
+            if let Err(response) =
+                super::grading_settings::sticker(req, field, &input, &mut payload).await
+            {
+                return response;
+            }
+        }
+        "updateLearningOutcomeGroup" => {
+            return super::outcome_groups::update(req, op, field, &input, payload).await;
+        }
         "createAllocationRule" | "updateAllocationRule" | "deleteAllocationRule" => {
             let action = field.name.trim_end_matches("AllocationRule");
             return super::super::super::ops_w12_writes::allocation_rule(

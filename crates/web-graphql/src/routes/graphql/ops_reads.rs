@@ -3222,60 +3222,8 @@ async fn search_outcome_alignments(req: &GqlRequest) -> Outcome {
         let alignments = if !show_alignments {
             Value::Null
         } else {
-            let mut list = by_outcome.remove(&r.outcome_id).unwrap_or_default();
-            // `all_alignments.sort_by { |a| a[:alignment_type] }` ("direct" before "indirect"),
-            // deduplicated by `(content_type, content_id, module_id)`, then sorted by title.
-            list.sort_by(|x, y| x.alignment_type.cmp(&y.alignment_type).then(x.id.cmp(&y.id)));
-            let mut seen = HashSet::new();
-            let mut deduped = Vec::with_capacity(list.len());
-            for a in list {
-                let art = (a.content_type.clone(), a.content_id, a.module_id);
-                if seen.insert(art) {
-                    deduped.push(a);
-                }
-            }
-            deduped.sort_by(|x, y| x.title.as_deref().unwrap_or("").cmp(y.title.as_deref().unwrap_or("")));
-            let vals: Vec<Value> = deduped
-                .iter()
-                .map(|a| {
-                    let base = format!("/{}s/{}", a.context_type.to_ascii_lowercase(), a.context_id);
-                    let url = match a.content_type.as_str() {
-                        "Rubric" => format!("{base}/rubrics/{}", a.content_id),
-                        "Assignment" => format!("{base}/assignments/{}", a.content_id),
-                        "AssessmentQuestionBank" => format!("{base}/question_banks/{}", a.content_id),
-                        _ => base.clone(),
-                    };
-                    let (id, items, count) = alignment_details(a, &external);
-                    let act = if a.quiz_id.is_some() {
-                        Some("quiz")
-                    } else if a.discussion_id.is_some() {
-                        Some("discussion")
-                    } else if a.assignment_id.is_some() && a.assignment_submission_types.as_deref() == Some("external_tool") {
-                        Some("new_quiz")
-                    } else if a.assignment_id.is_some() {
-                        Some("assignment")
-                    } else {
-                        None
-                    };
-                    obj(
-                        vec![
-                            ("_id", Value::String(id)),
-                            ("title", str_val(a.title.as_deref())),
-                            ("contentType", Value::String(a.content_type.clone())),
-                            ("assignmentContentType", str_val(act)),
-                            ("assignmentWorkflowState", str_val(a.assignment_workflow_state.as_deref())),
-                            ("url", Value::String(url)),
-                            ("moduleName", str_val(a.module_name.as_deref())),
-                            ("moduleUrl", a.module_id.map(|m| Value::String(format!("{base}/modules/{m}"))).unwrap_or(Value::Null)),
-                            ("moduleWorkflowState", str_val(a.module_workflow_state.as_deref())),
-                            ("quizItems", items),
-                            ("alignmentsCount", json!(count)),
-                        ],
-                        "OutcomeAlignment",
-                    )
-                })
-                .collect();
-            Value::Array(vals)
+            let list = by_outcome.remove(&r.outcome_id).unwrap_or_default();
+            alignment_values(list, &external, false)
         };
         let node = obj(
             vec![
@@ -3309,7 +3257,90 @@ async fn search_outcome_alignments(req: &GqlRequest) -> Outcome {
     Ok(req.call.json(data_response(data)))
 }
 
-async fn external_alignments(
+pub(super) async fn outcome_alignments(
+    req: &GqlRequest, context: &str, id: i64, root: i64, outcome_id: i64,
+) -> Result<Value, Fallback> {
+    let external = if context == "Course" {
+        external_alignments(req, id, root).await?
+    } else {
+        Vec::new()
+    };
+    let quizzes: Vec<_> = outcomes_service::external_quiz_ids(&external, outcome_id)
+        .into_iter().map(|id| (outcome_id, id)).collect();
+    let rows = rdb::outcome_alignments_in(req.call.ctx.app.db.default_pool(), context, id, &[outcome_id], &quizzes)
+        .await.map_err(db_err)?;
+    Ok(alignment_values(rows, &external, true))
+}
+
+fn alignment_values(
+    mut list: Vec<rdb::OutcomeAlignmentRow>, external: &[(String, Vec<Value>)], include_ids: bool,
+) -> Value {
+    // `all_alignments.sort_by { |a| a[:alignment_type] }` ("direct" before "indirect"),
+    // deduplicated by `(content_type, content_id, module_id)`, then sorted by title.
+    list.sort_by(|x, y| x.alignment_type.cmp(&y.alignment_type).then(x.id.cmp(&y.id)));
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::with_capacity(list.len());
+    for a in list {
+        let art = (a.content_type.clone(), a.content_id, a.module_id);
+        if seen.insert(art) {
+            deduped.push(a);
+        }
+    }
+    deduped.sort_by(|x, y| x.title.as_deref().unwrap_or("").cmp(y.title.as_deref().unwrap_or("")));
+    let vals: Vec<Value> = deduped
+        .iter()
+        .map(|a| {
+            let base = format!("/{}s/{}", a.context_type.to_ascii_lowercase(), a.context_id);
+            let url = match a.content_type.as_str() {
+                "Rubric" => format!("{base}/rubrics/{}", a.content_id),
+                "Assignment" => format!("{base}/assignments/{}", a.content_id),
+                "AssessmentQuestionBank" => format!("{base}/question_banks/{}", a.content_id),
+                _ => base.clone(),
+            };
+            let (id, items, count) = alignment_details(a, external);
+            let act = if a.quiz_id.is_some() {
+                Some("quiz")
+            } else if a.discussion_id.is_some() {
+                Some("discussion")
+            } else if a.assignment_id.is_some() && a.assignment_submission_types.as_deref() == Some("external_tool") {
+                Some("new_quiz")
+            } else if a.assignment_id.is_some() {
+                Some("assignment")
+            } else {
+                None
+            };
+            let mut row = obj(
+                vec![
+                    ("_id", Value::String(id)),
+                    ("title", str_val(a.title.as_deref())),
+                    ("contentType", Value::String(a.content_type.clone())),
+                    ("assignmentContentType", str_val(act)),
+                    ("assignmentWorkflowState", str_val(a.assignment_workflow_state.as_deref())),
+                    ("url", Value::String(url)),
+                    ("moduleName", str_val(a.module_name.as_deref())),
+                    ("moduleUrl", a.module_id.map(|m| Value::String(format!("{base}/modules/{m}"))).unwrap_or(Value::Null)),
+                    ("moduleWorkflowState", str_val(a.module_workflow_state.as_deref())),
+                    ("quizItems", items),
+                    ("alignmentsCount", json!(count)),
+                ],
+                "OutcomeAlignment",
+            );
+            if include_ids {
+                row["createdAt"] = json!(super::helpers::iso8601(a.created_at));
+                row["updatedAt"] = json!(super::helpers::iso8601(a.updated_at));
+                row["contentId"] = json!(a.content_id.to_string());
+                row["contextId"] = json!(a.context_id.to_string());
+                row["contextType"] = json!(a.context_type);
+                row["learningOutcomeId"] = json!(a.learning_outcome_id.to_string());
+                row["moduleId"] = json!(a.module_id.map(|m| m.to_string()));
+            }
+            row
+        })
+        .collect();
+    Value::Array(vals)
+}
+
+pub(super) async fn external_alignments(
     req: &GqlRequest,
     course_id: i64,
     root_id: i64,

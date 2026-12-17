@@ -153,9 +153,23 @@ fn prepare(op: &Op, field: &Sel, vars: &Map<String, Value>) -> Option<Change> {
 
 pub(super) fn failure(req: &GqlRequest, field: &Sel, message: &str) -> Outcome {
     let error = json!({"message":message, "locations":[{"line":field.pos.line,"column":field.pos.column}], "path":[field.key]});
-    Ok(req
-        .call
-        .json(json!({"errors":[error], "data":{(field.key.clone()):null}})))
+    // The failure nulls only this field. Sibling root type selections
+    // still resolve, including aliases and expanded fragments.
+    let mut data = Map::new();
+    if req.raw_query.contains("__typename")
+        && let Ok(doc) = async_graphql_parser::parse_query(&req.raw_query)
+        && let Some(op) = super::super::flatten_op(&doc, None, &req.variables)
+    {
+        for root in op.root {
+            if root.name == "__typename" {
+                data.insert(root.key, json!(root.scope));
+            } else if root.key == field.key {
+                data.insert(root.key, Value::Null);
+            }
+        }
+    }
+    data.insert(field.key.clone(), Value::Null);
+    Ok(req.call.json(json!({"errors":[error], "data":data})))
 }
 
 pub(super) async fn execute(req: &GqlRequest, op: &Op) -> Option<Outcome> {

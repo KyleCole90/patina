@@ -5,6 +5,7 @@
 
 use chrono::NaiveDateTime;
 use sqlx::{FromRow, PgConnection, PgPool};
+pub mod grading_settings;
 pub mod tags;
 
 #[derive(Clone, Debug, FromRow)]

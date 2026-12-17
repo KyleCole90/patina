@@ -239,7 +239,7 @@ async fn context_input<'a>(
     Ok((name, key))
 }
 
-fn record_input(
+pub(super) fn record_input(
     req: &GqlRequest,
     field: &Sel,
     input: &Value,
