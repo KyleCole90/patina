@@ -244,6 +244,19 @@ pub async fn postable_submission_ids_filtered(
     graded_only: bool,
     sections: Option<&[i64]>,
 ) -> Result<Vec<i64>, Error> {
+    posting_submission_ids(pool, assignment_id, course_id, graded_only, sections, None, None).await
+}
+
+/// Restrict the student enrollments before queuing a grade visibility change.
+pub async fn posting_submission_ids(
+    pool: &PgPool,
+    assignment_id: i64,
+    course_id: i64,
+    graded_only: bool,
+    sections: Option<&[i64]>,
+    only: Option<&[i64]>,
+    skip: Option<&[i64]>,
+) -> Result<Vec<i64>, Error> {
     let mut sql = String::from(
         "SELECT submissions.id FROM submissions \
          INNER JOIN users ON users.id = submissions.user_id \
@@ -262,18 +275,17 @@ pub async fn postable_submission_ids_filtered(
                         WHERE sc.submission_id = submissions.id AND sc.hidden = true AND sc.draft = false))",
         );
     }
-    if let Some(secs) = sections {
-        sql.push_str(" AND enrollments.course_section_id = ANY($3)");
-        return sqlx::query_scalar(&sql)
-            .bind(assignment_id)
-            .bind(course_id)
-            .bind(secs)
-            .fetch_all(pool)
-            .await;
-    }
+    sql.push_str(
+        " AND ($3::bigint[] IS NULL OR enrollments.course_section_id = ANY($3))
+          AND ($4::bigint[] IS NULL OR enrollments.user_id = ANY($4))
+          AND ($5::bigint[] IS NULL OR enrollments.user_id <> ALL($5))",
+    );
     sqlx::query_scalar(&sql)
         .bind(assignment_id)
         .bind(course_id)
+        .bind(sections)
+        .bind(only)
+        .bind(skip)
         .fetch_all(pool)
         .await
 }
