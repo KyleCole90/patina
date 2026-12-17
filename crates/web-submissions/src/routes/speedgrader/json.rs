@@ -1184,29 +1184,6 @@ fn submission_base_json(
     m
 }
 
-fn parse_sub_attachment_ids(att_id: Option<i64>, att_ids: Option<&str>) -> Vec<i64> {
-    let mut out = Vec::new();
-    if let Some(raw) = att_ids {
-        for part in raw.split(',') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(id) = trimmed.parse::<i64>() {
-                if id != 0 && !out.contains(&id) {
-                    out.push(id);
-                }
-            }
-        }
-    }
-    if let Some(id) = att_id {
-        if id != 0 && !out.contains(&id) {
-            out.push(id);
-        }
-    }
-    out
-}
-
 fn att_currently_locked(att: &db::SgAttachmentRow, now: NaiveDateTime) -> bool {
     att.locked.unwrap_or(false)
         || att.lock_at.is_some_and(|t| now > t)
@@ -1241,20 +1218,7 @@ fn sg_versioned_attachments_json(
         let Some(att) = attachments_by_id.get(&aid) else {
             continue;
         };
-        let allowed = match att.context_type.as_deref() {
-            Some("User") => att.context_id == Some(vsub.user_id) || att.user_id == Some(vsub.user_id),
-            Some("Group") => {
-                att.context_id.is_some_and(|gid| {
-                    vsub.group_id == Some(gid) || user_groups.contains(&(vsub.user_id, gid))
-                })
-            }
-            Some("Assignment") => {
-                att.context_id == Some(a.id)
-                    && att.file_state.as_deref().unwrap_or("available") == "available"
-            }
-            _ => false,
-        };
-        if !allowed {
+        if !versioned_attachment_allowed(vsub, a.id, att, user_groups) {
             continue;
         }
         collected_att_ids.push(att.id);
