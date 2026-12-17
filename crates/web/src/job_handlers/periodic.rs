@@ -5,12 +5,20 @@ use canvas_jobs::worker::{Env, JobError};
 use canvas_web_core::routes::{courses::settings::resolve_inherited_bool, files::safe_domain};
 use chrono::TimeDelta;
 
+mod alerts;
+mod brand;
 mod deductions;
+mod feeds;
 mod garbage;
 mod providers;
 mod reminders;
 
 pub(super) const TAGS: &[&str] = &[
+    "Alerts::DelayedAlertSender.process",
+    "Alerts::DelayedAlertSender.evaluate_courses",
+    "BrandConfigReconciler.process",
+    "BrandConfigReconciler.process_account_async",
+    "ExternalFeedAggregator.process",
     "EnrollmentState.recalculate_expired_states",
     "AccessToken.send_expiration_reminders",
     "Attachments::GarbageCollector::ContentExportContextType.delete_content",
@@ -29,6 +37,15 @@ pub(super) async fn on_permanent_failure(_: &Env<'_>, _: &Call, _: &JobError) ->
 }
 
 pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
+    match call.tag.as_str() {
+        "Alerts::DelayedAlertSender.process" | "Alerts::DelayedAlertSender.evaluate_courses" => {
+            return alerts::run(env, call).await;
+        }
+        "BrandConfigReconciler.process" | "BrandConfigReconciler.process_account_async" => {
+            return brand::run(env, call).await;
+        }
+        _ => {}
+    }
     if !call.args.is_empty() {
         return Err(JobError::new(format!(
             "wrong number of arguments (given {}, expected 0)",
@@ -36,6 +53,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         )));
     }
     match call.tag.as_str() {
+        "ExternalFeedAggregator.process" => feeds::run(env, call).await,
         "MissingPolicyApplicator.apply_missing_deductions" => deductions::apply(env, call).await,
         "Attachments::GarbageCollector::ContentExportAndMigrationContextType.delete_content" => {
             garbage::collect(env, true).await
