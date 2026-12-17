@@ -276,6 +276,7 @@ version = "0.1.0"
 dependencies = [
  "canvas-core",
  "canvas-db",
+ "canvas-docs",
  "canvas-flags",
  "canvas-migrate",
  "canvas-web-core",
