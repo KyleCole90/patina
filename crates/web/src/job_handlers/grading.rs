@@ -37,7 +37,7 @@ mod state_callbacks;
 mod supplement;
 mod text;
 mod ticket;
-mod tii_outcome;
+pub(super) mod tii_outcome;
 mod tool_jobs;
 mod topic_callbacks;
 mod zipper;

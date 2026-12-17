@@ -69,6 +69,10 @@ fn node(parser: &mut Parser<'_>, event: EventData, anchors: &mut HashMap<String,
             let v = match tag.as_deref() {
                 None | Some("tag:yaml.org,2002:map" | "!ruby/hash:Hash") => R::Hash(fields),
                 Some("!ruby/hash:ActiveSupport::HashWithIndifferentAccess") => R::HashWithIndifferentAccess(fields),
+                Some("!ruby/struct") => R::Struct {
+                    class: String::new(),
+                    fields,
+                },
                 Some(t) if t.starts_with("!ruby/struct:") => R::Struct {
                     class: t[13..].into(),
                     fields,
@@ -87,4 +91,25 @@ fn node(parser: &mut Parser<'_>, event: EventData, anchors: &mut HashMap<String,
         anchors.insert(name, value.clone());
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_anonymous_ruby_struct() {
+        let doc = "--- !ruby/struct\nuuid: \"abc-123\"\nglobal_id: 42\n";
+        let v = decode_job(doc).expect("anonymous !ruby/struct should decode");
+        assert_eq!(
+            v,
+            R::Struct {
+                class: String::new(),
+                fields: vec![
+                    (R::Str("uuid".into()), R::Str("abc-123".into())),
+                    (R::Str("global_id".into()), R::Int(42)),
+                ],
+            }
+        );
+    }
 }

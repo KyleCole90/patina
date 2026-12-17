@@ -47,6 +47,7 @@ mod service_gates;
 mod tools_ctx;
 mod external_tools;
 pub use external_tools::upgrade_batch;
+pub use reg_services::create_registration_external_tool;
 mod feature_flags;
 mod finished;
 mod grade_passback;

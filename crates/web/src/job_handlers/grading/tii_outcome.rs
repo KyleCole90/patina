@@ -6,9 +6,10 @@ use canvas_core::{
     yaml::{self, Value as Y},
 };
 use canvas_db::{files_store as files, lti_rows, turnitin_rows};
+use canvas_jobs::queue::Strand;
 use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions, Sender};
-use canvas_web_core::{canvas_http, file_store, routes::lti::crypto};
-use chrono::{DateTime, TimeDelta};
+use canvas_web_core::{canvas_http, file_store, routes::lti::{crypto, tool_finder}};
+use chrono::{DateTime, NaiveDateTime, TimeDelta};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -26,6 +27,7 @@ struct Client {
     params: BTreeMap<String, String>,
     tool: lti_rows::ExternalToolRow,
     course: i64,
+    account: i64,
     root: i64,
     assignment: i64,
     user: i64,
@@ -39,8 +41,8 @@ impl Client {
         let tool = lti_rows::find_external_tool(pool, tool)
             .await?
             .ok_or_else(|| JobError::not_found("ContextExternalTool"))?;
-        let (course,title,root,context):(i64,String,i64,Option<String>)=sqlx::query_as(
-            "SELECT c.id,c.name,c.root_account_id,c.lti_context_id FROM courses c JOIN assignments a ON a.context_id=c.id WHERE a.id=$1"
+        let (course,title,account,root,context):(i64,String,i64,i64,Option<String>)=sqlx::query_as(
+            "SELECT c.id,c.name,c.account_id,c.root_account_id,c.lti_context_id FROM courses c JOIN assignments a ON a.context_id=c.id WHERE a.id=$1"
         ).bind(assignment).fetch_one(pool).await?;
         let shard = canvas_db::default_shard_id(pool).await?;
         let app = super::super::app();
@@ -83,6 +85,7 @@ impl Client {
             params,
             tool,
             course,
+            account,
             root,
             assignment,
             user,
@@ -359,7 +362,179 @@ async fn enqueue(
     Ok(())
 }
 
-pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
+fn parse_uploaded_at(raw: Option<&str>) -> Option<NaiveDateTime> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.naive_utc());
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f UTC",
+        "%Y-%m-%d %H:%M:%S UTC",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+    ] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(dt);
+        }
+    }
+    None
+}
+
+fn ruby_as_json(v: &R) -> R {
+    match v {
+        R::Symbol(s) => R::Str(s.clone()),
+        R::Array(items) => R::Array(items.iter().map(ruby_as_json).collect()),
+        R::Hash(entries) | R::HashWithIndifferentAccess(entries) => R::Hash(
+            entries
+                .iter()
+                .map(|(k, val)| {
+                    let key = match k {
+                        R::Symbol(s) | R::Str(s) => R::Str(s.clone()),
+                        R::Int(n) => R::Str(n.to_string()),
+                        other => ruby_as_json(other),
+                    };
+                    (key, ruby_as_json(val))
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+async fn find_lti_tool(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    account_id: i64,
+    assignment_id: i64,
+) -> Result<Option<i64>, JobError> {
+    let Some(tag) = turnitin_rows::assignment_external_tool_tag(pool, assignment_id).await? else {
+        return Ok(None);
+    };
+    if !matches!(tag.content_type.as_deref(), None | Some("ContextExternalTool")) {
+        return Ok(None);
+    }
+    let contexts = tool_finder::course_contexts(pool, course_id, account_id)
+        .await
+        .map_err(|e| JobError::new(format!("{e:?}")))?;
+    let ranked = tool_finder::potential_matching_tools(pool, &contexts, false, tag.content_id, None)
+        .await
+        .map_err(|e| JobError::new(format!("{e:?}")))?;
+    if let Some(cid) = tag.content_id {
+        if let Some(r) = ranked.iter().find(|r| r.tool.id == cid) {
+            if r.tool.workflow_state != "deleted" && r.tool.lti_version == "1.3" {
+                return Ok(Some(r.tool.id));
+            }
+        }
+    }
+    let active: Vec<tool_finder::Ranked> = ranked
+        .into_iter()
+        .filter(|r| r.tool.workflow_state != "deleted")
+        .collect();
+    if let Some(url) = tag.url.as_deref().filter(|u| !u.is_empty()) {
+        match tool_finder::find_matching_tool(url, &active) {
+            tool_finder::Match::Tool(t) => return Ok(Some(t.id)),
+            tool_finder::Match::Ambiguous => return Ok(active.first().map(|r| r.tool.id)),
+            tool_finder::Match::None => {}
+        }
+    }
+    Ok(None)
+}
+
+async fn retrieve_lti_tii_score(
+    env: &Env<'_>,
+    call: &Call,
+    client: &Client,
+    sub_id: i64,
+    td_raw: Option<&str>,
+) -> Result<(), JobError> {
+    let Some(tool_id) =
+        find_lti_tool(env.pool, client.course, client.account, client.assignment).await?
+    else {
+        return Ok(());
+    };
+    let entries: Vec<(R, R)> = match td_raw.filter(|d| !d.trim().is_empty()) {
+        None => return Ok(()),
+        Some(raw) => match R::from(yaml::decode(raw).map_err(|e| JobError::new(e.ruby_message()))?) {
+            R::Hash(h) | R::HashWithIndifferentAccess(h) => h,
+            _ => return Ok(()),
+        },
+    };
+    let mut conn = env.pool.acquire().await?;
+    let now = env.now();
+    let outcome_sym = R::Symbol("outcome_response".into());
+    for (k, v) in &entries {
+        let (R::Hash(h) | R::HashWithIndifferentAccess(h)) = v else {
+            continue;
+        };
+        let Some((_, outcome)) = h.iter().find(|(hk, _)| hk == &outcome_sym) else {
+            continue;
+        };
+        let asset_key = match k {
+            R::Str(s) | R::Symbol(s) => s.clone(),
+            _ => continue,
+        };
+        let s = |name: &str| R::Str(name.to_string());
+        let ivars = vec![
+            (
+                s("tool"),
+                R::ActiveRecord {
+                    class: "ContextExternalTool".into(),
+                    id: tool_id,
+                },
+            ),
+            (
+                s("assignment"),
+                R::ActiveRecord {
+                    class: "Assignment".into(),
+                    id: client.assignment,
+                },
+            ),
+            (
+                s("user"),
+                R::ActiveRecord {
+                    class: "User".into(),
+                    id: client.user,
+                },
+            ),
+            (s("outcomes_response_json"), ruby_as_json(outcome)),
+            (s("_turnitin_client"), R::Nil),
+        ];
+        let sender = if env.local {
+            Sender::SelfObject
+        } else {
+            Sender::Bypass
+        };
+        let job = RubyJob::PerformableMethod(
+            PerformableMethod::on_object(
+                "Turnitin::OutcomeResponseProcessor",
+                ivars,
+                "update_originality_data",
+            )
+            .arg(R::ActiveRecord {
+                class: "Submission".into(),
+                id: sub_id,
+            })
+            .arg(R::Str(asset_key))
+            .sender(sender),
+        );
+        let opts = RubyOptions {
+            run_at: Some(now),
+            strand: Strand::None,
+            max_attempts: 14,
+            shard_id: call.shard_id,
+            ..RubyOptions::default()
+        };
+        ruby::enqueue(&mut conn, &job, &opts, now)
+            .await
+            .map_err(|e| JobError::new(format!("{e:?}")))?;
+    }
+    Ok(())
+}
+
+pub(in crate::job_handlers) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     let client = Client::load(env, &call.receiver).await?;
     let response = field(&call.receiver, "outcomes_response_json").ok_or_else(invalid)?;
     let Some(R::Str(url)) = field(response, "outcomes_tool_placement_url") else {
@@ -396,6 +571,21 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         };
         return client.update(env, *id, asset, fields, false).await;
     }
+    let date = parse_uploaded_at(data["meta"]["date_uploaded"].as_str());
+    if call.method == "process" {
+        let lookup_ts = date.unwrap_or_else(|| env.now());
+        let existing: Option<(i64, Option<String>)> = sqlx::query_as(
+            "SELECT id, turnitin_data FROM submissions WHERE assignment_id=$1 AND user_id=$2 AND submitted_at=$3 LIMIT 1",
+        )
+        .bind(client.assignment)
+        .bind(client.user)
+        .bind(lookup_ts)
+        .fetch_optional(env.pool)
+        .await?;
+        if let Some((sub_id, td_raw)) = existing {
+            return retrieve_lti_tii_score(env, call, &client, sub_id, td_raw.as_deref()).await;
+        }
+    }
     let download = client
         .post(
             env,
@@ -404,10 +594,6 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                 .ok_or_else(invalid)?,
         )
         .await?;
-    let date = data["meta"]["date_uploaded"]
-        .as_str()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.naive_utc());
     let name = download
         .header("content-disposition")
         .and_then(|s| s.split_once("filename="))

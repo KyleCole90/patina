@@ -7,9 +7,13 @@ mod fixup_media;
 mod http;
 mod kaltura;
 mod links;
+mod pine_and_hooks;
+mod populate_root_account;
+mod populate_root_account_meta;
 mod smart_search;
 mod support_fixers;
 mod tags;
+mod tii_migration;
 mod youtube;
 
 use super::Call;
@@ -68,6 +72,21 @@ pub(super) const TAGS: &[&str] = &[
     "SupportHelpers::Tii::StuckInPendingFixer#monitor_and_fix",
     "SupportHelpers::Tii::ExpiredAccountFixer#monitor_and_fix",
     "SupportHelpers::Tii::LtiAttachmentFixer#monitor_and_fix",
+    // Batch 4: Pine (OSS disabled), Account#all_courses, PopulateRootAccountIdOnModels,
+    // Lti::AssetProcessorTiiMigrationWorker, Turnitin::OutcomeResponseProcessor#process
+    "Attachment#ingest_to_pine",
+    "Attachment#delete_from_pine_job",
+    "WikiPage#ingest_to_pine",
+    "WikiPage#delete_from_pine_job",
+    "Account#all_courses",
+    "DataFixup::PopulateRootAccountIdOnModels.run",
+    "DataFixup::PopulateRootAccountIdOnModels.populate_root_account_ids",
+    "DataFixup::PopulateRootAccountIdOnModels.fill_with_zeros",
+    "DataFixup::PopulateRootAccountIdOnModels.fill_nonexistent_associations_with_zeros",
+    "DataFixup::PopulateRootAccountIdOnModels.populate_root_account_ids_override",
+    "DataFixup::PopulateRootAccountIdOnModels.populate_root_account_ids_override_table",
+    "Lti::AssetProcessorTiiMigrationWorker#perform",
+    "Turnitin::OutcomeResponseProcessor#process",
 ];
 
 pub(super) async fn on_permanent_failure(
@@ -136,6 +155,25 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         | "SupportHelpers::Tii::ExpiredAccountFixer#monitor_and_fix"
         | "SupportHelpers::Tii::LtiAttachmentFixer#monitor_and_fix" => {
             support_fixers::perform(env, call).await
+        }
+        "Attachment#ingest_to_pine"
+        | "Attachment#delete_from_pine_job"
+        | "WikiPage#ingest_to_pine"
+        | "WikiPage#delete_from_pine_job"
+        | "Account#all_courses" => pine_and_hooks::perform(env, call).await,
+        "DataFixup::PopulateRootAccountIdOnModels.run"
+        | "DataFixup::PopulateRootAccountIdOnModels.populate_root_account_ids"
+        | "DataFixup::PopulateRootAccountIdOnModels.fill_with_zeros"
+        | "DataFixup::PopulateRootAccountIdOnModels.fill_nonexistent_associations_with_zeros"
+        | "DataFixup::PopulateRootAccountIdOnModels.populate_root_account_ids_override"
+        | "DataFixup::PopulateRootAccountIdOnModels.populate_root_account_ids_override_table" => {
+            populate_root_account::perform(env, call).await
+        }
+        "Lti::AssetProcessorTiiMigrationWorker#perform" => {
+            tii_migration::perform(env, call).await
+        }
+        "Turnitin::OutcomeResponseProcessor#process" => {
+            super::grading::tii_outcome::perform(env, call).await
         }
         _ => Err(JobError::new(format!("Unhandled misc job: {}", call.tag))),
     }

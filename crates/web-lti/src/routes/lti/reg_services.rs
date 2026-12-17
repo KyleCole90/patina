@@ -1575,6 +1575,61 @@ pub(super) async fn create_deployment_for_reg(
     save_deployment(e.pool, &prepared, user_id, e.call.ctx.clock.now_naive(), e.call.ctx.app.test_mode).await
 }
 
+/// `Lti::Registration#new_external_tool(context, current_user: ...)` for
+/// background workers (e.g. `Lti::AssetProcessorTiiMigrationWorker`) that need
+/// to create a deployment for a registration in an `Account` or `Course`.
+pub async fn create_registration_external_tool(
+    call: &crate::api::Call,
+    reg_id: i64,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    user_id: Option<i64>,
+) -> Result<i64, String> {
+    let e = Env::new(call).await.map_err(|f| format!("{f:?}"))?;
+    let reg = grows::find_registration(e.pool, reg_id)
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| format!("Couldn't find Lti::Registration with 'id'={reg_id}"))?;
+    let ctx = match context_type {
+        "Account" => DeployContext::Account {
+            id: context_id,
+            root_account_id,
+        },
+        "Course" => {
+            let course = db::find_course(e.pool, context_id)
+                .await
+                .map_err(|err| err.to_string())?
+                .ok_or_else(|| format!("Couldn't find Course with 'id'={context_id}"))?;
+            DeployContext::Course {
+                id: course.id,
+                account_id: course.account_id,
+                root_account_id: course.root_account_id,
+            }
+        }
+        other => return Err(format!("Unsupported context_type for new_external_tool: {other}")),
+    };
+    let app_id = resolve_app_id(&e, reg.id, reg.account_id, ctx.root_account_id())
+        .await
+        .map_err(|f| format!("{f:?}"))?;
+    let prepared = match prepare_registration_deployment(e.pool, e.site_admin, &reg, app_id, ctx, Some(true))
+        .await
+        .map_err(|f| format!("{f:?}"))?
+    {
+        Ok(p) => p,
+        Err(errs) => return Err(format!("Validation failed: {}", Value::Object(errs))),
+    };
+    save_deployment(
+        e.pool,
+        &prepared,
+        user_id,
+        e.call.ctx.clock.now_naive(),
+        e.call.ctx.app.test_mode,
+    )
+    .await
+    .map_err(|f| format!("{f:?}"))
+}
+
 /// Both external tool APIs need the proposed URL and domain for the
 /// optional duplicate check before any deployment or history writes.
 pub(super) async fn prepare_registration_deployment(
