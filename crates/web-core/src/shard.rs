@@ -42,6 +42,12 @@ fn collect_id(raw: &str, ids: &mut Vec<i64>) {
         "appointment_group_",
         "context_module_",
         "wiki_page_",
+        "learning_outcome_",
+        "learning_outcome_group_",
+        "rubric_",
+        "rubric_association_",
+        "collaboration_",
+        "group_category_",
     ] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
             let token = rest.split('_').next().unwrap_or(rest);
@@ -53,18 +59,112 @@ fn collect_id(raw: &str, ids: &mut Vec<i64>) {
             return;
         }
     }
+    // Relay Global IDs (base64("TypeName-20000000000001") or "TypeName-2~1").
+    if trimmed.len() >= 8 && trimmed.len() <= 96 && trimmed.is_ascii() {
+        use base64::Engine as _;
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD
+            .decode(trimmed)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+            && let Ok(decoded) = std::str::from_utf8(&bytes)
+            && let Some((_, tail)) = decoded.split_once('-')
+            && let Some(gid) = GlobalId::parse(tail)
+            && gid.shard() > 0
+        {
+            ids.push(gid.shard());
+        }
+    }
 }
 
-fn collect_param(name: &str, value: &Param, ids: &mut Vec<i64>) {
+fn collect_graphql_query_ids(query: &str, ids: &mut Vec<i64>) {
+    // Extract quoted or numeric ID literals following GraphQL `*Id:` / `id:` / `*Ids:` / `ids:` input keys.
+    let bytes = query.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            let mut k = i;
+            while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+                k -= 1;
+            }
+            let key_end = k;
+            while k > 0 && (bytes[k - 1].is_ascii_alphanumeric() || bytes[k - 1] == b'_') {
+                k -= 1;
+            }
+            let key = &query[k..key_end];
+            let is_id_key = matches!(key, "id" | "ids" | "contextCode" | "contextCodes")
+                || key.ends_with("Id")
+                || key.ends_with("Ids")
+                || key.ends_with("_id")
+                || key.ends_with("_ids");
+            if is_id_key {
+                let mut v = i + 1;
+                while v < bytes.len() && bytes[v].is_ascii_whitespace() {
+                    v += 1;
+                }
+                if v < bytes.len() && bytes[v] == b'[' {
+                    v += 1;
+                    while v < bytes.len() && bytes[v] != b']' {
+                        while v < bytes.len() && (bytes[v].is_ascii_whitespace() || bytes[v] == b',') {
+                            v += 1;
+                        }
+                        if v < bytes.len() && bytes[v] == b'"' {
+                            v += 1;
+                            let start = v;
+                            while v < bytes.len() && bytes[v] != b'"' {
+                                v += 1;
+                            }
+                            collect_id(&query[start..v], ids);
+                            if v < bytes.len() {
+                                v += 1;
+                            }
+                        } else if v < bytes.len() && (bytes[v].is_ascii_digit() || bytes[v] == b'~') {
+                            let start = v;
+                            while v < bytes.len() && (bytes[v].is_ascii_digit() || bytes[v] == b'~') {
+                                v += 1;
+                            }
+                            collect_id(&query[start..v], ids);
+                        } else {
+                            break;
+                        }
+                    }
+                } else if v < bytes.len() && bytes[v] == b'"' {
+                    v += 1;
+                    let start = v;
+                    while v < bytes.len() && bytes[v] != b'"' {
+                        v += 1;
+                    }
+                    collect_id(&query[start..v], ids);
+                } else if v < bytes.len() && bytes[v].is_ascii_digit() {
+                    let start = v;
+                    while v < bytes.len() && (bytes[v].is_ascii_digit() || bytes[v] == b'~') {
+                        v += 1;
+                    }
+                    collect_id(&query[start..v], ids);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn collect_param(name: &str, value: &Param, ids: &mut Vec<i64>, is_graphql: bool) {
     match value {
         Param::Hash(map) => {
             for (key, item) in map {
-                collect_param(key, item, ids);
+                collect_param(key, item, ids, is_graphql);
             }
         }
         Param::List(list) => {
             for item in list {
-                collect_param(name, item, ids);
+                collect_param(name, item, ids, is_graphql);
+            }
+        }
+        Param::Str(s) if is_graphql && name == "query" => {
+            collect_graphql_query_ids(s, ids);
+        }
+        Param::Str(s) if is_graphql && name == "variables" => {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(s) {
+                let p = Param::from_json(val);
+                collect_param("variables", &p, ids, true);
             }
         }
         Param::Str(s) | Param::Num(s)
@@ -74,12 +174,16 @@ fn collect_param(name: &str, value: &Param, ids: &mut Vec<i64>) {
                     | "recipients"
                     | "context_code"
                     | "context_codes"
+                    | "contextCode"
+                    | "contextCodes"
                     | "filter"
                     | "asset_string"
                     | "asset_strings"
                     | "scope"
             ) || name.ends_with("_id")
-                || name.ends_with("_ids") =>
+                || name.ends_with("_ids")
+                || name.ends_with("Id")
+                || name.ends_with("Ids") =>
         {
             for part in s.split(',') {
                 collect_id(part, ids);
@@ -104,6 +208,7 @@ pub(crate) async fn for_principals(
     login: Option<&crate::auth::Login>,
 ) -> Result<AppState, canvas_db::Error> {
     let mut ids = Vec::new();
+    let is_graphql = uri.path().ends_with("/graphql");
     if let Some(login) = login {
         for id in [Some(login.user.id), login.real.as_ref().map(|r| r.user.id)].into_iter().flatten() {
             let shard = GlobalId(id).shard();
@@ -123,11 +228,11 @@ pub(crate) async fn for_principals(
     }
     if let Some(params) = params {
         for (key, value) in params.entries() {
-            collect_param(key, value, &mut ids);
+            collect_param(key, value, &mut ids, is_graphql);
         }
     } else if let Some(query) = uri.query() {
         for (key, value) in Params::from_query(query).entries() {
-            collect_param(key, value, &mut ids);
+            collect_param(key, value, &mut ids, is_graphql);
         }
     }
     let Some(db) = app.db.including(&ids).await? else {
@@ -150,8 +255,23 @@ mod tests {
         );
         let mut ids = Vec::new();
         for (key, value) in params.entries() {
-            collect_param(key, value, &mut ids);
+            collect_param(key, value, &mut ids, false);
         }
         assert_eq!(ids, [126, 127, 129, 130]);
+    }
+
+    #[test]
+    fn graphql_camel_case_relay_and_inline_ids_select_shards() {
+        let relay = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "Course-1310000000000001");
+        let mut ids = Vec::new();
+        collect_param("courseId", &Param::Str("1320000000000001".into()), &mut ids, true);
+        collect_param("id", &Param::Str(relay), &mut ids, true);
+        collect_param(
+            "query",
+            &Param::Str(r#"mutation { createModule(input: {courseId: "1330000000000001", name: "9990000000000001"}) { module { _id } } }"#.into()),
+            &mut ids,
+            true,
+        );
+        assert_eq!(ids, [132, 131, 133]);
     }
 }
