@@ -143,6 +143,19 @@ fn upload_message(
 }
 
 pub(super) async fn upload_failed(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
+    if let Some(R::Object { class, ivars }) = call.field("message")
+        && class == "OpenStruct"
+    {
+        match ivars
+            .iter()
+            .find(|(k, _)| text(k) == Some("to"))
+            .map(|(_, v)| v)
+        {
+            Some(R::Nil) => return Ok(()),
+            Some(R::Str(s)) if s.trim().is_empty() => return Ok(()),
+            _ => {}
+        }
+    }
     let (mail, name) = upload_message(call)?;
     let account = canvas_web_core::site_admin::default_at(super::super::app(), env.now())
         .await

@@ -21,13 +21,24 @@ async fn run_jobs(State(app): State<AppState>, req: Request) -> Response {
         return crate::routes::chrome::routing_not_found_route(State(app), req).await;
     }
     let (parts, _) = req.into_parts();
+    let http_cb = parts
+        .headers
+        .get("x-canvas-test-http-callback")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let clock = match Ctx::build(&app, &parts).await {
         Ok(ctx) => ctx.clock,
         Err(e) => return e.into_response(),
     };
     let now = move || clock.now_naive();
     let env = canvas_jobs::worker::Env { pool: app.db.default_pool(), flags: &app.flags, local: true, now: &now };
-    match canvas_jobs::worker::drain(&env, "spec run_jobs").await {
+    match canvas_web_core::canvas_http::with_test_http_callback(
+        http_cb,
+        canvas_jobs::worker::drain(&env, "spec run_jobs"),
+    )
+    .await
+    {
         Ok(ran) => (StatusCode::OK, [("content-type", "application/json")], format!("{{\"ran\":{ran}}}")).into_response(),
         Err(e) => {
             tracing::error!("run_jobs: {e}");

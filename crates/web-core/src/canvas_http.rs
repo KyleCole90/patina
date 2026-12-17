@@ -30,6 +30,71 @@ const CB_THRESHOLD: i64 = 10;
 const CB_INTERVAL: i64 = 15;
 const CB_WINDOW: i64 = 20;
 
+tokio::task_local! {
+    static TEST_HTTP_CALLBACK: Option<String>;
+}
+
+/// Scope a test-mode `CanvasHttp.get` callback URL for the current task
+/// (used only by `POST /rust_test/run_jobs` when `test_mode` is true).
+pub async fn with_test_http_callback<F: std::future::Future>(
+    url: Option<String>,
+    fut: F,
+) -> F::Output {
+    TEST_HTTP_CALLBACK.scope(url, fut).await
+}
+
+async fn try_test_http_callback(cb_url: &str, url: &str) -> Result<Option<HttpFullResponse>, HttpError> {
+    use base64::Engine as _;
+    let payload = serde_json::json!({ "url": url }).to_string();
+    let res = send_with_headers(
+        "POST",
+        cb_url,
+        &[("Content-Type", "application/json")],
+        payload.as_bytes(),
+        Duration::from_secs(30),
+    )
+    .await?;
+    if res.status != 200 {
+        return Err(HttpError::Io(format!("test http callback status {}", res.status)));
+    }
+    let val: serde_json::Value = serde_json::from_slice(&res.body)
+        .map_err(|e| HttpError::Io(format!("test http callback json: {e}")))?;
+    if !val.get("handled").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return Ok(None);
+    }
+    if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+        return Err(match err {
+            "Timeout::Error" | "Net::ReadTimeout" => HttpError::ReadTimeout,
+            "Net::OpenTimeout" => HttpError::OpenTimeout,
+            "CanvasHttp::TooManyRedirectsError" => HttpError::TooManyRedirects,
+            "CanvasHttp::InsecureUriError" => HttpError::Insecure,
+            "CanvasHttp::UnresolvableUriError" => HttpError::Unresolvable,
+            "CanvasHttp::CircuitBreakerError" => HttpError::CircuitOpen,
+            other => HttpError::Io(other.to_string()),
+        });
+    }
+    let status = val.get("status").and_then(|v| v.as_u64()).unwrap_or(500) as u16;
+    let headers = val
+        .get("headers")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|pair| {
+                    let a = pair.as_array()?;
+                    Some((a.first()?.as_str()?.to_ascii_lowercase(), a.get(1)?.as_str()?.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let body = match val.get("body_b64").and_then(|v| v.as_str()) {
+        Some(b64) if !b64.is_empty() => base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| HttpError::Io(format!("test http callback b64: {e}")))?,
+        _ => Vec::new(),
+    };
+    Ok(Some(HttpFullResponse { status, headers, body }))
+}
+
 /// A response that arrived (any status).
 pub struct HttpResponse {
     pub status: u16,
@@ -287,6 +352,13 @@ async fn follow_request(
     method: &'static str, url: &str, redirect_limit: u32, test_mode: bool,
     body: Option<(&'static str, &[u8])>, mut token: Option<&str>, headers_only: bool,
 ) -> Result<(HttpFullResponse, String), HttpError> {
+    if test_mode && method == "GET" {
+        if let Some(cb) = TEST_HTTP_CALLBACK.try_with(|c| c.clone()).ok().flatten() {
+            if let Some(res) = try_test_http_callback(&cb, url).await? {
+                return Ok((res, url.to_string()));
+            }
+        }
+    }
     let mut url_str = url.to_string();
     let mut last: Option<Url> = None;
     let mut limit = redirect_limit;

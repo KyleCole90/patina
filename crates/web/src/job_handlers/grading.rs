@@ -34,6 +34,7 @@ mod ruby_zip;
 pub(super) mod scheduled;
 mod small_jobs;
 mod state_callbacks;
+mod submit_homework;
 mod supplement;
 mod text;
 mod ticket;
@@ -189,9 +190,17 @@ pub(super) const TAGS: &[&str] = &[
     "RubricAssessment#update_outcomes_for_assessment",
     "Submission.process_bulk_update",
     "Submission#context_module_action",
+    submit_homework::COPY_WORKER_TAG,
+    submit_homework::SUBMIT_WORKER_TAG,
 ];
 
 pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
+    if matches!(
+        call.tag.as_str(),
+        submit_homework::COPY_WORKER_TAG | submit_homework::SUBMIT_WORKER_TAG
+    ) {
+        return submit_homework::perform(env, call).await;
+    }
     if matches!(
         call.tag.as_str(),
         "AutoGradeOrchestrationService#run_auto_grader"
@@ -912,10 +921,16 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
 }
 
 pub(super) async fn on_permanent_failure(
-    _: &Env<'_>,
-    _: &Call,
-    _: &JobError,
+    env: &Env<'_>,
+    call: &Call,
+    error: &JobError,
 ) -> Result<(), sqlx::Error> {
+    if matches!(
+        call.tag.as_str(),
+        submit_homework::COPY_WORKER_TAG | submit_homework::SUBMIT_WORKER_TAG
+    ) {
+        return submit_homework::on_permanent_failure(env, call, error).await;
+    }
     Ok(())
 }
 
