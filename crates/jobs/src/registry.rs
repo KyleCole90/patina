@@ -5,7 +5,7 @@ use crate::worker::{Env, JobError};
 
 pub(crate) mod batch;
 mod cleanup;
-pub use cleanup::expire_imports;
+pub use cleanup::{expire_imports, register_duplicate_reporter};
 mod courses;
 mod grading;
 mod maintenance;

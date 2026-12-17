@@ -18,7 +18,7 @@ mod channels;
 mod delivery;
 mod digest;
 mod dispatch;
-mod failures;
+pub(super) mod failures;
 mod instructors;
 mod mailqueue;
 mod media;
