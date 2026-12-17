@@ -237,3 +237,21 @@ pub async fn processed_insight_entries(
     .fetch_all(pool)
     .await
 }
+
+pub async fn save_insight(
+    pool: &PgPool,
+    insight: i64,
+    topic: i64,
+    entry: i64,
+    root: i64,
+    locale: &str,
+    hash: &str,
+    evaluation: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO discussion_topic_insight_entries
+        (discussion_topic_insight_id, discussion_topic_id, discussion_entry_id, discussion_entry_version_id,root_account_id,locale,dynamic_content_hash,ai_evaluation,created_at,updated_at)
+        VALUES ($1,$2,$3,(SELECT id FROM discussion_entry_versions WHERE discussion_entry_id=$3 ORDER BY version DESC LIMIT 1),$4,$5,$6,$7::jsonb,$8,$8)")
+        .bind(insight).bind(topic).bind(entry).bind(root).bind(locale).bind(hash).bind(evaluation).bind(now).execute(pool).await?;
+    Ok(())
+}

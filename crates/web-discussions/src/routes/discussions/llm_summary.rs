@@ -358,8 +358,17 @@ fn content_for_insight_single(
     entry: &ldb::InsightCandidateEntry,
     anon: &HashMap<i64, String>,
 ) -> String {
+    content_for_insight(topic, std::iter::once(entry), anon)
+}
+
+fn content_for_insight<'a>(
+    topic: &TopicForLlm,
+    entries: impl Iterator<Item = &'a ldb::InsightCandidateEntry>,
+    anon: &HashMap<i64, String>,
+) -> String {
     let title = xml_escape_text(topic.title.as_deref().unwrap_or(""));
     let message = xml_escape_text(topic.message.as_deref().unwrap_or(""));
+    let item_xml = entries.enumerate().map(|(index, entry)|{
     let role_tag = match anon.get(&entry.user_id) {
         Some(r) => format!("    <user_enrollment_type>{}</user_enrollment_type>\n", xml_escape_text(r)),
         None => "    <user_enrollment_type/>\n".to_string(),
@@ -381,9 +390,10 @@ fn content_for_insight_single(
         );
     }
     let content = xml_escape_text(&anonymize_mentions(entry.message.as_deref().unwrap_or(""), anon));
-    let item_xml = format!(
-        "<item id=\"0\">\n  <metadata>\n{role_tag}    <word_count>{wc}</word_count>\n{att_xml}  </metadata>\n  <content>\n{content}  </content>\n</item>\n"
-    );
+    format!(
+        "<item id=\"{index}\">\n  <metadata>\n{role_tag}    <word_count>{wc}</word_count>\n{att_xml}  </metadata>\n  <content>\n{content}  </content>\n</item>\n"
+    )
+    }).collect::<String>();
     format!(
         "<discussion>\n  <topic>\n    <title>\n{title}    </title>\n    <message>\n{message}    </message>\n  </topic>\n  <chunk>\n    <items>\n{item_xml}    </items>\n  </chunk>\n</discussion>\n"
     )
@@ -858,42 +868,9 @@ pub(super) async fn insight_processing(
     course_id: i64,
     insight_id: i64,
 ) -> Result<(bool, Vec<String>), Fallback> {
-    let Some(topic) = ldb::topic_for_llm(pool, topic_id).await? else {
-        return Err(Fallback::NOT_FOUND);
-    };
-    let entries = ldb::insight_candidate_entries(pool, topic_id, course_id).await?;
-    let locale = ldb::course_locale(pool, course_id).await?.unwrap_or_else(|| "en".into());
-    let pretty = pretty_locale(&locale);
-
-    let unprocessed: Vec<String> = if entries.is_empty() {
-        vec![]
-    } else {
-        let enrollments = ldb::active_course_enrollments(pool, course_id).await?;
-        let anon = anonymized_user_ids(&enrollments, false);
-        let hashes: Vec<String> = entries
-            .iter()
-            .map(|e| {
-                let content = content_for_insight_single(&topic, e, &anon);
-                let json = active_support_json_object(&[
-                    ("CONTENT", &content),
-                    ("INFERENCE_CONFIG_VERSION", INSIGHT_INFERENCE_CONFIG_VERSION),
-                    ("LOCALE", pretty),
-                ]);
-                sha256_hex(json.as_bytes())
-            })
-            .collect();
-        let entry_ids: Vec<i64> = entries.iter().map(|e| e.id).collect();
-        let existing: HashSet<(i64, String)> = ldb::existing_insight_entry_hashes(pool, topic_id, &entry_ids, &hashes)
-            .await?
-            .into_iter()
-            .collect();
-        entries
-            .iter()
-            .zip(hashes.iter())
-            .filter(|(e, h)| !existing.contains(&(e.id, (*h).clone())))
-            .map(|(e, _)| e.user_id.to_string())
-            .collect()
-    };
+    let pending = pending_insights(pool, topic_id, course_id).await?;
+    let locale = pending.locale;
+    let unprocessed: Vec<_> = pending.entries.into_iter().map(|(e,_)|e.user_id.to_string()).collect();
 
     let processed = ldb::processed_insight_entries(pool, topic_id, insight_id, &locale).await?;
     let deleted: Vec<String> = processed
@@ -909,6 +886,170 @@ pub(super) async fn insight_processing(
         }
     }
     Ok((needs, ids))
+}
+
+struct PendingInsights {
+    topic: TopicForLlm,
+    entries: Vec<(ldb::InsightCandidateEntry, String)>,
+    locale: String,
+    anon: HashMap<i64, String>,
+}
+
+async fn pending_insights(
+    pool: &canvas_db::PgPool,
+    topic_id: i64,
+    course_id: i64,
+) -> Result<PendingInsights, Fallback> {
+    let Some(topic) = ldb::topic_for_llm(pool, topic_id).await? else {
+        return Err(Fallback::NOT_FOUND);
+    };
+    let entries = ldb::insight_candidate_entries(pool, topic_id, course_id).await?;
+    let locale = ldb::course_locale(pool, course_id)
+        .await?
+        .unwrap_or_else(|| "en".into());
+    let pretty = pretty_locale(&locale);
+
+    if entries.is_empty() {
+        return Ok(PendingInsights {
+            topic,
+            locale,
+            entries: Vec::new(),
+            anon: HashMap::new(),
+        });
+    }
+    let enrollments = ldb::active_course_enrollments(pool, course_id).await?;
+    let anon = anonymized_user_ids(&enrollments, false);
+    let hashes: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            let content = content_for_insight_single(&topic, e, &anon);
+            let json = active_support_json_object(&[
+                ("CONTENT", &content),
+                ("INFERENCE_CONFIG_VERSION", INSIGHT_INFERENCE_CONFIG_VERSION),
+                ("LOCALE", pretty),
+            ]);
+            sha256_hex(json.as_bytes())
+        })
+        .collect();
+    let entry_ids: Vec<i64> = entries.iter().map(|e| e.id).collect();
+    let existing: HashSet<(i64, String)> =
+        ldb::existing_insight_entry_hashes(pool, topic_id, &entry_ids, &hashes)
+            .await?
+            .into_iter()
+            .collect();
+    let entries = entries
+        .into_iter()
+        .zip(hashes)
+        .filter(|(e, h)| !existing.contains(&(e.id, h.clone())))
+        .collect();
+    Ok(PendingInsights {
+        topic,
+        locale,
+        entries,
+        anon,
+    })
+}
+
+/// Generate only the entries whose prompt changed. Validate the complete
+/// batch before saving the first evaluation, as DiscussionTopicInsight does.
+pub async fn generate_insights(
+    pool: &canvas_db::PgPool,
+    test_mode: bool,
+    id: i64,
+    topic: i64,
+    course: i64,
+    root: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), String> {
+    let pending = pending_insights(pool, topic, course)
+        .await
+        .map_err(|e| e.0.to_owned())?;
+    if pending.entries.is_empty() {
+        return Ok(());
+    }
+    let config = llm_config("discussion_topic_insights")
+        .map_err(|e| e.0.to_owned())?
+        .ok_or("Missing discussion_topic_insights configuration")?;
+    let creds = match load_bedrock_creds(test_mode)
+        .await
+        .map_err(|e| e.0.to_owned())?
+    {
+        CredsLookup::Present(c) => c,
+        CredsLookup::Missing => return Err("undefined method '[]' for nil".to_owned()),
+    };
+    for batch in pending.entries.chunks(5) {
+        let content = content_for_insight(
+            &pending.topic,
+            batch.iter().map(|(entry, _)| entry),
+            &pending.anon,
+        );
+        let (prompt, options) = config.generate_prompt_and_options(&[
+            ("CONTENT", &content),
+            ("LOCALE", pretty_locale(&pending.locale)),
+        ])?;
+        let mut attempts = 0;
+        let rows = loop {
+            attempts += 1;
+            let raw = match invoke_bedrock(&creds, &config.model_id, &prompt, &options).await {
+                BedrockResult::Ok { text, .. } => text,
+                BedrockResult::OtherError(e) => return Err(e),
+                BedrockResult::ServiceQuotaExceeded => {
+                    return Err("Service quota exceeded".to_owned());
+                }
+                BedrockResult::Throttled => return Err("Throttled".to_owned()),
+                BedrockResult::ValidationTooLong | BedrockResult::ValidationError => {
+                    return Err("Validation failed".to_owned());
+                }
+            };
+            match validate_insights(&raw, batch.len()) {
+                Ok(rows) => break rows,
+                Err(message) if attempts >= 3 => return Err(message),
+                Err(_) => continue,
+            }
+        };
+        for ((entry, hash), evaluation) in batch.iter().zip(rows) {
+            ldb::save_insight(
+                pool,
+                id,
+                topic,
+                entry.id,
+                root,
+                &pending.locale,
+                hash,
+                &evaluation.to_string(),
+                now,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_insights(raw: &str, count: usize) -> Result<Vec<Value>, String> {
+    let rows: Vec<Value> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    if rows.len() != count {
+        return Err(format!(
+            "LLM response length ({}) doesn't match expected length ({count})",
+            rows.len()
+        ));
+    }
+    for (index, row) in rows.iter().enumerate() {
+        if row["id"].as_str() != Some(index.to_string().as_str()) {
+            return Err("Response ids are not sequential numbers starting from 0".into());
+        }
+        let missing: Vec<_> = ["final_label", "feedback"]
+            .into_iter()
+            .filter(|key| row[*key].is_null())
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "Item {index} in LLM response is missing required fields: {}",
+                missing.join(", ")
+            ));
+        }
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]

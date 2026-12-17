@@ -1326,7 +1326,7 @@ pub(crate) async fn create(
     render_saved_topic(&call, &ctx, new_id, me, now, Some(rewritten_message)).await.map_err(Fallback::after_write)
 }
 
-async fn announcement_participant_ids(
+pub async fn announcement_participant_ids(
     pool: &canvas_db::PgPool,
     ctx: &ResolvedContext,
     sections: Option<&[i64]>,
@@ -3631,6 +3631,160 @@ async fn run_graded_topic_publish(call: &Call, course_id: i64, asg_id: i64, titl
     let res = crate::routes::assignments::publish_for_rest_topic(inner, course_id, asg_id, 0, message.map(str::to_string)).await?;
     if res.status() != StatusCode::OK {
         return Err(Fallback::AFTER_WRITE);
+    }
+    Ok(())
+}
+
+/// A delayed post is an announcement stream transition. An ordinary topic
+/// sends stream items on unpublished -> active, not post_delayed -> active.
+pub async fn finish_delayed_post(call: &Call, topic: &TopicRow) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let ctx = if topic.context_type == "Course" {
+        ResolvedContext::Course(
+            canvas_db::serializer_rows::courses(pool, &[topic.context_id])
+                .await?
+                .into_iter()
+                .next()
+                .ok_or(Fallback::NOT_FOUND)?,
+        )
+    } else {
+        ResolvedContext::Group(
+            ddb::groups_by_ids(pool, &[topic.context_id])
+                .await?
+                .into_iter()
+                .next()
+                .ok_or(Fallback::NOT_FOUND)?,
+        )
+    };
+    let ids = if topic.is_section_specific {
+        Some(ddb::topic_section_visibility_ids(pool, topic.id).await?)
+    } else {
+        None
+    };
+    let sections = ids.as_deref();
+    let admins_only = topic.lock_at.is_some_and(|t| t < now.into());
+    let is_ann = topic.is_announcement();
+    let stream = topic.cloned_item_id.is_none()
+        && !(topic.root_topic_id.is_some() && topic.group_category_id.is_some())
+        && !ddb::topic_in_unpublished_module(pool, topic.id).await?
+        && !ddb::topic_locked_by_module(pool, topic.id, now).await?;
+    if is_ann && stream {
+        if matches!(&ctx, ResolvedContext::Course(_)) {
+            let users = announcement_participant_ids(pool, &ctx, sections, now).await?;
+            ddb::sync_announcement_participants(
+                pool,
+                topic.id,
+                topic.root_account_id,
+                &users,
+                false,
+                now,
+            )
+            .await?;
+        }
+        observer_alerts(pool, &ctx, topic.id, now).await?;
+        let published = canvas_db::graphql_discussions::find_topic(pool, topic.id)
+            .await?
+            .ok_or(Fallback::NOT_FOUND)?;
+        let recips =
+            super::topic_stream::participants_with_visibility(pool, &ctx, &published, now).await?;
+        super::topic_stream::upsert_topic_stream_item_as(
+            pool,
+            &ctx,
+            topic.id,
+            &recips,
+            now,
+            crate::routes::graphql::StreamTimes::DelayedPost,
+            None,
+        )
+        .await?;
+    }
+    if !super::topic_stream::topic_notifications_exist(pool).await? {
+        return Ok(());
+    }
+    let message = topic.message.as_deref();
+    let notice = match &ctx {
+        ResolvedContext::Course(c)
+            if !canvas_db::notify_store::course_available(pool, c.id).await? =>
+        {
+            None
+        }
+        ResolvedContext::Course(c) if is_ann => crate::notifications::plan_announcement_sections(
+            pool,
+            &crate::notifications::AnnouncementFacts {
+                course_id: c.id,
+                root_account_id: c.root_account_id,
+                author: topic.user_id,
+                locked: topic.locked,
+                section_specific: topic.is_section_specific,
+                message,
+                admins_only,
+            },
+            sections,
+        )
+        .await?
+        .map(TopicCreateBroadcast::Announcement),
+        ResolvedContext::Course(c) => {
+            let published = canvas_db::graphql_discussions::find_topic(pool, topic.id)
+                .await?
+                .ok_or(Fallback::NOT_FOUND)?;
+            let visible =
+                super::topic_stream::participants_with_visibility(pool, &ctx, &published, now)
+                    .await?;
+            crate::notifications::plan_visible_topic(
+                pool,
+                c.id,
+                c.root_account_id,
+                topic.user_id,
+                message,
+                crate::notifications::TopicScope {
+                    sections,
+                    admins_only,
+                },
+                Some(&visible),
+            )
+            .await?
+            .map(TopicCreateBroadcast::Topic)
+        }
+        ResolvedContext::Group(g) if is_ann && g.context_type == "Course" => {
+            group_announcement(
+                pool,
+                g.id,
+                g.context_id,
+                g.root_account_id,
+                topic.user_id,
+                topic.locked,
+                message,
+            )
+            .await?
+        }
+        ResolvedContext::Group(g)
+            if g.context_type == "Course"
+                && canvas_db::notify_store::course_available(pool, g.context_id).await? =>
+        {
+            crate::notifications::plan_new_group_topic(
+                pool,
+                g.id,
+                g.context_id,
+                g.root_account_id,
+                topic.user_id,
+                message,
+            )
+            .await?
+            .map(TopicCreateBroadcast::Topic)
+        }
+        _ => None,
+    };
+    if let Some(notice) = notice {
+        notice
+            .send(
+                call,
+                topic.id,
+                topic.title.as_deref().unwrap_or_default(),
+                message,
+                now,
+            )
+            .await?;
     }
     Ok(())
 }

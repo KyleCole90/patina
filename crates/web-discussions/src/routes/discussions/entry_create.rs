@@ -676,7 +676,7 @@ async fn attach_upload(
 
 /// `ensure_submission` updates the current submission version in place
 /// when the sorted entry attachment ids change.
-pub(super) async fn sync_entry_attachments(
+pub async fn sync_entry_attachments(
     pool: &canvas_db::PgPool,
     topic_id: i64,
     user_id: i64,
@@ -721,7 +721,23 @@ async fn submit_first_entry(
     checkpoints: bool,
     now: chrono::NaiveDateTime,
 ) -> Result<i64, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
+    submit_discussion_entry((&call.ctx).into(), Some(&call.ctx), topic_id, course_id, assignment_id,
+        user_id, submitted_at, override_due, checkpoints, now).await
+}
+
+pub async fn submit_discussion_entry(
+    env: crate::routes::modules::module_action::ActionEnv<'_>,
+    request: Option<&crate::ctx::Ctx>,
+    topic_id: i64,
+    course_id: i64,
+    assignment_id: i64,
+    user_id: i64,
+    submitted_at: Option<NaiveDateTime>,
+    override_due: Option<NaiveDateTime>,
+    checkpoints: bool,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, Fallback> {
+    let pool = env.app.db.default_pool();
     let submitted_at = match submitted_at {
         Some(at) => Some(at),
         None => gw12::user_entry_stats(pool, topic_id, user_id).await?.0,
@@ -729,7 +745,7 @@ async fn submit_first_entry(
     let (due_at, post_manually) = gw12::assignment_due_and_post_manually(pool, assignment_id)
         .await?
         .ok_or(Fallback::AFTER_WRITE)?;
-    let ek = crate::routes::submissions::sub_encryption_key(call)?.to_string();
+    let ek = env.app.encryption_keys.current();
     let opts = sg::SubmitHomeworkOpts {
         submission_type: Some("discussion_topic"),
         body: None,
@@ -746,13 +762,22 @@ async fn submit_first_entry(
         effective_due_date: override_due.or(due_at).map(Into::into),
         post_manually,
         discussion_checkpoints_enabled: checkpoints,
-        encryption_key: &ek,
+        encryption_key: ek,
         request_id: "MISSING",
     };
-    let res = crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::submit_homework(pool, assignment_id, user_id, &opts, now))
-        .await?
-        .map_err(Fallback::after_write)?;
-    crate::routes::lti::notify_asset_processors_ctx(&call.ctx, assignment_id, res.primary_sub_id).await.map_err(crate::routes::lti::after_notify)?;
+    use crate::routes::modules::module_action;
+    use crate::routes::lti::asset_processor::resubmit;
+    let save = sg::submit_homework(pool, assignment_id, user_id, &opts, now);
+    let res = match request {
+        Some(ctx) => module_action::with_module_actions(ctx, save).await?,
+        None => module_action::with_module_actions_env(env, save).await?,
+    }.map_err(Fallback::after_write)?;
+    if let Some(ctx) = request {
+        crate::routes::lti::notify_asset_processors_ctx(ctx, assignment_id, res.primary_sub_id).await.map_err(crate::routes::lti::after_notify)?;
+    } else {
+        let n = resubmit::Notifier::new(env.app, Some(env.domain_root_account_id), now).await?;
+        resubmit::notify_submission(&n, assignment_id, res.primary_sub_id).await.map_err(crate::routes::lti::after_notify)?;
+    }
     // ensure_particular_submission saves the attachment list after
     // submit_homework. The second save also schedules the singleton jobs.
     crate::routes::submissions::enqueue_submission_save_jobs(pool, course_id, &res.all_sub_ids, now).await?;

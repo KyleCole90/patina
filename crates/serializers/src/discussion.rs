@@ -1756,7 +1756,7 @@ impl<'a> DiscussionView<'a> {
             return Ok(None);
         };
         // The pre-render read `params[:no_verifiers]` itself.
-        if !placeholder_host {
+        if !placeholder_host || self.view.origin == "https://placeholder.invalid" {
             if let Some(r) = crate::pre_rendered(&self.rows.base.user_content, location, Some(s)) {
                 return r;
             }

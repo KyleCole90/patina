@@ -1529,3 +1529,79 @@ pub(super) async fn checkpoints_enabled(call: &Call, account_id: i64) -> Result<
     let acct = canvas_flags::Target::account(&env, account_id).await?;
     Ok(env.feature_enabled(&acct, "discussion_checkpoints").await?)
 }
+
+/// Build replies bottom-up. A parent absent at the time of a visit makes
+/// the entry a root, as in MaterializedView#build_materialized_view.
+pub async fn serialize_materialized_entries(
+    call: &Call,
+    topic: &ddb::TopicRow,
+) -> Result<(String, Vec<Option<i64>>, Vec<i64>), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let ctx = if topic.context_type == "Course" {
+        ResolvedContext::Course(
+            canvas_db::serializer_rows::courses(pool, &[topic.context_id])
+                .await?
+                .into_iter()
+                .next()
+                .ok_or(Fallback::NOT_FOUND)?,
+        )
+    } else {
+        ResolvedContext::Group(
+            ddb::groups_by_ids(pool, &[topic.context_id])
+                .await?
+                .into_iter()
+                .next()
+                .ok_or(Fallback::NOT_FOUND)?,
+        )
+    };
+    let rows = ddb::all_topic_entries_ordered(pool, topic.id, topic.sort_by_rating).await?;
+    let mut users = Vec::new();
+    let mut seen = HashSet::new();
+    let mut positions = std::collections::HashMap::new();
+    let mut ids = Vec::with_capacity(rows.len());
+    let mut parents = Vec::with_capacity(rows.len());
+    for row in &rows {
+        for uid in std::iter::once(row.user_id).chain(row.editor_id.map(Some)) {
+            if seen.insert(uid) {
+                users.push(uid)
+            }
+        }
+        parents.push(row.parent_id.and_then(|p| positions.get(&p).copied()));
+        positions.insert(row.id, ids.len());
+        ids.push(row.id);
+    }
+    let mut json = Vec::with_capacity(rows.len());
+    for batch in ids.chunks(1000) {
+        let args = EntryArgs {
+            context: ctx.kind(),
+            include_user_name: false,
+            include_subentries: false,
+            include_display_user: false,
+            include_read_state: false,
+            placeholder_host: true,
+            no_avatar_fallback: false,
+        };
+        json.extend(serialize_entries_with(call, &ctx, batch, args, false).await?);
+    }
+    let mut children = vec![Vec::new(); json.len()];
+    let mut roots = vec![];
+    for (i, mut entry) in json.into_iter().enumerate().rev() {
+        if !children[i].is_empty() {
+            children[i].reverse();
+            entry["replies"] = Value::Array(std::mem::take(&mut children[i]));
+        }
+        if let Some(p) = parents[i] {
+            children[p].push(entry)
+        } else {
+            roots.push(entry)
+        }
+    }
+    roots.reverse();
+    let mut view = Value::Array(roots);
+    crate::api::json::stringify_ids(&mut view);
+    Ok((
+        crate::api::json::escape_html_entities(&view.to_string()),
+        users,
+        ids,
+    ))
+}

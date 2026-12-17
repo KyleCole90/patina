@@ -60,6 +60,7 @@ pub fn push_yaml_opt_i32(out: &mut String, indent: &str, key: &str, val: Option<
 pub enum StreamTimes<'a> {
     Plain,
     Loaded,
+    DelayedPost,
     /// An assignment saved its linked topic and touched different fields
     /// before serialization. Timestamps use the loaded record's zone.
     Assignment { edited: bool },
@@ -184,6 +185,10 @@ pub fn build_topic_stream_item_yaml_keyed(
         "old_assignment_id", "lock_at", "delayed_post_at", "unlock_at", "edited_at",
     ];
     let leading = match (times, update) {
+        (StreamTimes::DelayedPost, _) => vec![
+            "last_reply_at", "posted_at", "workflow_state", "context_code", "discussion_type",
+            "message", "title", "assignment_id", "lock_at", "delayed_post_at", "unlock_at", "context_type",
+        ],
         (StreamTimes::Accessibility(_), _) => vec![
             "message", "workflow_state", "reply_to_entry_required_count", "context_type", "title",
             "context_code", "discussion_type", "assignment_id", "old_assignment_id", "lock_at",

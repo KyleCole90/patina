@@ -7,7 +7,7 @@ use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{CourseId, UserId};
 
 use crate::api::Fallback;
-use crate::routes::modules::ModPerm;
+use crate::routes::modules::{ModPerm, module_action::ActionEnv};
 use crate::routes::modules::progression::{evaluate_existing, evaluate_for};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,6 +35,16 @@ pub async fn context_module_action(
     contents: &[(&str, i64)],
     action: ModuleAction,
 ) -> Result<(), Fallback> {
+    context_module_action_env(ctx.into(), course_id, user_id, contents, action).await
+}
+
+pub async fn context_module_action_env(
+    ctx: ActionEnv<'_>,
+    course_id: i64,
+    user_id: i64,
+    contents: &[(&str, i64)],
+    action: ModuleAction,
+) -> Result<(), Fallback> {
     let pool = ctx.app.db.default_pool();
     let tags = ddb::context_module_tags_for_contents(pool, contents).await?;
     if tags.is_empty() {
@@ -49,7 +59,7 @@ pub async fn context_module_action(
     // can have evaluated as a prerequisite
     for (tag_id, module_id) in tags {
         let Some(module_id) = module_id else { continue };
-        update_for(ctx, &course, course_id, user_id, tag_id, module_id, action).await?;
+        update_for_env(ctx, &course, course_id, user_id, tag_id, module_id, action).await?;
     }
     Ok(())
 }
@@ -57,6 +67,18 @@ pub async fn context_module_action(
 /// `ContextModule#update_for(user, action, tag)` for one module item.
 pub async fn update_for(
     ctx: &crate::ctx::Ctx,
+    course: &mdb::CourseRow,
+    course_id: i64,
+    user_id: i64,
+    tag_id: i64,
+    module_id: i64,
+    action: ModuleAction,
+) -> Result<(), Fallback> {
+    update_for_env(ctx.into(), course, course_id, user_id, tag_id, module_id, action).await
+}
+
+pub async fn update_for_env(
+    ctx: ActionEnv<'_>,
     course: &mdb::CourseRow,
     course_id: i64,
     user_id: i64,
@@ -73,7 +95,7 @@ pub async fn update_for(
         courses: vec![CourseId(course_id)],
         ..Default::default()
     };
-    let mut perm = ModPerm::load_ctx(ctx, scope, None, &[module_id], &[tag_id]).await?;
+    let mut perm = ModPerm::load_env(ctx.app, ctx.clock, ctx.domain_root_account_id, scope, None, &[module_id], &[tag_id]).await?;
     let is_student = perm
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course_id)], Some(UserId(user_id)), "participate_as_student"))
         .await?;

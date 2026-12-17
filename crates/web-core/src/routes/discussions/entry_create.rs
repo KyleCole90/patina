@@ -24,18 +24,31 @@ pub async fn plan_checkpoint_submissions(
     submits: &mut Vec<(i64, NaiveDateTime, Option<NaiveDateTime>)>,
     existing: &mut Vec<(i64, Option<String>)>,
 ) -> Result<(), Fallback> {
+    plan_checkpoints(pool, user_id, topic, submission_topic_id, course_id, parent_id,
+        Some((top_level, now)), submits, existing).await
+}
+
+/// A deferred action sees the saved entry already included in the query.
+pub async fn plan_checkpoints(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+    topic: &gdisc::DiscussionTopicFullRow,
+    submission_topic_id: i64,
+    course_id: i64,
+    parent_id: i64,
+    pending: Option<(bool, NaiveDateTime)>,
+    submits: &mut Vec<(i64, NaiveDateTime, Option<NaiveDateTime>)>,
+    existing: &mut Vec<(i64, Option<String>)>,
+) -> Result<(), Fallback> {
     use crate::api::raised::db_err;
     let (top_min, replies, reply_min) =
         gw7::user_entry_checkpoint_stats(pool, submission_topic_id, user_id)
             .await
             .map_err(db_err)?;
-    // this entry, created at `now`, joins the counts when writing to submission_topic_id
-    let (top_min, replies, reply_min) = if submission_topic_id != topic.id {
-        (top_min, replies, reply_min)
-    } else if top_level {
-        (top_min.or(Some(now)), replies, reply_min)
-    } else {
-        (top_min, replies + 1, reply_min.or(Some(now)))
+    let (top_min, replies, reply_min) = match pending.filter(|_| submission_topic_id == topic.id) {
+        None => (top_min, replies, reply_min),
+        Some((true, now)) => (top_min.or(Some(now)), replies, reply_min),
+        Some((false, now)) => (top_min, replies + 1, reply_min.or(Some(now))),
     };
     for cp in gw12::ordered_checkpoints(pool, parent_id).await.map_err(db_err)? {
         let at = match cp.sub_assignment_tag.as_deref() {

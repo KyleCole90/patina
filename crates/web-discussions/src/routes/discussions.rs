@@ -11,8 +11,10 @@ pub(crate) mod edit_page;
 mod group_edit;
 mod group_show;
 pub(crate) mod llm_summary;
+pub use llm_summary::generate_insights;
 pub(crate) mod module_action;
 pub(crate) mod entry_create;
+pub use entry_create::{submit_discussion_entry, sync_entry_attachments};
 pub(crate) mod topic_stream;
 pub(crate) mod entries;
 mod external_feeds;
@@ -1872,3 +1874,7 @@ async fn group_web_topic_destroy(State(app): State<AppState>, Path((gid, id)): P
     let (parts, body) = req.into_parts();
     api::serve_json(app, Request::from_parts(parts.clone(), body), move |call| w16_b2::web_topic_destroy(call, ContextParam::Group(gid), id, parts, wants_json, xhr)).await
 }
+
+pub use topics::finish_delayed_post;
+pub use topics::announcement_participant_ids;
+pub use entries::serialize_materialized_entries;

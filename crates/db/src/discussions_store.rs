@@ -5259,6 +5259,8 @@ async fn sync_child_topic(
             if changed {
                 sqlx::query(&format!(
                     "UPDATE public.discussion_topics c SET {synced}, updated_at = $4 \
+                     , edited_at = CASE WHEN (c.message,c.title) IS DISTINCT FROM (r.message,$3::text) \
+                         THEN $4 ELSE c.edited_at END \
                      FROM public.discussion_topics r WHERE c.id = $1 AND r.id = $2"
                 ))
                 .bind(cid)
