@@ -333,6 +333,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "canvas-docs"
+version = "0.1.0"
+dependencies = [
+ "canvas-core",
+ "chrono",
+ "indexmap",
+ "redcarpet",
+ "regex",
+ "serde_json",
+]
+
+[[package]]
 name = "canvas-flags"
 version = "0.1.0"
 dependencies = [
@@ -397,7 +409,6 @@ dependencies = [
 name = "canvas-serializers"
 version = "0.1.0"
 dependencies = [
- "canvas-core",
  "canvas-db",
  "canvas-flags",
  "canvas-policy",
