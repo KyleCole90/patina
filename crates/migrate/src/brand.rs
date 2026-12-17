@@ -36,7 +36,17 @@ fn value(
 }
 
 fn shade(color: &str, percent: i32) -> Result<String> {
-    let hex = color.trim_start_matches('#');
+    let raw = color.trim().trim_start_matches('#');
+    let expanded;
+    let hex = if raw.is_ascii() && matches!(raw.len(), 3 | 4) {
+        expanded = raw
+            .bytes()
+            .flat_map(|b| [b as char, b as char])
+            .collect::<String>();
+        expanded.as_str()
+    } else {
+        raw
+    };
     if !hex.is_ascii() || !matches!(hex.len(), 6 | 8) {
         return Err(format!("Invalid brand color {color}").into());
     }
@@ -50,6 +60,22 @@ fn shade(color: &str, percent: i32) -> Result<String> {
         result.push_str(&hex[6..].to_ascii_uppercase());
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shade;
+
+    #[test]
+    fn shade_expands_short_hex_colors() {
+        assert_eq!(shade("#000", -10).unwrap(), "#000000");
+        assert_eq!(shade("#000", 15).unwrap(), "#262626");
+        assert_eq!(shade("#999", -10).unwrap(), "#8A8A8A");
+        assert_eq!(shade("#999", 15).unwrap(), "#A8A8A8");
+        assert_eq!(shade("#639", -10).unwrap(), "#5C2E8A");
+        assert_eq!(shade("#639f", -10).unwrap(), "#5C2E8AFF");
+        assert!(shade("#12", 10).is_err());
+    }
 }
 
 pub async fn regenerate(db: &mut PgConnection, environment: &str) -> Result<()> {
