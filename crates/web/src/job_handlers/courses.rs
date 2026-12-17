@@ -37,6 +37,7 @@ pub(super) const TAGS: &[&str] = &[
     "ContentMigration#queue_migration",
     "ContentExport#export",
     "ContentMigration#import_content",
+    "CC::Importer::CCWorker#perform",
     "Canvas::Migration::Worker::CourseCopyWorker#perform",
     archive::QTI,
     archive::TAG,
@@ -378,6 +379,18 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             return Err(JobError::new("Expected ContentMigration"));
         }
         return cartridge::importer::perform_import_content(env, *id, call.job_id).await;
+    }
+    if call.tag == "CC::Importer::CCWorker#perform" {
+        let id = match (call.field("migration_id"), call.args.first()) {
+            (Some(R::Int(id)), _) => *id,
+            (_, Some(R::ActiveRecord { class, id })) if class == "ContentMigration" => *id,
+            _ => return Err(JobError::new("Expected migration_id")),
+        };
+        // Ruby CCWorker#perform rescues conversion/import errors after
+        // calling cm.fail_with_error!, so the delayed_job finishes cleanly
+        // without duplicating migration_issues via on_permanent_failure.
+        let _ = cartridge::importer::perform_cc_worker(env, id, call.job_id).await;
+        return Ok(());
     }
     if call.tag == "Canvas::Migration::Worker::CourseCopyWorker#perform" {
         let id = match (call.field("migration_id"), call.args.first()) {
@@ -763,7 +776,8 @@ pub(super) async fn on_permanent_failure(
                         .await;
             }
         }
-        "Canvas::Migration::Worker::CourseCopyWorker#perform"
+        "CC::Importer::CCWorker#perform"
+        | "Canvas::Migration::Worker::CourseCopyWorker#perform"
         | "Canvas::Migration::Worker::QtiWorker#perform" => {
             let id = match (call.field("migration_id"), call.args.first()) {
                 (Some(R::Int(id)), _) => Some(*id),

@@ -3276,6 +3276,7 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
         .get("assessments")
         .and_then(|a| a.get("assessments"))
         .and_then(V::as_array)
+        .filter(|arr| !arr.is_empty())
     else {
         return Ok(());
     };
@@ -4088,13 +4089,15 @@ async fn import_assignments(
     state: &mut ImportState,
     data: &V,
 ) -> Result<(), JobError> {
-    let default_ag_id = ensure_default_assignment_group(pool, state).await?;
-    for a in data
+    let Some(list) = data
         .get("assignments")
         .and_then(V::as_array)
-        .into_iter()
-        .flatten()
-    {
+        .filter(|arr| !arr.is_empty())
+    else {
+        return Ok(());
+    };
+    let default_ag_id = ensure_default_assignment_group(pool, state).await?;
+    for a in list {
         let Some(mig_id) = a.get("migration_id").and_then(V::as_str) else {
             continue;
         };

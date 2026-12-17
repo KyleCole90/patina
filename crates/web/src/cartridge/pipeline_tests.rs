@@ -54,15 +54,12 @@ fn claimed_pipeline_tags_are_registered() {
     for tag in [
         "ContentExport#export",
         "ContentMigration#import_content",
+        "CC::Importer::CCWorker#perform",
         "Canvas::Migration::Worker::CourseCopyWorker#perform",
         "Canvas::Migration::Worker::QtiWorker#perform",
     ] {
         assert!(TAGS.contains(&tag), "expected {tag} in courses::TAGS");
     }
-    assert!(
-        !TAGS.contains(&"CC::Importer::CCWorker#perform"),
-        "CCWorker stays unclaimed until Moodle/AcademicBenchmark API parity is complete"
-    );
 }
 
 #[test]
@@ -1054,4 +1051,210 @@ async fn qti_worker_enabled_imports_plain_qti_zip() {
         .await
         .unwrap();
     assert_eq!(issue_type, "warning");
+}
+
+#[tokio::test]
+#[ignore = "requires canvas_test_14_rust cloned from ccworker_gate.rb + w28-ab-14"]
+async fn cc_worker_delayed_jobs_parity_on_same_db_copy() {
+    let api_url = std::env::var("ACADEMIC_BENCHMARKS_API_URL")
+        .expect("ACADEMIC_BENCHMARKS_API_URL must point to local double");
+    assert!(
+        api_url.starts_with("http://127.0.0.1:") || api_url.starts_with("http://localhost:"),
+        "refusing non-local ACADEMIC_BENCHMARKS_API_URL={api_url}"
+    );
+    let meta_path = std::env::var("GATE_META_PATH")
+        .unwrap_or_else(|_| "/scratch/wave28/jobs-courses-4/ccworker_gate_meta.json".into());
+    let rails_path = std::env::var("GATE_RAILS_OUT")
+        .unwrap_or_else(|_| "/scratch/wave28/jobs-courses-4/ccworker_gate_rails.json".into());
+    let meta: V = serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    let rails: V = serde_json::from_str(&std::fs::read_to_string(&rails_path).unwrap()).unwrap();
+
+    // Register courses job handlers with canvas_jobs::registry just like canvas-web boot
+    static HANDLERS: std::sync::OnceLock<Vec<canvas_jobs::registry::WebHandlers>> =
+        std::sync::OnceLock::new();
+    canvas_jobs::registry::register_web(HANDLERS.get_or_init(|| {
+        vec![canvas_jobs::registry::WebHandlers {
+            tags: TAGS,
+            perform: |env, call| Box::pin(perform(env, call)),
+            on_permanent_failure: |env, call, err| Box::pin(on_permanent_failure(env, call, err)),
+        }]
+    }));
+
+    let pool = test_pool().await;
+    let flags = canvas_flags::Registry::load(&[], canvas_flags::Environment::Ci).unwrap();
+    let now = chrono::Utc::now().naive_utc();
+    let env = Env {
+        pool: &pool,
+        flags: &flags,
+        local: true,
+        now: &|| now,
+    };
+
+    let drained = canvas_jobs::worker::drain(&env, "rust-ccworker-gate")
+        .await
+        .expect("drain delayed_jobs");
+    assert_eq!(drained, 7, "expected all 7 CC::Importer::CCWorker#perform jobs to drain");
+
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.delayed_jobs WHERE tag = 'CC::Importer::CCWorker#perform'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let failed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.failed_jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0, "expected 0 remaining CCWorker jobs");
+    assert_eq!(failed, 0, "expected 0 failed_jobs rows");
+
+    let mut diffs = Vec::new();
+    for (label, info) in meta["migrations"].as_object().unwrap() {
+        let cm_id = info["cm_id"].as_i64().unwrap();
+        let exp = &rails["migrations"][label];
+        let row = sqlx::query(
+            "SELECT workflow_state, migration_settings FROM public.content_migrations WHERE id=$1",
+        )
+        .bind(cm_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let state: String = row.get("workflow_state");
+        let raw_ms: Option<String> = row.get("migration_settings");
+        let worker_class = raw_ms
+            .as_deref()
+            .and_then(|s| canvas_core::yaml::decode_job(s).ok())
+            .map(|v| crate::cartridge::importer::ruby_to_json(&v))
+            .and_then(|j| j.get("worker_class").and_then(V::as_str).map(String::from));
+        let issues: Vec<(String, String)> = sqlx::query_as(
+            "SELECT issue_type, description FROM public.migration_issues WHERE content_migration_id=$1 ORDER BY id",
+        )
+        .bind(cm_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+
+        if state != exp["state"].as_str().unwrap() {
+            diffs.push(format!("{label} state: exp={} got={}", exp["state"], state));
+        }
+        let exp_wc = exp["worker_class"].as_str();
+        if worker_class.as_deref() != exp_wc {
+            diffs.push(format!("{label} worker_class: exp={exp_wc:?} got={worker_class:?}"));
+        }
+        if state == "failed" {
+            let exp_types: Vec<&str> = exp["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|x| x[0].as_str())
+                .collect();
+            let got_types: Vec<&str> = issues.iter().map(|(t, _)| t.as_str()).collect();
+            if exp_types != got_types {
+                diffs.push(format!("{label} issue_types: exp={exp_types:?} got={got_types:?}"));
+            }
+        }
+        if let Some(cid) = info["course_id"].as_i64() {
+            let exp_c = &exp["course"];
+            let att_cnt: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.attachments WHERE context_type='Course' AND context_id=$1 AND file_state<>'deleted'",
+            )
+            .bind(cid).fetch_one(&pool).await.unwrap();
+            let ag_cnt: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.assignment_groups WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'",
+            )
+            .bind(cid).fetch_one(&pool).await.unwrap();
+            let asgn_cnt: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.assignments WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'",
+            )
+            .bind(cid).fetch_one(&pool).await.unwrap();
+            let disc_cnt: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.discussion_topics WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' AND type IS NULL",
+            )
+            .bind(cid).fetch_one(&pool).await.unwrap();
+            let ann_cnt: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.discussion_topics WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' AND type='Announcement'",
+            )
+            .bind(cid).fetch_one(&pool).await.unwrap();
+            let wp_cnt: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.wiki_pages wp JOIN public.courses c ON c.wiki_id=wp.wiki_id WHERE c.id=$1 AND wp.workflow_state<>'deleted'",
+            )
+            .bind(cid).fetch_one(&pool).await.unwrap();
+            let q_cnt: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.quizzes WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'",
+            )
+            .bind(cid).fetch_one(&pool).await.unwrap();
+            let qq_cnt: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.quiz_questions qq JOIN public.quizzes q ON q.id=qq.quiz_id WHERE q.context_type='Course' AND q.context_id=$1 AND q.workflow_state<>'deleted'",
+            )
+            .bind(cid).fetch_one(&pool).await.unwrap();
+            let qb_cnt: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.assessment_question_banks WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'",
+            )
+            .bind(cid).fetch_one(&pool).await.unwrap();
+            let aq_cnt: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.assessment_questions WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'",
+            )
+            .bind(cid).fetch_one(&pool).await.unwrap();
+            let cm_cnt: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.context_modules WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'",
+            )
+            .bind(cid).fetch_one(&pool).await.unwrap();
+            let mi_cnt: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.content_tags WHERE context_type='Course' AND context_id=$1 AND tag_type='context_module' AND workflow_state<>'deleted'",
+            )
+            .bind(cid).fetch_one(&pool).await.unwrap();
+
+            let got_counts = json!({
+                "attachments": att_cnt,
+                "assignment_groups": ag_cnt,
+                "assignments": asgn_cnt,
+                "discussion_topics": disc_cnt,
+                "announcements": ann_cnt,
+                "wiki_pages": wp_cnt,
+                "quizzes": q_cnt,
+                "quiz_questions": qq_cnt,
+                "question_banks": qb_cnt,
+                "assessment_questions": aq_cnt,
+                "context_modules": cm_cnt,
+                "module_items": mi_cnt,
+            });
+            println!("GATE {label}: state={state} wc={worker_class:?} counts={got_counts}");
+            if got_counts != exp_c["counts"] {
+                diffs.push(format!("{label} counts:\n  EXP: {}\n  GOT: {}", exp_c["counts"], got_counts));
+            }
+        } else {
+            println!("GATE {label}: state={state} wc={worker_class:?} issues={issues:?}");
+        }
+    }
+
+    // Compare global outcomes created by AB FromApi job
+    let g_groups: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.learning_outcome_groups WHERE context_id IS NULL AND workflow_state='active'",
+    )
+    .fetch_one(&pool).await.unwrap();
+    let g_outcomes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.learning_outcomes WHERE context_id IS NULL AND workflow_state='active'",
+    )
+    .fetch_one(&pool).await.unwrap();
+    let g_tags: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.content_tags WHERE tag_type='learning_outcome_association' AND context_type='LearningOutcomeGroup' AND workflow_state='active'",
+    )
+    .fetch_one(&pool).await.unwrap();
+    let g_titles: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT short_description FROM public.learning_outcomes WHERE context_id IS NULL AND workflow_state='active' ORDER BY migration_id",
+    )
+    .fetch_all(&pool).await.unwrap();
+    let got_global = json!({
+        "groups_count": g_groups,
+        "outcomes_count": g_outcomes,
+        "tags_count": g_tags,
+        "outcome_titles": g_titles,
+    });
+    if got_global != rails["global_outcomes"] {
+        diffs.push(format!("global_outcomes:\n  EXP: {}\n  GOT: {}", rails["global_outcomes"], got_global));
+    }
+
+    if !diffs.is_empty() {
+        panic!("CCWorker same-DB gate diffs ({}):\n{}", diffs.len(), diffs.join("\n"));
+    }
 }
