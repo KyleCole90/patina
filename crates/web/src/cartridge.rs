@@ -4,6 +4,7 @@ mod import;
 pub use import::{Asset, import_assets};
 mod manifest;
 pub mod qti;
+pub mod store;
 pub use manifest::{Manifest, Resource, key};
 use manifest::{attr, child};
 use roxmltree::{Document, Node};
