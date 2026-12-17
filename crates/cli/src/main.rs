@@ -158,7 +158,7 @@ fn run(task: &str) -> Result<()> {
             translations::extract("extract")?;
             translations::generate_lolz_from_en_yml()
         }
-        "db:generate_security_key" => setup::keys().map(|_| ()),
+        "db:generate_security_key" => setup::generate_security_key(),
         "db:initial_setup"
         | "db:configure_admin"
         | "db:create_user"
