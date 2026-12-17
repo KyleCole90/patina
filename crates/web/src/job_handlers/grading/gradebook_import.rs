@@ -3,11 +3,22 @@ use super::{
     Call, Env, JobError, R,
     csv::{self, Row},
 };
-use canvas_db::{modules_rows, quizzes_store as quizzes};
+use canvas_db::{feature_flags::ContextRef, gradebook_rows, modules_rows, quizzes_store as quizzes};
+use canvas_flags::{Env as FlagEnv, Target};
 use canvas_jobs::progress;
-use canvas_web_core::routes::quizzes::common::date_in_closed_grading_period;
+use canvas_policy::{
+    Policy,
+    facts::Settings,
+    ids::{AccountId, CourseId, UserId},
+    load::{Scope as PolicyScope, load as load_policy},
+};
+use canvas_web_core::{
+    policy_flags::PolicyFlags,
+    routes::quizzes::common::date_in_closed_grading_period,
+};
 use canvas_web_grading::routes::gradebook::grading_scope;
 use chrono::NaiveDateTime;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -42,6 +53,215 @@ fn same(new: &str, old: &str) -> bool {
         return true;
     }
     matches!((new.parse::<f64>(),old.parse::<f64>()),(Ok(a),Ok(b)) if (a*100.0).round()==(b*100.0).round())
+}
+
+fn decimal_comma_to_period(field: &str) -> String {
+    let normalize_number = |value: &str| -> String {
+        let mut parts: Vec<&str> = value.split([',', '.']).collect();
+        while parts.last() == Some(&"") {
+            parts.pop();
+        }
+        let Some(last) = parts.pop() else {
+            return String::new();
+        };
+        if parts.is_empty() {
+            last.to_owned()
+        } else {
+            format!("{}.{last}", parts.concat())
+        }
+    };
+    let normalized = field.replace(['\u{00A0}', '\u{202F}', '\u{2007}'], " ");
+    let trimmed = normalized.trim();
+    if let Some(prefix) = trimmed.strip_suffix('%') {
+        let num = prefix.trim_end();
+        let digits = num.strip_prefix('-').unwrap_or(num);
+        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.')
+        {
+            return normalize_number(&format!("{num}%"));
+        }
+    }
+    let raw_num = field.strip_suffix('%').unwrap_or(field);
+    let raw_digits = raw_num.strip_prefix('-').unwrap_or(raw_num);
+    if !raw_digits.is_empty()
+        && raw_digits
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == ',' || c == '.')
+    {
+        return normalize_number(field);
+    }
+    field.to_owned()
+}
+
+fn parse_override_column(
+    prefix: &str,
+    title: &str,
+    gp_rows: &[gradebook_rows::GradingPeriodRow],
+) -> Option<Option<i64>> {
+    let rest = title.strip_prefix(prefix)?;
+    if rest.is_empty() {
+        return Some(None);
+    }
+    let trimmed = rest.trim_start();
+    let inner = trimmed.strip_prefix('(')?.strip_suffix(')')?;
+    if inner.contains('\n') {
+        return None;
+    }
+    if inner.trim().is_empty() {
+        return Some(None);
+    }
+    gp_rows
+        .iter()
+        .find(|p| p.title.as_deref() == Some(inner))
+        .map(|p| Some(p.id))
+}
+
+fn no_override_score(value: Option<&str>) -> bool {
+    match value {
+        None => true,
+        Some(s) => s.trim().is_empty() || s == "-",
+    }
+}
+
+fn same_override_score(new: Option<&str>, current: Option<&str>) -> bool {
+    if new == current {
+        return true;
+    }
+    if no_override_score(new) && no_override_score(current) {
+        return true;
+    }
+    let (Some(n), Some(c)) = (new, current) else {
+        return false;
+    };
+    if n.trim().is_empty() || c.trim().is_empty() {
+        return false;
+    }
+    matches!((n.parse::<f64>(), c.parse::<f64>()), (Ok(a), Ok(b)) if (a * 100.0).round() == (b * 100.0).round())
+}
+
+#[derive(Clone, Serialize)]
+struct OverrideScoreChange {
+    grading_period_id: Option<i64>,
+    student_id: i64,
+    current_score: Option<String>,
+    new_score: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct OverrideStatusChange {
+    grading_period_id: Option<i64>,
+    student_id: i64,
+    current_grade_status: Option<String>,
+    new_grade_status: Option<String>,
+}
+
+async fn flag_enabled(fenv: &FlagEnv<'_>, target: ContextRef, flag: &str) -> Result<bool, JobError> {
+    let Some(t) = Target::load(fenv, target)
+        .await
+        .map_err(|e| JobError::new(format!("{e:?}")))?
+    else {
+        return Ok(false);
+    };
+    fenv.feature_enabled(&t, flag)
+        .await
+        .map_err(|e| JobError::new(format!("{e:?}")))
+}
+
+async fn grading_period_permissions(
+    pool: &canvas_db::PgPool,
+    fenv: &FlagEnv<'_>,
+    gp_group: Option<&gradebook_rows::GradingPeriodGroupRow>,
+    root_account_id: i64,
+    site_admin_id: Option<i64>,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<(bool, bool, bool), JobError> {
+    let Some(g) = gp_group else {
+        return Ok((false, false, false));
+    };
+    let root_id = g.root_account_id.or(g.account_id).unwrap_or(root_account_id);
+    let mut accounts = vec![AccountId(root_id)];
+    if let Some(sa) = site_admin_id {
+        accounts.push(AccountId(sa));
+    }
+    let facts = load_policy(
+        pool,
+        &PolicyScope {
+            users: vec![UserId(user_id)],
+            accounts,
+            courses: g.course_id.into_iter().map(CourseId).collect(),
+        },
+    )
+    .await?;
+    let mut pf = PolicyFlags::new(fenv.registry);
+    let me = Some(UserId(user_id));
+    let associated = facts
+        .user_accounts
+        .iter()
+        .any(|(u, a, _)| *u == UserId(user_id) && *a == AccountId(root_id));
+    let acct_manage = match facts.accounts.get(&AccountId(root_id)) {
+        Some(acct) => pf
+            .settle(fenv, |f| Policy::new(&facts, f, now).grants(acct, me, "manage"))
+            .await
+            .map_err(|e| JobError::new(format!("{e:?}")))?,
+        None => false,
+    };
+    if let Some(cid) = g.course_id {
+        let Some(course_fact) = facts.courses.get(&CourseId(cid)) else {
+            return Ok((associated, acct_manage, false));
+        };
+        let c_read = pf
+            .settle(fenv, |f| Policy::new(&facts, f, now).grants(course_fact, me, "read"))
+            .await
+            .map_err(|e| JobError::new(format!("{e:?}")))?;
+        let c_manage = pf
+            .settle(fenv, |f| Policy::new(&facts, f, now).grants(course_fact, me, "manage"))
+            .await
+            .map_err(|e| JobError::new(format!("{e:?}")))?;
+        Ok((c_read || associated, acct_manage, c_manage))
+    } else {
+        let acct_read = match facts.accounts.get(&AccountId(root_id)) {
+            Some(acct) => pf
+                .settle(fenv, |f| Policy::new(&facts, f, now).grants(acct, me, "read"))
+                .await
+                .map_err(|e| JobError::new(format!("{e:?}")))?,
+            None => false,
+        };
+        Ok((acct_read || associated, acct_manage, acct_manage))
+    }
+}
+
+fn grading_periods_as_json(
+    gp_rows: &[gradebook_rows::GradingPeriodRow],
+    selected_ids: &HashSet<i64>,
+    last_gp_id: Option<i64>,
+    perms: (bool, bool, bool),
+    now: NaiveDateTime,
+) -> Vec<Value> {
+    let (can_read, can_create, can_update_delete) = perms;
+    let t = |dt: NaiveDateTime| canvas_web_core::api::json::time(dt.and_utc());
+    gp_rows
+        .iter()
+        .filter(|p| selected_ids.contains(&p.id))
+        .map(|p| {
+            let close = p.close_date.unwrap_or(p.end_date);
+            json!({
+                "id": p.id,
+                "title": p.title,
+                "start_date": t(p.start_date),
+                "end_date": t(p.end_date),
+                "close_date": t(close),
+                "weight": p.weight,
+                "is_last": last_gp_id == Some(p.id),
+                "is_closed": now > close,
+                "permissions": {
+                    "read": can_read,
+                    "create": can_create,
+                    "update": can_update_delete,
+                    "delete": can_update_delete,
+                },
+            })
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -125,7 +345,40 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     {
         return invalid(env, *p).await;
     }
-    let scope = grading_scope(super::super::app(), env, course, *user, true).await?;
+    let app = super::super::app();
+    let scope = grading_scope(app, env, course, *user, true).await?;
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .map(|a| a.id);
+    let fenv = FlagEnv {
+        pool,
+        registry: &app.flags,
+        site_admin_id: site_admin,
+        domain_root_account_id: Some(scope.course.root_account_id),
+        local: app.test_mode,
+    };
+    let course_settings = Settings::parse(scope.course.settings.as_deref());
+    let allow_override_scores = flag_enabled(&fenv, ContextRef::Course(course), "final_grades_override").await?
+        && course_settings
+            .get("allow_final_grade_override")
+            .is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
+    let allow_override_statuses = allow_override_scores
+        && match site_admin {
+            Some(sa) => flag_enabled(&fenv, ContextRef::Account(sa), "custom_gradebook_statuses").await?,
+            None => false,
+        };
+    let (gp_group, gp_rows) =
+        gradebook_rows::course_grading_periods(pool, course, scope.course.enrollment_term_id).await?;
+    let override_score_cols: Vec<(Option<i64>, usize)> = head
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| Some((parse_override_column("Override Score", h.as_deref()?, &gp_rows)?, i)))
+        .collect();
+    let override_status_cols: Vec<(Option<i64>, usize)> = head
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| Some((parse_override_column("Override Status", h.as_deref()?, &gp_rows)?, i)))
+        .collect();
     let periods = if !scope.admin && quizzes::course_has_grading_periods(pool, course).await? {
         quizzes::course_grading_periods(pool, course).await?
     } else {
@@ -397,7 +650,154 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         }
         custom_columns.push(json!({"id":id,"title":title,"read_only":read_only}));
     }
-    if !missing_user && listed.is_empty() && custom_columns.is_empty() {
+    let mut override_scores_by_student: HashMap<i64, Vec<OverrideScoreChange>> = HashMap::new();
+    let mut override_statuses_by_student: HashMap<i64, Vec<OverrideStatusChange>> = HashMap::new();
+    let mut changed_score_gps: HashSet<Option<i64>> = HashSet::new();
+    let mut changed_status_gps: HashSet<Option<i64>> = HashSet::new();
+    if allow_override_scores {
+        for (uid, _, row, _) in &students {
+            let scores = override_score_cols
+                .iter()
+                .map(|&(gp_id, col_idx)| OverrideScoreChange {
+                    grading_period_id: gp_id,
+                    student_id: *uid,
+                    current_score: None,
+                    new_score: cell(row, col_idx).map(decimal_comma_to_period),
+                })
+                .collect();
+            override_scores_by_student.insert(*uid, scores);
+            if allow_override_statuses {
+                let statuses = override_status_cols
+                    .iter()
+                    .map(|&(gp_id, col_idx)| OverrideStatusChange {
+                        grading_period_id: gp_id,
+                        student_id: *uid,
+                        current_grade_status: None,
+                        new_grade_status: cell(row, col_idx).map(decimal_comma_to_period),
+                    })
+                    .collect();
+                override_statuses_by_student.insert(*uid, statuses);
+            }
+        }
+        let has_override_cols = !override_score_cols.is_empty()
+            || (allow_override_statuses && !override_status_cols.is_empty());
+        if has_override_cols {
+            let mut need_course_score = false;
+            let mut query_gp_ids: HashSet<i64> = HashSet::new();
+            for &(gp_id, _) in &override_score_cols {
+                match gp_id {
+                    None => need_course_score = true,
+                    Some(id) => {
+                        query_gp_ids.insert(id);
+                    }
+                }
+            }
+            if allow_override_statuses {
+                for &(gp_id, _) in &override_status_cols {
+                    match gp_id {
+                        None => need_course_score = true,
+                        Some(id) => {
+                            query_gp_ids.insert(id);
+                        }
+                    }
+                }
+            }
+            let csv_student_ids: Vec<i64> = students
+                .iter()
+                .filter_map(|(uid, _, _, _)| (*uid > 0).then_some(*uid))
+                .collect();
+            if !csv_student_ids.is_empty() && (need_course_score || !query_gp_ids.is_empty()) {
+                let status_map: HashMap<i64, String> = if allow_override_statuses {
+                    let rows: Vec<(i64, String)> = sqlx::query_as(
+                        "SELECT id, name FROM public.custom_grade_statuses
+                         WHERE root_account_id = $1 AND workflow_state = 'active'",
+                    )
+                    .bind(scope.course.root_account_id)
+                    .fetch_all(pool)
+                    .await?;
+                    rows.into_iter().collect()
+                } else {
+                    HashMap::new()
+                };
+                let gp_id_vec: Vec<i64> = query_gp_ids.into_iter().collect();
+                let existing_scores: Vec<(i64, Option<i64>, Option<f64>, Option<i64>)> =
+                    sqlx::query_as(
+                        "SELECT e.user_id, s.grading_period_id, s.override_score::float8, s.custom_grade_status_id
+                         FROM public.scores s
+                         JOIN public.enrollments e ON e.id = s.enrollment_id
+                         WHERE s.workflow_state = 'active'
+                           AND e.workflow_state <> 'deleted'
+                           AND e.course_id = $1
+                           AND e.user_id = ANY($2)
+                           AND (($3 AND s.course_score = true) OR (s.grading_period_id = ANY($4)))
+                         ORDER BY s.id ASC",
+                    )
+                    .bind(course)
+                    .bind(&csv_student_ids)
+                    .bind(need_course_score)
+                    .bind(&gp_id_vec)
+                    .fetch_all(pool)
+                    .await?;
+                for (uid, gp_id, score_val, status_id) in existing_scores {
+                    if let Some(list) = override_scores_by_student.get_mut(&uid)
+                        && let Some(entry) = list.iter_mut().find(|c| c.grading_period_id == gp_id)
+                    {
+                        entry.current_score = score_val.map(|v| format!("{v:?}"));
+                    }
+                    if allow_override_statuses
+                        && let Some(list) = override_statuses_by_student.get_mut(&uid)
+                        && let Some(entry) = list.iter_mut().find(|c| c.grading_period_id == gp_id)
+                    {
+                        entry.current_grade_status =
+                            status_id.and_then(|id| status_map.get(&id).cloned());
+                    }
+                }
+            }
+        }
+        if !missing_user {
+            for list in override_scores_by_student.values() {
+                for c in list {
+                    if !same_override_score(c.new_score.as_deref(), c.current_score.as_deref()) {
+                        changed_score_gps.insert(c.grading_period_id);
+                    }
+                }
+            }
+            for list in override_scores_by_student.values_mut() {
+                list.retain(|c| changed_score_gps.contains(&c.grading_period_id));
+            }
+            if allow_override_statuses {
+                for list in override_statuses_by_student.values() {
+                    for c in list {
+                        let new_s = c.new_grade_status.as_deref().unwrap_or("");
+                        let cur_s = c.current_grade_status.as_deref().unwrap_or("");
+                        if !new_s.eq_ignore_ascii_case(cur_s) {
+                            changed_status_gps.insert(c.grading_period_id);
+                        }
+                    }
+                }
+                for list in override_statuses_by_student.values_mut() {
+                    list.retain(|c| changed_status_gps.contains(&c.grading_period_id));
+                }
+            }
+        }
+        for (uid, student, _, _) in &mut students {
+            let scores = override_scores_by_student.get(uid).cloned().unwrap_or_default();
+            student["override_scores"] = json!(scores);
+            if allow_override_statuses {
+                let statuses = override_statuses_by_student
+                    .get(uid)
+                    .cloned()
+                    .unwrap_or_default();
+                student["override_statuses"] = json!(statuses);
+            }
+        }
+    }
+    if !missing_user
+        && listed.is_empty()
+        && custom_columns.is_empty()
+        && changed_score_gps.is_empty()
+        && changed_status_gps.is_empty()
+    {
         students.clear()
     }
     let missing_assignments: Vec<_> = assignments
@@ -408,10 +808,76 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     let missing_students: Vec<_> = roster
         .iter()
         .filter(|u| missing_user && !enrolled.contains(&u.0))
-        .map(|u| student(u.0, &u.1, &u.2, false))
+        .map(|u| {
+            let mut s = student(u.0, &u.1, &u.2, false);
+            if allow_override_scores {
+                s["override_scores"] = Value::Null;
+                if allow_override_statuses {
+                    s["override_statuses"] = Value::Null;
+                }
+            }
+            s
+        })
         .collect();
     let students: Vec<_> = students.into_iter().filter(|s| s.3).map(|s| s.1).collect();
-    let result = json!({"students":students,"assignments":listed,"missing_objects":{"assignments":missing_assignments,"students":missing_students},"original_submissions":original,"unchanged_assignments":(!missing_user).then_some(skipped),"warning_messages":{"prevented_new_assignment_creation_in_closed_period":prevented,"prevented_grading_ungradeable_submission":disabled,"prevented_changing_read_only_column":readonly},"custom_columns":custom_columns});
+    let mut result = json!({"students":students,"assignments":listed,"missing_objects":{"assignments":missing_assignments,"students":missing_students},"original_submissions":original,"unchanged_assignments":(!missing_user).then_some(skipped),"warning_messages":{"prevented_new_assignment_creation_in_closed_period":prevented,"prevented_grading_ungradeable_submission":disabled,"prevented_changing_read_only_column":readonly},"custom_columns":custom_columns});
+    if allow_override_scores {
+        let mut includes_course_scores = false;
+        let mut score_gp_ids: HashSet<i64> = HashSet::new();
+        for list in override_scores_by_student.values() {
+            for c in list {
+                match c.grading_period_id {
+                    None => includes_course_scores = true,
+                    Some(id) => {
+                        score_gp_ids.insert(id);
+                    }
+                }
+            }
+        }
+        let mut includes_course_score_status = false;
+        let mut status_gp_ids: HashSet<i64> = HashSet::new();
+        if allow_override_statuses {
+            for list in override_statuses_by_student.values() {
+                for c in list {
+                    match c.grading_period_id {
+                        None => includes_course_score_status = true,
+                        Some(id) => {
+                            status_gp_ids.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+        let need_gp_json = !score_gp_ids.is_empty() || !status_gp_ids.is_empty();
+        let gp_perms = if need_gp_json {
+            grading_period_permissions(
+                pool,
+                &fenv,
+                gp_group.as_ref(),
+                scope.course.root_account_id,
+                site_admin,
+                *user,
+                env.now(),
+            )
+            .await?
+        } else {
+            (false, false, false)
+        };
+        let last_gp_id = gp_rows.iter().max_by_key(|p| p.end_date).map(|p| p.id);
+        let score_gps = grading_periods_as_json(&gp_rows, &score_gp_ids, last_gp_id, gp_perms, env.now());
+        result["override_scores"] = json!({
+            "grading_periods": score_gps,
+            "includes_course_scores": includes_course_scores,
+        });
+        if allow_override_statuses {
+            let status_gps =
+                grading_periods_as_json(&gp_rows, &status_gp_ids, last_gp_id, gp_perms, env.now());
+            result["override_statuses"] = json!({
+                "grading_periods": status_gps,
+                "includes_course_score_status": includes_course_score_status,
+            });
+        }
+    }
     sqlx::query("UPDATE gradebook_uploads SET gradebook=$2,updated_at=$3 WHERE id=$1")
         .bind(upload)
         .bind(result.to_string())
@@ -419,4 +885,60 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         .execute(pool)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gp(id: i64, title: &str) -> gradebook_rows::GradingPeriodRow {
+        let now = chrono::DateTime::from_timestamp(0, 0).unwrap().naive_utc();
+        gradebook_rows::GradingPeriodRow {
+            id,
+            title: Some(title.to_owned()),
+            start_date: now,
+            end_date: now,
+            close_date: Some(now),
+            weight: None,
+            grading_period_group_id: 1,
+            workflow_state: "active".to_owned(),
+        }
+    }
+
+    #[test]
+    fn override_column_parsing() {
+        let gps = vec![gp(11, "First GP"), gp(22, "Second GP")];
+        assert_eq!(parse_override_column("Override Score", "Override Score", &gps), Some(None));
+        assert_eq!(parse_override_column("Override Score", "Override Score ()", &gps), Some(None));
+        assert_eq!(
+            parse_override_column("Override Score", "Override Score (First GP)", &gps),
+            Some(Some(11))
+        );
+        assert_eq!(
+            parse_override_column("Override Score", "Override Score(Second GP)", &gps),
+            Some(Some(22))
+        );
+        assert_eq!(parse_override_column("Override Score", "Override Score (Unknown GP)", &gps), None);
+        assert_eq!(parse_override_column("Override Score", "Override Score (zzzzzz", &gps), None);
+        assert_eq!(parse_override_column("Override Score", "Override Grade", &gps), None);
+        assert_eq!(
+            parse_override_column("Override Status", "Override Status (First GP)", &gps),
+            Some(Some(11))
+        );
+    }
+
+    #[test]
+    fn override_score_normalization_and_comparison() {
+        assert_eq!(decimal_comma_to_period("89,1"), "89.1");
+        assert_eq!(decimal_comma_to_period("1,234.56"), "1234.56");
+        assert_eq!(decimal_comma_to_period("90 %"), "90%");
+        assert_eq!(decimal_comma_to_period("POTATO"), "POTATO");
+        assert!(same_override_score(None, None));
+        assert!(same_override_score(Some(""), None));
+        assert!(same_override_score(Some("-"), None));
+        assert!(same_override_score(Some("50.54"), Some("50.541")));
+        assert!(!same_override_score(Some("100"), Some("89.1")));
+        assert!(!same_override_score(None, Some("50.54")));
+        assert!(!same_override_score(Some("70"), None));
+    }
 }
