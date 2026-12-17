@@ -19,9 +19,22 @@ pub struct Env<'a> {
     pub now: &'a (dyn Fn() -> NaiveDateTime + Send + Sync),
 }
 
+tokio::task_local! {
+    static LOGIN_POOL: PgPool;
+}
+
 impl Env<'_> {
     pub fn now(&self) -> NaiveDateTime {
         (self.now)()
+    }
+
+    /// The login/default/jobs database pool (`switchman_shards`, `notifications`,
+    /// `delayed_jobs`). During a non-default shard job `self.pool` is switched to
+    /// the target shard while `login_pool()` still points at the login server.
+    pub fn login_pool(&self) -> PgPool {
+        LOGIN_POOL
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| self.pool.clone())
     }
 }
 
@@ -120,14 +133,44 @@ async fn perform_on(env: &Env<'_>, mut row: JobRow, registered: bool) -> Result<
         None
     };
     let expired = row.expires_at.is_some_and(|t| env.now() >= t);
-    let result = match (&job, &call, expired) {
-        (_, _, true) => Err(JobError::new(format!("job expired at {:?}", row.expires_at))),
-        (_, Some(Ok(call)), false) => call.perform_with_progress(env).await,
-        (_, Some(Err(e)), false) => Err(JobError::new(e.message.clone())),
-        (_, None, false) if batch => crate::registry::batch::perform(env, &row).await,
-        (_, None, false) if periodic => crate::periodic::perform(env, row.id, tag, handler, row.shard_id).await,
-        (None, None, false) => Err(JobError::new("Job failed to load: not a Rust handler")),
-        (Some(job), None, false) => job.perform(env).await,
+    let shard_override = match row.shard_id {
+        Some(sid) if !expired => canvas_db::shards::shard_pool(env.pool, sid).await?,
+        _ => None,
+    };
+    let result = if let Some(ref spool) = shard_override {
+        let shard_env = Env {
+            pool: spool,
+            flags: env.flags,
+            local: env.local,
+            now: env.now,
+        };
+        LOGIN_POOL
+            .scope(env.pool.clone(), async {
+                match (&job, &call) {
+                    (_, Some(Ok(call))) => call.perform_with_progress(&shard_env).await,
+                    (_, Some(Err(e))) => Err(JobError::new(e.message.clone())),
+                    (_, None) if batch => crate::registry::batch::perform(&shard_env, &row).await,
+                    (_, None) if periodic => {
+                        crate::periodic::perform(&shard_env, row.id, tag, handler, row.shard_id)
+                            .await
+                    }
+                    (None, None) => Err(JobError::new("Job failed to load: not a Rust handler")),
+                    (Some(job), None) => job.perform(&shard_env).await,
+                }
+            })
+            .await
+    } else {
+        match (&job, &call, expired) {
+            (_, _, true) => Err(JobError::new(format!("job expired at {:?}", row.expires_at))),
+            (_, Some(Ok(call)), false) => call.perform_with_progress(env).await,
+            (_, Some(Err(e)), false) => Err(JobError::new(e.message.clone())),
+            (_, None, false) if batch => crate::registry::batch::perform(env, &row).await,
+            (_, None, false) if periodic => {
+                crate::periodic::perform(env, row.id, tag, handler, row.shard_id).await
+            }
+            (None, None, false) => Err(JobError::new("Job failed to load: not a Rust handler")),
+            (Some(job), None, false) => job.perform(env).await,
+        }
     };
     let Err(error) = result else {
         queue::destroy(env.pool, row.id).await?;

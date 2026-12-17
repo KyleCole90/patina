@@ -324,11 +324,19 @@ async fn claim_filtered(
             .push(" AND delayed_jobs.queue = ")
             .push_bind(queue.to_string());
         if let Some(tags) = tags {
+            let local_srv = canvas_db::shards::local_server();
+            let remote_srvs = canvas_db::shards::configured_remote_servers();
             q.push(" AND (tag = ANY(").push_bind(tags.to_vec())
                 .push(") OR (tag='Delayed::Batch.serial' AND id=ANY(").push_bind(&batches).push(
                 r#"))) AND (shard_id IS NULL OR EXISTS (
                     SELECT 1 FROM public.switchman_shards s
-                    WHERE s.id = delayed_jobs.shard_id AND s."default"
+                    LEFT JOIN public.switchman_shards d ON d."default"
+                    WHERE s.id = delayed_jobs.shard_id
+                    AND (s."default"
+                         OR s.database_server_id IS NOT DISTINCT FROM d.database_server_id
+                         OR s.database_server_id = "#,
+            ).push_bind(local_srv).push(" OR s.database_server_id = ANY(").push_bind(remote_srvs).push(
+                r#"))
                     AND NOT COALESCE(s.jobs_held, false)
                     AND (NOT COALESCE(s.block_stranded, false)
                          OR (delayed_jobs.strand IS NULL AND delayed_jobs.singleton IS NULL))))"#,

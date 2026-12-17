@@ -60,6 +60,53 @@ pub fn sign_post(
     signed
 }
 
+/// The headers that sign a GET to `url` (extracts host, path, and query):
+/// `headers` (lowercase names) plus x-amz-date, x-amz-content-sha256,
+/// optional session token, and `authorization`.
+pub fn sign_get(
+    creds: &Creds,
+    service: &str,
+    region: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    now: DateTime<Utc>,
+) -> Vec<(String, String)> {
+    let without_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let (host, path_and_query) = match without_scheme.find('/') {
+        Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
+        None => (without_scheme, "/"),
+    };
+    let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date = now.format("%Y%m%d").to_string();
+    let payload_hash = hex(&Sha256::digest(b""));
+    let mut signed: Vec<(String, String)> =
+        headers.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_string())).collect();
+    signed.push(("host".into(), host.to_string()));
+    signed.push(("x-amz-content-sha256".into(), payload_hash.clone()));
+    signed.push(("x-amz-date".into(), amz_date.clone()));
+    if let Some(t) = &creds.session_token {
+        signed.push(("x-amz-security-token".into(), t.clone()));
+    }
+    signed.sort();
+    let canonical_headers: String = signed.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+    let names = signed.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(";");
+    let canonical = format!("GET\n{path}\n{query}\n{canonical_headers}\n{names}\n{payload_hash}");
+    let scope = format!("{date}/{region}/{service}/aws4_request");
+    let to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        hex(&Sha256::digest(canonical.as_bytes()))
+    );
+    let auth = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={names}, Signature={}",
+        creds.access_key_id,
+        signature(&creds.secret_access_key, &date, region, service, &to_sign)
+    );
+    signed.retain(|(k, _)| k != "host");
+    signed.push(("authorization".into(), auth));
+    signed
+}
+
 /// Shared by request headers, presigned URLs and S3 form policies.
 pub fn signature(secret: &str, date: &str, region: &str, service: &str, data: &str) -> String {
     let mut key = hmac(format!("AWS4{}", secret).as_bytes(), date.as_bytes());

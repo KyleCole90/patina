@@ -183,9 +183,81 @@ pub async fn default_shard_row(pool: &PgPool) -> Result<Option<ShardRow>, sqlx::
     .await
 }
 
-fn local_server() -> String {
+pub fn local_server() -> String {
     std::env::var("CANVAS_DATABASE_SERVER_ID")
         .or_else(|_| std::env::var("RAILS_ENV")).unwrap_or_else(|_| "test".into())
+}
+
+/// Remote `database_server_id`s configured via `CANVAS_DATABASE_URL_<server>`.
+pub fn configured_remote_servers() -> Vec<String> {
+    std::env::vars()
+        .filter_map(|(k, v)| {
+            if v.trim().is_empty() {
+                return None;
+            }
+            k.strip_prefix("CANVAS_DATABASE_URL_").map(str::to_owned)
+        })
+        .collect()
+}
+
+/// Resolve a `PgPool` scoped to `shard_id` (server + `search_path`). Returns
+/// `Ok(None)` when `shard_id` is the default shard so callers reuse `pool`.
+pub async fn shard_pool(pool: &PgPool, shard_id: i64) -> Result<Option<PgPool>, sqlx::Error> {
+    let row: Option<(bool, Option<String>, String)> = sqlx::query_as(
+        r#"SELECT s."default",
+                  CASE WHEN NOT s."default" AND s.database_server_id IS DISTINCT FROM d.database_server_id
+                        AND s.database_server_id <> $2 THEN s.database_server_id END,
+                  CASE WHEN s."default" THEN 'public' ELSE coalesce(s.name, 'public') END
+             FROM public.switchman_shards s
+             LEFT JOIN public.switchman_shards d ON d."default"
+            WHERE s.id = $1"#,
+    )
+    .bind(shard_id)
+    .bind(local_server())
+    .fetch_optional(pool)
+    .await?;
+    let Some((is_default, server, schema)) = row else {
+        return Ok(None);
+    };
+    if is_default {
+        return Ok(None);
+    }
+    if server.is_none() && schema == "public" {
+        return Ok(None);
+    }
+    static SHARD_POOLS: std::sync::LazyLock<Mutex<std::collections::HashMap<(i64, Option<String>, String), PgPool>>> =
+        std::sync::LazyLock::new(Default::default);
+    let cache_key = (shard_id, server.clone(), schema.clone());
+    if let Some(cached) = SHARD_POOLS.lock().unwrap().get(&cache_key) {
+        return Ok(Some(cached.clone()));
+    }
+    let connect_opts = if let Some(ref srv) = server {
+        let key = format!("CANVAS_DATABASE_URL_{srv}");
+        let url = std::env::var(&key)
+            .map_err(|_| sqlx::Error::Configuration(format!("missing {key}").into()))?;
+        url.parse::<sqlx::postgres::PgConnectOptions>()?
+    } else {
+        (*pool.connect_options()).clone()
+    };
+    let schema_for_conn = schema.clone();
+    let built = PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(move |conn, _| {
+            let schema = schema_for_conn.clone();
+            Box::pin(async move {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT set_config('search_path', quote_ident(nspname) || ', pg_temp', false)
+                       FROM pg_namespace WHERE nspname::text = $1",
+                )
+                .bind(&schema)
+                .fetch_one(&mut *conn)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect_lazy_with(connect_opts);
+    SHARD_POOLS.lock().unwrap().insert(cache_key, built.clone());
+    Ok(Some(built))
 }
 
 type Transaction = sqlx::Transaction<'static, sqlx::Postgres>;
