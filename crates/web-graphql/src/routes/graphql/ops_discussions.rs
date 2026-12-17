@@ -2992,7 +2992,7 @@ pub(super) async fn discussion_node(
             pool, asgn.id, student.as_ref(), &main_direct, &mod_ovs, cond_release_enabled,
         ).await?;
         let main_ov_nodes =
-            serialize_post_assignment_overrides(pool, &main_ovs, with_typename).await?;
+            serialize_post_assignment_overrides(pool, &main_ovs, with_typename || req.projected_fields.is_some()).await?;
         let mut ov_conn = Map::new();
         ov_conn.insert("nodes".into(), Value::Array(main_ov_nodes));
         add_typename(&mut ov_conn, with_typename, "AssignmentOverrideConnection");
@@ -3013,7 +3013,7 @@ pub(super) async fn discussion_node(
                     None => compute_checkpoint_overridden_due_at(cp, &cp_ovs).map(Into::into),
                 };
                 let cp_ov_nodes =
-                    serialize_post_assignment_overrides(pool, &cp_ovs, with_typename).await?;
+                    serialize_post_assignment_overrides(pool, &cp_ovs, with_typename || req.projected_fields.is_some()).await?;
                 let mut cp_ov_conn = Map::new();
                 cp_ov_conn.insert("nodes".into(), Value::Array(cp_ov_nodes));
                 add_typename(

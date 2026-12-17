@@ -51,6 +51,8 @@ struct TypeInfo {
     object: bool,
     /// Field name -> its named (unwrapped) type.
     fields: HashMap<String, String>,
+    /// From the outer field to the innermost element of a nested list.
+    nullable: HashMap<String, Vec<bool>>,
     /// The object types this type covers: itself for an object.
     possible: HashSet<String>,
 }
@@ -79,7 +81,22 @@ fn schema() -> &'static HashMap<String, TypeInfo> {
             if object {
                 possible.insert(name.clone());
             }
-            out.insert(name, TypeInfo { object, fields, possible });
+            let mut nullable = HashMap::new();
+            for f in t["fields"].as_array().into_iter().flatten() {
+                let mut ty = &f["type"];
+                let mut levels = Vec::new();
+                loop {
+                    let required = ty["kind"] == "NON_NULL";
+                    levels.push(!required);
+                    if required { ty = &ty["ofType"]; }
+                    if ty["kind"] != "LIST" { break }
+                    ty = &ty["ofType"];
+                }
+                if let Some(key) = f["name"].as_str() {
+                    nullable.insert(key.to_string(), levels);
+                }
+            }
+            out.insert(name, TypeInfo { object, fields, nullable, possible });
         }
         out
     })
@@ -405,8 +422,6 @@ fn flatten_op(doc: &ExecutableDocument, op_name: Option<&str>, vars: &Map<String
 enum Src {
     Key(String),
     Const(String),
-    /// No test told the value apart: the answer can't be reshaped.
-    Unknown,
 }
 
 enum Test {
@@ -427,6 +442,8 @@ impl Test {
 
 struct Group {
     key: String,
+    pos: Pos,
+    nullable: Vec<bool>,
     /// One per set of fragments the key sits in: the first whose tests hold
     /// gives the value; none holding leaves the key out.
     alts: Vec<(Vec<Test>, Src)>,
@@ -498,6 +515,9 @@ fn compile(inc: &[Sel], known: &[Sel], locs: &mut HashMap<(usize, usize), (usize
                 match &typename_key {
                     Some(k) => Src::Key(k.clone()),
                     None if schema().get(scope)?.object => Src::Const(scope.clone()),
+                    None if schema().get(scope)?.possible.len() == 1 => {
+                        Src::Const(schema().get(scope)?.possible.iter().next()?.clone())
+                    }
                     None => {
                         // An abstract field (`legacyNode`, `node`): the object
                         // type whose fragment's own field is in the answer.
@@ -520,7 +540,9 @@ fn compile(inc: &[Sel], known: &[Sel], locs: &mut HashMap<(usize, usize), (usize
                         if seen.is_empty() {
                             return no(|| format!("__typename of abstract {scope}"));
                         }
-                        Src::Unknown
+                        // Resolvers also return the concrete type for objects
+                        // outside the known document's fragments.
+                        Src::Key("__typename".into())
                     }
                 }
             } else {
@@ -546,7 +568,9 @@ fn compile(inc: &[Sel], known: &[Sel], locs: &mut HashMap<(usize, usize), (usize
             };
             alts.push((tests, src));
         }
-        out.push(Group { key: key.to_string(), alts, children });
+        let nullable = schema().get(&first.scope)?.nullable.get(&first.name)
+            .cloned().unwrap_or_else(|| vec![first.name == "__type"]);
+        out.push(Group { key: key.to_string(), pos:first.pos, nullable, alts, children });
     }
     Some(out)
 }
@@ -852,7 +876,6 @@ fn project_obj(groups: &[Group], obj: &Map<String, Value>) -> Result<Map<String,
         }
         let v = match src {
             None => continue,
-            Some(Src::Unknown) => return Err(Miss("abstract typename")),
             Some(Src::Const(s)) => Value::String(s.clone()),
             Some(Src::Key(k)) => {
                 let v = obj.get(k).ok_or(Miss("missing key"))?;
@@ -876,95 +899,131 @@ fn project_value(groups: &[Group], v: &Value) -> Result<Value, Miss> {
     }
 }
 
-/// The incoming path for a known error path, or `None` when the incoming
-/// document doesn't select that field.
-fn map_path(groups: &[Group], path: &[Value]) -> Option<Vec<Value>> {
-    let mut level = groups;
-    let mut out = Vec::new();
-    for seg in path {
-        match seg {
-            Value::Number(_) => out.push(seg.clone()),
-            Value::String(s) => {
-                let g = level.iter().find(|g| g.alts.iter().any(|(_, src)| matches!(src, Src::Key(k) if k == s)))?;
-                out.push(Value::String(g.key.clone()));
-                level = g.children.as_deref().unwrap_or(&[]);
-            }
-            _ => return None,
-        }
-    }
-    Some(out)
+/// A resolver may serve several aliases at any level of the document.
+/// Every selected occurrence owns its error location and null boundary.
+#[derive(Clone, Default)]
+struct ErrorTarget {
+    path: Vec<Value>,
+    nullable: usize,
+    pos: Option<Pos>,
 }
 
-/// Whether each pair of errors keeps its location order once mapped.
-fn same_order(known: &[Value], mapped: &[Value]) -> bool {
-    let pos = |e: &Value| (e["locations"][0]["line"].as_u64(), e["locations"][0]["column"].as_u64());
-    let (k, m): (Vec<_>, Vec<_>) = known.iter().map(pos).zip(mapped.iter().map(pos)).unzip();
-    (0..k.len()).all(|i| (i + 1..k.len()).all(|j| k[i].cmp(&k[j]) == m[i].cmp(&m[j])))
+fn error_targets(
+    groups: &[Group],
+    path: &[Value],
+    current: ErrorTarget,
+    out: &mut Vec<ErrorTarget>,
+) -> Result<(), Miss> {
+    let Some((key, rest)) = path.split_first() else {
+        out.push(current);
+        return Ok(());
+    };
+    let key = key.as_str().ok_or(Miss("error path"))?;
+    for group in groups {
+        if !group.alts.iter().any(|(_, src)| matches!(src, Src::Key(k) if k == key)) {
+            continue;
+        }
+        let mut target = current.clone();
+        target.pos = Some(group.pos);
+        target.path.push(Value::String(group.key.clone()));
+        let mut tail = rest;
+        // Each list index has its own nullability inside the field.
+        for (depth, nullable) in group.nullable.iter().enumerate() {
+            if depth > 0 {
+                let Some((index, more)) = tail.split_first().filter(|(v, _)| v.is_u64()) else { break };
+                target.path.push(index.clone());
+                tail = more;
+            }
+            if *nullable {
+                target.nullable = target.path.len();
+            }
+        }
+        error_targets(group.children.as_deref().unwrap_or_default(), tail, target, out)?;
+    }
+    Ok(())
+}
+
+fn null_at(mut value: &mut Value, path: &[Value]) {
+    for segment in path {
+        let next = if let Some(index) = segment.as_u64() {
+            value.get_mut(index as usize)
+        } else if let Some(name) = segment.as_str() {
+            value.get_mut(name)
+        } else {
+            None
+        };
+        // A previous error may already have nulled an ancestor.
+        let Some(next) = next else { return };
+        value = next;
+    }
+    *value = Value::Null;
 }
 
 impl Plan {
-    /// graphql-ruby's answer to the incoming document, from the known one's.
     pub(super) fn reshape(&self, body: &Value) -> Result<Value, Miss> {
-        let obj = body.as_object().ok_or(Miss("body"))?;
-        let mut out = Map::new();
-        for (k, v) in obj {
-            match k.as_str() {
-                "errors" => {
-                    let mut errs = Vec::new();
-                    for e in v.as_array().ok_or(Miss("errors"))? {
-                        if let Some(e) = self.map_error(e)? {
-                            errs.push(e);
+        let mut out = body.as_object().ok_or(Miss("body"))?.clone();
+        if let Some(data) = out.get_mut("data") {
+            *data = match data {
+                Value::Null => Value::Null,
+                Value::Object(obj) => Value::Object(project_obj(&self.root, obj)?),
+                _ => return Err(Miss("data")),
+            };
+        }
+        if let Some(errors) = body.get("errors") {
+            let mut mapped = Vec::new();
+            let mut cancelled = Vec::<Vec<Value>>::new();
+            for error in errors.as_array().ok_or(Miss("errors"))? {
+                let obj = error.as_object().ok_or(Miss("error"))?;
+                let mut targets = Vec::new();
+                if let Some(path) = obj.get("path") {
+                    error_targets(&self.root, path.as_array().ok_or(Miss("error path"))?,
+                                  ErrorTarget::default(), &mut targets)?;
+                } else {
+                    // Variable validation errors have a location but no response path.
+                    targets.push(ErrorTarget::default());
+                }
+                for target in targets {
+                    let mut item = obj.clone();
+                    if target.pos.is_some() {
+                        // A non-null failure cancels the unresolved siblings
+                        // below the nullable ancestor, including aliases.
+                        if cancelled.iter().any(|path| target.path.starts_with(path)) {
+                            continue;
                         }
+                        if target.nullable < target.path.len() {
+                            cancelled.push(target.path[..target.nullable].to_vec());
+                        }
+                        if let Some(data) = out.get_mut("data") {
+                            null_at(data, &target.path[..target.nullable]);
+                        }
+                        item.insert("path".into(), Value::Array(target.path));
                     }
-                    // graphql-ruby reports field errors as it runs the fields, in
-                    // the incoming document's order: one this reorders is unknown
-                    if !self.mutation && !same_order(v.as_array().unwrap_or(&Vec::new()), &errs) {
-                        return Err(Miss("errors in another order"));
+                    if let Some(locs) = obj.get("locations") {
+                        let list = locs.as_array().ok_or(Miss("locations"))?;
+                        let mut translated = Vec::new();
+                        for loc in list {
+                            let (line, column) = if let Some(pos) = target.pos.filter(|_| list.len() == 1) {
+                                (pos.line, pos.column)
+                            } else {
+                                let line = loc["line"].as_u64().ok_or(Miss("location"))? as usize;
+                                let column = loc["column"].as_u64().ok_or(Miss("location"))? as usize;
+                                *self.locs.get(&(line, column)).ok_or(Miss("unmapped location"))?
+                            };
+                            translated.push(serde_json::json!({"line":line,"column":column}));
+                        }
+                        item.insert("locations".into(), Value::Array(translated));
                     }
-                    out.insert(k.clone(), Value::Array(errs));
-                }
-                "data" => {
-                    let d = match v {
-                        Value::Null => Value::Null,
-                        Value::Object(o) => Value::Object(project_obj(&self.root, o)?),
-                        _ => return Err(Miss("data")),
-                    };
-                    out.insert(k.clone(), d);
-                }
-                _ => {
-                    out.insert(k.clone(), v.clone());
+                    mapped.push(Value::Object(item));
                 }
             }
-        }
-        Ok(out.into())
-    }
-
-    /// `Ok(None)`: an error on a field the incoming document doesn't select.
-    /// Rails never runs that field, so for a mutation (past its write) the
-    /// error is dropped; for a query the whole request goes to Rails.
-    fn map_error(&self, e: &Value) -> Result<Option<Value>, Miss> {
-        let mut e = e.as_object().ok_or(Miss("error"))?.clone();
-        if let Some(path) = e.get("path") {
-            let p = path.as_array().ok_or(Miss("error path"))?;
-            match map_path(&self.root, p) {
-                Some(p) => {
-                    e.insert("path".into(), Value::Array(p));
-                }
-                None if self.mutation => return Ok(None),
-                None => return Err(Miss("error on an unselected field")),
+            // No selection in this document requested a failing field.
+            if mapped.is_empty() {
+                out.remove("errors");
+            } else {
+                out.insert("errors".into(), Value::Array(mapped));
             }
         }
-        if let Some(locs) = e.get("locations") {
-            let mut out = Vec::new();
-            for l in locs.as_array().ok_or(Miss("locations"))? {
-                let line = l["line"].as_u64().ok_or(Miss("location"))? as usize;
-                let column = l["column"].as_u64().ok_or(Miss("location"))? as usize;
-                let (il, ic) = self.locs.get(&(line, column)).ok_or(Miss("unmapped location"))?;
-                out.push(serde_json::json!({ "line": il, "column": ic }));
-            }
-            e.insert("locations".into(), Value::Array(out));
-        }
-        Ok(Some(e.into()))
+        Ok(Value::Object(out))
     }
 }
 
@@ -1013,8 +1072,9 @@ mod tests {
         let want = json!({"data": {"legacyNode": {"__typename": "Course", "name": "Bio"}}});
         assert_eq!(p.reshape(&answer()).unwrap().to_string(), want.to_string());
         assert_eq!(p.reshape(&json!({"data": {"legacyNode": null}})).unwrap(), json!({"data": {"legacyNode": null}}));
-        // an object that isn't a Course: its type can't be told
-        assert!(p.reshape(&json!({"data": {"legacyNode": {}}})).is_err());
+        // A different type carries its name outside the Course fragment.
+        let other = json!({"data": {"legacyNode": {"__typename":"User"}}});
+        assert_eq!(p.reshape(&other).unwrap(), other);
     }
 
     #[test]
@@ -1068,11 +1128,26 @@ mod tests {
     }
 
     #[test]
-    fn errors_a_reorder_swaps_are_another_order() {
-        let at = |line, column| json!({"locations": [{"line": line, "column": column}]});
-        let known = [at(4, 7), at(31, 7)];
-        assert!(same_order(&known, &[at(1, 9), at(1, 700)]));
-        assert!(!same_order(&known, &[at(1, 751), at(1, 102)]));
+    fn selected_errors_bubble_for_each_alias_of_their_own_field() {
+        let text = "query Q($courseId:ID!) { legacyNode(type:User,_id:$courseId) { ... on User { _id enrollments(courseId:$courseId){ state } } } }";
+        let docs = [("h".into(),text.into())];
+        let query = "query Q($courseId:ID!) {
+          a:legacyNode(type:User,_id:$courseId) { ... on User { _id } }
+          b:legacyNode(type:User,_id:$courseId) { ... on User { e:enrollments(courseId:$courseId){state} x:enrollments(courseId:$courseId){state} } }
+          c:legacyNode(type:User,_id:$courseId) { ... on User { x:enrollments(courseId:$courseId){state} } }
+        }";
+        let p = plan(query,"Q",&vars(),&docs,Some(Limits::DEFAULT)).unwrap();
+        let response = json!({"data":{"legacyNode":{"_id":"5","enrollments":null}},
+            "errors":[{"path":["legacyNode","enrollments"],"locations":[{"line":1,"column":1}],"message":"invalid"}]});
+        let out = p.reshape(&response).unwrap();
+        assert_eq!(out["data"], json!({"a":{"_id":"5"},"b":null,"c":null}));
+        assert_eq!(out["errors"][0]["path"],json!(["b","e"]));
+        assert_eq!(out["errors"][0]["locations"][0]["line"],3);
+        assert_eq!(out["errors"][1]["path"],json!(["c","x"]));
+        assert_eq!(out["errors"][1]["locations"][0]["line"],4);
+        let one = "query Q($courseId:ID!) { legacyNode(type:User,_id:$courseId) { ... on User { _id } } }";
+        let p = plan(one,"Q",&vars(),&docs,Some(Limits::DEFAULT)).unwrap();
+        assert_eq!(p.reshape(&response).unwrap(),json!({"data":{"legacyNode":{"_id":"5"}}}));
     }
 
     #[test]

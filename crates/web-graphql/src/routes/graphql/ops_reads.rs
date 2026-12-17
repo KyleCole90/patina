@@ -648,6 +648,10 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
                 c.insert("name".into(), str_val(t.assignment_title.as_deref()));
                 Value::Object(c)
             }
+            Some(true) | None if req.projected_fields.is_some() => {
+                let ty = super::ops_modules::content_type_name(t.content_type.as_deref(), t.content_id);
+                if ty.is_empty() { Value::Null } else { json!({"__typename":ty}) }
+            }
             Some(true) | None => Value::Object(Map::new()),
         };
         let mut item = Map::new();
@@ -1607,7 +1611,10 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
         }
     };
 
-    let user_val = match student_row.filter(|_| fc.user_visible && !course_invalid) {
+    // A projected card may select the same user twice and ask for
+    // enrollments on only one alias. Let the executor bubble its error
+    // through the affected selection after mapping aliases.
+    let user_val = match student_row.filter(|_| fc.user_visible && (!course_invalid || req.projected_fields.is_some())) {
         None => Value::Null,
         Some(u) => {
             let self_view = u.id == viewer;

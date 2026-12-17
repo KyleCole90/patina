@@ -2759,6 +2759,7 @@ fn admin_overrides_for_object<'a>(
 }
 
 fn build_assignment_overrides_conn(
+    projected: bool,
     overrides: &[&gmdb::ActiveOverrideRow],
     all_adhoc_students: &HashMap<i64, Vec<i64>>,
 ) -> Value {
@@ -2828,6 +2829,7 @@ fn build_assignment_overrides_conn(
                     }
                     None => Value::Null,
                 },
+                Some("Noop") if projected => json!({"__typename":"Noop"}),
                 Some("Noop") => Value::Object(Map::new()),
                 _ => Value::Null,
             };
@@ -3671,7 +3673,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                     has_conditional_release,
                 );
                 let overrides_conn =
-                    build_assignment_overrides_conn(&filtered, &all_adhoc_students);
+                    build_assignment_overrides_conn(req.projected_fields.is_some(), &filtered, &all_adhoc_students);
                 let assigned_dates = build_assigned_to_dates(
                     direct,
                     &filtered,
@@ -3767,7 +3769,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                             has_conditional_release,
                         );
                         let overrides_conn =
-                            build_assignment_overrides_conn(&filtered, &all_adhoc_students);
+                            build_assignment_overrides_conn(req.projected_fields.is_some(), &filtered, &all_adhoc_students);
                         let dates = build_assigned_to_dates(
                             direct,
                             &filtered,
@@ -4024,7 +4026,28 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
 // 14. GetCourseModulesForPeerReviews
 // ============================================================================
 
+pub(super) fn content_type_name(other: Option<&str>, id: Option<i64>) -> &'static str {
+    match other {
+        Some("Assignment") => "Assignment",
+        Some("DiscussionTopic") => "Discussion",
+        Some("Attachment") => "File",
+        Some("WikiPage") => "Page",
+        Some("Quizzes::Quiz" | "Quiz") => "Quiz",
+        Some("ContextModuleSubHeader") => "SubHeader",
+        Some("ExternalUrl") => "ExternalUrl",
+        Some("ContextExternalTool") => {
+            if id.unwrap_or(0) == 0 {
+                "ModuleExternalTool"
+            } else {
+                "ExternalTool"
+            }
+        }
+        _ => "",
+    }
+}
+
 async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename: bool) -> Outcome {
+    let include_typename = include_typename || req.projected_fields.is_some();
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
@@ -4470,22 +4493,7 @@ async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename:
                     None => Value::Null,
                 },
                 other => {
-                    let type_name = match other {
-                        Some("DiscussionTopic") => "Discussion",
-                        Some("Attachment") => "File",
-                        Some("WikiPage") => "Page",
-                        Some("Quizzes::Quiz") => "Quiz",
-                        Some("ContextModuleSubHeader") => "SubHeader",
-                        Some("ExternalUrl") => "ExternalUrl",
-                        Some("ContextExternalTool") => {
-                            if t.content_id.unwrap_or(0) == 0 {
-                                "ModuleExternalTool"
-                            } else {
-                                "ExternalTool"
-                            }
-                        }
-                        _ => "",
-                    };
+                    let type_name = content_type_name(other, t.content_id);
                     if type_name.is_empty() {
                         Value::Null
                     } else {

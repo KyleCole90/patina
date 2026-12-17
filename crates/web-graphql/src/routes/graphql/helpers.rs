@@ -364,7 +364,7 @@ pub(super) async fn other_node(
         "Module" => super::ops_modules::readable_module(req, id).await?.is_some(),
         _ => return Err(crate::api::Fallback::raised("GraphQLNodeLoader::UnsupportedTypeError", format!("don't know how to load {kind}"))),
     };
-    let node = if !visible { Value::Null } else if with_typename { json!({"__typename": kind}) } else { json!({}) };
+    let node = if !visible { Value::Null } else if with_typename || req.projected_fields.is_some() { json!({"__typename": kind}) } else { json!({}) };
     Ok(node)
 }
 
