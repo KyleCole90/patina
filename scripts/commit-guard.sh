@@ -26,12 +26,17 @@ if [[ -n $sha ]]; then
   # one fixed worktree, taken in turns; its stable path keeps cargo's
   # build incremental between commits
   wt=/scratch/wt/guard-seq
+  target=/scratch/cargo/guard
   exec 8>"$wt.lock"; flock 8
   [[ -e $wt/.git ]] || { rm -rf "$wt"; git worktree add -q --detach "$wt" "$sha"; }
   git -C "$wt" checkout -q -f --detach "$sha"
   git -C "$wt" clean -fdxq
 else
   wt=$(mktemp -d /scratch/wt/guard.XXXXXX)
+  # Hook runs check out an arbitrary (maybe old) HEAD with fresh mtimes.
+  # Sharing guard-seq's target let them make cargo reuse stale crates
+  # for guard-seq's older-mtime sources (wave 29 jobs-only-suite).
+  target=/scratch/cargo/guard-hook
   trap 'rm -f "$patch"; git worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$wt"' EXIT
   git worktree add -q --detach "$wt" HEAD
   git -C "$wt" apply --index "$patch"
@@ -41,7 +46,7 @@ cd "$wt/rust"
 # priority (worker builds are niced) and no debug info (measured ~20s
 # instead of ~100s per wave 10 commit). One shared target dir: cargo's
 # lock queues concurrent guards instead of rebuilding per worker.
-if ! out=$(CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR=/scratch/cargo/guard mise exec rust@stable -- \
+if ! out=$(CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR=$target mise exec rust@stable -- \
   cargo test -q -p canvas-web -p canvas-web-graphql --lib -- table_tests introspection::tests 2>&1); then
   # introspection::tests: the stored IntrospectionQuery answer no longer
   # matches app/graphql (rerun rust/scripts/graphql-introspection/regen.sh)
