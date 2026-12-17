@@ -192,7 +192,7 @@ pub fn calendar_event_json(
 
     // Base `api_json` attributes in exact Rails `only:` order!
     let mut h = Map::new();
-    h.insert("id".into(), json!(event.id));
+    h.insert("id".into(), json!(rendered_id(event.id)));
     h.insert("created_at".into(), fmt_time(Some(event.created_at)));
     h.insert("updated_at".into(), fmt_time(Some(event.updated_at)));
     h.insert("start_at".into(), fmt_time(event.start_at));
@@ -233,13 +233,16 @@ pub fn calendar_event_json(
     };
     h.insert("child_events_count".into(), json!(child_count));
 
-    let own_context_code = event
-        .context_code
-        .clone()
-        .unwrap_or_else(|| ctx.asset_string());
+    // `Context.context_code_for(event)`, from the (shard-mapped) context
+    let own_context_code = format!(
+        "{}_{}",
+        crate::inflector::underscore(&event.context_type),
+        rendered_id(event.context_id)
+    );
     let mut context_code_set = false;
 
     if let Some(ecc) = event.effective_context_code.as_deref() {
+        let ecc = &sharded_effective_context_code(ecc, event.id);
         if let (Some(ag_row), true) = (ag, include_child_events) {
             let common = data
                 .ag_common_codes
@@ -413,7 +416,7 @@ pub fn calendar_event_json(
         h.insert("appointment_group_id".into(), json!(ag_row.id));
         h.insert(
             "appointment_group_url".into(),
-            Value::String(format!("{origin}/api/v1/appointment_groups/{}", ag_row.id)),
+            Value::String(format!("{origin}/api/v1/appointment_groups/{}", canvas_core::id::GlobalId(ag_row.id).to_param())),
         );
         h.insert(
             "can_manage_appointment_group".into(),
@@ -461,7 +464,7 @@ pub fn calendar_event_json(
                     "reserve_url".into(),
                     Value::String(format!(
                         "{origin}/api/v1/calendar_events/{}/reservations/{pid_str}",
-                        event.id
+                        rendered_param(event.id)
                     )),
                 );
             } else {
@@ -469,7 +472,7 @@ pub fn calendar_event_json(
                     "reserve_url".into(),
                     Value::String(format!(
                         "{origin}/api/v1/calendar_events/{}/reservations/%7B%7B%20id%20%7D%7D",
-                        event.id
+                        rendered_param(event.id)
                     )),
                 );
             }
@@ -609,16 +612,26 @@ pub fn calendar_event_json(
     if include_url {
         h.insert(
             "url".into(),
-            Value::String(format!("{origin}/api/v1/calendar_events/{}", event.id)),
+            Value::String(format!("{origin}/api/v1/calendar_events/{}", canvas_core::id::GlobalId(event.id).to_param())),
         );
     }
 
+    // `effective_context` looks the raw code up, so its asset string keeps
+    // the event shard's local id.
+    let event_shard = canvas_core::id::GlobalId(event.id).shard();
     let html_ctx = opts
         .effective_context
-        .or_else(|| data.effective_context(event));
+        .or_else(|| data.effective_context(event))
+        .map(|c| match canvas_core::id::GlobalId(c.id()) {
+            // found by the raw `effective_context_code`
+            g if event.effective_context_code.is_some() && event_shard != 0 && g.shard() == event_shard => {
+                ContextRef::from_type_id(c.context_type(), g.local()).unwrap_or(c)
+            }
+            _ => c,
+        });
     h.insert(
         "html_url".into(),
-        Value::String(calendar_url_for(origin, html_ctx, Some(event.id))),
+        Value::String(calendar_url_for(origin, html_ctx, Some(rendered_id(event.id)))),
     );
 
     let mut dup_arr = Vec::new();
@@ -754,6 +767,57 @@ pub fn augment_user_json_for_user_context(
         }
     }
     out
+}
+
+tokio::task_local! {
+    /// Rails' `Shard.current` while a response renders inside
+    /// `shard.activate do ... end`; 0 is the login shard.
+    static RENDER_SHARD: i64;
+}
+
+/// Render `f` as Rails does inside `shard.activate`.
+pub async fn render_in_shard<F: std::future::Future>(shard: i64, f: F) -> F::Output {
+    RENDER_SHARD.scope(shard, f).await
+}
+
+fn render_shard_holds(id: i64) -> bool {
+    let shard = RENDER_SHARD.try_with(|s| *s).unwrap_or(0);
+    shard != 0 && canvas_core::id::GlobalId(id).shard() == shard
+}
+
+/// A record id as Switchman prints it under the render shard.
+pub fn rendered_id(id: i64) -> i64 {
+    if render_shard_holds(id) { canvas_core::id::GlobalId(id).local() } else { id }
+}
+
+/// `to_param` under the render shard.
+pub fn rendered_param(id: i64) -> String {
+    if render_shard_holds(id) {
+        canvas_core::id::GlobalId(id).local().to_string()
+    } else {
+        canvas_core::id::GlobalId(id).to_param()
+    }
+}
+
+/// `request_shard == event.shard ? effective_context_code :
+/// event.sharded_effective_context_code`: the stored codes are relative to
+/// the event's shard.
+fn sharded_effective_context_code(codes: &str, event_id: i64) -> String {
+    let shard = canvas_core::id::GlobalId(event_id).shard();
+    if shard == 0 {
+        return codes.to_owned();
+    }
+    codes
+        .split(',')
+        .map(|code| match code.split_once('_') {
+            Some((kind, id)) => match id.parse::<i64>() {
+                Ok(n) => format!("{kind}_{}", canvas_db::shards::global_id(shard, n)),
+                Err(_) => code.to_owned(),
+            },
+            None => code.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// `ApplicationController#calendar_url_for(context, event:)`.

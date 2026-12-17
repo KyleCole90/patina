@@ -290,6 +290,9 @@ pub(crate) async fn user_pertinent_contexts(
     for c in &courses {
         allowed_contexts.push(ContextRef::Course(c.id));
     }
+    // `get_all_pertinent_contexts` -> `Course.require_assignment_groups(@contexts)`
+    let pairs: Vec<(i64, i64)> = courses.iter().map(|c| (c.id, c.root_account_id)).collect();
+    super::require_assignment_groups(pool, &pairs, crate::api::locale::current(), call.ctx.clock.now_naive()).await?;
 
     // Pertinent groups (filtered by visible_groups_for_user)
     let groups = if !codes.is_empty() {

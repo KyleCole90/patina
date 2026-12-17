@@ -836,7 +836,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     } else {
         None
     };
-    let inserted = cdb::insert_appointment_group(pool, &ag_row, now).await.map_err(Fallback::after_write)?;
+    let inserted = cdb::insert_appointment_group(pool, &ag_row, courses.first().map_or(0, |c| c.id), now).await.map_err(Fallback::after_write)?;
     for c in &courses {
         cdb::insert_appointment_group_context(
             pool,
@@ -904,7 +904,9 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         load_render_data(&call, &created_slots, &[inserted.id], Some(viewer_id), &[]).await.map_err(Fallback::after_write)?;
     let domain_root = call.ctx.domain_root_account.id;
     let origin = &call.origin;
-    let body = perm2
+    // `shard.activate do ... render json: appointment_group_json(@group) end`
+    let render_shard = canvas_core::id::GlobalId(inserted.id).shard();
+    let body = canvas_web_core::routes::calendar::json::render_in_shard(render_shard, perm2
         .ask(|p| {
             appointment_group_json(
                 &inserted,
@@ -919,7 +921,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                 Some(&created_slots),
             )
         })
-        .await.map_err(Fallback::after_write)?.map_err(Fallback::after_write)?;
+        ).await.map_err(Fallback::after_write)?.map_err(Fallback::after_write)?;
     Ok(call.enc.render(StatusCode::CREATED, body))
 }
 
@@ -1530,11 +1532,19 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
         Some(Param::List(_) | Param::Null) | None => None,
         value => value,
     };
-    if let Some(code) = context_code {
-        let Some(code) = code.text() else {
-            first_course(pool, &data, ag.id).await?;
-            crate::after_write::note_team("vice");
-            return Err(Fallback::no_method_on("=~", code));
+    // `normalize_recipients(recipients:, current_user:)` runs with or
+    // without a context code.
+    {
+        let code = match context_code {
+            Some(code) => match code.text() {
+                Some(code) => Some(code),
+                None => {
+                    first_course(pool, &data, ag.id).await?;
+                    crate::after_write::note_team("vice");
+                    return Err(Fallback::no_method_on("=~", code));
+                }
+            },
+            None => None,
         };
         use crate::routes::inbox::address_book::AddressBook;
         use crate::routes::inbox::conversations::normalize_recipients;
@@ -1542,7 +1552,7 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
         let mut ab = AddressBook::load(&call, viewer_id, &[], &[]).await?;
         let raw: Vec<String> = keyed.iter().map(|(_, id)| id.to_string()).collect();
         let kept: HashSet<i64> =
-            match normalize_recipients(&call, pool, &mut ab, viewer_id, &raw, Some(code), None, false, false, site_admin)
+            match normalize_recipients(&call, pool, &mut ab, viewer_id, &raw, code, None, false, false, site_admin)
                 .await?
             {
                 Ok(users) => users.iter().map(|u| u.id).collect(),
@@ -1603,7 +1613,7 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
         })
         .await??;
 
-    let base = format!("{}/api/v1/appointment_groups/{id}/users", call.origin);
+    let base = format!("{}/api/v1/appointment_groups/{}/users", call.origin, canvas_core::id::GlobalId(id).to_param());
     let link = page.link_header(&base, &call.params);
     Ok(api::with_link(call.json(Value::Array(rendered)), &link))
 }

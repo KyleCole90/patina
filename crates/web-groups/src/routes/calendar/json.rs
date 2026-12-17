@@ -52,7 +52,7 @@ pub(crate) fn appointment_group_json(
 
     // Base `api_json` attributes in exact Rails `only:` order, then `methods: :sub_context_codes`!
     let mut h = Map::new();
-    h.insert("id".into(), json!(ag.id));
+    h.insert("id".into(), json!(canvas_web_core::routes::calendar::json::rendered_id(ag.id)));
     h.insert("created_at".into(), fmt_time(Some(ag.created_at)));
     h.insert("description".into(), opt_str(&ag.description));
     h.insert("end_at".into(), fmt_time(ag.end_at));
@@ -103,7 +103,11 @@ pub(crate) fn appointment_group_json(
 
     let context_codes: Vec<Value> = ag_ctxs
         .iter()
-        .filter_map(|c| c.context_code.as_ref().map(|s| Value::String(s.clone())))
+        // `request_shard.activate { group.contexts.map(&:asset_string) }`
+        .filter_map(|c| {
+            let (kind, id) = (c.context_type.as_deref()?, c.context_id?);
+            Some(Value::String(format!("{}_{id}", canvas_web_core::inflector::underscore(kind))))
+        })
         .collect();
     h.insert("context_codes".into(), Value::Array(context_codes.clone()));
 
@@ -219,11 +223,11 @@ pub(crate) fn appointment_group_json(
     );
     h.insert(
         "url".into(),
-        Value::String(format!("{origin}/api/v1/appointment_groups/{}", ag.id)),
+        Value::String(format!("{origin}/api/v1/appointment_groups/{}", canvas_web_core::routes::calendar::json::rendered_param(ag.id))),
     );
     h.insert(
         "html_url".into(),
-        Value::String(format!("{origin}/appointment_groups/{}", ag.id)),
+        Value::String(format!("{origin}/appointment_groups/{}", canvas_web_core::routes::calendar::json::rendered_id(ag.id))),
     );
     if data.observer_ag_flag {
         h.insert(
