@@ -3,6 +3,7 @@ mod comments;
 mod completion;
 mod messages;
 mod posting;
+mod provisional;
 mod score;
 mod thread;
 
@@ -52,6 +53,14 @@ fn shape(field: &Sel) -> bool {
                         && c.children.iter().all(|s| {
                             matches!(s.name.as_str(), "__typename" | "_id" | "id" | "name")
                         })
+                }
+                "provisionalGrade" => {
+                    c.sub && c.children.iter().all(|k| {
+                        k.args.is_empty() && !k.sub && matches!(
+                            k.name.as_str(),
+                            "__typename" | "_id" | "grade" | "score" | "final" | "selected" | "scorerAnonymousId"
+                        )
+                    })
                 }
                 "moduleItem" => {
                     c.sub && c.children.iter().all(|k| super::supported("ModuleItem", k))
@@ -277,6 +286,10 @@ fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
             "UpdateSubmissionStudentEnteredScoreInput!",
             &[("submissionId", "ID!"), ("enteredScore", "Float!")],
         ),
+        "selectProvisionalGrade" => (
+            "SelectProvisionalGradeInput!",
+            &[("assignmentId", "ID!"), ("provisionalGradeId", "ID!")],
+        ),
         "setModuleItemCompletion" => (
             "SetModuleItemCompletionInput!",
             &[("done", "Boolean!"), ("itemId", "ID!"), ("moduleId", "ID!")],
@@ -461,6 +474,11 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
         }
         "deleteSubmissionComment" | "postDraftSubmissionComment" => {
             if let Err(response) = comments::apply(req, field, &input, &mut payload).await {
+                return response;
+            }
+        }
+        "selectProvisionalGrade" => {
+            if let Err(response) = provisional::select(req, field, &input, &mut payload).await {
                 return response;
             }
         }
