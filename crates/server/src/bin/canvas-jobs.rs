@@ -1,6 +1,8 @@
 //! Standalone worker. Use a locked PID file and a private control socket
 //! so a stale PID can never signal an unrelated process.
-use canvas_jobs::{periodic, queue::RUST_QUEUE, ruby::CANVAS_QUEUE, worker};
+#[path = "canvas-jobs/pools.rs"]
+mod pools;
+use canvas_jobs::{periodic, worker};
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
@@ -17,9 +19,12 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn main() -> Result<()> {
     let mut dir = PathBuf::from("tmp/pids");
     let mut command = None;
+    let mut config = None;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "-c" | "--config" => config = Some(PathBuf::from(args.next().ok_or("missing config file")?)),
+            "--no-tail" => {}
             "-p" | "--pid" => dir = args.next().ok_or("missing PID directory")?.into(),
             "-h" | "--help" => break,
             "start" | "stop" | "status" | "restart" | "run" | "drain" | "audit" if command.is_none() => {
@@ -29,7 +34,7 @@ fn main() -> Result<()> {
         }
     }
     let Some(command) = command else {
-        println!("canvas-jobs [--pid DIR] start|stop|restart|status|run|drain|audit");
+        println!("canvas-jobs [--config FILE] [--pid DIR] [--no-tail] start|stop|restart|status|run|drain|audit");
         return Ok(());
     };
     let socket = dir.join("canvas-jobs.sock");
@@ -48,7 +53,11 @@ fn main() -> Result<()> {
                 .create(true)
                 .append(true)
                 .open(dir.join("canvas-jobs.log"))?;
-            let mut child = Command::new(env::current_exe()?)
+            let mut spawn = Command::new(env::current_exe()?);
+            if let Some(config) = config {
+                spawn.arg("--config").arg(config);
+            }
+            let mut child = spawn
                 .arg("run")
                 .arg("--pid")
                 .arg(dir)
@@ -69,7 +78,7 @@ fn main() -> Result<()> {
             return tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(run(&dir, &socket, &command));
+                .block_on(tokio::task::LocalSet::new().run_until(run(&dir, &socket, &command, config.as_deref())));
         }
     }?;
     Ok(())
@@ -87,7 +96,7 @@ fn control(path: &Path, command: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn run(dir: &Path, socket: &Path, command: &str) -> Result<()> {
+async fn run(dir: &Path, socket: &Path, command: &str, config: Option<&Path>) -> Result<()> {
     let app = canvas_server::boot().await?;
     let name = format!(
         "{}:{}",
@@ -100,10 +109,17 @@ async fn run(dir: &Path, socket: &Path, command: &str) -> Result<()> {
         local: app.test_mode,
         now: &|| canvas_jobs::chrono::Utc::now().naive_utc(),
     };
+    let pool = pools::Pool::load(config, app.test_mode)?;
     match command {
         "audit" => return Ok(periodic::audit(&env).await?),
         "drain" => {
-            println!("{}", worker::drain(&env, &name).await?);
+            let mut total = 0usize;
+            for w in &pool.workers {
+                while worker::run_in_pool(&env, &name, &w.queue, w.min, w.max).await? {
+                    total += 1
+                }
+            }
+            println!("{total}");
             return Ok(());
         }
         _ => {}
@@ -125,12 +141,36 @@ async fn run(dir: &Path, socket: &Path, command: &str) -> Result<()> {
     listener.set_nonblocking(true)?;
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    periodic::audit(&env).await?;
+    if pool.audit {
+        periodic::audit(&env).await?;
+    }
+    let (shutdown, rx) = tokio::sync::watch::channel(false);
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, w) in pool.workers.into_iter().enumerate() {
+        let app = app.clone();
+        let mut done = rx.clone();
+        let worker_name = format!("{name}:{index}");
+        tasks.spawn_local(async move {
+            let env = worker::Env {
+                pool: app.db.default_pool(),
+                flags: &app.flags,
+                local: app.test_mode,
+                now: &|| canvas_jobs::chrono::Utc::now().naive_utc(),
+            };
+            while !*done.borrow() {
+                match worker::run_in_pool(&env, &worker_name, &w.queue, w.min, w.max).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => eprintln!("claim or finish job: {e}"),
+                }
+                tokio::select! {_=done.changed()=>break,_=tokio::time::sleep(Duration::from_millis(250))=>{}}
+            }
+        });
+    }
     println!("ready");
     let mut audited = Instant::now();
     let mut stop = None;
-    let mut queues = [RUST_QUEUE, CANVAS_QUEUE].into_iter().cycle();
-    let mut idle = false;
+    let mut failure = None;
     loop {
         if let Ok((mut client, _)) = listener.accept() {
             client.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -143,36 +183,33 @@ async fn run(dir: &Path, socket: &Path, command: &str) -> Result<()> {
                 let _ = writeln!(client, "running {name}");
             }
         }
-        if audited.elapsed() >= Duration::from_secs(60) {
+        if pool.audit && audited.elapsed() >= Duration::from_secs(60) {
             if let Err(e) = periodic::audit(&env).await {
                 eprintln!("periodic audit: {e}");
             }
             audited = Instant::now();
         }
-        let wait = if idle {
-            Duration::from_millis(250)
-        } else {
-            Duration::ZERO
-        };
         tokio::select! {
-            biased;
-            _ = term.recv() => break,
-            _ = interrupt.recv() => break,
-            _ = tokio::time::sleep(wait) => {}
+          _=term.recv()=>break,
+          _=interrupt.recv()=>break,
+          joined=tasks.join_next()=>{failure=Some(format!("worker stopped unexpectedly: {joined:?}"));break},
+          _=tokio::time::sleep(Duration::from_millis(100))=>{}
         }
-        idle = match worker::run_one(&env, &name, queues.next().unwrap()).await {
-            Ok(ran) => !ran,
-            Err(e) => {
-                eprintln!("claim or finish job: {e}");
-                true
-            }
-        };
+    }
+    shutdown.send_replace(true);
+    while let Some(joined) = tasks.join_next().await {
+        if let Err(e) = joined {
+            failure = Some(e.to_string())
+        }
     }
     fs::remove_file(socket)?;
     pid.set_len(0)?;
     drop(pid);
     if let Some(mut client) = stop {
         writeln!(client, "stopped {name}")?;
+    }
+    if let Some(error) = failure {
+        return Err(error.into());
     }
     Ok(())
 }

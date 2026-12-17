@@ -193,12 +193,31 @@ pub async fn run_one(env: &Env<'_>, name: &str, queue: &str) -> Result<bool, sql
 }
 
 async fn run_one_on(env: &Env<'_>, name: &str, queue: &str, registered: bool) -> Result<bool, sqlx::Error> {
+    run_in_range(env, name, queue, registered, priority::MIN, priority::MAX).await
+}
+
+/// Process at most one eligible row in a configured pool. Only the native
+/// Rust queue can claim jobs without a registry match.
+pub async fn run_in_pool(env: &Env<'_>, name: &str, queue: &str, min: i32, max: i32) -> Result<bool, sqlx::Error> {
+    run_in_range(env, name, queue, queue != RUST_QUEUE, min, max).await
+}
+
+async fn run_in_range(
+    env: &Env<'_>,
+    name: &str,
+    queue: &str,
+    registered: bool,
+    min: i32,
+    max: i32,
+) -> Result<bool, sqlx::Error> {
     let claimed = if registered {
-        queue::claim_registered_on(env.pool, &[name], queue, priority::MIN, priority::MAX, env.now()).await?
+        queue::claim_registered_on(env.pool, &[name], queue, min, max, env.now()).await?
     } else {
-        queue::claim(env.pool, &[name], queue, priority::MIN, priority::MAX, env.now()).await?
+        queue::claim(env.pool, &[name], queue, min, max, env.now()).await?
     };
-    let Some((_, row)) = claimed.into_iter().next() else { return Ok(false) };
+    let Some((_, row)) = claimed.into_iter().next() else {
+        return Ok(false);
+    };
     let id = row.id;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     heartbeat.tick().await;
