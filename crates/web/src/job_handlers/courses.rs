@@ -1,6 +1,7 @@
 //! Course jobs using the same enrollment and grade publication services as requests.
+use crate::cartridge;
 mod archive;
-pub(super) use archive::{QTI, converter_absent};
+pub(super) use archive::QTI;
 mod batch;
 mod homeroom;
 mod horizon;
@@ -34,6 +35,10 @@ pub(super) const TAGS: &[&str] = &[
     "Course#clear_todo_list_cache",
     "Course#touch_admins",
     "ContentMigration#queue_migration",
+    "ContentExport#export",
+    "ContentMigration#import_content",
+    "Canvas::Migration::Worker::CourseCopyWorker#perform",
+    archive::QTI,
     archive::TAG,
     horizon::TAG,
     report::TAG,
@@ -332,8 +337,66 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     {
         return sections::repair(env, *id).await;
     }
+    if call.tag == "ContentExport#export" {
+        let R::ActiveRecord { class, id } = &call.receiver else {
+            return Err(JobError::new("Expected ContentExport"));
+        };
+        if class != "ContentExport" {
+            return Err(JobError::new("Expected ContentExport"));
+        }
+        let version = match call.args.first() {
+            Some(v) => {
+                let opts = cartridge::importer::ruby_to_json(v);
+                if opts.get("version").and_then(|s| s.as_str()) == Some("1.3") {
+                    cartridge::Version::V13
+                } else {
+                    cartridge::Version::V11
+                }
+            }
+            None => cartridge::Version::V11,
+        };
+        let deletions = call.args.first().and_then(|v| {
+            cartridge::importer::ruby_to_json(v)
+                .get("deletions")
+                .cloned()
+        });
+        cartridge::export::run_content_export(
+            env,
+            *id,
+            Some(call.job_id),
+            version,
+            deletions.as_ref(),
+        )
+        .await?;
+        return Ok(());
+    }
+    if call.tag == "ContentMigration#import_content" {
+        let R::ActiveRecord { class, id } = &call.receiver else {
+            return Err(JobError::new("Expected ContentMigration"));
+        };
+        if class != "ContentMigration" {
+            return Err(JobError::new("Expected ContentMigration"));
+        }
+        return cartridge::importer::perform_import_content(env, *id, call.job_id).await;
+    }
+    if call.tag == "Canvas::Migration::Worker::CourseCopyWorker#perform" {
+        let id = match (call.field("migration_id"), call.args.first()) {
+            (Some(R::Int(id)), _) => *id,
+            (_, Some(R::ActiveRecord { class, id })) if class == "ContentMigration" => *id,
+            _ => return Err(JobError::new("Expected migration_id")),
+        };
+        return cartridge::importer::perform_course_copy_worker(env, id, call.job_id).await;
+    }
     if call.tag == QTI {
-        return archive::disabled_qti(env, call).await;
+        if archive::converter_absent() {
+            return archive::disabled_qti(env, call).await;
+        }
+        let id = match (call.field("migration_id"), call.args.first()) {
+            (Some(R::Int(id)), _) => *id,
+            (_, Some(R::ActiveRecord { class, id })) if class == "ContentMigration" => *id,
+            _ => return Err(JobError::new("Expected migration_id")),
+        };
+        return cartridge::importer::perform_qti_worker_enabled(env, id, call.job_id).await;
     }
     if call.tag == report::TAG {
         return report::perform(env, call).await;
@@ -679,10 +742,42 @@ async fn publish(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
 }
 
 pub(super) async fn on_permanent_failure(
-    _: &Env<'_>,
-    _: &Call,
-    _: &JobError,
+    env: &Env<'_>,
+    call: &Call,
+    error: &JobError,
 ) -> Result<(), sqlx::Error> {
+    match call.tag.as_str() {
+        "ContentExport#export" => {
+            if let R::ActiveRecord { class, id } = &call.receiver
+                && class == "ContentExport"
+            {
+                let _ = cartridge::export::fail_content_export(env, *id, error).await;
+            }
+        }
+        "ContentMigration#import_content" => {
+            if let R::ActiveRecord { class, id } = &call.receiver
+                && class == "ContentMigration"
+            {
+                let _ =
+                    cartridge::importer::fail_content_migration(env, *id, &error.message, "error")
+                        .await;
+            }
+        }
+        "Canvas::Migration::Worker::CourseCopyWorker#perform"
+        | "Canvas::Migration::Worker::QtiWorker#perform" => {
+            let id = match (call.field("migration_id"), call.args.first()) {
+                (Some(R::Int(id)), _) => Some(*id),
+                (_, Some(R::ActiveRecord { class, id })) if class == "ContentMigration" => Some(*id),
+                _ => None,
+            };
+            if let Some(id) = id {
+                let _ =
+                    cartridge::importer::fail_content_migration(env, id, &error.message, "error")
+                        .await;
+            }
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -697,3 +792,7 @@ mod parity;
 #[cfg(test)]
 #[path = "courses/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../cartridge/pipeline_tests.rs"]
+mod pipeline_tests;

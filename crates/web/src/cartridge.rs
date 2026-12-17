@@ -1,7 +1,10 @@
-//! In-memory conversion for flat Canvas CC 1.1 and 1.3 exports. Job tags stay with
-//! Rails until the remaining resource and import types are implemented.
+//! Common Cartridge, QTI, and course content export/conversion/import pipeline.
+pub mod convert;
+pub mod export;
 mod import;
+pub mod importer;
 pub use import::{Asset, import_assets};
+pub mod links;
 mod manifest;
 pub mod qti;
 pub mod store;

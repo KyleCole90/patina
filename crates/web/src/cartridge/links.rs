@@ -1,0 +1,541 @@
+//! Link rewriting for export, link resolution & attachment associations for import,
+//! and course date shifting (`CourseContentImporter.shift_date`).
+use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeDelta, Timelike};
+use serde_json::Value;
+use sqlx::PgPool;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub const OBJECT_TOKEN: &str = "$CANVAS_OBJECT_REFERENCE$";
+pub const COURSE_TOKEN: &str = "$CANVAS_COURSE_REFERENCE$";
+pub const WIKI_TOKEN: &str = "$WIKI_REFERENCE$";
+pub const WEB_CONTENT_TOKEN: &str = "$IMS-CC-FILEBASE$";
+
+/// Context maps built during course export so HTML links can be rewritten into
+/// portable Canvas CC tokens and referenced attachments can be tracked.
+#[derive(Default)]
+pub struct ExportLinkContext {
+    pub course_id: i64,
+    pub global: bool,
+    pub attachment_paths: HashMap<i64, String>,
+    pub attachment_mig_ids: HashMap<i64, String>,
+    pub assignment_mig_ids: HashMap<i64, String>,
+    pub topic_mig_ids: HashMap<i64, String>,
+    pub quiz_mig_ids: HashMap<i64, String>,
+    pub module_mig_ids: HashMap<i64, String>,
+    pub page_urls: HashMap<i64, String>,
+    pub referenced_file_ids: HashSet<i64>,
+}
+
+impl ExportLinkContext {
+    pub fn rewrite_html(&mut self, html: &str) -> String {
+        if html.is_empty() {
+            return String::new();
+        }
+        let prefix = format!("/courses/{}/", self.course_id);
+        let mut out = html.to_string();
+        // Rewrite href="..." and src="..." pointing into /courses/{course_id}/...
+        for attr in ["href=\"", "src=\""] {
+            let mut cursor = 0usize;
+            while let Some(rel) = out[cursor..].find(attr) {
+                let val_start = cursor + rel + attr.len();
+                let Some(val_end_rel) = out[val_start..].find('"') else {
+                    break;
+                };
+                let val_end = val_start + val_end_rel;
+                let raw = out[val_start..val_end].to_string();
+                if let Some(replaced) = self.rewrite_url(&raw, &prefix) {
+                    out.replace_range(val_start..val_end, &replaced);
+                    cursor = val_start + replaced.len() + 1;
+                } else {
+                    cursor = val_end + 1;
+                }
+            }
+        }
+        out
+    }
+
+    fn rewrite_url(&mut self, url: &str, course_prefix: &str) -> Option<String> {
+        // Strip optional host prefix if matching our course path
+        let path_start = url.find(course_prefix)?;
+        let rest = &url[path_start + course_prefix.len()..];
+        let (path_only, query_and_frag) = match rest.find(['?', '#']) {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        let segs: Vec<&str> = path_only.split('/').collect();
+        match segs.as_slice() {
+            ["files", id_str, ..] => {
+                if let Ok(fid) = id_str.parse::<i64>() {
+                    self.referenced_file_ids.insert(fid);
+                    if let Some(rel_path) = self.attachment_paths.get(&fid) {
+                        let encoded = rel_path
+                            .split('/')
+                            .map(|s| s.replace(' ', "%20"))
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        let suffix = if segs.get(2) == Some(&"download") {
+                            "?canvas_download=1"
+                        } else {
+                            ""
+                        };
+                        return Some(format!("{WEB_CONTENT_TOKEN}/{encoded}{suffix}"));
+                    }
+                    if let Some(mid) = self.attachment_mig_ids.get(&fid) {
+                        return Some(format!("{OBJECT_TOKEN}/attachments/{mid}"));
+                    }
+                }
+                Some(format!("{COURSE_TOKEN}/{rest}"))
+            }
+            ["pages", slug, ..] => {
+                Some(format!("{WIKI_TOKEN}/pages/{slug}{query_and_frag}"))
+            }
+            ["assignments", id_str, ..] => {
+                if let Ok(aid) = id_str.parse::<i64>() {
+                    if let Some(mid) = self.assignment_mig_ids.get(&aid) {
+                        return Some(format!("{OBJECT_TOKEN}/assignments/{mid}{query_and_frag}"));
+                    }
+                }
+                Some(format!("{COURSE_TOKEN}/{rest}"))
+            }
+            ["discussion_topics", id_str, ..] => {
+                if let Ok(tid) = id_str.parse::<i64>() {
+                    if let Some(mid) = self.topic_mig_ids.get(&tid) {
+                        return Some(format!("{OBJECT_TOKEN}/discussion_topics/{mid}{query_and_frag}"));
+                    }
+                }
+                Some(format!("{COURSE_TOKEN}/{rest}"))
+            }
+            ["quizzes", id_str, ..] => {
+                if let Ok(qid) = id_str.parse::<i64>() {
+                    if let Some(mid) = self.quiz_mig_ids.get(&qid) {
+                        return Some(format!("{OBJECT_TOKEN}/quizzes/{mid}{query_and_frag}"));
+                    }
+                }
+                Some(format!("{COURSE_TOKEN}/{rest}"))
+            }
+            ["modules", id_str, ..] => {
+                if let Ok(mid_num) = id_str.parse::<i64>() {
+                    if let Some(mid) = self.module_mig_ids.get(&mid_num) {
+                        return Some(format!("{OBJECT_TOKEN}/modules/{mid}{query_and_frag}"));
+                    }
+                }
+                Some(format!("{COURSE_TOKEN}/{rest}"))
+            }
+            _ => Some(format!("{COURSE_TOKEN}/{rest}")),
+        }
+    }
+}
+
+/// Resolution map built during `ContentMigration#import_content` to resolve all
+/// placeholder tokens into concrete destination course URLs.
+#[derive(Default)]
+pub struct ImportLinkResolver {
+    pub course_id: i64,
+    pub assignments: HashMap<String, i64>,
+    pub discussion_topics: HashMap<String, i64>,
+    pub announcements: HashMap<String, i64>,
+    pub quizzes: HashMap<String, i64>,
+    pub modules: HashMap<String, i64>,
+    pub wiki_pages_by_mig: HashMap<String, String>,
+    pub wiki_pages_by_url: HashMap<String, String>,
+    pub attachments_by_mig: HashMap<String, (i64, String)>,
+    pub attachments_by_path: HashMap<String, (i64, String)>,
+    pub linked_attachments: Vec<(String, i64, i64)>, // (context_type, context_id, attachment_id)
+    pub missing_links: Vec<(String, String, String)>, // (item_type, field, raw_ref)
+}
+
+impl ImportLinkResolver {
+    pub async fn load_from_course(pool: &PgPool, course_id: i64) -> Result<Self, sqlx::Error> {
+        let mut r = Self {
+            course_id,
+            ..Default::default()
+        };
+        let asgns: Vec<(i64, Option<String>)> = sqlx::query_as(
+            "SELECT id, migration_id FROM public.assignments WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' AND migration_id IS NOT NULL",
+        )
+        .bind(course_id)
+        .fetch_all(pool)
+        .await?;
+        for (id, mid) in asgns {
+            if let Some(m) = mid {
+                r.assignments.insert(m, id);
+            }
+        }
+        let topics: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT id, migration_id, type FROM public.discussion_topics WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' AND migration_id IS NOT NULL",
+        )
+        .bind(course_id)
+        .fetch_all(pool)
+        .await?;
+        for (id, mid, kind) in topics {
+            if let Some(m) = mid {
+                if kind.as_deref() == Some("Announcement") {
+                    r.announcements.insert(m.clone(), id);
+                }
+                r.discussion_topics.insert(m, id);
+            }
+        }
+        let quizzes: Vec<(i64, Option<String>)> = sqlx::query_as(
+            "SELECT id, migration_id FROM public.quizzes WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' AND migration_id IS NOT NULL",
+        )
+        .bind(course_id)
+        .fetch_all(pool)
+        .await?;
+        for (id, mid) in quizzes {
+            if let Some(m) = mid {
+                r.quizzes.insert(m, id);
+            }
+        }
+        let mods: Vec<(i64, Option<String>)> = sqlx::query_as(
+            "SELECT id, migration_id FROM public.context_modules WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' AND migration_id IS NOT NULL",
+        )
+        .bind(course_id)
+        .fetch_all(pool)
+        .await?;
+        for (id, mid) in mods {
+            if let Some(m) = mid {
+                r.modules.insert(m, id);
+            }
+        }
+        let pages: Vec<(Option<String>, String)> = sqlx::query_as(
+            "SELECT migration_id, url FROM public.wiki_pages WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'",
+        )
+        .bind(course_id)
+        .fetch_all(pool)
+        .await?;
+        for (mid, url) in pages {
+            if let Some(m) = mid {
+                r.wiki_pages_by_mig.insert(m, url.clone());
+            }
+            r.wiki_pages_by_url.insert(url.clone(), url);
+        }
+        let atts: Vec<(i64, Option<String>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT a.id, a.migration_id, a.uuid, f.full_name, a.display_name
+             FROM public.attachments a
+             LEFT JOIN public.folders f ON f.id = a.folder_id
+             WHERE a.context_type='Course' AND a.context_id=$1 AND a.file_state<>'deleted'",
+        )
+        .bind(course_id)
+        .fetch_all(pool)
+        .await?;
+        for (id, mid, uuid, fname, dname) in atts {
+            let ver = uuid.unwrap_or_default();
+            if let Some(m) = mid {
+                r.attachments_by_mig.insert(m, (id, ver.clone()));
+            }
+            if let Some(dn) = dname {
+                let rel = match fname.as_deref() {
+                    Some(fp) => {
+                        let stripped = fp.strip_prefix("course files/").or_else(|| fp.strip_prefix("course files")).unwrap_or(fp);
+                        if stripped.is_empty() {
+                            dn.clone()
+                        } else {
+                            format!("{stripped}/{dn}")
+                        }
+                    }
+                    None => dn.clone(),
+                };
+                r.attachments_by_path.insert(rel, (id, ver));
+            }
+        }
+        Ok(r)
+    }
+
+    pub fn resolve_html(
+        &mut self,
+        html: &str,
+        owner_type: &str,
+        owner_id: i64,
+        field: &str,
+    ) -> (String, bool) {
+        if !html.contains('$') && !html.contains("%24") {
+            return (html.to_string(), false);
+        }
+        let mut out = html.to_string();
+        let mut changed = false;
+
+        for attr in ["href=\"", "src=\""] {
+            let mut cursor = 0usize;
+            while let Some(rel) = out[cursor..].find(attr) {
+                let val_start = cursor + rel + attr.len();
+                let Some(val_end_rel) = out[val_start..].find('"') else {
+                    break;
+                };
+                let val_end = val_start + val_end_rel;
+                let raw = out[val_start..val_end].to_string();
+                if let Some(resolved) = self.resolve_token_url(&raw, owner_type, owner_id, field) {
+                    if resolved != raw {
+                        out.replace_range(val_start..val_end, &resolved);
+                        changed = true;
+                        cursor = val_start + resolved.len() + 1;
+                        continue;
+                    }
+                }
+                cursor = val_end + 1;
+            }
+        }
+        (out, changed)
+    }
+
+    fn resolve_token_url(
+        &mut self,
+        raw: &str,
+        owner_type: &str,
+        owner_id: i64,
+        field: &str,
+    ) -> Option<String> {
+        let unescaped = raw
+            .replace("%24CANVAS_OBJECT_REFERENCE%24", OBJECT_TOKEN)
+            .replace("%24CANVAS_COURSE_REFERENCE%24", COURSE_TOKEN)
+            .replace("%24WIKI_REFERENCE%24", WIKI_TOKEN)
+            .replace("%24IMS-CC-FILEBASE%24", WEB_CONTENT_TOKEN);
+        let cid = self.course_id;
+        if let Some(rest) = unescaped.strip_prefix(&format!("{COURSE_TOKEN}/")) {
+            return Some(format!("/courses/{cid}/{rest}"));
+        }
+        if unescaped == COURSE_TOKEN {
+            return Some(format!("/courses/{cid}"));
+        }
+        if let Some(rest) = unescaped.strip_prefix(&format!("{WIKI_TOKEN}/")) {
+            return Some(format!("/courses/{cid}/{rest}"));
+        }
+        if let Some(rest) = unescaped.strip_prefix(&format!("{OBJECT_TOKEN}/")) {
+            let (path_only, suffix) = match rest.find(['?', '#']) {
+                Some(i) => (&rest[..i], &rest[i..]),
+                None => (rest, ""),
+            };
+            let parts: Vec<&str> = path_only.split('/').collect();
+            if parts.len() >= 2 {
+                let kind = parts[0];
+                let mig_id = parts[1];
+                let tail = if parts.len() > 2 {
+                    format!("/{}", parts[2..].join("/"))
+                } else {
+                    String::new()
+                };
+                match kind {
+                    "assignments" => {
+                        if let Some(&id) = self.assignments.get(mig_id) {
+                            return Some(format!("/courses/{cid}/assignments/{id}{tail}{suffix}"));
+                        }
+                    }
+                    "discussion_topics" => {
+                        if let Some(&id) = self.discussion_topics.get(mig_id) {
+                            return Some(format!("/courses/{cid}/discussion_topics/{id}{tail}{suffix}"));
+                        }
+                    }
+                    "announcements" => {
+                        if let Some(&id) = self.announcements.get(mig_id).or_else(|| self.discussion_topics.get(mig_id)) {
+                            return Some(format!("/courses/{cid}/discussion_topics/{id}{tail}{suffix}"));
+                        }
+                    }
+                    "quizzes" => {
+                        if let Some(&id) = self.quizzes.get(mig_id) {
+                            return Some(format!("/courses/{cid}/quizzes/{id}{tail}{suffix}"));
+                        }
+                    }
+                    "modules" => {
+                        if let Some(&id) = self.modules.get(mig_id) {
+                            return Some(format!("/courses/{cid}/modules/{id}{tail}{suffix}"));
+                        }
+                    }
+                    "wiki_pages" | "pages" => {
+                        if let Some(url) = self.wiki_pages_by_mig.get(mig_id) {
+                            return Some(format!("/courses/{cid}/pages/{url}{tail}{suffix}"));
+                        }
+                    }
+                    "attachments" | "files" => {
+                        if let Some((aid, ver)) = self.attachments_by_mig.get(mig_id).cloned() {
+                            if owner_id > 0 {
+                                self.linked_attachments.push((owner_type.to_string(), owner_id, aid));
+                            }
+                            let ver_qs = if ver.is_empty() {
+                                String::new()
+                            } else {
+                                format!("?verifier={ver}")
+                            };
+                            return Some(format!("/courses/{cid}/files/{aid}/download{ver_qs}"));
+                        }
+                    }
+                    _ => {}
+                }
+                self.missing_links.push((
+                    owner_type.to_string(),
+                    field.to_string(),
+                    raw.to_string(),
+                ));
+                return Some(format!("/courses/{cid}/{kind}"));
+            }
+        }
+        if let Some(rest) = unescaped.strip_prefix(WEB_CONTENT_TOKEN) {
+            let (path_part, qs) = rest.split_once('?').unwrap_or((rest, ""));
+            let decoded = pct_decode(path_part.trim_start_matches('/'));
+            let cleaned = decoded.strip_prefix("web_resources/").unwrap_or(&decoded);
+            if let Some((aid, ver)) = self
+                .attachments_by_path
+                .get(cleaned)
+                .or_else(|| {
+                    self.attachments_by_path
+                        .iter()
+                        .find(|(k, _)| k.ends_with(cleaned))
+                        .map(|(_, v)| v)
+                })
+                .cloned()
+            {
+                if owner_id > 0 {
+                    self.linked_attachments.push((owner_type.to_string(), owner_id, aid));
+                }
+                let is_download = qs.contains("canvas_download=1");
+                if is_download {
+                    let ver_qs = if ver.is_empty() {
+                        String::new()
+                    } else {
+                        format!("?verifier={ver}")
+                    };
+                    return Some(format!("/courses/{cid}/files/{aid}/download{ver_qs}"));
+                }
+                return Some(format!("/courses/{cid}/files/{aid}"));
+            }
+            self.missing_links.push((
+                owner_type.to_string(),
+                field.to_string(),
+                raw.to_string(),
+            ));
+            return Some(format!("/courses/{cid}/files"));
+        }
+        None
+    }
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16)
+            {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Date shifting options matching `Importers::CourseContentImporter.shift_date`.
+#[derive(Clone, Debug, Default)]
+pub struct DateShiftOptions {
+    pub remove_dates: bool,
+    pub old_start_date: Option<NaiveDate>,
+    pub old_end_date: Option<NaiveDate>,
+    pub new_start_date: Option<NaiveDate>,
+    pub new_end_date: Option<NaiveDate>,
+    pub day_substitutions: BTreeMap<u32, u32>,
+}
+
+impl DateShiftOptions {
+    pub fn from_settings(val: &Value, course_start: Option<NaiveDate>, course_end: Option<NaiveDate>) -> Option<Self> {
+        let obj = val.as_object()?;
+        let remove = obj
+            .get("remove_dates")
+            .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "true" || s == "1")))
+            .unwrap_or(false);
+        let shift = obj
+            .get("shift_dates")
+            .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "true" || s == "1")))
+            .unwrap_or(false);
+        if !remove && !shift {
+            return None;
+        }
+        if remove {
+            return Some(Self {
+                remove_dates: true,
+                ..Default::default()
+            });
+        }
+        let parse_d = |k: &str| -> Option<NaiveDate> {
+            let s = obj.get(k)?.as_str()?;
+            NaiveDate::parse_from_str(s.get(..10).unwrap_or(s), "%Y-%m-%d").ok()
+        };
+        let old_start = parse_d("old_start_date").or(course_start);
+        let mut old_end = parse_d("old_end_date").or(course_end);
+        if let (Some(os), Some(oe)) = (old_start, old_end) {
+            if oe < os {
+                old_end = None;
+            }
+        }
+        let new_start = parse_d("new_start_date").or(course_start);
+        let mut new_end = parse_d("new_end_date");
+        if let (Some(ns), Some(ne)) = (new_start, new_end) {
+            if ne < ns {
+                new_end = None;
+            }
+        }
+        if new_end.is_none() {
+            if let (Some(ns), Some(os), Some(oe)) = (new_start, old_start, old_end) {
+                new_end = Some(ns + (oe - os));
+            }
+        }
+        let mut day_subs = BTreeMap::new();
+        if let Some(subs) = obj.get("day_substitutions").and_then(Value::as_object) {
+            for (k, v) in subs {
+                if let (Ok(from), Some(to)) = (
+                    k.parse::<u32>(),
+                    v.as_u64()
+                        .map(|n| n as u32)
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok())),
+                ) {
+                    day_subs.insert(from, to);
+                }
+            }
+        }
+        Some(Self {
+            remove_dates: false,
+            old_start_date: old_start,
+            old_end_date: old_end,
+            new_start_date: new_start,
+            new_end_date: new_end,
+            day_substitutions: day_subs,
+        })
+    }
+
+    pub fn shift(&self, dt: Option<NaiveDateTime>) -> Option<NaiveDateTime> {
+        let dt = dt?;
+        if self.remove_dates {
+            return None;
+        }
+        let (Some(os), Some(ns)) = (self.old_start_date, self.new_start_date) else {
+            return Some(dt);
+        };
+        let old_date = dt.date();
+        let mut new_date = if let (Some(oe), Some(ne)) = (self.old_end_date, self.new_end_date) {
+            let old_full = (oe - os).num_days();
+            let old_ev = (old_date - os).num_days();
+            let pct = if old_full > 0 {
+                old_ev as f64 / old_full as f64
+            } else {
+                0.0
+            };
+            let new_full = (ne - ns).num_days();
+            let new_ev = (new_full as f64 * pct).round() as i64;
+            ns + TimeDelta::days(new_ev)
+        } else {
+            old_date + (ns - os)
+        };
+        let old_wday = old_date.weekday().num_days_from_sunday();
+        let target_wday = self.day_substitutions.get(&old_wday).copied().unwrap_or(old_wday);
+        let cur_wday = new_date.weekday().num_days_from_sunday();
+        if cur_wday != target_wday {
+            let delta = ((target_wday as i64 - cur_wday as i64).rem_euclid(7)) as i64;
+            new_date += TimeDelta::days(delta);
+            if new_date - TimeDelta::days(7) >= ns {
+                new_date -= TimeDelta::days(7);
+            }
+        }
+        new_date.and_hms_opt(dt.hour(), dt.minute(), 0)
+    }
+}

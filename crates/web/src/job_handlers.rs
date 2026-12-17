@@ -46,9 +46,6 @@ pub fn register(state: crate::AppState) {
             area!(sis_accounts),
             canvas_migrate::HANDLERS,
         ];
-        if courses::converter_absent() {
-            handlers.push(WebHandlers { tags: &[courses::QTI], ..area!(courses) });
-        }
         for tags in services::registered() {
             handlers.push(WebHandlers {
                 tags,

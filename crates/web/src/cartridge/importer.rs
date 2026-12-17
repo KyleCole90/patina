@@ -1,0 +1,4632 @@
+//! Full content migration runtime for:
+//! - `ContentMigration#import_content` (Course, Account, QuizzesNext, Blueprint/Master Course, Course Template)
+//! - `CC::Importer::CCWorker#perform`
+//! - `Canvas::Migration::Worker::CourseCopyWorker#perform`
+//! - `Canvas::Migration::Worker::QtiWorker#perform` (enabled QTI conversion + import)
+
+use super::{
+    Version,
+    convert::{self, ArchiveContents, ConvertOptions, PackageType},
+    export,
+    links::{DateShiftOptions, ImportLinkResolver},
+};
+use canvas_core::yaml::{RubyValue as R, encode_ruby};
+use canvas_db::{
+    assignment_versions, assignments_store, files_store as files,
+    migrations_rows::{self as mdb, ContentMigrationRow as Migration},
+    pages_store,
+};
+use canvas_jobs::{
+    progress::{self, Event},
+    worker::{Env, JobError},
+};
+use canvas_web_core::{
+    canvas_http,
+    file_store as fs,
+    routes::{calendar::tz::CalTz, migrations as yaml_settings, pages::json::page_version_yaml},
+};
+use chrono::{NaiveDate, NaiveDateTime};
+use serde_json::{Map, Value as V, json};
+use sqlx::PgPool;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Cursor, Read};
+use zip::ZipArchive;
+
+pub const IMPORT_CONTENT_TAG: &str = "ContentMigration#import_content";
+pub const COURSE_COPY_TAG: &str = "Canvas::Migration::Worker::CourseCopyWorker#perform";
+
+// =========================================================================
+// YAML Settings Helpers
+// =========================================================================
+
+fn parse_settings_json(raw: Option<&str>) -> V {
+    let entries = yaml_settings::yaml_hash_entries(raw);
+    ruby_entries_to_json(&entries)
+}
+
+fn ruby_entries_to_json(entries: &[(R, R)]) -> V {
+    let mut m = Map::new();
+    for (k, v) in entries {
+        let key = match k {
+            R::Symbol(s) | R::Str(s) => s.clone(),
+            R::Int(i) => i.to_string(),
+            _ => continue,
+        };
+        m.insert(key, ruby_to_json(v));
+    }
+    V::Object(m)
+}
+
+pub fn ruby_to_json(v: &R) -> V {
+    match v {
+        R::Nil => V::Null,
+        R::Bool(b) => json!(b),
+        R::Int(i) => json!(i),
+        R::Float(f) => json!(f),
+        R::Str(s) | R::Symbol(s) => json!(s),
+        R::Array(arr) => V::Array(arr.iter().map(ruby_to_json).collect()),
+        R::Hash(entries) | R::HashWithIndifferentAccess(entries) => ruby_entries_to_json(entries),
+        R::Object { class, ivars } => {
+            if class == "ActiveSupport::TimeWithZone" || class == "Time" {
+                for (k, val) in ivars {
+                    if matches!(k, R::Str(s) | R::Symbol(s) if s == "utc" || s == "time") {
+                        return ruby_to_json(val);
+                    }
+                }
+            }
+            ruby_entries_to_json(ivars)
+        }
+        R::ActiveRecord { id, .. } => json!(id),
+        _ => V::Null,
+    }
+}
+
+pub fn json_to_ruby(v: &V) -> R {
+    match v {
+        V::Null => R::Nil,
+        V::Bool(b) => R::Bool(*b),
+        V::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                R::Int(i)
+            } else {
+                R::Float(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        V::String(s) => R::Str(s.clone()),
+        V::Array(arr) => R::Array(arr.iter().map(json_to_ruby).collect()),
+        V::Object(map) => R::Hash(
+            map.iter()
+                .map(|(k, val)| (R::Str(k.clone()), json_to_ruby(val)))
+                .collect(),
+        ),
+    }
+}
+
+fn update_yaml_settings(raw: Option<&str>, updates: &[(&str, R)]) -> String {
+    let mut entries = yaml_settings::yaml_hash_entries(raw);
+    let hwia = raw.is_some_and(|s| {
+        s.starts_with("--- !ruby/hash:ActiveSupport::HashWithIndifferentAccess")
+    });
+    for (k, v) in updates {
+        if hwia || yaml_settings::hash_get(&entries, k).is_some() {
+            yaml_settings::hash_set_str(&mut entries, k, v.clone());
+        } else {
+            entries.push((R::Symbol((*k).into()), v.clone()));
+        }
+    }
+    if hwia {
+        yaml_settings::encode_settings(entries)
+    } else {
+        encode_ruby(&R::Hash(entries))
+    }
+}
+
+fn capture_cm_job_id(raw: Option<&str>, job_id: i64) -> String {
+    let entries = yaml_settings::yaml_hash_entries(raw);
+    let mut ids = match yaml_settings::hash_get(&entries, "job_ids") {
+        Some(R::Array(ids)) => ids.clone(),
+        _ => vec![],
+    };
+    if !ids.iter().any(|id| matches!(id, R::Int(v) if *v == job_id)) {
+        ids.push(R::Int(job_id));
+    }
+    update_yaml_settings(raw, &[("job_ids", R::Array(ids))])
+}
+
+fn is_truthy(v: Option<&V>) -> bool {
+    match v {
+        Some(V::Bool(b)) => *b,
+        Some(V::String(s)) => matches!(s.as_str(), "true" | "1" | "yes" | "on"),
+        Some(V::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        _ => false,
+    }
+}
+
+fn parse_ts(s: Option<&str>) -> Option<NaiveDateTime> {
+    let s = s?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.naive_utc());
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d",
+    ] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(ndt);
+        }
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return d.and_hms_opt(0, 0, 0);
+    }
+    None
+}
+
+// =========================================================================
+// Progress, Attachments, Issues & Lifecycle Helpers
+// =========================================================================
+
+async fn ensure_cm_progress(
+    pool: &PgPool,
+    cm: &Migration,
+    now: NaiveDateTime,
+) -> Result<i64, JobError> {
+    if let Some(p) = mdb::find_progress_by_contexts(pool, "ContentMigration", &[cm.id])
+        .await?
+        .remove(&cm.id)
+    {
+        Ok(p.id)
+    } else {
+        Ok(mdb::reset_or_create_progress(
+            pool,
+            "ContentMigration",
+            cm.id,
+            "content_migration",
+            cm.user_id,
+            "queued",
+            now,
+        )
+        .await?
+        .id)
+    }
+}
+
+async fn set_cm_progress(
+    pool: &PgPool,
+    cm_id: i64,
+    pid: i64,
+    pct: f64,
+    now: NaiveDateTime,
+) -> Result<(), JobError> {
+    sqlx::query("UPDATE public.content_migrations SET progress=$2, updated_at=$3 WHERE id=$1")
+        .bind(cm_id)
+        .bind(pct)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE public.progresses SET completion=$2, updated_at=$3 WHERE id=$1")
+        .bind(pid)
+        .bind(pct)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn add_migration_issue(
+    pool: &PgPool,
+    cm_id: i64,
+    description: &str,
+    issue_type: &str,
+    error_message: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), JobError> {
+    sqlx::query(
+        "INSERT INTO public.migration_issues
+         (content_migration_id, description, workflow_state, issue_type, error_message, created_at, updated_at)
+         VALUES ($1, $2, 'active', $3, $4, $5, $5)",
+    )
+    .bind(cm_id)
+    .bind(description)
+    .bind(issue_type)
+    .bind(error_message)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn fail_content_migration(
+    env: &Env<'_>,
+    cm_id: i64,
+    msg: &str,
+    issue_type: &str,
+) -> Result<(), JobError> {
+    let now = env.now();
+    if let Some(cm) = mdb::content_migration_by_id(env.pool, cm_id).await? {
+        let _ = add_migration_issue(env.pool, cm_id, msg, issue_type, Some(msg), now).await;
+        if let Some(p) = mdb::find_progress_by_contexts(env.pool, "ContentMigration", &[cm_id])
+            .await?
+            .remove(&cm_id)
+        {
+            let _ = progress::fire(&mut *env.pool.acquire().await?, p.id, Event::Fail, now).await;
+        }
+        let new_settings = update_yaml_settings(
+            cm.migration_settings.as_deref(),
+            &[("last_error", R::Str(msg.to_string()))],
+        );
+        mdb::update_content_migration(
+            env.pool,
+            cm_id,
+            "failed",
+            Some(&new_settings),
+            cm.started_at,
+            Some(now),
+            cm.source_course_id,
+            cm.attachment_id,
+            cm.progress,
+            now,
+        )
+        .await?;
+        if let Some(ct) = cm.context_type.as_deref() {
+            let _ = mdb::unblock_next_queued_migration(env.pool, ct, cm.context_id, now).await;
+        }
+    }
+    Ok(())
+}
+
+async fn store_cm_attachment(
+    pool: &PgPool,
+    store: &fs::LocalStore,
+    cm: &Migration,
+    filename: &str,
+    content_type: &str,
+    bytes: &[u8],
+    now: NaiveDateTime,
+) -> Result<i64, JobError> {
+    let root = cm.root_account_id.unwrap_or_default();
+    let safe_name = fs::sanitize_filename(filename);
+    let md5 = fs::md5_hex(bytes);
+    let row = files::insert_attachment_at_position(
+        pool,
+        &files::NewAttachment {
+            context_type: "ContentMigration",
+            context_id: cm.id,
+            root_account_id: root,
+            folder_id: None,
+            user_id: cm.user_id,
+            filename: &safe_name,
+            display_name: filename,
+            content_type,
+            uuid: &fs::generate_uuid(),
+            locked: false,
+            file_state: "available",
+            workflow_state: "unattached",
+            category: "uncategorized",
+            namespace: Some(&format!("account_{root}")),
+            size: Some(bytes.len() as i64),
+            md5: Some(&md5),
+            now,
+        },
+        None,
+    )
+    .await?;
+    store
+        .write_attachment(&row, bytes, now)
+        .await
+        .map_err(|e| JobError::new(e.to_string()))?;
+    Ok(row.id)
+}
+
+async fn load_cm_archive_bytes(
+    env: &Env<'_>,
+    store: &fs::LocalStore,
+    cm: &mut Migration,
+    settings: &V,
+) -> Result<(Vec<u8>, String), JobError> {
+    if let Some(att_id) = cm.attachment_id {
+        let att = files::attachment_by_id(env.pool, att_id)
+            .await?
+            .ok_or_else(|| JobError::not_found("Attachment"))?;
+        let bytes = store
+            .read_attachment(env.pool, &att, env.now())
+            .await
+            .map_err(|e| JobError::new(e.to_string()))?;
+        return Ok((bytes, att.filename.unwrap_or_default()));
+    }
+    if let Some(url) = settings.get("file_url").and_then(V::as_str).filter(|s| !s.is_empty()) {
+        let resp = canvas_http::get(url, 5, env.local)
+            .await
+            .map_err(|e| JobError::new(format!("{e:?}")))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(JobError::new(format!("HTTP {}", resp.status)));
+        }
+        let name = fs::infer_filename_from_url(url)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "migration.imscc".to_string());
+        let att_id = store_cm_attachment(
+            env.pool,
+            store,
+            cm,
+            &name,
+            fs::mimetype(&name),
+            &resp.body,
+            env.now(),
+        )
+        .await?;
+        cm.attachment_id = Some(att_id);
+        sqlx::query("UPDATE public.content_migrations SET attachment_id=$2, updated_at=$3 WHERE id=$1")
+            .bind(cm.id)
+            .bind(att_id)
+            .bind(env.now())
+            .execute(env.pool)
+            .await?;
+        return Ok((resp.body, name));
+    }
+    Err(JobError::new("File required for content migration."))
+}
+
+// =========================================================================
+// 1. `CC::Importer::CCWorker#perform`
+// =========================================================================
+
+pub async fn perform_cc_worker(env: &Env<'_>, migration_id: i64, job_id: i64) -> Result<(), JobError> {
+    let now = env.now();
+    let mut cm = mdb::content_migration_by_id(env.pool, migration_id)
+        .await?
+        .ok_or_else(|| JobError::not_found("ContentMigration"))?;
+    let store = fs::LocalStore::from_env(env.local).map_err(|e| JobError::new(e.0))?;
+    let captured = capture_cm_job_id(cm.migration_settings.as_deref(), job_id);
+    sqlx::query("UPDATE public.content_migrations SET migration_settings=$2, updated_at=$3 WHERE id=$1")
+        .bind(cm.id)
+        .bind(&captured)
+        .bind(now)
+        .execute(env.pool)
+        .await?;
+    cm.migration_settings = Some(captured);
+
+    let settings = parse_settings_json(cm.migration_settings.as_deref());
+    let skip_progress = is_truthy(settings.get("skip_job_progress"));
+    let pid = ensure_cm_progress(env.pool, &cm, now).await?;
+    if !skip_progress {
+        let _ = progress::fire(&mut *env.pool.acquire().await?, pid, Event::Start, now).await;
+    }
+
+    let run = run_cc_worker_inner(env, &store, &mut cm, &settings, pid, job_id).await;
+    if let Err(err) = &run {
+        let msg = err.message.clone();
+        let issue_type = if msg.contains("Unsupported content package")
+            || msg.contains("File required")
+            || msg.contains("Error identifying package")
+        {
+            "warning"
+        } else {
+            "error"
+        };
+        let _ = fail_content_migration(env, cm.id, &msg, issue_type).await;
+    }
+    run
+}
+
+async fn run_cc_worker_inner(
+    env: &Env<'_>,
+    store: &fs::LocalStore,
+    cm: &mut Migration,
+    settings: &V,
+    pid: i64,
+    job_id: i64,
+) -> Result<(), JobError> {
+    let now = env.now();
+    let for_course_copy = cm.migration_type.as_deref() == Some("course_copy_importer");
+    let import_immediately = is_truthy(settings.get("import_immediately"))
+        || cm.migration_type.as_deref() == Some("course_copy_importer");
+
+    set_cm_progress(env.pool, cm.id, pid, 1.0, now).await?;
+
+    let (bytes, filename) = load_cm_archive_bytes(env, store, cm, settings).await?;
+    let archive = ArchiveContents::from_bytes(&bytes, &filename).map_err(JobError::new)?;
+
+    let pkg_type = if let Some(cls) = settings.get("converter_class").and_then(V::as_str) {
+        match cls {
+            "CC::Importer::Canvas::Converter" => PackageType::CanvasCartridge,
+            "CC::Importer::Standard::Converter" => PackageType::CommonCartridge13,
+            "Qti::Converter" => PackageType::Qti,
+            "MoodleImporter::Converter" => {
+                if archive.has("moodle_backup.xml") {
+                    PackageType::Moodle2
+                } else {
+                    PackageType::Moodle19
+                }
+            }
+            "AcademicBenchmark::Converter" => PackageType::AcademicBenchmark,
+            _ => convert::identify_package(&archive).map_err(JobError::new)?,
+        }
+    } else {
+        convert::identify_package(&archive).map_err(JobError::new)?
+    };
+
+    let conv_opts = ConvertOptions {
+        is_discussion_checkpoints_enabled: true,
+        convert_html_to_pages: false,
+        qti_enabled: true,
+        deletions: settings.get("deletions").cloned(),
+        export_folder_path: format!("/tmp/canvas_cc_{}", cm.id),
+        selectable_outcomes: true,
+    };
+
+    let result = convert::convert_archive(&archive, &pkg_type, &conv_opts).map_err(JobError::new)?;
+    for w in &result.warnings {
+        add_migration_issue(env.pool, cm.id, w, "warning", None, now).await?;
+    }
+
+    // Upload overview attachment
+    let ov_bytes = serde_json::to_vec(&result.overview_json).map_err(|e| JobError::new(e.to_string()))?;
+    let ov_att_id = store_cm_attachment(
+        env.pool,
+        store,
+        cm,
+        "export_overview.json",
+        "application/json",
+        &ov_bytes,
+        now,
+    )
+    .await?;
+    set_cm_progress(env.pool, cm.id, pid, 95.0, now).await?;
+
+    // Upload exported_data_cm_<id>.zip attachment
+    let exp_zip = convert::build_exported_data_zip(&result).map_err(JobError::new)?;
+    let exp_att_id = store_cm_attachment(
+        env.pool,
+        store,
+        cm,
+        &format!("exported_data_cm_{}.zip", cm.id),
+        "application/zip",
+        &exp_zip,
+        now,
+    )
+    .await?;
+
+    // Update migration_settings with worker_class and default migration_ids_to_import
+    let mut updates = vec![("worker_class", R::Str(result.worker_class.to_string()))];
+    let has_copy = settings
+        .get("migration_ids_to_import")
+        .and_then(|m| m.get("copy"))
+        .is_some();
+    if !has_copy {
+        updates.push((
+            "migration_ids_to_import",
+            R::Hash(vec![(
+                R::Symbol("copy".into()),
+                R::Hash(vec![(R::Symbol("everything".into()), R::Bool(true))]),
+            )]),
+        ));
+    }
+    let updated_settings = update_yaml_settings(cm.migration_settings.as_deref(), &updates);
+
+    sqlx::query(
+        "UPDATE public.content_migrations
+         SET overview_attachment_id=$2, exported_attachment_id=$3, migration_settings=$4,
+             workflow_state='exported', progress=100, updated_at=$5
+         WHERE id=$1",
+    )
+    .bind(cm.id)
+    .bind(ov_att_id)
+    .bind(exp_att_id)
+    .bind(&updated_settings)
+    .bind(now)
+    .execute(env.pool)
+    .await?;
+
+    if import_immediately && !for_course_copy {
+        perform_import_content(env, cm.id, job_id).await?;
+    } else if !for_course_copy {
+        set_cm_progress(env.pool, cm.id, pid, 100.0, now).await?;
+    }
+    Ok(())
+}
+
+// =========================================================================
+// 2. `Canvas::Migration::Worker::QtiWorker#perform` (Enabled Path)
+// =========================================================================
+
+pub async fn perform_qti_worker_enabled(
+    env: &Env<'_>,
+    migration_id: i64,
+    job_id: i64,
+) -> Result<(), JobError> {
+    let now = env.now();
+    let mut cm = mdb::content_migration_by_id(env.pool, migration_id)
+        .await?
+        .ok_or_else(|| JobError::not_found("ContentMigration"))?;
+    let store = fs::LocalStore::from_env(env.local).map_err(|e| JobError::new(e.0))?;
+    let pid = ensure_cm_progress(env.pool, &cm, now).await?;
+    let _ = progress::fire(&mut *env.pool.acquire().await?, pid, Event::Start, now).await;
+    set_cm_progress(env.pool, cm.id, pid, 1.0, now).await?;
+
+    let settings = parse_settings_json(cm.migration_settings.as_deref());
+    let run = async {
+        let (bytes, filename) = load_cm_archive_bytes(env, &store, &mut cm, &settings).await?;
+        let archive = ArchiveContents::from_bytes(&bytes, &filename).map_err(JobError::new)?;
+        let conv_opts = ConvertOptions {
+            qti_enabled: true,
+            export_folder_path: format!("/tmp/canvas_qti_{}", cm.id),
+            selectable_outcomes: true,
+            ..Default::default()
+        };
+        let result = convert::convert_archive(&archive, &PackageType::Qti, &conv_opts)
+            .map_err(JobError::new)?;
+        set_cm_progress(env.pool, cm.id, pid, 50.0, now).await?;
+
+        let ov_bytes =
+            serde_json::to_vec(&result.overview_json).map_err(|e| JobError::new(e.to_string()))?;
+        let ov_att_id = store_cm_attachment(
+            env.pool,
+            &store,
+            &cm,
+            "export_overview.json",
+            "application/json",
+            &ov_bytes,
+            now,
+        )
+        .await?;
+        let exp_zip = convert::build_exported_data_zip(&result).map_err(JobError::new)?;
+        let exp_att_id = store_cm_attachment(
+            env.pool,
+            &store,
+            &cm,
+            &format!("exported_data_cm_{}.zip", cm.id),
+            "application/zip",
+            &exp_zip,
+            now,
+        )
+        .await?;
+
+        let mut updates = vec![(
+            "migration_ids_to_import",
+            R::Hash(vec![(
+                R::Symbol("copy".into()),
+                R::Hash(vec![(R::Symbol("everything".into()), R::Bool(true))]),
+            )]),
+        )];
+        if let Some(root_path) = result
+            .course_json
+            .get("files_import_root_path")
+            .and_then(V::as_str)
+        {
+            updates.push(("files_import_root_path", R::Str(root_path.to_string())));
+        }
+        let updated_settings = update_yaml_settings(cm.migration_settings.as_deref(), &updates);
+        sqlx::query(
+            "UPDATE public.content_migrations
+             SET overview_attachment_id=$2, exported_attachment_id=$3, migration_settings=$4,
+                 progress=100, updated_at=$5
+             WHERE id=$1",
+        )
+        .bind(cm.id)
+        .bind(ov_att_id)
+        .bind(exp_att_id)
+        .bind(&updated_settings)
+        .bind(now)
+        .execute(env.pool)
+        .await?;
+
+        perform_import_content(env, cm.id, job_id).await?;
+        Ok::<(), JobError>(())
+    }
+    .await;
+
+    if let Err(err) = &run {
+        let _ = fail_content_migration(env, cm.id, &err.message, "error").await;
+    }
+    run
+}
+
+// =========================================================================
+// 3. `Canvas::Migration::Worker::CourseCopyWorker#perform`
+// =========================================================================
+
+pub async fn perform_course_copy_worker(
+    env: &Env<'_>,
+    migration_id: i64,
+    job_id: i64,
+) -> Result<(), JobError> {
+    let now = env.now();
+    let cm = mdb::content_migration_by_id(env.pool, migration_id)
+        .await?
+        .ok_or_else(|| JobError::not_found("ContentMigration"))?;
+    let store = fs::LocalStore::from_env(env.local).map_err(|e| JobError::new(e.0))?;
+
+    let updated_settings = update_yaml_settings(
+        Some(&capture_cm_job_id(cm.migration_settings.as_deref(), job_id)),
+        &[
+            ("skip_import_notification", R::Bool(true)),
+            ("import_immediately", R::Bool(true)),
+        ],
+    );
+    let pid = ensure_cm_progress(env.pool, &cm, now).await?;
+    let _ = progress::fire(&mut *env.pool.acquire().await?, pid, Event::Start, now).await;
+    sqlx::query(
+        "UPDATE public.content_migrations
+         SET workflow_state='pre_processing', migration_settings=$2, started_at=COALESCE(started_at, $3), updated_at=$3
+         WHERE id=$1",
+    )
+    .bind(cm.id)
+    .bind(&updated_settings)
+    .bind(now)
+    .execute(env.pool)
+    .await?;
+
+    let settings = parse_settings_json(Some(&updated_settings));
+    let for_template = is_truthy(settings.get("for_course_template"))
+        || cm.migration_type.as_deref() == Some("course_template_copy");
+    let source_course_id = cm
+        .source_course_id
+        .or_else(|| settings.get("source_course_id").and_then(V::as_i64))
+        .or_else(|| {
+            settings
+                .get("source_course_id")
+                .and_then(V::as_str)
+                .and_then(|s| s.parse::<i64>().ok())
+        })
+        .ok_or_else(|| JobError::new("Missing source_course_id for CourseCopyWorker"))?;
+
+    let run = async {
+        // 1. Find cached template export or create synchronous ContentExport
+        let ce_id = if for_template {
+            find_suitable_template_export(env.pool, source_course_id).await?
+        } else {
+            None
+        };
+        let (ce_id, referenced_file_keys) = match ce_id {
+            Some(id) => (id, Vec::new()),
+            None => {
+                create_and_run_course_copy_export(
+                    env,
+                    &store,
+                    source_course_id,
+                    &cm,
+                    &settings,
+                    for_template,
+                    job_id,
+                )
+                .await?
+            }
+        };
+
+        let (ce_state, ce_att_id): (String, Option<i64>) = sqlx::query_as(
+            "SELECT workflow_state, attachment_id FROM public.content_exports WHERE id=$1",
+        )
+        .bind(ce_id)
+        .fetch_one(env.pool)
+        .await?;
+
+        if ce_state != "exported_for_course_copy" {
+            let err_settings = update_yaml_settings(
+                Some(&updated_settings),
+                &[("last_error", R::Str("ContentExport failed to export course.".into()))],
+            );
+            sqlx::query(
+                "UPDATE public.content_migrations SET workflow_state='failed', migration_settings=$2, updated_at=$3 WHERE id=$1",
+            )
+            .bind(cm.id)
+            .bind(&err_settings)
+            .bind(now)
+            .execute(env.pool)
+            .await?;
+            return Ok(());
+        }
+
+        if for_template {
+            // Template export already stores converted JSON directly on ce.attachment_id
+            let tpl_settings = update_yaml_settings(
+                Some(&updated_settings),
+                &[
+                    ("worker_class", R::Str("CC::Importer::Canvas::Converter".into())),
+                    ("for_course_template", R::Bool(true)),
+                ],
+            );
+            sqlx::query(
+                "UPDATE public.content_migrations
+                 SET attachment_id=$2, exported_attachment_id=$2, workflow_state='exported',
+                     migration_settings=$3, updated_at=$4
+                 WHERE id=$1",
+            )
+            .bind(cm.id)
+            .bind(ce_att_id)
+            .bind(&tpl_settings)
+            .bind(now)
+            .execute(env.pool)
+            .await?;
+        } else {
+            let cc_settings = update_yaml_settings(
+                Some(&updated_settings),
+                &[(
+                    "migration_ids_to_import",
+                    R::Hash(vec![(
+                        R::Symbol("copy".into()),
+                        R::Hash(vec![(R::Symbol("everything".into()), R::Bool(true))]),
+                    )]),
+                )],
+            );
+            sqlx::query(
+                "UPDATE public.content_migrations
+                 SET attachment_id=$2, migration_settings=$3, updated_at=$4
+                 WHERE id=$1",
+            )
+            .bind(cm.id)
+            .bind(ce_att_id)
+            .bind(&cc_settings)
+            .bind(now)
+            .execute(env.pool)
+            .await?;
+            perform_cc_worker(env, cm.id, job_id).await?;
+        }
+
+        let current_state: String =
+            sqlx::query_scalar("SELECT workflow_state FROM public.content_migrations WHERE id=$1")
+                .bind(cm.id)
+                .fetch_one(env.pool)
+                .await?;
+        if current_state == "exported" {
+            sqlx::query(
+                "UPDATE public.content_migrations SET workflow_state='pre_processed', updated_at=$2 WHERE id=$1",
+            )
+            .bind(cm.id)
+            .bind(now)
+            .execute(env.pool)
+            .await?;
+            set_cm_progress(env.pool, cm.id, pid, 10.0, now).await?;
+
+            // Copy course attachments directly between source & destination courses
+            copy_course_attachments(
+                env.pool,
+                &store,
+                source_course_id,
+                cm.context_id,
+                cm.root_account_id.unwrap_or_default(),
+                &referenced_file_keys,
+                &settings,
+                now,
+            )
+            .await?;
+            set_cm_progress(env.pool, cm.id, pid, 20.0, now).await?;
+
+            perform_import_content(env, cm.id, job_id).await?;
+
+            sqlx::query(
+                "UPDATE public.content_migrations
+                 SET workflow_state='imported', progress=100, finished_at=$2, updated_at=$2
+                 WHERE id=$1",
+            )
+            .bind(cm.id)
+            .bind(now)
+            .execute(env.pool)
+            .await?;
+            let _ = progress::fire(&mut *env.pool.acquire().await?, pid, Event::Complete, now).await;
+            set_cm_progress(env.pool, cm.id, pid, 100.0, now).await?;
+        }
+        Ok::<(), JobError>(())
+    }
+    .await;
+
+    if let Err(err) = &run {
+        let _ = fail_content_migration(env, cm.id, &err.message, "error").await;
+    }
+    run
+}
+
+async fn find_suitable_template_export(
+    pool: &PgPool,
+    source_course_id: i64,
+) -> Result<Option<i64>, JobError> {
+    let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT ce.id, ce.settings
+         FROM public.content_exports ce
+         JOIN public.courses c ON c.id = ce.context_id
+         WHERE ce.context_type='Course' AND ce.context_id=$1
+           AND ce.export_type='course_template_copy'
+           AND ce.workflow_state='exported_for_course_copy'
+           AND ce.user_id IS NULL
+           AND ce.created_at >= c.updated_at
+         ORDER BY ce.id DESC LIMIT 5",
+    )
+    .bind(source_course_id)
+    .fetch_all(pool)
+    .await?;
+    for (id, raw) in rows {
+        let s = parse_settings_json(raw.as_deref());
+        if s.get("selected_content")
+            .and_then(|sc| sc.get("attachments"))
+            .is_some()
+        {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+async fn create_and_run_course_copy_export(
+    env: &Env<'_>,
+    _store: &fs::LocalStore,
+    source_course_id: i64,
+    cm: &Migration,
+    settings: &V,
+    for_template: bool,
+    job_id: i64,
+) -> Result<(i64, Vec<String>), JobError> {
+    let now = env.now();
+    let export_type = if for_template {
+        "course_template_copy"
+    } else {
+        "course_copy"
+    };
+    let mut ce_settings_entries = Vec::new();
+    if let Some(copy_opts) = settings.get("copy_options") {
+        ce_settings_entries.push((R::Symbol("selected_content".into()), json_to_ruby(copy_opts)));
+    }
+    let ce_settings_yaml = encode_ruby(&R::Hash(ce_settings_entries));
+    let ce_id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.content_exports
+         (context_type, context_id, user_id, content_migration_id, export_type,
+          settings, workflow_state, global_identifiers, created_at, updated_at)
+         VALUES ('Course', $1, $2, $3, $4, $5, 'created', true, $6, $6)
+         RETURNING id",
+    )
+    .bind(source_course_id)
+    .bind(cm.user_id)
+    .bind(cm.id)
+    .bind(export_type)
+    .bind(&ce_settings_yaml)
+    .bind(now)
+    .fetch_one(env.pool)
+    .await?;
+
+    let exp_out = export::run_content_export(env, ce_id, Some(job_id), Version::V11, None).await?;
+    let mut referenced_keys = Vec::new();
+    for att_id in exp_out.referenced_file_ids {
+        if let Ok(Some(mid)) = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT migration_id FROM public.attachments WHERE id=$1",
+        )
+        .bind(att_id)
+        .fetch_optional(env.pool)
+        .await
+        {
+            referenced_keys.push(
+                mid.unwrap_or_else(|| super::manifest::key(&format!("attachment_{att_id}"), "", true)),
+            );
+        }
+    }
+    Ok((ce_id, referenced_keys))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn copy_course_attachments(
+    pool: &PgPool,
+    store: &fs::LocalStore,
+    source_course_id: i64,
+    dest_course_id: i64,
+    root_account_id: i64,
+    referenced_keys: &[String],
+    settings: &V,
+    now: NaiveDateTime,
+) -> Result<(), JobError> {
+    let copy_opts = settings.get("copy_options");
+    let copy_all = copy_opts.is_none()
+        || is_truthy(copy_opts.and_then(|c| c.get("everything")))
+        || is_truthy(copy_opts.and_then(|c| c.get("all_attachments")));
+    let selected_atts = copy_opts
+        .and_then(|c| c.get("attachments"))
+        .and_then(V::as_object);
+    if !copy_all && selected_atts.is_none() && referenced_keys.is_empty() {
+        return Ok(());
+    }
+
+    // Ensure destination root folder exists
+    let dest_root_folder_id = ensure_course_root_folder(pool, dest_course_id, root_account_id, now).await?;
+
+    // Map source folder_id -> full_name
+    let src_folders: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, full_name, workflow_state FROM public.folders
+         WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'",
+    )
+    .bind(source_course_id)
+    .fetch_all(pool)
+    .await?;
+    let src_folder_map: HashMap<i64, (String, String)> = src_folders
+        .into_iter()
+        .map(|(id, name, wf)| (id, (name, wf.unwrap_or_else(|| "visible".into()))))
+        .collect();
+
+    let src_atts: Vec<files::AttachmentRow> = sqlx::query_as(
+        "SELECT * FROM public.attachments
+         WHERE context_type='Course' AND context_id=$1 AND file_state<>'deleted'
+         ORDER BY id",
+    )
+    .bind(source_course_id)
+    .fetch_all(pool)
+    .await?;
+
+    for att in src_atts {
+        let mig_key = att
+            .migration_id
+            .clone()
+            .unwrap_or_else(|| super::manifest::key(&format!("attachment_{}", att.id), "", true));
+        let selected = copy_all
+            || referenced_keys.iter().any(|k| k == &mig_key)
+            || selected_atts.is_some_and(|m| is_truthy(m.get(&mig_key)));
+        if !selected {
+            continue;
+        }
+        let target_folder_id = if let Some(fid) = att.folder_id {
+            if let Some((full_name, _)) = src_folder_map.get(&fid) {
+                let rel = full_name
+                    .strip_prefix("course files/")
+                    .unwrap_or(full_name.strip_prefix("course files").unwrap_or(""));
+                if rel.is_empty() {
+                    dest_root_folder_id
+                } else {
+                    ensure_course_folder_path(pool, dest_course_id, root_account_id, dest_root_folder_id, rel, now).await?
+                }
+            } else {
+                dest_root_folder_id
+            }
+        } else {
+            dest_root_folder_id
+        };
+
+        // Clone attachment referencing root_attachment_id (fast dedup, same as Rails `att.clone_for_context`)
+        let root_att_id = att.root_attachment_id.unwrap_or(att.id);
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.attachments
+             WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND file_state<>'deleted'
+             LIMIT 1",
+        )
+        .bind(dest_course_id)
+        .bind(&mig_key)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(eid) = existing {
+            sqlx::query(
+                "UPDATE public.attachments
+                 SET folder_id=$2, display_name=$3, locked=$4, lock_at=$5, unlock_at=$6, updated_at=$7
+                 WHERE id=$1",
+            )
+            .bind(eid)
+            .bind(target_folder_id)
+            .bind(&att.display_name)
+            .bind(att.locked)
+            .bind(att.lock_at)
+            .bind(att.unlock_at)
+            .bind(now)
+            .execute(pool)
+            .await?;
+        } else {
+            let fname = att.filename.as_deref().unwrap_or("file");
+            let new_row = files::insert_attachment_at_position(
+                pool,
+                &files::NewAttachment {
+                    context_type: "Course",
+                    context_id: dest_course_id,
+                    root_account_id,
+                    folder_id: Some(target_folder_id),
+                    user_id: att.user_id,
+                    filename: fname,
+                    display_name: att.display_name.as_deref().unwrap_or(fname),
+                    content_type: att.content_type.as_deref().unwrap_or("application/octet-stream"),
+                    uuid: &fs::generate_uuid(),
+                    locked: att.locked.unwrap_or(false),
+                    file_state: att.file_state.as_deref().unwrap_or("available"),
+                    workflow_state: "processed",
+                    category: att.category.as_str(),
+                    namespace: Some(&format!("account_{root_account_id}")),
+                    size: att.size,
+                    md5: att.md5.as_deref(),
+                    now,
+                },
+                None,
+            )
+            .await?;
+            sqlx::query(
+                "UPDATE public.attachments
+                 SET root_attachment_id=$2, migration_id=$3, lock_at=$4, unlock_at=$5, updated_at=$6
+                 WHERE id=$1",
+            )
+            .bind(new_row.id)
+            .bind(root_att_id)
+            .bind(&mig_key)
+            .bind(att.lock_at)
+            .bind(att.unlock_at)
+            .bind(now)
+            .execute(pool)
+            .await?;
+            // Ensure bytes exist if not deduped via root_attachment_id
+            if store.read_attachment(pool, &new_row, now).await.is_err() {
+                if let Ok(bytes) = store.read_attachment(pool, &att, now).await {
+                    let _ = store.write_attachment(&new_row, &bytes, now).await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// =========================================================================
+// 4. `ContentMigration#import_content`
+// =========================================================================
+
+pub async fn perform_import_content(
+    env: &Env<'_>,
+    migration_id: i64,
+    job_id: i64,
+) -> Result<(), JobError> {
+    let now = env.now();
+    let cm = mdb::content_migration_by_id(env.pool, migration_id)
+        .await?
+        .ok_or_else(|| JobError::not_found("ContentMigration"))?;
+    let store = fs::LocalStore::from_env(env.local).map_err(|e| JobError::new(e.0))?;
+
+    let settings = parse_settings_json(cm.migration_settings.as_deref());
+    let import_immediately = is_truthy(settings.get("import_immediately"));
+    let for_master_course = cm.child_subscription_id.is_some();
+    let for_template = is_truthy(settings.get("for_course_template"))
+        || cm.migration_type.as_deref() == Some("course_template_copy");
+    let pid = ensure_cm_progress(env.pool, &cm, now).await?;
+    if !import_immediately {
+        let _ = progress::fire(&mut *env.pool.acquire().await?, pid, Event::Start, now).await;
+    }
+
+    let captured = capture_cm_job_id(cm.migration_settings.as_deref(), job_id);
+    sqlx::query(
+        "UPDATE public.content_migrations
+         SET workflow_state='importing', migration_settings=$2, started_at=COALESCE(started_at, $3), updated_at=$3
+         WHERE id=$1",
+    )
+    .bind(cm.id)
+    .bind(&captured)
+    .bind(now)
+    .execute(env.pool)
+    .await?;
+
+    let run = run_import_content_inner(
+        env,
+        &store,
+        &cm,
+        &settings,
+        pid,
+        for_master_course,
+        for_template,
+        import_immediately,
+    )
+    .await;
+
+    if let Err(err) = &run {
+        let _ = fail_content_migration(env, cm.id, &err.message, "error").await;
+        if for_master_course {
+            if let Some(mm_id) = settings.get("master_migration_id").and_then(V::as_i64) {
+                let _ = update_master_migration_state(env.pool, mm_id, "failed", now).await;
+            }
+        }
+    }
+    run
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_import_content_inner(
+    env: &Env<'_>,
+    store: &fs::LocalStore,
+    cm: &Migration,
+    settings: &V,
+    pid: i64,
+    for_master_course: bool,
+    for_template: bool,
+    import_immediately: bool,
+) -> Result<(), JobError> {
+    let now = env.now();
+    let exp_att_id = cm
+        .exported_attachment_id
+        .ok_or_else(|| JobError::new("Missing exported_attachment_id on ContentMigration"))?;
+    let exp_att = files::attachment_by_id(env.pool, exp_att_id)
+        .await?
+        .ok_or_else(|| JobError::not_found("Attachment"))?;
+    let exp_bytes = store
+        .read_attachment(env.pool, &exp_att, now)
+        .await
+        .map_err(|e| JobError::new(e.to_string()))?;
+
+    let (mut data, all_files_zip_bytes): (V, Option<Vec<u8>>) =
+        if for_master_course || for_template {
+            let v: V = serde_json::from_slice(&exp_bytes).map_err(|e| JobError::new(e.to_string()))?;
+            (v, None)
+        } else if exp_bytes.starts_with(b"PK\x03\x04") {
+            let mut zip = ZipArchive::new(Cursor::new(exp_bytes))
+                .map_err(|e| JobError::new(e.to_string()))?;
+            let mut json_buf = Vec::new();
+            zip.by_name("course_export.json")
+                .map_err(|e| JobError::new(format!("missing course_export.json: {e}")))?
+                .read_to_end(&mut json_buf)
+                .map_err(|e| JobError::new(e.to_string()))?;
+            let v: V = serde_json::from_slice(&json_buf)
+                .map_err(|e| JobError::new(e.to_string()))?;
+            let afz = match zip.by_name("all_files.zip") {
+                Ok(mut entry) => {
+                    let mut b = Vec::new();
+                    entry.read_to_end(&mut b).map_err(|e| JobError::new(e.to_string()))?;
+                    Some(b)
+                }
+                Err(_) => None,
+            };
+            (v, afz)
+        } else {
+            let v: V = serde_json::from_slice(&exp_bytes).map_err(|e| JobError::new(e.to_string()))?;
+            (v, None)
+        };
+
+    // Handle blueprint/master course deletions (non-LearningOutcome / non-AssignmentGroup) before import
+    let deletions = if for_master_course {
+        data.get("deletions").cloned()
+    } else {
+        None
+    };
+    if for_master_course {
+        if let Some(dels) = &deletions {
+            process_master_deletions(env.pool, cm.context_id, dels, false, now).await?;
+        }
+        if let Some(src_ce_id) = settings.get("master_course_export_id").and_then(V::as_i64) {
+            if let Ok(Some(src_course_id)) = sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT context_id FROM public.content_exports WHERE id=$1 AND context_type='Course'",
+            )
+            .bind(src_ce_id)
+            .fetch_one(env.pool)
+            .await
+            {
+                copy_course_attachments(
+                    env.pool,
+                    store,
+                    src_course_id,
+                    cm.context_id,
+                    cm.root_account_id.unwrap_or_default(),
+                    &[],
+                    settings,
+                    now,
+                )
+                .await?;
+            }
+        }
+    }
+
+    let context_type = cm.context_type.as_deref().unwrap_or("Course");
+    let mut state = ImportState::new(cm, settings, now);
+
+    if context_type == "Account" {
+        import_account_content(env.pool, &mut state, &data).await?;
+    } else {
+        import_course_content(
+            env.pool,
+            store,
+            &mut state,
+            &mut data,
+            all_files_zip_bytes.as_deref(),
+            pid,
+        )
+        .await?;
+        if is_truthy(settings.get("import_quizzes_next")) {
+            let lti_pairs = migrate_quizzes_to_lti(env.pool, &mut state).await?;
+            if !lti_pairs.is_empty() {
+                state.lti_assignment_quiz_set = lti_pairs;
+            }
+        }
+    }
+
+    // Handle deferred master course deletions (LearningOutcome & AssignmentGroup)
+    if for_master_course {
+        if let Some(dels) = &deletions {
+            process_master_deletions(env.pool, cm.context_id, dels, true, now).await?;
+        }
+    }
+
+    // Persist imported_assets & attachment_path_id_lookup on content_migration
+    let mut imported_entries: Vec<(R, R)> = state
+        .imported_assets
+        .iter()
+        .filter(|(_, ids)| !ids.is_empty())
+        .map(|(k, ids)| {
+            let joined = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+            (R::Str(k.clone()), R::Str(joined))
+        })
+        .collect();
+    if !state.lti_assignment_quiz_set.is_empty() {
+        let pairs = state
+            .lti_assignment_quiz_set
+            .iter()
+            .map(|(aid, qid)| R::Array(vec![R::Int(*aid), R::Int(*qid)]))
+            .collect();
+        imported_entries.push((R::Symbol("lti_assignment_quiz_set".into()), R::Array(pairs)));
+    }
+    let imported_assets_ruby = R::Hash(imported_entries);
+    let path_lookup_ruby = R::Hash(
+        state
+            .attachment_path_id_lookup
+            .iter()
+            .map(|(k, v)| (R::Str(k.clone()), R::Str(v.clone())))
+            .collect(),
+    );
+    let updated_settings = update_yaml_settings(
+        cm.migration_settings.as_deref(),
+        &[
+            ("imported_assets", imported_assets_ruby),
+            ("attachment_path_id_lookup", path_lookup_ruby),
+        ],
+    );
+
+    sqlx::query(
+        "UPDATE public.content_migrations
+         SET workflow_state='imported', progress=100, migration_settings=$2,
+             finished_at=COALESCE(finished_at, $3), updated_at=$3
+         WHERE id=$1",
+    )
+    .bind(cm.id)
+    .bind(&updated_settings)
+    .bind(now)
+    .execute(env.pool)
+    .await?;
+
+    for w in &state.warnings {
+        add_migration_issue(env.pool, cm.id, w, "warning", None, now).await?;
+    }
+
+    if !import_immediately {
+        let _ = progress::fire(&mut *env.pool.acquire().await?, pid, Event::Complete, now).await;
+        set_cm_progress(env.pool, cm.id, pid, 100.0, now).await?;
+    }
+
+    if for_master_course {
+        if is_truthy(settings.get("publish_after_completion")) {
+            sqlx::query(
+                "UPDATE public.courses SET workflow_state='available', updated_at=$2
+                 WHERE id=$1 AND workflow_state='unpublished'",
+            )
+            .bind(cm.context_id)
+            .bind(now)
+            .execute(env.pool)
+            .await?;
+        }
+        if let Some(mm_id) = settings.get("master_migration_id").and_then(V::as_i64) {
+            update_master_migration_state(env.pool, mm_id, "completed", now).await?;
+        }
+    }
+
+    if context_type == "Course" {
+        sqlx::query("UPDATE public.courses SET updated_at=$2 WHERE id=$1")
+            .bind(cm.context_id)
+            .bind(now)
+            .execute(env.pool)
+            .await?;
+    }
+    mdb::unblock_next_queued_migration(env.pool, context_type, cm.context_id, now).await?;
+    Ok(())
+}
+
+/// Mirrors `QuizzesNext::Importers::CourseContentImporter#migration_lti!`.
+async fn migrate_quizzes_to_lti(
+    pool: &PgPool,
+    state: &mut ImportState,
+) -> Result<Vec<(i64, i64)>, JobError> {
+    use sqlx::Row as _;
+    let Some(quiz_ids) = state.imported_assets.get("Quizzes::Quiz").cloned() else {
+        return Ok(Vec::new());
+    };
+    let mut pairs = Vec::new();
+    for qid in quiz_ids {
+        let row = sqlx::query(
+            "SELECT id, title, quiz_type, assignment_id, assignment_group_id, due_at
+             FROM public.quizzes WHERE id=$1 AND workflow_state<>'deleted'",
+        )
+        .bind(qid)
+        .fetch_optional(pool)
+        .await?;
+        let Some(row) = row else { continue };
+        let qtype: String = row.get::<Option<String>, _>("quiz_type").unwrap_or_default();
+        let existing_aid: Option<i64> = row.get("assignment_id");
+        let aid = if let Some(aid) = existing_aid {
+            aid
+        } else if matches!(qtype.as_str(), "assignment" | "graded_survey" | "practice_quiz") {
+            let title: String = row.get::<Option<String>, _>("title").unwrap_or_else(|| "Quiz".into());
+            let ag_id: Option<i64> = row.get("assignment_group_id");
+            let due_at: Option<NaiveDateTime> = row.get("due_at");
+            let omit = qtype == "practice_quiz";
+            let pts: Option<f64> = if omit { Some(0.0) } else { None };
+            sqlx::query_scalar(
+                "INSERT INTO public.assignments
+                   (context_id, context_type, root_account_id, title, assignment_group_id,
+                    due_at, points_possible, omit_from_final_grade, workflow_state,
+                    submission_types, created_at, updated_at)
+                 VALUES ($1, 'Course', $2, $3, $4, $5, $6, $7, 'importing', 'external_tool', $8, $8)
+                 RETURNING id",
+            )
+            .bind(state.context_id)
+            .bind(state.root_account_id)
+            .bind(&title)
+            .bind(ag_id)
+            .bind(due_at)
+            .bind(pts)
+            .bind(omit)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
+        } else {
+            continue;
+        };
+
+        sqlx::query(
+            "UPDATE public.assignments
+             SET workflow_state='importing', submission_types='external_tool',
+                 updated_at=$2
+             WHERE id=$1",
+        )
+        .bind(aid)
+        .bind(state.now)
+        .execute(pool)
+        .await?;
+
+        sqlx::query(
+            "UPDATE public.content_tags
+             SET content_type='Assignment', content_id=$2, updated_at=$3
+             WHERE content_type='Quizzes::Quiz' AND content_id=$1 AND workflow_state<>'deleted'",
+        )
+        .bind(qid)
+        .bind(aid)
+        .bind(state.now)
+        .execute(pool)
+        .await?;
+
+        sqlx::query(
+            "UPDATE public.quizzes
+             SET workflow_state='deleted', assignment_id=NULL, updated_at=$2
+             WHERE id=$1",
+        )
+        .bind(qid)
+        .bind(state.now)
+        .execute(pool)
+        .await?;
+
+        pairs.push((aid, qid));
+    }
+    Ok(pairs)
+}
+
+// =========================================================================
+// Import State & Selective Import Filter
+// =========================================================================
+
+struct ImportState {
+    cm_id: i64,
+    context_type: String,
+    context_id: i64,
+    root_account_id: i64,
+    user_id: Option<i64>,
+    for_course_copy: bool,
+    #[allow(dead_code)]
+    for_master_course: bool,
+    copy_options: V,
+    date_shift: Option<DateShiftOptions>,
+    insert_into_module_id: Option<i64>,
+    move_to_assignment_group_id: Option<i64>,
+    files_import_root_path: Option<String>,
+    now: NaiveDateTime,
+    lti_assignment_quiz_set: Vec<(i64, i64)>,
+    // Migration ID -> newly created/updated DB ID maps
+    attachments: HashMap<String, i64>,
+    attachment_path_id_lookup: BTreeMap<String, String>,
+    question_banks: HashMap<String, i64>,
+    assessment_questions: HashMap<String, i64>,
+    learning_outcomes: HashMap<String, i64>,
+    rubrics: HashMap<String, i64>,
+    assignment_groups: HashMap<String, i64>,
+    external_feeds: HashMap<String, i64>,
+    grading_standards: HashMap<String, i64>,
+    external_tools: HashMap<String, i64>,
+    quizzes: HashMap<String, i64>,
+    discussion_topics: HashMap<String, i64>,
+    announcements: HashMap<String, i64>,
+    wiki_pages: HashMap<String, (i64, String)>, // mig_id -> (id, url)
+    assignments: HashMap<String, i64>,
+    modules: HashMap<String, i64>,
+    module_items: HashMap<String, i64>,
+    calendar_events: HashMap<String, i64>,
+    // Track imported assets by Ruby class name
+    imported_assets: BTreeMap<String, Vec<i64>>,
+    // Track HTML fields to resolve links on after all objects exist
+    html_targets: Vec<HtmlTarget>,
+    warnings: Vec<String>,
+}
+
+struct HtmlTarget {
+    table: &'static str,
+    column: &'static str,
+    id: i64,
+    html: String,
+    context_type: &'static str,
+}
+
+impl ImportState {
+    fn new(cm: &Migration, settings: &V, now: NaiveDateTime) -> Self {
+        let copy_options = settings
+            .get("migration_ids_to_import")
+            .and_then(|m| m.get("copy"))
+            .or_else(|| settings.get("copy_options"))
+            .cloned()
+            .unwrap_or_else(|| json!({ "everything": true }));
+        let date_shift = settings
+            .get("date_shift_options")
+            .and_then(|v| DateShiftOptions::from_settings(v, None, None));
+        Self {
+            cm_id: cm.id,
+            context_type: cm.context_type.clone().unwrap_or_else(|| "Course".into()),
+            context_id: cm.context_id,
+            root_account_id: cm.root_account_id.unwrap_or_default(),
+            user_id: cm.user_id,
+            for_course_copy: cm.migration_type.as_deref() == Some("course_copy_importer"),
+            for_master_course: cm.child_subscription_id.is_some(),
+            copy_options,
+            date_shift,
+            insert_into_module_id: settings.get("insert_into_module_id").and_then(V::as_i64),
+            move_to_assignment_group_id: settings
+                .get("move_to_assignment_group_id")
+                .and_then(V::as_i64),
+            files_import_root_path: settings
+                .get("files_import_root_path")
+                .and_then(V::as_str)
+                .map(String::from),
+            now,
+            lti_assignment_quiz_set: Vec::new(),
+            attachments: HashMap::new(),
+            attachment_path_id_lookup: BTreeMap::new(),
+            question_banks: HashMap::new(),
+            assessment_questions: HashMap::new(),
+            learning_outcomes: HashMap::new(),
+            rubrics: HashMap::new(),
+            assignment_groups: HashMap::new(),
+            external_feeds: HashMap::new(),
+            grading_standards: HashMap::new(),
+            external_tools: HashMap::new(),
+            quizzes: HashMap::new(),
+            discussion_topics: HashMap::new(),
+            announcements: HashMap::new(),
+            wiki_pages: HashMap::new(),
+            assignments: HashMap::new(),
+            modules: HashMap::new(),
+            module_items: HashMap::new(),
+            calendar_events: HashMap::new(),
+            imported_assets: BTreeMap::new(),
+            html_targets: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn import_everything(&self) -> bool {
+        self.copy_options.is_null()
+            || self.copy_options.as_object().is_some_and(|m| m.is_empty())
+            || is_truthy(self.copy_options.get("everything"))
+    }
+
+    fn import_object(&self, category: &str, mig_id: &str) -> bool {
+        if self.import_everything() {
+            return true;
+        }
+        let all_key = format!("all_{category}");
+        if is_truthy(self.copy_options.get(&all_key)) {
+            return true;
+        }
+        self.copy_options
+            .get(category)
+            .and_then(|c| c.get(mig_id))
+            .is_some_and(|v| is_truthy(Some(v)))
+    }
+
+    fn record_imported(&mut self, class_name: &str, id: i64) {
+        let entry = self
+            .imported_assets
+            .entry(class_name.to_string())
+            .or_default();
+        if !entry.contains(&id) {
+            entry.push(id);
+        }
+    }
+
+    fn shift(&self, ts: Option<NaiveDateTime>) -> Option<NaiveDateTime> {
+        match &self.date_shift {
+            Some(opts) => opts.shift(ts),
+            None => ts,
+        }
+    }
+}
+
+// =========================================================================
+// AccountContentImporter
+// =========================================================================
+
+async fn import_account_content(
+    pool: &PgPool,
+    state: &mut ImportState,
+    data: &V,
+) -> Result<(), JobError> {
+    import_assessment_questions(pool, state, data).await?;
+    import_learning_outcomes(pool, state, data).await?;
+    Ok(())
+}
+
+// =========================================================================
+// CourseContentImporter (Full Resource Pipeline in Rails Order)
+// =========================================================================
+
+async fn import_course_content(
+    pool: &PgPool,
+    store: &fs::LocalStore,
+    state: &mut ImportState,
+    data: &mut V,
+    all_files_zip: Option<&[u8]>,
+    pid: i64,
+) -> Result<(), JobError> {
+    let course_id = state.context_id;
+    let now = state.now;
+
+    // Ensure course has a wiki
+    let wiki_id = ensure_course_wiki(pool, course_id, state.root_account_id, now).await?;
+
+    // 1. Files (`all_files.zip` + `file_map` metadata + hidden/locked folders)
+    if !state.for_course_copy {
+        import_files(pool, store, state, data, all_files_zip).await?;
+        set_cm_progress(pool, state.cm_id, pid, 20.0, now).await?;
+    } else {
+        // Preload existing course attachments into state.attachments for link resolution
+        let existing_atts: Vec<(i64, Option<String>)> = sqlx::query_as(
+            "SELECT id, migration_id FROM public.attachments
+             WHERE context_type='Course' AND context_id=$1 AND file_state<>'deleted'",
+        )
+        .bind(course_id)
+        .fetch_all(pool)
+        .await?;
+        for (id, mid) in existing_atts {
+            if let Some(m) = mid {
+                state.attachments.insert(m, id);
+            }
+        }
+    }
+
+    // 2. Assessment question banks & assessment questions
+    import_assessment_questions(pool, state, data).await?;
+    set_cm_progress(pool, state.cm_id, pid, 45.0, now).await?;
+
+    // 3. Learning outcomes & groups
+    import_learning_outcomes(pool, state, data).await?;
+    set_cm_progress(pool, state.cm_id, pid, 50.0, now).await?;
+
+    // 4. Rubrics
+    import_rubrics(pool, state, data).await?;
+    set_cm_progress(pool, state.cm_id, pid, 52.0, now).await?;
+
+    // 5. Assignment groups
+    import_assignment_groups(pool, state, data).await?;
+    set_cm_progress(pool, state.cm_id, pid, 54.0, now).await?;
+
+    // 6. External feeds
+    import_external_feeds(pool, state, data).await?;
+    set_cm_progress(pool, state.cm_id, pid, 56.0, now).await?;
+
+    // 7. Grading standards
+    import_grading_standards(pool, state, data).await?;
+    set_cm_progress(pool, state.cm_id, pid, 58.0, now).await?;
+
+    // 8. Context external tools
+    import_external_tools(pool, state, data).await?;
+    set_cm_progress(pool, state.cm_id, pid, 60.0, now).await?;
+
+    // 9. Quizzes, quiz groups & quiz questions
+    import_quizzes(pool, state, data).await?;
+    set_cm_progress(pool, state.cm_id, pid, 65.0, now).await?;
+
+    // 10. Discussion topics & announcements
+    import_discussions_and_announcements(pool, state, data).await?;
+    set_cm_progress(pool, state.cm_id, pid, 70.0, now).await?;
+
+    // 11. Wiki pages (create & update by migration_id, front page, lookups, versions)
+    import_wiki_pages(pool, state, data, wiki_id).await?;
+    set_cm_progress(pool, state.cm_id, pid, 75.0, now).await?;
+
+    // 12. Assignments (create & update by migration_id, overrides, rubric assoc, post_policy, versions)
+    import_assignments(pool, state, data).await?;
+    set_cm_progress(pool, state.cm_id, pid, 80.0, now).await?;
+
+    // 13. Context modules & content tags (unless insert_into_module_id is set)
+    if state.insert_into_module_id.is_none() {
+        import_context_modules(pool, state, data).await?;
+    }
+    set_cm_progress(pool, state.cm_id, pid, 85.0, now).await?;
+
+    // 14. Calendar events
+    import_calendar_events(pool, state, data).await?;
+
+    // 15. Course paces & nav menu links
+    import_course_paces(pool, state, data).await?;
+    import_nav_menu_links(pool, state, data).await?;
+
+    // 16. Course settings & late policy & syllabus
+    if state.import_everything() || is_truthy(state.copy_options.get("all_course_settings")) {
+        import_course_settings(pool, state, data, wiki_id).await?;
+        import_late_policy(pool, state, data).await?;
+    }
+    set_cm_progress(pool, state.cm_id, pid, 90.0, now).await?;
+
+    if state.import_everything()
+        || is_truthy(state.copy_options.get("syllabus_body"))
+        || is_truthy(state.copy_options.get("all_syllabus_body"))
+    {
+        if let Some(syl) = data
+            .get("course")
+            .and_then(|c| c.get("syllabus_body"))
+            .and_then(V::as_str)
+        {
+            sqlx::query("UPDATE public.courses SET syllabus_body=$2, updated_at=$3 WHERE id=$1")
+                .bind(course_id)
+                .bind(syl)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            state.html_targets.push(HtmlTarget {
+                table: "courses",
+                column: "syllabus_body",
+                id: course_id,
+                html: syl.to_string(),
+                context_type: "Course",
+            });
+        }
+    }
+
+    // 17. Resolve content links & create attachment_associations
+    resolve_all_content_links(pool, state).await?;
+    set_cm_progress(pool, state.cm_id, pid, 95.0, now).await?;
+
+    // 18. Post-import helpers: insert_into_module & move_to_assignment_group
+    if let Some(mod_id) = state.insert_into_module_id {
+        insert_imported_into_module(pool, state, mod_id).await?;
+    }
+    if let Some(ag_id) = state.move_to_assignment_group_id {
+        move_imported_to_assignment_group(pool, state, ag_id).await?;
+    }
+
+    Ok(())
+}
+
+// =========================================================================
+// Individual Resource Importers (Create & Update by migration_id)
+// =========================================================================
+
+async fn ensure_course_wiki(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, JobError> {
+    let existing: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT wiki_id FROM public.courses WHERE id=$1")
+            .bind(course_id)
+            .fetch_optional(pool)
+            .await?;
+    if let Some(Some(wid)) = existing {
+        return Ok(wid);
+    }
+    let title: String = sqlx::query_scalar("SELECT COALESCE(name, 'Course') FROM public.courses WHERE id=$1")
+        .bind(course_id)
+        .fetch_one(pool)
+        .await?;
+    let wid: i64 = sqlx::query_scalar(
+        "INSERT INTO public.wikis (title, has_no_front_page, root_account_id, created_at, updated_at)
+         VALUES ($1, true, $2, $3, $3) RETURNING id",
+    )
+    .bind(&title)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query("UPDATE public.courses SET wiki_id=$2, updated_at=$3 WHERE id=$1")
+        .bind(course_id)
+        .bind(wid)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(wid)
+}
+
+async fn ensure_course_root_folder(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, JobError> {
+    if let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM public.folders
+         WHERE context_type='Course' AND context_id=$1 AND parent_folder_id IS NULL AND workflow_state<>'deleted'
+         ORDER BY id LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(id);
+    }
+    Ok(sqlx::query_scalar(
+        "INSERT INTO public.folders
+         (name, full_name, context_type, context_id, root_account_id, workflow_state, position, created_at, updated_at)
+         VALUES ('course files', 'course files', 'Course', $1, $2, 'visible', 1, $3, $3)
+         RETURNING id",
+    )
+    .bind(course_id)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await?)
+}
+
+async fn ensure_course_folder_path(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    root_folder_id: i64,
+    rel_dir: &str,
+    now: NaiveDateTime,
+) -> Result<i64, JobError> {
+    let mut parent_id = root_folder_id;
+    let mut full_name = "course files".to_string();
+    for segment in rel_dir.split('/').filter(|s| !s.is_empty()) {
+        full_name = format!("{full_name}/{segment}");
+        if let Some(fid) = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM public.folders
+             WHERE context_type='Course' AND context_id=$1 AND parent_folder_id=$2 AND name=$3 AND workflow_state<>'deleted'
+             LIMIT 1",
+        )
+        .bind(course_id)
+        .bind(parent_id)
+        .bind(segment)
+        .fetch_optional(pool)
+        .await?
+        {
+            parent_id = fid;
+        } else {
+            parent_id = sqlx::query_scalar(
+                "INSERT INTO public.folders
+                 (name, full_name, context_type, context_id, parent_folder_id, root_account_id,
+                  workflow_state, position, created_at, updated_at)
+                 VALUES ($1, $2, 'Course', $3, $4, $5, 'visible', 1, $6, $6)
+                 RETURNING id",
+            )
+            .bind(segment)
+            .bind(&full_name)
+            .bind(course_id)
+            .bind(parent_id)
+            .bind(root_account_id)
+            .bind(now)
+            .fetch_one(pool)
+            .await?;
+        }
+    }
+    Ok(parent_id)
+}
+
+async fn import_files(
+    pool: &PgPool,
+    store: &fs::LocalStore,
+    state: &mut ImportState,
+    data: &V,
+    all_files_zip: Option<&[u8]>,
+) -> Result<(), JobError> {
+    let Some(file_map) = data.get("file_map").and_then(V::as_object) else {
+        return Ok(());
+    };
+    let root_folder_id =
+        ensure_course_root_folder(pool, state.context_id, state.root_account_id, state.now).await?;
+    let base_folder_id = match &state.files_import_root_path {
+        Some(rp) if !rp.is_empty() => {
+            ensure_course_folder_path(
+                pool,
+                state.context_id,
+                state.root_account_id,
+                root_folder_id,
+                rp,
+                state.now,
+            )
+            .await?
+        }
+        _ => root_folder_id,
+    };
+
+    let mut zip_entries: HashMap<String, Vec<u8>> = HashMap::new();
+    if let Some(afz) = all_files_zip {
+        if let Ok(mut zip) = ZipArchive::new(Cursor::new(afz)) {
+            for i in 0..zip.len() {
+                if let Ok(mut e) = zip.by_index(i) {
+                    if !e.is_dir() {
+                        let name = match e.name() {
+                            Ok(n) => n.trim_start_matches('/').to_string(),
+                            Err(_) => continue,
+                        };
+                        let mut buf = Vec::new();
+                        if e.read_to_end(&mut buf).is_ok() {
+                            zip_entries.insert(name, buf);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (key, meta) in file_map {
+        let mig_id = meta
+            .get("migration_id")
+            .and_then(V::as_str)
+            .unwrap_or(key.as_str());
+        let raw_path = meta
+            .get("path_name")
+            .and_then(V::as_str)
+            .unwrap_or_default()
+            .trim_start_matches('/');
+        state
+            .attachment_path_id_lookup
+            .insert(raw_path.to_string(), mig_id.to_string());
+        if !state.import_object("attachments", mig_id) && !state.import_object("files", mig_id) {
+            continue;
+        }
+        if is_truthy(meta.get("errored")) {
+            let fname = raw_path.rsplit('/').next().unwrap_or(raw_path);
+            state
+                .warnings
+                .push(format!("File {fname} could not be found"));
+            continue;
+        }
+        let Some(bytes) = zip_entries.get(raw_path) else {
+            continue;
+        };
+        let (dir_part, file_part) = match raw_path.rsplit_once('/') {
+            Some((d, f)) => (d, f),
+            None => ("", raw_path),
+        };
+        let folder_id = if dir_part.is_empty() {
+            base_folder_id
+        } else {
+            ensure_course_folder_path(
+                pool,
+                state.context_id,
+                state.root_account_id,
+                base_folder_id,
+                dir_part,
+                state.now,
+            )
+            .await?
+        };
+        let display_name = meta
+            .get("display_name")
+            .and_then(V::as_str)
+            .unwrap_or(file_part);
+        let safe_name = fs::sanitize_filename(file_part);
+        let locked = is_truthy(meta.get("locked"));
+        let hidden = is_truthy(meta.get("hidden"));
+        let file_state = if hidden { "hidden" } else { "available" };
+        let lock_at = state.shift(parse_ts(meta.get("lock_at").and_then(V::as_str)));
+        let unlock_at = state.shift(parse_ts(meta.get("unlock_at").and_then(V::as_str)));
+        let category = meta
+            .get("category")
+            .and_then(V::as_str)
+            .unwrap_or("uncategorized");
+
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.attachments
+             WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND file_state<>'deleted'
+             LIMIT 1",
+        )
+        .bind(state.context_id)
+        .bind(mig_id)
+        .fetch_optional(pool)
+        .await?;
+
+        let att_id = if let Some(eid) = existing {
+            let md5 = fs::md5_hex(bytes);
+            sqlx::query(
+                "UPDATE public.attachments
+                 SET folder_id=$2, display_name=$3, locked=$4, file_state=$5,
+                     lock_at=$6, unlock_at=$7, category=$8, size=$9, md5=$10, updated_at=$11
+                 WHERE id=$1",
+            )
+            .bind(eid)
+            .bind(folder_id)
+            .bind(display_name)
+            .bind(locked)
+            .bind(file_state)
+            .bind(lock_at)
+            .bind(unlock_at)
+            .bind(category)
+            .bind(bytes.len() as i64)
+            .bind(&md5)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            if let Some(row) = files::attachment_by_id(pool, eid).await? {
+                store
+                    .write_attachment(&row, bytes, state.now)
+                    .await
+                    .map_err(|e| JobError::new(e.to_string()))?;
+            }
+            eid
+        } else {
+            let md5 = fs::md5_hex(bytes);
+            let row = files::insert_attachment_at_position(
+                pool,
+                &files::NewAttachment {
+                    context_type: "Course",
+                    context_id: state.context_id,
+                    root_account_id: state.root_account_id,
+                    folder_id: Some(folder_id),
+                    user_id: state.user_id,
+                    filename: &safe_name,
+                    display_name,
+                    content_type: fs::mimetype(&safe_name),
+                    uuid: &fs::generate_uuid(),
+                    locked,
+                    file_state,
+                    workflow_state: "processed",
+                    category,
+                    namespace: Some(&format!("account_{}", state.root_account_id)),
+                    size: Some(bytes.len() as i64),
+                    md5: Some(&md5),
+                    now: state.now,
+                },
+                None,
+            )
+            .await?;
+            sqlx::query(
+                "UPDATE public.attachments SET migration_id=$2, lock_at=$3, unlock_at=$4 WHERE id=$1",
+            )
+            .bind(row.id)
+            .bind(mig_id)
+            .bind(lock_at)
+            .bind(unlock_at)
+            .execute(pool)
+            .await?;
+            store
+                .write_attachment(&row, bytes, state.now)
+                .await
+                .map_err(|e| JobError::new(e.to_string()))?;
+            row.id
+        };
+        state.attachments.insert(mig_id.to_string(), att_id);
+        state.record_imported("Attachment", att_id);
+    }
+
+    // Apply hidden_folders & locked_folders metadata
+    for path in data
+        .get("hidden_folders")
+        .and_then(V::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(V::as_str)
+    {
+        let full = format!("course files/{}", path.trim_start_matches('/'));
+        sqlx::query(
+            "UPDATE public.folders SET workflow_state='hidden', updated_at=$3
+             WHERE context_type='Course' AND context_id=$1 AND full_name=$2",
+        )
+        .bind(state.context_id)
+        .bind(&full)
+        .bind(state.now)
+        .execute(pool)
+        .await?;
+    }
+    for path in data
+        .get("locked_folders")
+        .and_then(V::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(V::as_str)
+    {
+        let full = format!("course files/{}", path.trim_start_matches('/'));
+        sqlx::query(
+            "UPDATE public.folders SET locked=true, updated_at=$3
+             WHERE context_type='Course' AND context_id=$1 AND full_name=$2",
+        )
+        .bind(state.context_id)
+        .bind(&full)
+        .bind(state.now)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn import_assessment_questions(
+    pool: &PgPool,
+    state: &mut ImportState,
+    data: &V,
+) -> Result<(), JobError> {
+    // 1. Question banks
+    for bank in data
+        .get("assessment_question_banks")
+        .and_then(V::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(mig_id) = bank.get("migration_id").and_then(V::as_str) else {
+            continue;
+        };
+        if !state.import_object("assessment_question_banks", mig_id) {
+            continue;
+        }
+        let title = bank
+            .get("title")
+            .and_then(V::as_str)
+            .unwrap_or("Unfiled Questions");
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.assessment_question_banks
+             WHERE context_type=$1 AND context_id=$2 AND migration_id=$3 AND workflow_state<>'deleted'
+             LIMIT 1",
+        )
+        .bind(&state.context_type)
+        .bind(state.context_id)
+        .bind(mig_id)
+        .fetch_optional(pool)
+        .await?;
+        let bid = if let Some(id) = existing {
+            sqlx::query(
+                "UPDATE public.assessment_question_banks SET title=$2, updated_at=$3 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(title)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            id
+        } else {
+            sqlx::query_scalar(
+                "INSERT INTO public.assessment_question_banks
+                 (context_type, context_id, title, workflow_state, migration_id, root_account_id, created_at, updated_at)
+                 VALUES ($1, $2, $3, 'active', $4, $5, $6, $6) RETURNING id",
+            )
+            .bind(&state.context_type)
+            .bind(state.context_id)
+            .bind(title)
+            .bind(mig_id)
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
+        };
+        state.question_banks.insert(mig_id.to_string(), bid);
+        state.record_imported("AssessmentQuestionBank", bid);
+    }
+
+    // 2. Assessment questions
+    let questions = data
+        .get("assessment_questions")
+        .and_then(|aq| aq.get("assessment_questions"))
+        .and_then(V::as_array);
+    let mut default_bank_id: Option<i64> = None;
+    for (idx, q) in questions.into_iter().flatten().enumerate() {
+        let Some(mig_id) = q.get("migration_id").and_then(V::as_str) else {
+            continue;
+        };
+        let bank_mig = q
+            .get("question_bank_id")
+            .or_else(|| q.get("question_bank_migration_id"))
+            .and_then(V::as_str);
+        let bank_id = if let Some(bm) = bank_mig {
+            if let Some(&id) = state.question_banks.get(bm) {
+                id
+            } else {
+                let title = q
+                    .get("question_bank_name")
+                    .and_then(V::as_str)
+                    .unwrap_or("Unfiled Questions");
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO public.assessment_question_banks
+                     (context_type, context_id, title, workflow_state, migration_id, root_account_id, created_at, updated_at)
+                     VALUES ($1, $2, $3, 'active', $4, $5, $6, $6) RETURNING id",
+                )
+                .bind(&state.context_type)
+                .bind(state.context_id)
+                .bind(title)
+                .bind(bm)
+                .bind(state.root_account_id)
+                .bind(state.now)
+                .fetch_one(pool)
+                .await?;
+                state.question_banks.insert(bm.to_string(), id);
+                id
+            }
+        } else {
+            if default_bank_id.is_none() {
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO public.assessment_question_banks
+                     (context_type, context_id, title, workflow_state, root_account_id, created_at, updated_at)
+                     VALUES ($1, $2, 'Unfiled Questions', 'active', $3, $4, $4) RETURNING id",
+                )
+                .bind(&state.context_type)
+                .bind(state.context_id)
+                .bind(state.root_account_id)
+                .bind(state.now)
+                .fetch_one(pool)
+                .await?;
+                default_bank_id = Some(id);
+            }
+            default_bank_id.unwrap()
+        };
+        let name = q
+            .get("question_name")
+            .and_then(V::as_str)
+            .unwrap_or("Question");
+        let qdata_yaml = encode_ruby(&json_to_ruby(q));
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.assessment_questions
+             WHERE context_type=$1 AND context_id=$2 AND migration_id=$3 AND workflow_state<>'deleted'
+             LIMIT 1",
+        )
+        .bind(&state.context_type)
+        .bind(state.context_id)
+        .bind(mig_id)
+        .fetch_optional(pool)
+        .await?;
+        let qid = if let Some(id) = existing {
+            sqlx::query(
+                "UPDATE public.assessment_questions
+                 SET name=$2, question_data=$3, assessment_question_bank_id=$4, updated_at=$5
+                 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(&qdata_yaml)
+            .bind(bank_id)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            id
+        } else {
+            sqlx::query_scalar(
+                "INSERT INTO public.assessment_questions
+                 (name, question_data, context_type, context_id, workflow_state,
+                  assessment_question_bank_id, migration_id, position, root_account_id, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $9) RETURNING id",
+            )
+            .bind(name)
+            .bind(&qdata_yaml)
+            .bind(&state.context_type)
+            .bind(state.context_id)
+            .bind(bank_id)
+            .bind(mig_id)
+            .bind((idx + 1) as i32)
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
+        };
+        state.assessment_questions.insert(mig_id.to_string(), qid);
+        state.record_imported("AssessmentQuestion", qid);
+    }
+    Ok(())
+}
+
+async fn import_learning_outcomes(
+    pool: &PgPool,
+    state: &mut ImportState,
+    data: &V,
+) -> Result<(), JobError> {
+    let Some(items) = data.get("learning_outcomes").and_then(V::as_array) else {
+        return Ok(());
+    };
+    if items.is_empty() {
+        return Ok(());
+    }
+    let root_group_id = ensure_root_outcome_group(pool, state).await?;
+    for item in items {
+        import_outcome_node(pool, state, item, root_group_id, root_group_id).await?;
+    }
+    Ok(())
+}
+
+async fn ensure_root_outcome_group(pool: &PgPool, state: &ImportState) -> Result<i64, JobError> {
+    if let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM public.learning_outcome_groups
+         WHERE context_type=$1 AND context_id=$2 AND learning_outcome_group_id IS NULL AND workflow_state<>'deleted'
+         LIMIT 1",
+    )
+    .bind(&state.context_type)
+    .bind(state.context_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(id);
+    }
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.learning_outcome_groups
+         (context_type, context_id, title, workflow_state, root_account_id, created_at, updated_at)
+         VALUES ($1, $2, 'Root Outcome Group', 'active', $3, $4, $4) RETURNING id",
+    )
+    .bind(&state.context_type)
+    .bind(state.context_id)
+    .bind(state.root_account_id)
+    .bind(state.now)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE public.learning_outcome_groups SET root_learning_outcome_group_id=$1 WHERE id=$1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+fn import_outcome_node<'a>(
+    pool: &'a PgPool,
+    state: &'a mut ImportState,
+    node: &'a V,
+    parent_group_id: i64,
+    root_group_id: i64,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), JobError>> + Send + 'a>> {
+    Box::pin(async move {
+    let mig_id = node
+        .get("migration_id")
+        .and_then(V::as_str)
+        .unwrap_or_default();
+    if node.get("type").and_then(V::as_str) == Some("learning_outcome_group") {
+        let title = node.get("title").and_then(V::as_str).unwrap_or("Outcomes");
+        let desc = node.get("description").and_then(V::as_str);
+        let vendor_guid = node.get("vendor_guid").and_then(V::as_str);
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.learning_outcome_groups
+             WHERE context_type=$1 AND context_id=$2 AND migration_id=$3 AND workflow_state<>'deleted'
+             LIMIT 1",
+        )
+        .bind(&state.context_type)
+        .bind(state.context_id)
+        .bind(mig_id)
+        .fetch_optional(pool)
+        .await?;
+        let gid = if let Some(id) = existing {
+            sqlx::query(
+                "UPDATE public.learning_outcome_groups SET title=$2, description=$3, updated_at=$4 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(title)
+            .bind(desc)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            id
+        } else {
+            sqlx::query_scalar(
+                "INSERT INTO public.learning_outcome_groups
+                 (context_type, context_id, title, description, learning_outcome_group_id,
+                  root_learning_outcome_group_id, workflow_state, migration_id, vendor_guid,
+                  root_account_id, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $10) RETURNING id",
+            )
+            .bind(&state.context_type)
+            .bind(state.context_id)
+            .bind(title)
+            .bind(desc)
+            .bind(parent_group_id)
+            .bind(root_group_id)
+            .bind(mig_id)
+            .bind(vendor_guid)
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
+        };
+        state.record_imported("LearningOutcomeGroup", gid);
+        for child_node in node
+            .get("outcomes")
+            .and_then(V::as_array)
+            .into_iter()
+            .flatten()
+        {
+            import_outcome_node(pool, state, child_node, gid, root_group_id).await?;
+        }
+    } else {
+        if !state.import_object("learning_outcomes", mig_id) {
+            return Ok(());
+        }
+        let title = node.get("title").and_then(V::as_str).unwrap_or("Outcome");
+        let desc = node.get("description").and_then(V::as_str);
+        let calc_method = node
+            .get("calculation_method")
+            .and_then(V::as_str)
+            .unwrap_or("decaying_average");
+        let calc_int = node.get("calculation_int").and_then(V::as_i64).map(|v| v as i16);
+        let vendor_guid = node.get("vendor_guid").and_then(V::as_str);
+        let friendly = node.get("friendly_description").and_then(V::as_str);
+        let ratings_yaml = encode_ruby(&json_to_ruby(&json!({
+            "rubric_criterion": {
+                "mastery_points": node.get("mastery_points").and_then(V::as_f64).unwrap_or(3.0),
+                "points_possible": node.get("points_possible").and_then(V::as_f64).unwrap_or(5.0),
+                "ratings": node.get("ratings").cloned().unwrap_or_else(|| json!([])),
+            }
+        })));
+        let ctx_code = format!(
+            "{}_{}",
+            state.context_type.to_ascii_lowercase(),
+            state.context_id
+        );
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.learning_outcomes
+             WHERE context_type=$1 AND context_id=$2 AND migration_id=$3 AND workflow_state<>'deleted'
+             LIMIT 1",
+        )
+        .bind(&state.context_type)
+        .bind(state.context_id)
+        .bind(mig_id)
+        .fetch_optional(pool)
+        .await?;
+        let oid = if let Some(id) = existing {
+            sqlx::query(
+                "UPDATE public.learning_outcomes
+                 SET short_description=$2, description=$3, data=$4, calculation_method=$5,
+                     calculation_int=$6, display_name=$7, updated_at=$8
+                 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(title)
+            .bind(desc)
+            .bind(&ratings_yaml)
+            .bind(calc_method)
+            .bind(calc_int)
+            .bind(friendly)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            id
+        } else {
+            sqlx::query_scalar(
+                "INSERT INTO public.learning_outcomes
+                 (context_type, context_id, context_code, short_description, description, data,
+                  workflow_state, migration_id, vendor_guid, display_name, calculation_method,
+                  calculation_int, root_account_ids, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, ARRAY[$12]::bigint[], $13, $13)
+                 RETURNING id",
+            )
+            .bind(&state.context_type)
+            .bind(state.context_id)
+            .bind(&ctx_code)
+            .bind(title)
+            .bind(desc)
+            .bind(&ratings_yaml)
+            .bind(mig_id)
+            .bind(vendor_guid)
+            .bind(friendly)
+            .bind(calc_method)
+            .bind(calc_int)
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
+        };
+        // Link outcome to its group via content_tags
+        let tag_exists: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.content_tags
+             WHERE context_type=$1 AND context_id=$2 AND content_type='LearningOutcome'
+               AND content_id=$3 AND associated_asset_type='LearningOutcomeGroup' AND associated_asset_id=$4
+               AND workflow_state<>'deleted'
+             LIMIT 1",
+        )
+        .bind(&state.context_type)
+        .bind(state.context_id)
+        .bind(oid)
+        .bind(parent_group_id)
+        .fetch_optional(pool)
+        .await?;
+        if tag_exists.is_none() {
+            sqlx::query(
+                "INSERT INTO public.content_tags
+                 (content_type, content_id, context_type, context_id, context_code, title,
+                  tag_type, workflow_state, associated_asset_type, associated_asset_id,
+                  learning_outcome_id, root_account_id, created_at, updated_at)
+                 VALUES ('LearningOutcome', $1, $2, $3, $4, $5, 'learning_outcome_association', 'active',
+                         'LearningOutcomeGroup', $6, $1, $7, $8, $8)",
+            )
+            .bind(oid)
+            .bind(&state.context_type)
+            .bind(state.context_id)
+            .bind(&ctx_code)
+            .bind(title)
+            .bind(parent_group_id)
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+        }
+        state.learning_outcomes.insert(mig_id.to_string(), oid);
+        state.record_imported("LearningOutcome", oid);
+    }
+    Ok(())
+    })
+}
+
+async fn import_rubrics(pool: &PgPool, state: &mut ImportState, data: &V) -> Result<(), JobError> {
+    let ctx_code = format!("course_{}", state.context_id);
+    for r in data
+        .get("rubrics")
+        .and_then(V::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(mig_id) = r.get("migration_id").and_then(V::as_str) else {
+            continue;
+        };
+        if !state.import_object("rubrics", mig_id) {
+            continue;
+        }
+        let title = r.get("title").and_then(V::as_str).unwrap_or("Rubric");
+        let desc = r.get("description").and_then(V::as_str);
+        let pts = r.get("points_possible").and_then(V::as_f64);
+        let data_yaml = encode_ruby(&json_to_ruby(r.get("data").unwrap_or(&json!([]))));
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.rubrics
+             WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
+             LIMIT 1",
+        )
+        .bind(state.context_id)
+        .bind(mig_id)
+        .fetch_optional(pool)
+        .await?;
+        let rid = if let Some(id) = existing {
+            sqlx::query(
+                "UPDATE public.rubrics
+                 SET title=$2, description=$3, data=$4, points_possible=$5,
+                     read_only=$6, reusable=$7, public=$8, hide_score_total=$9,
+                     free_form_criterion_comments=$10, rating_order=$11, updated_at=$12
+                 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(title)
+            .bind(desc)
+            .bind(&data_yaml)
+            .bind(pts)
+            .bind(r.get("read_only").and_then(V::as_bool))
+            .bind(r.get("reusable").and_then(V::as_bool))
+            .bind(r.get("public").and_then(V::as_bool))
+            .bind(r.get("hide_score_total").and_then(V::as_bool))
+            .bind(r.get("free_form_criterion_comments").and_then(V::as_bool))
+            .bind(r.get("rating_order").and_then(V::as_str))
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            id
+        } else {
+            sqlx::query_scalar(
+                "INSERT INTO public.rubrics
+                 (context_type, context_id, context_code, user_id, title, description, data,
+                  points_possible, read_only, reusable, public, hide_score_total,
+                  free_form_criterion_comments, rating_order, workflow_state, migration_id,
+                  root_account_id, created_at, updated_at)
+                 VALUES ('Course', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+                         'active', $14, $15, $16, $16) RETURNING id",
+            )
+            .bind(state.context_id)
+            .bind(&ctx_code)
+            .bind(state.user_id)
+            .bind(title)
+            .bind(desc)
+            .bind(&data_yaml)
+            .bind(pts)
+            .bind(r.get("read_only").and_then(V::as_bool))
+            .bind(r.get("reusable").and_then(V::as_bool))
+            .bind(r.get("public").and_then(V::as_bool))
+            .bind(r.get("hide_score_total").and_then(V::as_bool))
+            .bind(r.get("free_form_criterion_comments").and_then(V::as_bool))
+            .bind(r.get("rating_order").and_then(V::as_str))
+            .bind(mig_id)
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
+        };
+        state.rubrics.insert(mig_id.to_string(), rid);
+        state.record_imported("Rubric", rid);
+    }
+    Ok(())
+}
+
+async fn import_assignment_groups(
+    pool: &PgPool,
+    state: &mut ImportState,
+    data: &V,
+) -> Result<(), JobError> {
+    let ctx_code = format!("course_{}", state.context_id);
+    for g in data
+        .get("assignment_groups")
+        .and_then(V::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(mig_id) = g.get("migration_id").and_then(V::as_str) else {
+            continue;
+        };
+        if !state.import_object("assignment_groups", mig_id) {
+            continue;
+        }
+        let title = g.get("title").and_then(V::as_str).unwrap_or("Assignments");
+        let position = g.get("position").and_then(V::as_i64).map(|p| p as i32);
+        let weight = g.get("group_weight").and_then(V::as_f64);
+        let mut rules_str = String::new();
+        for rule in g.get("rules").and_then(V::as_array).into_iter().flatten() {
+            if let Some(dt) = rule.get("drop_type").and_then(V::as_str) {
+                if matches!(dt, "drop_lowest" | "drop_highest") {
+                    if let Some(cnt) = rule.get("drop_count").and_then(V::as_i64) {
+                        rules_str.push_str(&format!("{dt}:{cnt}\n"));
+                    }
+                }
+            }
+        }
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.assignment_groups
+             WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
+             LIMIT 1",
+        )
+        .bind(state.context_id)
+        .bind(mig_id)
+        .fetch_optional(pool)
+        .await?;
+        let gid = if let Some(id) = existing {
+            sqlx::query(
+                "UPDATE public.assignment_groups
+                 SET name=$2, position=COALESCE($3, position), group_weight=$4,
+                     rules=NULLIF($5, ''), updated_at=$6
+                 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(title)
+            .bind(position)
+            .bind(weight)
+            .bind(&rules_str)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            id
+        } else {
+            sqlx::query_scalar(
+                "INSERT INTO public.assignment_groups
+                 (context_type, context_id, context_code, root_account_id, name,
+                  default_assignment_name, migration_id, position, group_weight, rules,
+                  workflow_state, created_at, updated_at)
+                 VALUES ('Course', $1, $2, $3, $4, 'Assignment', $5, $6, $7, NULLIF($8, ''),
+                         'available', $9, $9) RETURNING id",
+            )
+            .bind(state.context_id)
+            .bind(&ctx_code)
+            .bind(state.root_account_id)
+            .bind(title)
+            .bind(mig_id)
+            .bind(position)
+            .bind(weight)
+            .bind(&rules_str)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
+        };
+        state.assignment_groups.insert(mig_id.to_string(), gid);
+        state.record_imported("AssignmentGroup", gid);
+    }
+    Ok(())
+}
+
+async fn ensure_default_assignment_group(pool: &PgPool, state: &mut ImportState) -> Result<i64, JobError> {
+    if let Some(&gid) = state.assignment_groups.values().next() {
+        return Ok(gid);
+    }
+    if let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM public.assignment_groups
+         WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'
+         ORDER BY position NULLS LAST, id LIMIT 1",
+    )
+    .bind(state.context_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(id);
+    }
+    Ok(sqlx::query_scalar(
+        "INSERT INTO public.assignment_groups
+         (context_type, context_id, context_code, root_account_id, name,
+          default_assignment_name, position, workflow_state, created_at, updated_at)
+         VALUES ('Course', $1, $2, $3, 'Imported Assignments', 'Assignment', 1, 'available', $4, $4)
+         RETURNING id",
+    )
+    .bind(state.context_id)
+    .bind(format!("course_{}", state.context_id))
+    .bind(state.root_account_id)
+    .bind(state.now)
+    .fetch_one(pool)
+    .await?)
+}
+
+async fn import_external_feeds(
+    pool: &PgPool,
+    state: &mut ImportState,
+    data: &V,
+) -> Result<(), JobError> {
+    for f in data
+        .get("external_feeds")
+        .and_then(V::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(mig_id) = f.get("migration_id").and_then(V::as_str) else {
+            continue;
+        };
+        let Some(url) = f.get("url").and_then(V::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let title = f.get("title").and_then(V::as_str).unwrap_or(url);
+        let verbosity = f.get("verbosity").and_then(V::as_str).unwrap_or("full");
+        let header_match = f.get("header_match").and_then(V::as_str);
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.external_feeds
+             WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 LIMIT 1",
+        )
+        .bind(state.context_id)
+        .bind(mig_id)
+        .fetch_optional(pool)
+        .await?;
+        let fid = if let Some(id) = existing {
+            sqlx::query(
+                "UPDATE public.external_feeds SET title=$2, url=$3, verbosity=$4, header_match=$5, updated_at=$6 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(title)
+            .bind(url)
+            .bind(verbosity)
+            .bind(header_match)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            id
+        } else {
+            sqlx::query_scalar(
+                "INSERT INTO public.external_feeds
+                 (context_type, context_id, user_id, title, url, verbosity, header_match,
+                  migration_id, created_at, updated_at)
+                 VALUES ('Course', $1, $2, $3, $4, $5, $6, $7, $8, $8) RETURNING id",
+            )
+            .bind(state.context_id)
+            .bind(state.user_id)
+            .bind(title)
+            .bind(url)
+            .bind(verbosity)
+            .bind(header_match)
+            .bind(mig_id)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
+        };
+        state.external_feeds.insert(mig_id.to_string(), fid);
+        state.record_imported("ExternalFeed", fid);
+    }
+    Ok(())
+}
+
+async fn import_grading_standards(
+    pool: &PgPool,
+    state: &mut ImportState,
+    data: &V,
+) -> Result<(), JobError> {
+    let ctx_code = format!("course_{}", state.context_id);
+    for gs in data
+        .get("grading_standards")
+        .and_then(V::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(mig_id) = gs.get("migration_id").and_then(V::as_str) else {
+            continue;
+        };
+        let title = gs
+            .get("title")
+            .and_then(V::as_str)
+            .unwrap_or("Grading Standard");
+        let data_str = gs.get("data").and_then(V::as_str).unwrap_or("[]");
+        let version = gs
+            .get("version")
+            .and_then(V::as_str)
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(1);
+        let points_based = gs.get("points_based").and_then(V::as_bool).unwrap_or(false);
+        let scaling = gs
+            .get("scaling_factor")
+            .and_then(V::as_str)
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(1.0);
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.grading_standards
+             WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
+             LIMIT 1",
+        )
+        .bind(state.context_id)
+        .bind(mig_id)
+        .fetch_optional(pool)
+        .await?;
+        let gsid = if let Some(id) = existing {
+            sqlx::query(
+                "UPDATE public.grading_standards
+                 SET title=$2, data=$3, version=$4, points_based=$5, scaling_factor=$6, updated_at=$7
+                 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(title)
+            .bind(data_str)
+            .bind(version)
+            .bind(points_based)
+            .bind(scaling)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            id
+        } else {
+            sqlx::query_scalar(
+                "INSERT INTO public.grading_standards
+                 (context_type, context_id, context_code, user_id, title, data, version,
+                  points_based, scaling_factor, workflow_state, migration_id, root_account_id,
+                  created_at, updated_at)
+                 VALUES ('Course', $1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $10, $11, $11)
+                 RETURNING id",
+            )
+            .bind(state.context_id)
+            .bind(&ctx_code)
+            .bind(state.user_id)
+            .bind(title)
+            .bind(data_str)
+            .bind(version)
+            .bind(points_based)
+            .bind(scaling)
+            .bind(mig_id)
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
+        };
+        state.grading_standards.insert(mig_id.to_string(), gsid);
+        state.record_imported("GradingStandard", gsid);
+    }
+    Ok(())
+}
+
+async fn import_external_tools(
+    pool: &PgPool,
+    state: &mut ImportState,
+    data: &V,
+) -> Result<(), JobError> {
+    for t in data
+        .get("external_tools")
+        .and_then(V::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(mig_id) = t.get("migration_id").and_then(V::as_str) else {
+            continue;
+        };
+        if !state.import_object("context_external_tools", mig_id) {
+            continue;
+        }
+        let name = t.get("title").and_then(V::as_str).unwrap_or("External Tool");
+        let url = t.get("url").and_then(V::as_str);
+        let domain = t.get("domain").and_then(V::as_str);
+        if url.is_none() && domain.is_none() {
+            continue;
+        }
+        let desc = t.get("description").and_then(V::as_str);
+        let consumer_key = t.get("consumer_key").and_then(V::as_str).unwrap_or("N/A");
+        let shared_secret = t.get("shared_secret").and_then(V::as_str).unwrap_or("N/A");
+        let wf = t
+            .get("privacy_level")
+            .and_then(V::as_str)
+            .unwrap_or("anonymous");
+        let not_sel = is_truthy(t.get("not_selectable"));
+        let settings_yaml = encode_ruby(&json_to_ruby(t.get("settings").unwrap_or(&json!({}))));
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.context_external_tools
+             WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
+             LIMIT 1",
+        )
+        .bind(state.context_id)
+        .bind(mig_id)
+        .fetch_optional(pool)
+        .await?;
+        let tid = if let Some(id) = existing {
+            sqlx::query(
+                "UPDATE public.context_external_tools
+                 SET name=$2, description=$3, url=$4, domain=$5, settings=$6,
+                     not_selectable=$7, updated_at=$8
+                 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(desc)
+            .bind(url)
+            .bind(domain)
+            .bind(&settings_yaml)
+            .bind(not_sel)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            id
+        } else {
+            sqlx::query_scalar(
+                "INSERT INTO public.context_external_tools
+                 (context_type, context_id, name, description, url, domain, consumer_key,
+                  shared_secret, settings, workflow_state, migration_id, not_selectable,
+                  tool_id, lti_version, root_account_id, created_at, updated_at)
+                 VALUES ('Course', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)
+                 RETURNING id",
+            )
+            .bind(state.context_id)
+            .bind(name)
+            .bind(desc)
+            .bind(url)
+            .bind(domain)
+            .bind(consumer_key)
+            .bind(shared_secret)
+            .bind(&settings_yaml)
+            .bind(wf)
+            .bind(mig_id)
+            .bind(not_sel)
+            .bind(t.get("tool_id").and_then(V::as_str))
+            .bind(t.get("lti_version").and_then(V::as_str).unwrap_or("1.1"))
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
+        };
+        state.external_tools.insert(mig_id.to_string(), tid);
+        state.record_imported("ContextExternalTool", tid);
+    }
+    Ok(())
+}
+
+async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Result<(), JobError> {
+    let Some(list) = data
+        .get("assessments")
+        .and_then(|a| a.get("assessments"))
+        .and_then(V::as_array)
+    else {
+        return Ok(());
+    };
+    let default_ag_id = ensure_default_assignment_group(pool, state).await?;
+
+    for q in list {
+        let Some(mig_id) = q.get("migration_id").and_then(V::as_str) else {
+            continue;
+        };
+        if !state.import_object("quizzes", mig_id) && !state.import_object("assessments", mig_id) {
+            continue;
+        }
+        let title = q
+            .get("title")
+            .or_else(|| q.get("quiz_name"))
+            .and_then(V::as_str)
+            .unwrap_or("Unnamed Quiz");
+        let desc = q.get("description").and_then(V::as_str);
+        let quiz_type = q
+            .get("quiz_type")
+            .and_then(V::as_str)
+            .unwrap_or("assignment");
+        let scoring_policy = q
+            .get("scoring_policy")
+            .and_then(V::as_str)
+            .unwrap_or("keep_highest");
+        let available = q.get("available").and_then(V::as_bool).unwrap_or(false);
+        let wf = if available { "available" } else { "unpublished" };
+        let ag_id = q
+            .get("assignment_group_migration_id")
+            .and_then(V::as_str)
+            .and_then(|m| state.assignment_groups.get(m).copied())
+            .unwrap_or(default_ag_id);
+        let due_at = state.shift(parse_ts(q.get("due_at").and_then(V::as_str)));
+        let lock_at = state.shift(parse_ts(q.get("lock_at").and_then(V::as_str)));
+        let unlock_at = state.shift(parse_ts(q.get("unlock_at").and_then(V::as_str)));
+        let show_at = state.shift(parse_ts(q.get("show_correct_answers_at").and_then(V::as_str)));
+        let hide_at = state.shift(parse_ts(q.get("hide_correct_answers_at").and_then(V::as_str)));
+        let time_limit = q.get("time_limit").and_then(V::as_i64).map(|v| v as i32);
+        let allowed_attempts = q
+            .get("allowed_attempts")
+            .and_then(V::as_i64)
+            .map(|v| v as i32)
+            .unwrap_or(1);
+        let pts = q.get("points_possible").and_then(V::as_f64);
+
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.quizzes
+             WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
+             LIMIT 1",
+        )
+        .bind(state.context_id)
+        .bind(mig_id)
+        .fetch_optional(pool)
+        .await?;
+
+        let quiz_id = if let Some(id) = existing {
+            sqlx::query(
+                "UPDATE public.quizzes
+                 SET title=$2, description=$3, points_possible=$4, workflow_state=$5,
+                     quiz_type=$6, scoring_policy=$7, time_limit=$8, allowed_attempts=$9,
+                     shuffle_answers=$10, show_correct_answers=$11, due_at=$12, lock_at=$13,
+                     unlock_at=$14, show_correct_answers_at=$15, hide_correct_answers_at=$16,
+                     access_code=$17, ip_filter=$18, hide_results=$19, assignment_group_id=$20,
+                     one_question_at_a_time=$21, cant_go_back=$22, updated_at=$23
+                 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(title)
+            .bind(desc)
+            .bind(pts)
+            .bind(wf)
+            .bind(quiz_type)
+            .bind(scoring_policy)
+            .bind(time_limit)
+            .bind(allowed_attempts)
+            .bind(q.get("shuffle_answers").and_then(V::as_bool).unwrap_or(false))
+            .bind(q.get("show_correct_answers").and_then(V::as_bool).unwrap_or(true))
+            .bind(due_at)
+            .bind(lock_at)
+            .bind(unlock_at)
+            .bind(show_at)
+            .bind(hide_at)
+            .bind(q.get("access_code").and_then(V::as_str))
+            .bind(q.get("ip_filter").and_then(V::as_str))
+            .bind(q.get("hide_results").and_then(V::as_str))
+            .bind(ag_id)
+            .bind(q.get("one_question_at_a_time").and_then(V::as_bool).unwrap_or(false))
+            .bind(q.get("cant_go_back").and_then(V::as_bool).unwrap_or(false))
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            id
+        } else {
+            sqlx::query_scalar(
+                "INSERT INTO public.quizzes
+                 (title, description, points_possible, context_type, context_id, workflow_state,
+                  shuffle_answers, show_correct_answers, time_limit, allowed_attempts,
+                  scoring_policy, quiz_type, due_at, lock_at, unlock_at,
+                  show_correct_answers_at, hide_correct_answers_at, access_code, ip_filter,
+                  hide_results, assignment_group_id, one_question_at_a_time, cant_go_back,
+                  migration_id, root_account_id, created_at, updated_at)
+                 VALUES ($1, $2, $3, 'Course', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+                         $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $25)
+                 RETURNING id",
+            )
+            .bind(title)
+            .bind(desc)
+            .bind(pts)
+            .bind(state.context_id)
+            .bind(wf)
+            .bind(q.get("shuffle_answers").and_then(V::as_bool).unwrap_or(false))
+            .bind(q.get("show_correct_answers").and_then(V::as_bool).unwrap_or(true))
+            .bind(time_limit)
+            .bind(allowed_attempts)
+            .bind(scoring_policy)
+            .bind(quiz_type)
+            .bind(due_at)
+            .bind(lock_at)
+            .bind(unlock_at)
+            .bind(show_at)
+            .bind(hide_at)
+            .bind(q.get("access_code").and_then(V::as_str))
+            .bind(q.get("ip_filter").and_then(V::as_str))
+            .bind(q.get("hide_results").and_then(V::as_str))
+            .bind(ag_id)
+            .bind(q.get("one_question_at_a_time").and_then(V::as_bool).unwrap_or(false))
+            .bind(q.get("cant_go_back").and_then(V::as_bool).unwrap_or(false))
+            .bind(mig_id)
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
+        };
+
+        // Import quiz questions & quiz groups
+        let mut q_count = 0i32;
+        let mut total_pts = 0.0f64;
+        for (idx, item) in q
+            .get("questions")
+            .and_then(V::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let qtype = item.get("question_type").and_then(V::as_str).unwrap_or_default();
+            if qtype == "question_group" {
+                let gmig = item.get("migration_id").and_then(V::as_str).unwrap_or("");
+                let gname = item.get("name").and_then(V::as_str).unwrap_or("Question Group");
+                let pick = item.get("pick_count").and_then(V::as_i64).unwrap_or(1) as i32;
+                let qpts = item.get("question_points").and_then(V::as_f64).unwrap_or(1.0);
+                let bank_id = item
+                    .get("question_bank_migration_id")
+                    .and_then(V::as_str)
+                    .and_then(|bm| state.question_banks.get(bm).copied());
+                let qgid: i64 = sqlx::query_scalar(
+                    "INSERT INTO public.quiz_groups
+                     (quiz_id, name, pick_count, question_points, position, migration_id,
+                      assessment_question_bank_id, root_account_id, created_at, updated_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9) RETURNING id",
+                )
+                .bind(quiz_id)
+                .bind(gname)
+                .bind(pick)
+                .bind(qpts)
+                .bind((idx + 1) as i32)
+                .bind(gmig)
+                .bind(bank_id)
+                .bind(state.root_account_id)
+                .bind(state.now)
+                .fetch_one(pool)
+                .await?;
+                q_count += pick;
+                total_pts += (pick as f64) * qpts;
+                for (gidx, gq) in item
+                    .get("questions")
+                    .and_then(V::as_array)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    let qmig = gq.get("migration_id").and_then(V::as_str).unwrap_or("");
+                    let aq_id = state.assessment_questions.get(qmig).copied();
+                    let qdata = encode_ruby(&json_to_ruby(gq));
+                    sqlx::query(
+                        "INSERT INTO public.quiz_questions
+                         (quiz_id, quiz_group_id, assessment_question_id, question_data,
+                          position, migration_id, workflow_state, root_account_id, created_at, updated_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $8)",
+                    )
+                    .bind(quiz_id)
+                    .bind(qgid)
+                    .bind(aq_id)
+                    .bind(&qdata)
+                    .bind((gidx + 1) as i32)
+                    .bind(qmig)
+                    .bind(state.root_account_id)
+                    .bind(state.now)
+                    .execute(pool)
+                    .await?;
+                }
+            } else {
+                let qmig = item.get("migration_id").and_then(V::as_str).unwrap_or("");
+                let aq_id = state.assessment_questions.get(qmig).copied();
+                let qdata_val = if qtype == "question_reference" {
+                    // Resolve from assessment_questions if present
+                    data.get("assessment_questions")
+                        .and_then(|aq| aq.get("assessment_questions"))
+                        .and_then(V::as_array)
+                        .and_then(|arr| {
+                            arr.iter()
+                                .find(|x| x.get("migration_id").and_then(V::as_str) == Some(qmig))
+                        })
+                        .unwrap_or(item)
+                } else {
+                    item
+                };
+                let qpts = qdata_val
+                    .get("points_possible")
+                    .and_then(V::as_f64)
+                    .unwrap_or(0.0);
+                let qdata = encode_ruby(&json_to_ruby(qdata_val));
+                sqlx::query(
+                    "INSERT INTO public.quiz_questions
+                     (quiz_id, assessment_question_id, question_data, position, migration_id,
+                      workflow_state, root_account_id, created_at, updated_at)
+                     VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $7)",
+                )
+                .bind(quiz_id)
+                .bind(aq_id)
+                .bind(&qdata)
+                .bind((idx + 1) as i32)
+                .bind(qmig)
+                .bind(state.root_account_id)
+                .bind(state.now)
+                .execute(pool)
+                .await?;
+                q_count += 1;
+                total_pts += qpts;
+            }
+        }
+        sqlx::query(
+            "UPDATE public.quizzes
+             SET question_count=$2, points_possible=COALESCE(points_possible, $3), updated_at=$4
+             WHERE id=$1",
+        )
+        .bind(quiz_id)
+        .bind(q_count)
+        .bind(total_pts)
+        .bind(state.now)
+        .execute(pool)
+        .await?;
+
+        if let Some(d) = desc {
+            state.html_targets.push(HtmlTarget {
+                table: "quizzes",
+                column: "description",
+                id: quiz_id,
+                html: d.to_string(),
+                context_type: "Quizzes::Quiz",
+            });
+        }
+        state.quizzes.insert(mig_id.to_string(), quiz_id);
+        state.record_imported("Quizzes::Quiz", quiz_id);
+    }
+    Ok(())
+}
+
+async fn import_discussions_and_announcements(
+    pool: &PgPool,
+    state: &mut ImportState,
+    data: &V,
+) -> Result<(), JobError> {
+    let ctx_code = format!("course_{}", state.context_id);
+    for (is_ann, key) in [(false, "discussion_topics"), (true, "announcements")] {
+        for t in data
+            .get(key)
+            .and_then(V::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(mig_id) = t.get("migration_id").and_then(V::as_str) else {
+                continue;
+            };
+            if !state.import_object(key, mig_id) {
+                continue;
+            }
+            let title = t.get("title").and_then(V::as_str).unwrap_or("Topic");
+            let message = t.get("description").and_then(V::as_str).unwrap_or_default();
+            let topic_type = if is_ann { Some("Announcement") } else { None };
+            let wf = t
+                .get("workflow_state")
+                .and_then(V::as_str)
+                .unwrap_or("active");
+            let discussion_type = t
+                .get("discussion_type")
+                .and_then(V::as_str)
+                .unwrap_or("side_comment");
+            let delayed_post_at = state.shift(parse_ts(t.get("delayed_post_at").and_then(V::as_str)));
+            let lock_at = state.shift(parse_ts(t.get("lock_at").and_then(V::as_str)));
+            let todo_date = state.shift(parse_ts(t.get("todo_date").and_then(V::as_str)));
+            let posted_at = parse_ts(t.get("posted_at").and_then(V::as_str)).or(Some(state.now));
+            let att_id = t
+                .get("attachment_migration_id")
+                .and_then(V::as_str)
+                .and_then(|m| state.attachments.get(m).copied());
+            let feed_id = t
+                .get("external_feed_migration_id")
+                .and_then(V::as_str)
+                .and_then(|m| state.external_feeds.get(m).copied());
+
+            let existing: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM public.discussion_topics
+                 WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
+                 LIMIT 1",
+            )
+            .bind(state.context_id)
+            .bind(mig_id)
+            .fetch_optional(pool)
+            .await?;
+
+            let tid = if let Some(id) = existing {
+                sqlx::query(
+                    "UPDATE public.discussion_topics
+                     SET title=$2, message=$3, workflow_state=$4, discussion_type=$5,
+                         pinned=$6, require_initial_post=$7, delayed_post_at=$8, lock_at=$9,
+                         todo_date=$10, attachment_id=COALESCE($11, attachment_id),
+                         external_feed_id=COALESCE($12, external_feed_id), updated_at=$13
+                     WHERE id=$1",
+                )
+                .bind(id)
+                .bind(title)
+                .bind(message)
+                .bind(wf)
+                .bind(discussion_type)
+                .bind(t.get("pinned").and_then(V::as_bool).unwrap_or(false))
+                .bind(t.get("require_initial_post").and_then(V::as_bool).unwrap_or(false))
+                .bind(delayed_post_at)
+                .bind(lock_at)
+                .bind(todo_date)
+                .bind(att_id)
+                .bind(feed_id)
+                .bind(state.now)
+                .execute(pool)
+                .await?;
+                id
+            } else {
+                sqlx::query_scalar(
+                    "INSERT INTO public.discussion_topics
+                     (title, message, context_type, context_id, context_code, user_id,
+                      type, workflow_state, discussion_type, pinned, require_initial_post,
+                      posted_at, delayed_post_at, lock_at, todo_date, position,
+                      attachment_id, external_feed_id, migration_id, root_account_id,
+                      created_at, updated_at)
+                     VALUES ($1, $2, 'Course', $3, $4, $5, $6, $7, $8, $9, $10,
+                             $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $20)
+                     RETURNING id",
+                )
+                .bind(title)
+                .bind(message)
+                .bind(state.context_id)
+                .bind(&ctx_code)
+                .bind(state.user_id)
+                .bind(topic_type)
+                .bind(wf)
+                .bind(discussion_type)
+                .bind(t.get("pinned").and_then(V::as_bool).unwrap_or(false))
+                .bind(t.get("require_initial_post").and_then(V::as_bool).unwrap_or(false))
+                .bind(posted_at)
+                .bind(delayed_post_at)
+                .bind(lock_at)
+                .bind(todo_date)
+                .bind(t.get("position").and_then(V::as_i64).map(|v| v as i32))
+                .bind(att_id)
+                .bind(feed_id)
+                .bind(mig_id)
+                .bind(state.root_account_id)
+                .bind(state.now)
+                .fetch_one(pool)
+                .await?
+            };
+
+            state.html_targets.push(HtmlTarget {
+                table: "discussion_topics",
+                column: "message",
+                id: tid,
+                html: message.to_string(),
+                context_type: "DiscussionTopic",
+            });
+            if is_ann {
+                state.announcements.insert(mig_id.to_string(), tid);
+                state.record_imported("Announcement", tid);
+            } else {
+                state.discussion_topics.insert(mig_id.to_string(), tid);
+                state.record_imported("DiscussionTopic", tid);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn import_wiki_pages(
+    pool: &PgPool,
+    state: &mut ImportState,
+    data: &V,
+    wiki_id: i64,
+) -> Result<(), JobError> {
+    for w in data
+        .get("wikis")
+        .and_then(V::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if w.is_null() {
+            continue;
+        }
+        let Some(mig_id) = w.get("migration_id").and_then(V::as_str) else {
+            continue;
+        };
+        if !state.import_object("wiki_pages", mig_id) && !state.import_object("wikis", mig_id) {
+            continue;
+        }
+        let title = w.get("title").and_then(V::as_str).unwrap_or("Page");
+        let url_name = w
+            .get("url_name")
+            .and_then(V::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| slugify_url(title));
+        let body = w.get("text").and_then(V::as_str);
+        let wf = w
+            .get("workflow_state")
+            .and_then(V::as_str)
+            .unwrap_or("active");
+        let editing_roles = w.get("editing_roles").and_then(V::as_str);
+        let todo_date = state.shift(parse_ts(w.get("todo_date").and_then(V::as_str)));
+        let publish_at = state.shift(parse_ts(w.get("publish_at").and_then(V::as_str)));
+        let lock_at = state.shift(parse_ts(w.get("lock_at").and_then(V::as_str)));
+        let unlock_at = state.shift(parse_ts(w.get("unlock_at").and_then(V::as_str)));
+        let front_page = w.get("front_page").and_then(V::as_bool).unwrap_or(false);
+
+        let existing: Option<(i64, String)> = sqlx::query_as(
+            "SELECT id, url FROM public.wiki_pages
+             WHERE wiki_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
+             LIMIT 1",
+        )
+        .bind(wiki_id)
+        .bind(mig_id)
+        .fetch_optional(pool)
+        .await?;
+
+        let (page_id, final_url) = if let Some((eid, eurl)) = existing {
+            sqlx::query(
+                "UPDATE public.wiki_pages
+                 SET title=$2, body=$3, workflow_state=$4, editing_roles=COALESCE($5, editing_roles),
+                     todo_date=$6, publish_at=$7, lock_at=$8, unlock_at=$9, updated_at=$10
+                 WHERE id=$1",
+            )
+            .bind(eid)
+            .bind(title)
+            .bind(body)
+            .bind(wf)
+            .bind(editing_roles)
+            .bind(todo_date)
+            .bind(publish_at)
+            .bind(lock_at)
+            .bind(unlock_at)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            (eid, eurl)
+        } else {
+            // Ensure unique URL in this wiki
+            let mut candidate = url_name.clone();
+            let mut suffix = 2u32;
+            while sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM public.wiki_pages WHERE wiki_id=$1 AND url=$2 AND workflow_state<>'deleted' LIMIT 1",
+            )
+            .bind(wiki_id)
+            .bind(&candidate)
+            .fetch_optional(pool)
+            .await?
+            .is_some()
+            {
+                candidate = format!("{url_name}-{suffix}");
+                suffix += 1;
+            }
+            let mut tx = pool.begin().await?;
+            let mut page = pages_store::insert_wiki_page(
+                &mut tx,
+                &pages_store::NewWikiPage {
+                    wiki_id,
+                    context_type: "Course",
+                    context_id: state.context_id,
+                    root_account_id: state.root_account_id,
+                    title,
+                    url: &candidate,
+                    body,
+                    workflow_state: wf,
+                    user_id: state.user_id,
+                    editing_roles,
+                    protected_editing: false,
+                    todo_date: todo_date.map(Into::into),
+                    publish_at: publish_at.map(Into::into),
+                    now: state.now,
+                },
+            )
+            .await?;
+            page.migration_id = Some(mig_id.to_string());
+            sqlx::query(
+                "UPDATE public.wiki_pages
+                 SET migration_id=$2, lock_at=$3, unlock_at=$4
+                 WHERE id=$1",
+            )
+            .bind(page.id)
+            .bind(mig_id)
+            .bind(lock_at)
+            .bind(unlock_at)
+            .execute(&mut *tx)
+            .await?;
+            page.current_lookup_id = Some(
+                pages_store::create_lookup(
+                    &mut tx,
+                    page.id,
+                    "Course",
+                    state.context_id,
+                    state.root_account_id,
+                    &candidate,
+                    state.now,
+                )
+                .await?,
+            );
+            let yaml = page_version_yaml(&mut tx, &page, true, &[], &CalTz::utc())
+                .await
+                .map_err(|e| JobError::new(e.0))?;
+            pages_store::insert_version(&mut tx, page.id, &yaml, state.now).await?;
+            tx.commit().await?;
+            (page.id, candidate)
+        };
+
+        if front_page {
+            sqlx::query(
+                "UPDATE public.wikis SET front_page_url=$2, has_no_front_page=false, updated_at=$3 WHERE id=$1",
+            )
+            .bind(wiki_id)
+            .bind(&final_url)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+        }
+        if let Some(b) = body {
+            state.html_targets.push(HtmlTarget {
+                table: "wiki_pages",
+                column: "body",
+                id: page_id,
+                html: b.to_string(),
+                context_type: "WikiPage",
+            });
+        }
+        state
+            .wiki_pages
+            .insert(mig_id.to_string(), (page_id, final_url));
+        state.record_imported("WikiPage", page_id);
+    }
+    Ok(())
+}
+
+async fn import_assignments(
+    pool: &PgPool,
+    state: &mut ImportState,
+    data: &V,
+) -> Result<(), JobError> {
+    let default_ag_id = ensure_default_assignment_group(pool, state).await?;
+    for a in data
+        .get("assignments")
+        .and_then(V::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(mig_id) = a.get("migration_id").and_then(V::as_str) else {
+            continue;
+        };
+        if !state.import_object("assignments", mig_id) {
+            continue;
+        }
+        let title = a.get("title").and_then(V::as_str).unwrap_or("Assignment");
+        let desc = a.get("description").and_then(V::as_str);
+        let ag_id = a
+            .get("assignment_group_migration_id")
+            .and_then(V::as_str)
+            .and_then(|m| state.assignment_groups.get(m).copied())
+            .unwrap_or(default_ag_id);
+        let gs_id = a
+            .get("grading_standard_migration_id")
+            .and_then(V::as_str)
+            .and_then(|m| state.grading_standards.get(m).copied());
+        let sub_types = a
+            .get("submission_types")
+            .or_else(|| a.get("submission_format"))
+            .and_then(V::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("none");
+        let grading_type = a
+            .get("grading_type")
+            .and_then(V::as_str)
+            .unwrap_or("points");
+        let wf = a
+            .get("workflow_state")
+            .and_then(V::as_str)
+            .unwrap_or("unpublished");
+        let due_at = state.shift(parse_ts(a.get("due_at").and_then(V::as_str)));
+        let lock_at = state.shift(parse_ts(a.get("lock_at").and_then(V::as_str)));
+        let unlock_at = state.shift(parse_ts(a.get("unlock_at").and_then(V::as_str)));
+        let peer_due = state.shift(parse_ts(a.get("peer_reviews_due_at").and_then(V::as_str)));
+        let flag = |k: &str| a.get(k).and_then(V::as_bool).unwrap_or(false);
+        let num = |k: &str| a.get(k).and_then(V::as_i64).and_then(|v| i32::try_from(v).ok());
+
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.assignments
+             WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
+             LIMIT 1",
+        )
+        .bind(state.context_id)
+        .bind(mig_id)
+        .fetch_optional(pool)
+        .await?;
+
+        let asgn_id = if let Some(eid) = existing {
+            sqlx::query(
+                "UPDATE public.assignments
+                 SET title=$2, description=$3, assignment_group_id=$4, points_possible=$5,
+                     grading_type=$6, grading_standard_id=COALESCE($7, grading_standard_id),
+                     submission_types=$8, workflow_state=$9, due_at=$10, lock_at=$11, unlock_at=$12,
+                     position=COALESCE($13, position), omit_from_final_grade=$14,
+                     hide_in_gradebook=$15, post_to_sis=$16, updated_at=$17
+                 WHERE id=$1",
+            )
+            .bind(eid)
+            .bind(title)
+            .bind(desc)
+            .bind(ag_id)
+            .bind(a.get("points_possible").and_then(V::as_f64))
+            .bind(grading_type)
+            .bind(gs_id)
+            .bind(sub_types)
+            .bind(wf)
+            .bind(due_at)
+            .bind(lock_at)
+            .bind(unlock_at)
+            .bind(num("position"))
+            .bind(flag("omit_from_final_grade"))
+            .bind(flag("hide_in_gradebook"))
+            .bind(flag("post_to_sis"))
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            eid
+        } else {
+            let uuid = canvas_web_core::routes::assignments::random_uuid_v4()
+                .map_err(|e| JobError::new(e.0))?;
+            let mut tx = pool.begin().await?;
+            let id = assignments_store::create_assignment_in(
+                &mut tx,
+                &assignments_store::NewAssignmentRow {
+                    course_id: state.context_id,
+                    root_account_id: Some(state.root_account_id),
+                    assignment_group_id: ag_id,
+                    title,
+                    description: desc,
+                    position: num("position"),
+                    points_possible: a.get("points_possible").and_then(V::as_f64),
+                    grading_type,
+                    grading_standard_id: gs_id,
+                    submission_types: sub_types,
+                    workflow_state: wf,
+                    due_at: due_at.map(Into::into),
+                    unlock_at: unlock_at.map(Into::into),
+                    lock_at: lock_at.map(Into::into),
+                    all_day: false,
+                    all_day_date: None,
+                    only_visible_to_overrides: flag("only_visible_to_overrides"),
+                    omit_from_final_grade: flag("omit_from_final_grade"),
+                    hide_in_gradebook: flag("hide_in_gradebook"),
+                    post_to_sis: flag("post_to_sis"),
+                    peer_reviews: flag("peer_reviews"),
+                    automatic_peer_reviews: flag("automatic_peer_reviews"),
+                    peer_review_count: num("peer_review_count").unwrap_or(0),
+                    peer_reviews_due_at: peer_due.map(Into::into),
+                    intra_group_peer_reviews: flag("intra_group_peer_reviews"),
+                    anonymous_peer_reviews: flag("anonymous_peer_reviews"),
+                    group_category_id: None,
+                    grade_group_students_individually: flag("grade_group_students_individually"),
+                    allowed_attempts: num("allowed_attempts"),
+                    allowed_extensions: a
+                        .get("allowed_extensions")
+                        .and_then(V::as_str)
+                        .filter(|s| !s.is_empty()),
+                    important_dates: false,
+                    sis_source_id: None,
+                    integration_id: None,
+                    integration_data: None,
+                    lti_context_id: &uuid,
+                    time_zone_edited: a.get("time_zone_edited").and_then(V::as_str),
+                    muted: true,
+                    now: state.now,
+                },
+            )
+            .await?;
+            sqlx::query(
+                "UPDATE public.assignments SET migration_id=$2, freeze_on_copy=$3 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(mig_id)
+            .bind(flag("freeze_on_copy"))
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO public.post_policies
+                 (course_id, assignment_id, post_manually, root_account_id, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $5)",
+            )
+            .bind(state.context_id)
+            .bind(id)
+            .bind(
+                a.get("post_policy")
+                    .and_then(|p| p.get("post_manually"))
+                    .and_then(V::as_bool)
+                    .unwrap_or(false),
+            )
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .execute(&mut *tx)
+            .await?;
+            let attrs = assignment_versions::load_row_attrs(&mut tx, "assignments", id)
+                .await
+                .map_err(|e| JobError::new(format!("{e:?}")))?;
+            assignment_versions::insert_version(
+                &mut tx,
+                id,
+                &attrs.new_record_version_yaml(),
+                state.now,
+            )
+            .await?;
+            tx.commit().await?;
+            id
+        };
+
+        // Associate rubric if referenced
+        if let Some(rmig) = a.get("rubric_migration_id").and_then(V::as_str) {
+            if let Some(&rid) = state.rubrics.get(rmig) {
+                let ra_exists: Option<i64> = sqlx::query_scalar(
+                    "SELECT id FROM public.rubric_associations
+                     WHERE rubric_id=$1 AND association_type='Assignment' AND association_id=$2 AND workflow_state<>'deleted'
+                     LIMIT 1",
+                )
+                .bind(rid)
+                .bind(asgn_id)
+                .fetch_optional(pool)
+                .await?;
+                if ra_exists.is_none() {
+                    sqlx::query(
+                        "INSERT INTO public.rubric_associations
+                         (rubric_id, association_type, association_id, use_for_grading, title,
+                          purpose, context_type, context_id, context_code, hide_score_total,
+                          hide_points, hide_outcome_results, root_account_id, workflow_state,
+                          created_at, updated_at)
+                         VALUES ($1, 'Assignment', $2, $3, $4, 'grading', 'Course', $5, $6,
+                                 $7, $8, $9, $10, 'active', $11, $11)",
+                    )
+                    .bind(rid)
+                    .bind(asgn_id)
+                    .bind(flag("rubric_use_for_grading"))
+                    .bind(title)
+                    .bind(state.context_id)
+                    .bind(format!("course_{}", state.context_id))
+                    .bind(flag("rubric_hide_score_total"))
+                    .bind(flag("rubric_hide_points"))
+                    .bind(flag("rubric_hide_outcome_results"))
+                    .bind(state.root_account_id)
+                    .bind(state.now)
+                    .execute(pool)
+                    .await?;
+                }
+            }
+        }
+
+        // Link to quiz if quiz_migration_id is present
+        if let Some(qmig) = a.get("quiz_migration_id").and_then(V::as_str) {
+            if let Some(&qid) = state.quizzes.get(qmig) {
+                sqlx::query("UPDATE public.quizzes SET assignment_id=$2, updated_at=$3 WHERE id=$1")
+                    .bind(qid)
+                    .bind(asgn_id)
+                    .bind(state.now)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+
+        if let Some(d) = desc {
+            state.html_targets.push(HtmlTarget {
+                table: "assignments",
+                column: "description",
+                id: asgn_id,
+                html: d.to_string(),
+                context_type: "Assignment",
+            });
+        }
+        state.assignments.insert(mig_id.to_string(), asgn_id);
+        state.record_imported("Assignment", asgn_id);
+    }
+    Ok(())
+}
+
+async fn import_context_modules(
+    pool: &PgPool,
+    state: &mut ImportState,
+    data: &V,
+) -> Result<(), JobError> {
+    let ctx_code = format!("course_{}", state.context_id);
+    let mods = data
+        .get("modules")
+        .and_then(V::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for (idx, m) in mods.iter().enumerate() {
+        let mig_id = m
+            .get("migration_id")
+            .and_then(V::as_str)
+            .unwrap_or_default();
+        if !mig_id.is_empty() && !state.import_object("context_modules", mig_id) && !state.import_object("modules", mig_id) {
+            continue;
+        }
+        let name = m.get("title").and_then(V::as_str).unwrap_or("Module");
+        let position = m
+            .get("position")
+            .and_then(V::as_i64)
+            .map(|p| p as i32)
+            .unwrap_or((idx + 1) as i32);
+        let wf = m
+            .get("workflow_state")
+            .and_then(V::as_str)
+            .unwrap_or("active");
+        let unlock_at = state.shift(parse_ts(m.get("unlock_at").and_then(V::as_str)));
+        let req_seq = m
+            .get("require_sequential_progress")
+            .and_then(V::as_bool)
+            .unwrap_or(false);
+        let req_cnt = m
+            .get("requirement_count")
+            .and_then(V::as_i64)
+            .map(|v| v as i32);
+
+        let existing: Option<i64> = if !mig_id.is_empty() {
+            sqlx::query_scalar(
+                "SELECT id FROM public.context_modules
+                 WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
+                 LIMIT 1",
+            )
+            .bind(state.context_id)
+            .bind(mig_id)
+            .fetch_optional(pool)
+            .await?
+        } else {
+            None
+        };
+
+        let mid = if let Some(id) = existing {
+            sqlx::query(
+                "UPDATE public.context_modules
+                 SET name=$2, position=$3, workflow_state=$4, unlock_at=$5,
+                     require_sequential_progress=$6, requirement_count=$7, updated_at=$8
+                 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(position)
+            .bind(wf)
+            .bind(unlock_at)
+            .bind(req_seq)
+            .bind(req_cnt)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            id
+        } else {
+            sqlx::query_scalar(
+                "INSERT INTO public.context_modules
+                 (context_type, context_id, name, position, workflow_state, unlock_at,
+                  migration_id, require_sequential_progress, requirement_count,
+                  root_account_id, created_at, updated_at)
+                 VALUES ('Course', $1, $2, $3, $4, $5, NULLIF($6, ''), $7, $8, $9, $10, $10)
+                 RETURNING id",
+            )
+            .bind(state.context_id)
+            .bind(name)
+            .bind(position)
+            .bind(wf)
+            .bind(unlock_at)
+            .bind(mig_id)
+            .bind(req_seq)
+            .bind(req_cnt)
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
+        };
+        if !mig_id.is_empty() {
+            state.modules.insert(mig_id.to_string(), mid);
+        }
+        state.record_imported("ContextModule", mid);
+
+        // Import module items -> content_tags
+        for (item_idx, it) in m
+            .get("items")
+            .and_then(V::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let item_mig = it
+                .get("item_migration_id")
+                .and_then(V::as_str)
+                .unwrap_or_default();
+            let raw_type = it
+                .get("linked_resource_type")
+                .or_else(|| it.get("type"))
+                .and_then(V::as_str)
+                .unwrap_or_default();
+            let link_id = it.get("linked_resource_id").and_then(V::as_str).unwrap_or("");
+            let title = it
+                .get("title")
+                .or_else(|| it.get("linked_resource_title"))
+                .and_then(V::as_str)
+                .unwrap_or("Item");
+            let url = it.get("url").and_then(V::as_str);
+            let pos = it
+                .get("position")
+                .and_then(V::as_i64)
+                .map(|v| v as i32)
+                .unwrap_or((item_idx + 1) as i32);
+            let indent = it.get("indent").and_then(V::as_i64).unwrap_or(0) as i32;
+            let item_wf = it
+                .get("workflow_state")
+                .and_then(V::as_str)
+                .unwrap_or("active");
+            let new_tab = it.get("new_tab").and_then(V::as_bool).unwrap_or(false);
+
+            let (content_type, content_id): (&str, Option<i64>) = match raw_type.to_ascii_uppercase().as_str() {
+                "ASSIGNMENT" => ("Assignment", state.assignments.get(link_id).copied()),
+                "WIKIPAGE" => ("WikiPage", state.wiki_pages.get(link_id).map(|(id, _)| *id)),
+                "DISCUSSIONTOPIC" | "DISCUSSION" => {
+                    ("DiscussionTopic", state.discussion_topics.get(link_id).copied())
+                }
+                "QUIZ" | "QUIZZES::QUIZ" | "ASSESSMENT" => {
+                    ("Quizzes::Quiz", state.quizzes.get(link_id).copied())
+                }
+                "ATTACHMENT" | "FILE_TYPE" => ("Attachment", state.attachments.get(link_id).copied()),
+                "CONTEXTEXTERNALTOOL" => {
+                    ("ContextExternalTool", state.external_tools.get(link_id).copied())
+                }
+                "EXTERNALURL" | "URL" => ("ExternalUrl", None),
+                "CONTEXTMODULESUBHEADER" | "HEADING" => ("ContextModuleSubHeader", None),
+                _ => continue,
+            };
+            if !matches!(content_type, "ExternalUrl" | "ContextModuleSubHeader") && content_id.is_none() {
+                continue;
+            }
+            let existing_tag: Option<i64> = if !item_mig.is_empty() {
+                sqlx::query_scalar(
+                    "SELECT id FROM public.content_tags
+                     WHERE context_module_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
+                     LIMIT 1",
+                )
+                .bind(mid)
+                .bind(item_mig)
+                .fetch_optional(pool)
+                .await?
+            } else if let Some(cid) = content_id {
+                sqlx::query_scalar(
+                    "SELECT id FROM public.content_tags
+                     WHERE context_module_id=$1 AND content_type=$2 AND content_id=$3 AND workflow_state<>'deleted'
+                     LIMIT 1",
+                )
+                .bind(mid)
+                .bind(content_type)
+                .bind(cid)
+                .fetch_optional(pool)
+                .await?
+            } else {
+                None
+            };
+            let tag_id: i64 = if let Some(eid) = existing_tag {
+                sqlx::query(
+                    "UPDATE public.content_tags
+                     SET content_type=$2, content_id=$3, title=$4, url=$5,
+                         position=$6, indent=$7, workflow_state=$8, new_tab=$9, updated_at=$10
+                     WHERE id=$1",
+                )
+                .bind(eid)
+                .bind(content_type)
+                .bind(content_id)
+                .bind(title)
+                .bind(url)
+                .bind(pos)
+                .bind(indent)
+                .bind(item_wf)
+                .bind(new_tab)
+                .bind(state.now)
+                .execute(pool)
+                .await?;
+                eid
+            } else {
+                sqlx::query_scalar(
+                    "INSERT INTO public.content_tags
+                     (content_type, content_id, context_type, context_id, context_code,
+                      title, url, tag_type, context_module_id, position, indent,
+                      migration_id, workflow_state, new_tab, root_account_id, created_at, updated_at)
+                     VALUES ($1, $2, 'Course', $3, $4, $5, $6, 'context_module', $7, $8, $9,
+                             NULLIF($10, ''), $11, $12, $13, $14, $14) RETURNING id",
+                )
+                .bind(content_type)
+                .bind(content_id)
+                .bind(state.context_id)
+                .bind(&ctx_code)
+                .bind(title)
+                .bind(url)
+                .bind(mid)
+                .bind(pos)
+                .bind(indent)
+                .bind(item_mig)
+                .bind(item_wf)
+                .bind(new_tab)
+                .bind(state.root_account_id)
+                .bind(state.now)
+                .fetch_one(pool)
+                .await?
+            };
+            if !item_mig.is_empty() {
+                state.module_items.insert(item_mig.to_string(), tag_id);
+            }
+            state.record_imported("ContentTag", tag_id);
+        }
+
+        // Persist completion_requirements YAML
+        if let Some(crs) = m.get("completion_requirements").and_then(V::as_array) {
+            if !crs.is_empty() {
+                let mut req_rows = Vec::new();
+                for cr in crs {
+                    let item_mig = cr.get("item_migration_id").and_then(V::as_str).unwrap_or("");
+                    if let Some(&tid) = state.module_items.get(item_mig) {
+                        let mut entry = vec![
+                            (R::Symbol("id".into()), R::Int(tid)),
+                            (
+                                R::Symbol("type".into()),
+                                R::Str(cr.get("type").and_then(V::as_str).unwrap_or("must_view").into()),
+                            ),
+                        ];
+                        if let Some(ms) = cr.get("min_score").and_then(V::as_f64) {
+                            entry.push((R::Symbol("min_score".into()), R::Float(ms)));
+                        }
+                        req_rows.push(R::Hash(entry));
+                    }
+                }
+                if !req_rows.is_empty() {
+                    let yaml = encode_ruby(&R::Array(req_rows));
+                    sqlx::query("UPDATE public.context_modules SET completion_requirements=$2 WHERE id=$1")
+                        .bind(mid)
+                        .bind(&yaml)
+                        .execute(pool)
+                        .await?;
+                }
+            }
+        }
+    }
+
+    // Second pass: resolve module prerequisites
+    for m in &mods {
+        let Some(mig_id) = m.get("migration_id").and_then(V::as_str) else {
+            continue;
+        };
+        let Some(&mid) = state.modules.get(mig_id) else {
+            continue;
+        };
+        if let Some(prereqs) = m.get("prerequisites").and_then(V::as_array) {
+            let mut rows = Vec::new();
+            for p in prereqs {
+                if let Some(pmid) = p
+                    .get("module_migration_id")
+                    .and_then(V::as_str)
+                    .and_then(|pm| state.modules.get(pm).copied())
+                {
+                    rows.push(R::Hash(vec![
+                        (R::Symbol("id".into()), R::Int(pmid)),
+                        (
+                            R::Symbol("type".into()),
+                            R::Str(p.get("type").and_then(V::as_str).unwrap_or("context_module").into()),
+                        ),
+                        (
+                            R::Symbol("name".into()),
+                            R::Str(p.get("title").and_then(V::as_str).unwrap_or_default().into()),
+                        ),
+                    ]));
+                }
+            }
+            if !rows.is_empty() {
+                let yaml = encode_ruby(&R::Array(rows));
+                sqlx::query("UPDATE public.context_modules SET prerequisites=$2 WHERE id=$1")
+                    .bind(mid)
+                    .bind(&yaml)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn import_calendar_events(
+    pool: &PgPool,
+    state: &mut ImportState,
+    data: &V,
+) -> Result<(), JobError> {
+    let ctx_code = format!("course_{}", state.context_id);
+    for e in data
+        .get("calendar_events")
+        .and_then(V::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(mig_id) = e.get("migration_id").and_then(V::as_str) else {
+            continue;
+        };
+        if !state.import_object("calendar_events", mig_id) {
+            continue;
+        }
+        let title = e.get("title").and_then(V::as_str).unwrap_or("Event");
+        let desc = e.get("description").and_then(V::as_str);
+        let start_at = state.shift(parse_ts(e.get("start_at").and_then(V::as_str)));
+        let end_at = state.shift(parse_ts(e.get("end_at").and_then(V::as_str)));
+        let all_day = e.get("all_day").and_then(V::as_bool).unwrap_or(false);
+        let all_day_date = state
+            .shift(parse_ts(e.get("all_day_date").and_then(V::as_str)))
+            .map(|dt| dt.date());
+        let blackout = e.get("blackout_date").and_then(V::as_bool).unwrap_or(false);
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.calendar_events
+             WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
+             LIMIT 1",
+        )
+        .bind(state.context_id)
+        .bind(mig_id)
+        .fetch_optional(pool)
+        .await?;
+        let eid = if let Some(id) = existing {
+            sqlx::query(
+                "UPDATE public.calendar_events
+                 SET title=$2, description=$3, start_at=$4, end_at=$5, all_day=$6,
+                     all_day_date=$7, blackout_date=$8, updated_at=$9
+                 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(title)
+            .bind(desc)
+            .bind(start_at)
+            .bind(end_at)
+            .bind(all_day)
+            .bind(all_day_date)
+            .bind(blackout)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            id
+        } else {
+            sqlx::query_scalar(
+                "INSERT INTO public.calendar_events
+                 (title, description, start_at, end_at, context_type, context_id, context_code,
+                  effective_context_code, user_id, all_day, all_day_date, blackout_date,
+                  workflow_state, migration_id, root_account_id, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, 'Course', $5, $6, $6, $7, $8, $9, $10, 'active', $11, $12, $13, $13)
+                 RETURNING id",
+            )
+            .bind(title)
+            .bind(desc)
+            .bind(start_at)
+            .bind(end_at)
+            .bind(state.context_id)
+            .bind(&ctx_code)
+            .bind(state.user_id)
+            .bind(all_day)
+            .bind(all_day_date)
+            .bind(blackout)
+            .bind(mig_id)
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
+        };
+        if let Some(d) = desc {
+            state.html_targets.push(HtmlTarget {
+                table: "calendar_events",
+                column: "description",
+                id: eid,
+                html: d.to_string(),
+                context_type: "CalendarEvent",
+            });
+        }
+        state.calendar_events.insert(mig_id.to_string(), eid);
+        state.record_imported("CalendarEvent", eid);
+    }
+    Ok(())
+}
+
+async fn import_course_paces(
+    pool: &PgPool,
+    state: &mut ImportState,
+    data: &V,
+) -> Result<(), JobError> {
+    for cp in data
+        .get("course_paces")
+        .and_then(V::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(mig_id) = cp.get("migration_id").and_then(V::as_str) else {
+            continue;
+        };
+        let end_date = parse_ts(cp.get("end_date").and_then(V::as_str)).map(|d| d.date());
+        let published_at = parse_ts(cp.get("published_at").and_then(V::as_str));
+        let wf = cp
+            .get("workflow_state")
+            .and_then(V::as_str)
+            .unwrap_or("active");
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.course_paces WHERE course_id=$1 AND migration_id=$2 LIMIT 1",
+        )
+        .bind(state.context_id)
+        .bind(mig_id)
+        .fetch_optional(pool)
+        .await?;
+        let cpid = if let Some(id) = existing {
+            sqlx::query(
+                "UPDATE public.course_paces
+                 SET workflow_state=$2, end_date=$3, published_at=$4, exclude_weekends=$5,
+                     hard_end_dates=$6, updated_at=$7
+                 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(wf)
+            .bind(end_date)
+            .bind(published_at)
+            .bind(cp.get("exclude_weekends").and_then(V::as_bool).unwrap_or(true))
+            .bind(cp.get("hard_end_dates").and_then(V::as_bool).unwrap_or(false))
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+            id
+        } else {
+            sqlx::query_scalar(
+                "INSERT INTO public.course_paces
+                 (course_id, workflow_state, end_date, published_at, exclude_weekends,
+                  hard_end_dates, time_to_complete_calendar_days, migration_id,
+                  root_account_id, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10) RETURNING id",
+            )
+            .bind(state.context_id)
+            .bind(wf)
+            .bind(end_date)
+            .bind(published_at)
+            .bind(cp.get("exclude_weekends").and_then(V::as_bool).unwrap_or(true))
+            .bind(cp.get("hard_end_dates").and_then(V::as_bool).unwrap_or(false))
+            .bind(
+                cp.get("time_to_complete_calendar_days")
+                    .and_then(V::as_i64)
+                    .map(|v| v as i32),
+            )
+            .bind(mig_id)
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
+        };
+        state.record_imported("CoursePace", cpid);
+    }
+    Ok(())
+}
+
+async fn import_nav_menu_links(
+    pool: &PgPool,
+    state: &mut ImportState,
+    data: &V,
+) -> Result<(), JobError> {
+    for link in data
+        .get("nav_menu_links")
+        .and_then(V::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(mig_id) = link.get("migration_id").and_then(V::as_str) else {
+            continue;
+        };
+        let label = link.get("label").and_then(V::as_str).unwrap_or_default();
+        let url = link.get("url").and_then(V::as_str).unwrap_or_default();
+        if label.is_empty() || url.is_empty() {
+            continue;
+        }
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.nav_menu_links WHERE course_id=$1 AND migration_id=$2 LIMIT 1",
+        )
+        .bind(state.context_id)
+        .bind(mig_id)
+        .fetch_optional(pool)
+        .await?;
+        let lid = if let Some(id) = existing {
+            sqlx::query("UPDATE public.nav_menu_links SET label=$2, url=$3, updated_at=$4 WHERE id=$1")
+                .bind(id)
+                .bind(label)
+                .bind(url)
+                .bind(state.now)
+                .execute(pool)
+                .await?;
+            id
+        } else {
+            sqlx::query_scalar(
+                "INSERT INTO public.nav_menu_links
+                 (course_id, label, url, workflow_state, course_nav, migration_id,
+                  root_account_id, created_at, updated_at)
+                 VALUES ($1, $2, $3, 'active', true, $4, $5, $6, $6) RETURNING id",
+            )
+            .bind(state.context_id)
+            .bind(label)
+            .bind(url)
+            .bind(mig_id)
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
+        };
+        state.record_imported("NavMenuLink", lid);
+    }
+    Ok(())
+}
+
+async fn import_course_settings(
+    pool: &PgPool,
+    state: &mut ImportState,
+    data: &V,
+    wiki_id: i64,
+) -> Result<(), JobError> {
+    let Some(cs) = data.get("course").and_then(V::as_object) else {
+        return Ok(());
+    };
+    let gs_id = cs
+        .get("grading_standard_identifier_ref")
+        .and_then(V::as_str)
+        .and_then(|m| state.grading_standards.get(m).copied());
+    sqlx::query(
+        "UPDATE public.courses
+         SET default_view = COALESCE($2, default_view),
+             group_weighting_scheme = COALESCE($3, group_weighting_scheme),
+             grading_standard_id = COALESCE($4, grading_standard_id),
+             is_public = COALESCE($5, is_public),
+             allow_student_wiki_edits = COALESCE($6, allow_student_wiki_edits),
+             allow_wiki_comments = COALESCE($7, allow_wiki_comments),
+             allow_student_forum_attachments = COALESCE($8, allow_student_forum_attachments),
+             open_enrollment = COALESCE($9, open_enrollment),
+             self_enrollment = COALESCE($10, self_enrollment),
+             restrict_enrollments_to_course_dates = COALESCE($11, restrict_enrollments_to_course_dates),
+             license = COALESCE($12, license),
+             locale = COALESCE($13, locale),
+             time_zone = COALESCE($14, time_zone),
+             updated_at = $15
+         WHERE id = $1",
+    )
+    .bind(state.context_id)
+    .bind(cs.get("default_view").and_then(V::as_str))
+    .bind(cs.get("group_weighting_scheme").and_then(V::as_str))
+    .bind(gs_id)
+    .bind(cs.get("is_public").and_then(V::as_bool))
+    .bind(cs.get("allow_student_wiki_edits").and_then(V::as_bool))
+    .bind(cs.get("allow_wiki_comments").and_then(V::as_bool))
+    .bind(cs.get("allow_student_forum_attachments").and_then(V::as_bool))
+    .bind(cs.get("open_enrollment").and_then(V::as_bool))
+    .bind(cs.get("self_enrollment").and_then(V::as_bool))
+    .bind(cs.get("restrict_enrollments_to_course_dates").and_then(V::as_bool))
+    .bind(cs.get("license").and_then(V::as_str))
+    .bind(cs.get("locale").and_then(V::as_str))
+    .bind(cs.get("time_zone").and_then(V::as_str))
+    .bind(state.now)
+    .execute(pool)
+    .await?;
+
+    if let Some(dpp) = cs.get("default_post_policy") {
+        let pm = dpp
+            .get("post_manually")
+            .and_then(V::as_bool)
+            .unwrap_or(false);
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.post_policies WHERE course_id=$1 AND assignment_id IS NULL LIMIT 1",
+        )
+        .bind(state.context_id)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(id) = existing {
+            sqlx::query("UPDATE public.post_policies SET post_manually=$2, updated_at=$3 WHERE id=$1")
+                .bind(id)
+                .bind(pm)
+                .bind(state.now)
+                .execute(pool)
+                .await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO public.post_policies
+                 (course_id, assignment_id, post_manually, root_account_id, created_at, updated_at)
+                 VALUES ($1, NULL, $2, $3, $4, $4)",
+            )
+            .bind(state.context_id)
+            .bind(pm)
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+        }
+    }
+
+    // Update front page if master course or default_view set
+    if cs.get("default_view").is_some() {
+        if let Some(wikis) = data.get("wikis").and_then(V::as_array) {
+            if let Some(fp) = wikis.iter().find(|w| w.get("front_page").and_then(V::as_bool) == Some(true)) {
+                if let Some(mig) = fp.get("migration_id").and_then(V::as_str) {
+                    if let Some((_, url)) = state.wiki_pages.get(mig) {
+                        sqlx::query(
+                            "UPDATE public.wikis SET front_page_url=$2, has_no_front_page=false, updated_at=$3 WHERE id=$1",
+                        )
+                        .bind(wiki_id)
+                        .bind(url)
+                        .bind(state.now)
+                        .execute(pool)
+                        .await?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn import_late_policy(pool: &PgPool, state: &mut ImportState, data: &V) -> Result<(), JobError> {
+    let Some(lp) = data.get("late_policy").and_then(V::as_object) else {
+        return Ok(());
+    };
+    if lp.is_empty() {
+        return Ok(());
+    }
+    let m_en = lp.get("missing_submission_deduction_enabled").and_then(V::as_bool).unwrap_or(false);
+    let m_ded = lp.get("missing_submission_deduction").and_then(V::as_str).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+    let l_en = lp.get("late_submission_deduction_enabled").and_then(V::as_bool).unwrap_or(false);
+    let l_ded = lp.get("late_submission_deduction").and_then(V::as_str).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+    let l_int = lp.get("late_submission_interval").and_then(V::as_str).unwrap_or("day");
+    let min_en = lp.get("late_submission_minimum_percent_enabled").and_then(V::as_bool).unwrap_or(false);
+    let min_pct = lp.get("late_submission_minimum_percent").and_then(V::as_str).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+
+    let existing: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM public.late_policies WHERE course_id=$1 LIMIT 1")
+            .bind(state.context_id)
+            .fetch_optional(pool)
+            .await?;
+    if let Some(id) = existing {
+        sqlx::query(
+            "UPDATE public.late_policies
+             SET missing_submission_deduction_enabled=$2, missing_submission_deduction=$3,
+                 late_submission_deduction_enabled=$4, late_submission_deduction=$5,
+                 late_submission_interval=$6, late_submission_minimum_percent_enabled=$7,
+                 late_submission_minimum_percent=$8, updated_at=$9
+             WHERE id=$1",
+        )
+        .bind(id)
+        .bind(m_en)
+        .bind(m_ded)
+        .bind(l_en)
+        .bind(l_ded)
+        .bind(l_int)
+        .bind(min_en)
+        .bind(min_pct)
+        .bind(state.now)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO public.late_policies
+             (course_id, missing_submission_deduction_enabled, missing_submission_deduction,
+              late_submission_deduction_enabled, late_submission_deduction, late_submission_interval,
+              late_submission_minimum_percent_enabled, late_submission_minimum_percent,
+              root_account_id, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)",
+        )
+        .bind(state.context_id)
+        .bind(m_en)
+        .bind(m_ded)
+        .bind(l_en)
+        .bind(l_ded)
+        .bind(l_int)
+        .bind(min_en)
+        .bind(min_pct)
+        .bind(state.root_account_id)
+        .bind(state.now)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+// =========================================================================
+// Content Link Resolution & Attachment Associations
+// =========================================================================
+
+async fn resolve_all_content_links(pool: &PgPool, state: &mut ImportState) -> Result<(), JobError> {
+    if state.html_targets.is_empty() {
+        return Ok(());
+    }
+    let mut resolver = ImportLinkResolver::load_from_course(pool, state.context_id).await?;
+    let targets = std::mem::take(&mut state.html_targets);
+    for target in targets {
+        let (resolved, changed) = resolver.resolve_html(
+            &target.html,
+            target.context_type,
+            target.id,
+            target.column,
+        );
+        if changed {
+            let sql = format!(
+                "UPDATE public.{} SET {}=$2, updated_at=$3 WHERE id=$1",
+                target.table, target.column
+            );
+            sqlx::query(&sql)
+                .bind(target.id)
+                .bind(&resolved)
+                .bind(state.now)
+                .execute(pool)
+                .await?;
+        }
+    }
+    for (owner_type, owner_id, att_id) in resolver.linked_attachments {
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.attachment_associations
+             WHERE attachment_id=$1 AND context_type=$2 AND context_id=$3 LIMIT 1",
+        )
+        .bind(att_id)
+        .bind(&owner_type)
+        .bind(owner_id)
+        .fetch_optional(pool)
+        .await?;
+        if exists.is_none() {
+            sqlx::query(
+                "INSERT INTO public.attachment_associations
+                 (attachment_id, context_type, context_id, root_account_id, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $5)",
+            )
+            .bind(att_id)
+            .bind(&owner_type)
+            .bind(owner_id)
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+        }
+    }
+    if !resolver.missing_links.is_empty() {
+        state
+            .warnings
+            .push("Missing links found in imported content".to_string());
+    }
+    Ok(())
+}
+
+// =========================================================================
+// Blueprint / Master Course Helpers & Post-Import Helpers
+// =========================================================================
+
+async fn process_master_deletions(
+    pool: &PgPool,
+    course_id: i64,
+    deletions: &V,
+    deferred_only: bool,
+    now: NaiveDateTime,
+) -> Result<(), JobError> {
+    let Some(map) = deletions.as_object() else {
+        return Ok(());
+    };
+    for (kind, ids_val) in map {
+        let is_deferred = matches!(kind.as_str(), "LearningOutcome" | "AssignmentGroup");
+        if is_deferred != deferred_only {
+            continue;
+        }
+        let ids: Vec<String> = ids_val
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let sql = match kind.as_str() {
+            "Assignment" => "UPDATE public.assignments SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
+            "AssignmentGroup" => "UPDATE public.assignment_groups SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
+            "Attachment" => "UPDATE public.attachments SET file_state='deleted', deleted_at=$3, updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
+            "ContextModule" => "UPDATE public.context_modules SET workflow_state='deleted', deleted_at=$3, updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
+            "DiscussionTopic" | "Announcement" => "UPDATE public.discussion_topics SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
+            "Quizzes::Quiz" => "UPDATE public.quizzes SET workflow_state='deleted', deleted_at=$3, updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
+            "WikiPage" => "UPDATE public.wiki_pages SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
+            "LearningOutcome" => "UPDATE public.learning_outcomes SET workflow_state='deleted', updated_at=$3 WHERE context_type='Course' AND context_id=$1 AND migration_id = ANY($2)",
+            _ => continue,
+        };
+        sqlx::query(sql)
+            .bind(course_id)
+            .bind(&ids)
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn update_master_migration_state(
+    pool: &PgPool,
+    master_migration_id: i64,
+    state: &str,
+    now: NaiveDateTime,
+) -> Result<(), JobError> {
+    let completed_at = if state == "completed" { Some(now) } else { None };
+    sqlx::query(
+        "UPDATE public.master_courses_master_migrations
+         SET workflow_state=$2, imports_completed_at=COALESCE($3, imports_completed_at), updated_at=$4
+         WHERE id=$1",
+    )
+    .bind(master_migration_id)
+    .bind(state)
+    .bind(completed_at)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn insert_imported_into_module(
+    pool: &PgPool,
+    state: &ImportState,
+    module_id: i64,
+) -> Result<(), JobError> {
+    let ctx_code = format!("course_{}", state.context_id);
+    let mut pos: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(position), 0) FROM public.content_tags WHERE context_module_id=$1 AND workflow_state<>'deleted'",
+    )
+    .bind(module_id)
+    .fetch_one(pool)
+    .await?;
+    for (ctype, ids) in [
+        ("Assignment", state.imported_assets.get("Assignment")),
+        ("WikiPage", state.imported_assets.get("WikiPage")),
+        ("DiscussionTopic", state.imported_assets.get("DiscussionTopic")),
+        ("Quizzes::Quiz", state.imported_assets.get("Quizzes::Quiz")),
+    ] {
+        for &cid in ids.into_iter().flatten() {
+            pos += 1;
+            sqlx::query(
+                "INSERT INTO public.content_tags
+                 (content_type, content_id, context_type, context_id, context_code,
+                  tag_type, context_module_id, position, workflow_state, root_account_id,
+                  created_at, updated_at)
+                 VALUES ($1, $2, 'Course', $3, $4, 'context_module', $5, $6, 'active', $7, $8, $8)",
+            )
+            .bind(ctype)
+            .bind(cid)
+            .bind(state.context_id)
+            .bind(&ctx_code)
+            .bind(module_id)
+            .bind(pos)
+            .bind(state.root_account_id)
+            .bind(state.now)
+            .execute(pool)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn move_imported_to_assignment_group(
+    pool: &PgPool,
+    state: &ImportState,
+    ag_id: i64,
+) -> Result<(), JobError> {
+    if let Some(asgn_ids) = state.imported_assets.get("Assignment") {
+        sqlx::query(
+            "UPDATE public.assignments SET assignment_group_id=$2, updated_at=$3 WHERE id = ANY($1)",
+        )
+        .bind(asgn_ids)
+        .bind(ag_id)
+        .bind(state.now)
+        .execute(pool)
+        .await?;
+    }
+    if let Some(quiz_ids) = state.imported_assets.get("Quizzes::Quiz") {
+        sqlx::query(
+            "UPDATE public.quizzes SET assignment_group_id=$2, updated_at=$3 WHERE id = ANY($1)",
+        )
+        .bind(quiz_ids)
+        .bind(ag_id)
+        .bind(state.now)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+fn slugify_url(title: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_end_matches('-');
+    if trimmed.is_empty() {
+        "page".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
