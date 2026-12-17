@@ -70,6 +70,35 @@ fn shape(field: &Sel) -> bool {
                                 }
                         })
                 }
+                "submission" if field.name == "updateSubmissionGradeStatus" => {
+                    shape(c)
+                        && c.children.iter().all(|k| {
+                            matches!(
+                                k.name.as_str(),
+                                "__typename"
+                                    | "id"
+                                    | "_id"
+                                    | "userId"
+                                    | "assignmentId"
+                                    | "gradingStatus"
+                                    | "customGradeStatus"
+                                    | "latePolicyStatus"
+                                    | "customGradeStatusId"
+                                    | "excused"
+                                    | "grade"
+                                    | "score"
+                                    | "attempt"
+                                    | "gradeHidden"
+                                    | "enteredGrade"
+                                    | "state"
+                                    | "sticker"
+                                    | "submissionType"
+                                    | "submissionStatus"
+                                    | "submittedAt"
+                                    | "deductedPoints"
+                            )
+                        })
+                }
                 "submission" if field.name == "updateSubmissionSticker" => {
                     shape(c)
                         && c.children.iter().all(|k| {
@@ -120,6 +149,15 @@ fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
         "setCoursePostPolicy" => (
             "SetCoursePostPolicyInput!",
             &[("courseId", "ID!"), ("postManually", "Boolean!")],
+        ),
+        "updateSubmissionGradeStatus" => (
+            "UpdateSubmissionsGradeStatusInput!",
+            &[
+                ("submissionId", "ID!"),
+                ("customGradeStatusId", "ID"),
+                ("checkpointTag", "String"),
+                ("latePolicyStatus", "String"),
+            ],
         ),
         "updateSubmissionSticker" => (
             "UpdateSubmissionStickerInput!",
@@ -349,6 +387,13 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
         "setCoursePostPolicy" => {
             if let Err(response) =
                 super::grading_settings::policy(req, field, &input, &mut payload).await
+            {
+                return response;
+            }
+        }
+        "updateSubmissionGradeStatus" => {
+            if let Err(response) =
+                super::grading_settings::status(req, field, &input, &mut payload).await
             {
                 return response;
             }

@@ -278,21 +278,7 @@ pub(super) async fn sticker(
     )
     .await
     {
-        use canvas_db::submissions_grading::GradeError::*;
-        return Err(Err(match e {
-            Db(e) => db_err(e),
-            NotFound => Fallback::NOT_FOUND,
-            NilMethod(method) => Fallback::after_write(crate::after_write::RubyError {
-                class: "NoMethodError",
-                message: format!("undefined method '{method}' for nil"),
-            }),
-            Forbidden(message) | BadRequest(message) => {
-                Fallback::after_write(crate::after_write::RubyError {
-                    class: "Assignment::GradeError",
-                    message,
-                })
-            }
-        }));
+        return Err(Err(grade_error(e)));
     }
     audit::log(
         req,
@@ -303,5 +289,234 @@ pub(super) async fn sticker(
     .await
     .map_err(Err)?;
     payload["submission"] = json!({"__typename":"Submission","id":helpers::encode_relay_id("Submission",id),"_id":id.to_string(),"anonymousId":anonymous,"sticker":value});
+    Ok(())
+}
+
+fn grade_error(e: canvas_db::submissions_grading::GradeError) -> Fallback {
+    use canvas_db::submissions_grading::GradeError::*;
+    match e {
+        Db(e) => db_err(e),
+        NotFound => Fallback::NOT_FOUND,
+        NilMethod(method) => Fallback::after_write(crate::after_write::RubyError {
+            class: "NoMethodError",
+            message: format!("undefined method '{method}' for nil"),
+        }),
+        Forbidden(message) | BadRequest(message) => {
+            Fallback::after_write(crate::after_write::RubyError {
+                class: "Assignment::GradeError",
+                message,
+            })
+        }
+    }
+}
+
+/// Submission#effective_checkpoint_submission uses a checkpoint when one
+/// exists for this student and otherwise keeps the loaded parent submission.
+pub(super) async fn status(
+    req: &GqlRequest,
+    field: &Sel,
+    input: &Value,
+    payload: &mut Value,
+) -> Result<(), Outcome> {
+    use crate::routes::speedgrader::common::{SgPerm, course_account_membership_allows};
+    use canvas_db::submissions_grading::{self as save, GradeStudentOpts, SubmissionStatus};
+    use canvas_policy::ids::CourseId;
+    let ctx = &req.call.ctx;
+    let pool = ctx.app.db.default_pool();
+    let sid = helpers::id_text(&input["submissionId"]);
+    let id = crate::api::find::where_id(&sid).unwrap_or(crate::api::find::NO_ROW);
+    let mut sub = reads::student_submission(pool, id)
+        .await
+        .map_err(|e| Err(db_err(e)))?
+        .ok_or_else(|| Ok(req.call.error(crate::api::ApiError::NotFound)))?;
+    let mut a = reads::student_assignment(pool, sub.assignment_id)
+        .await
+        .map_err(|e| Err(db_err(e)))?
+        .ok_or_else(|| Ok(req.call.error(crate::api::ApiError::NotFound)))?;
+    let course = a.context_id;
+    let checkpoints = ops_reads::flag_on_course(req, course, "discussion_checkpoints")
+        .await
+        .map_err(Err)?;
+    if checkpoints
+        && a.has_sub_assignments == Some(true)
+        && let Some(tag) = input["checkpointTag"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        && let Some(aid) = save::find_checkpoint_assignment(pool, a.id, tag)
+            .await
+            .map_err(|e| Err(db_err(e)))?
+        && let Some(target) = save::load_submission_any_state(pool, aid, sub.user_id)
+            .await
+            .map_err(|e| Err(db_err(e)))?
+        && let Some(child) = reads::student_submission(pool, target.id)
+            .await
+            .map_err(|e| Err(db_err(e)))?
+        && let Some(asg) = reads::student_assignment(pool, aid)
+            .await
+            .map_err(|e| Err(db_err(e)))?
+    {
+        a = asg;
+        sub = child;
+    }
+    let id = sub.id;
+    let (can_grade, read_grade) =
+        ops_reads::submission_permission(req, course, a.id, &sub, "grade")
+            .await
+            .map_err(Err)?;
+    if !can_grade {
+        let locale = crate::api::locale::infer(ctx, crate::api::locale::Context::None)
+            .await
+            .map_err(Err)?;
+        let message =
+            crate::i18n::t_inferred(&locale, "Not authorized to set submission status", &[]);
+        payload["errors"] =
+            json!([{"__typename":"ValidationError","attribute":id.to_string(),"message":message}]);
+        return Ok(());
+    }
+    let policies = reads::post_policies(pool, course)
+        .await
+        .map_err(|e| Err(db_err(e)))?;
+    let manual = policies
+        .iter()
+        .find(|(aid, _)| *aid == Some(a.id))
+        .or_else(|| policies.iter().find(|(aid, _)| aid.is_none()))
+        .is_some_and(|(_, v)| *v);
+    let now = ctx.clock.now_naive();
+    let request = ctx.request_id();
+    let custom = input.get("customGradeStatusId").filter(|v| !v.is_null());
+    let late = input["latePolicyStatus"].as_str();
+    let change = if let Some(value) = custom {
+        Some(SubmissionStatus::Custom(crate::api::find::where_id(
+            &helpers::id_text(value),
+        )))
+    } else {
+        match late {
+            Some("excused") => None,
+            None | Some("none") => Some(SubmissionStatus::Clear {
+                explicit_none: late.is_some(),
+            }),
+            Some(status) => Some(SubmissionStatus::Late(status.to_owned())),
+        }
+    };
+    let root = graphql_rows::find_course(pool, course)
+        .await
+        .map_err(|e| Err(db_err(e)))?
+        .ok_or_else(|| Ok(req.call.error(crate::api::ApiError::NotFound)))?
+        .root_account_id;
+    use crate::routes::modules::module_action::with_module_actions;
+    let mut invalid_status = None;
+    if let Some(change) = change {
+        if let SubmissionStatus::Late(name) = &change
+            && !save::is_valid_late_policy_status(name)
+        {
+            // update returned false. GraphQL still sees the unsaved value.
+            invalid_status = Some(name.clone());
+        } else {
+            with_module_actions(
+                ctx,
+                save::save_grade_status(
+                    pool,
+                    id,
+                    change,
+                    req.user_id,
+                    manual,
+                    checkpoints,
+                    &request,
+                    now,
+                ),
+            )
+            .await
+            .map_err(Err)?
+            .map_err(|e| Err(grade_error(e)))?;
+            sub = reads::student_submission(pool, id)
+                .await
+                .map_err(|e| Err(db_err(e)))?
+                .ok_or(Err(Fallback::AFTER_WRITE))?;
+        }
+    } else {
+        let user = UserId(req.user_id);
+        let mut perms = SgPerm::load(
+            &req.call,
+            &GroupScope {
+                users: vec![user],
+                courses: vec![CourseId(course)],
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(Err)?;
+        let admin = perms
+            .ask(|p| {
+                p.facts
+                    .courses
+                    .get(&CourseId(course))
+                    .is_some_and(|c| course_account_membership_allows(p, c, user, None))
+            })
+            .await
+            .map_err(Err)?;
+        let opts = GradeStudentOpts {
+            grader_id: req.user_id,
+            excuse: Some(true),
+            post_manually: manual,
+            discussion_checkpoints_enabled: checkpoints,
+            grader_is_account_admin: admin,
+            request_id: &request,
+            ..Default::default()
+        };
+        with_module_actions(
+            ctx,
+            save::grade_student(pool, a.id, sub.user_id, &opts, now),
+        )
+        .await
+        .map_err(Err)?
+        .map_err(|e| Err(grade_error(e)))?;
+        sub = reads::student_submission(pool, id)
+            .await
+            .map_err(|e| Err(db_err(e)))?
+            .ok_or(Err(Fallback::AFTER_WRITE))?;
+    }
+    // graphql-ruby coerces ID arguments to strings before audit logging.
+    let mut params = input.clone();
+    for key in ["submissionId", "customGradeStatusId"] {
+        if let Some(value) = params.get_mut(key).filter(|v| !v.is_null()) {
+            *value = Value::String(helpers::id_text(value));
+        }
+    }
+    audit::log(
+        req,
+        "UpdateSubmissionsGradeStatus",
+        &params,
+        &[(root, format!("submission_{id}"))],
+    )
+    .await
+    .map_err(Err)?;
+    let selections = field.children.iter().filter(|s| s.name == "submission");
+    if let Some(name) = invalid_status {
+        for submission in selections.clone() {
+            if let Some(status) = submission
+                .children
+                .iter()
+                .find(|s| s.name == "latePolicyStatus")
+            {
+                let path = format!("{}.{}.{}", field.key, submission.key, status.key);
+                return Err(Err(Fallback::after_write(crate::after_write::RubyError {
+                    class: "Types::LatePolicyStatusType::UnresolvedValueError",
+                    message: format!(
+                        "`SubmissionInterface.latePolicyStatus` returned `{name:?}` at `{path}`, but this isn't a valid value for `LatePolicyStatusType`. Update the field or resolver to return one of `LatePolicyStatusType`'s values instead."
+                    ),
+                })));
+            }
+        }
+    }
+    if selections.count() != 0 {
+        let mut obj = ops_reads::student_submission_json(req, &a, &sub, read_grade)
+            .await
+            .map_err(|e| Err(Fallback::after_write(e)))?;
+        obj["userId"] = json!(sub.user_id.to_string());
+        obj["assignmentId"] = json!(sub.assignment_id.to_string());
+        obj["customGradeStatusId"] = json!(sub.custom_grade_status_id.map(|id| id.to_string()));
+        obj["excused"] = json!(sub.excused.unwrap_or(false));
+        payload["submission"] = obj;
+    }
     Ok(())
 }
