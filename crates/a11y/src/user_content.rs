@@ -1097,35 +1097,237 @@ fn apply_user_content_attributes(frag: &mut Frag, sign: Option<&dyn Fn(&str) -> 
 /// common TeX commands into the same MathML elements. For an unknown
 /// command, preserve the original accessible image instead of emitting a
 /// partial expression. Only numbers, letters and known symbols reach HTML.
-struct Equation<'a> {
-    rest: &'a str,
+struct Equation {
+    stack: Vec<(String, usize)>,
+    macros: HashMap<String, (usize, String)>,
+    expansions: usize,
+    saw_define: bool,
 }
 
-impl<'a> Equation<'a> {
-    fn mathml(input: &'a str) -> Option<String> {
-        let mut parser = Self { rest: input };
+impl Equation {
+    fn mathml(input: &str) -> Option<String> {
+        let mut parser = Self {
+            stack: vec![(input.to_owned(), 0)],
+            macros: HashMap::new(),
+            expansions: 0,
+            saw_define: false,
+        };
         let math = parser.sequence(0)?;
-        (parser.rest.is_empty() && !math.is_empty()).then_some(math)
+        parser.skip_ws();
+        (parser.is_eof() && (!math.is_empty() || parser.saw_define)).then_some(math)
+    }
+
+    fn current(&self) -> &str {
+        for (s, pos) in self.stack.iter().rev() {
+            if *pos < s.len() {
+                return &s[*pos..];
+            }
+        }
+        ""
+    }
+
+    fn pop_empty(&mut self) {
+        while let Some((s, pos)) = self.stack.last() {
+            if *pos >= s.len() {
+                self.stack.pop();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn is_eof(&mut self) -> bool {
+        self.pop_empty();
+        self.stack.is_empty()
+    }
+
+    fn advance(&mut self, n: usize) {
+        self.pop_empty();
+        if let Some((_, pos)) = self.stack.last_mut() {
+            *pos += n;
+        }
+        self.pop_empty();
+    }
+
+    fn skip_ws(&mut self) {
+        loop {
+            self.pop_empty();
+            let Some((s, pos)) = self.stack.last_mut() else { return };
+            let rest = &s[*pos..];
+            let trimmed = rest.trim_start();
+            let skipped = rest.len() - trimmed.len();
+            *pos += skipped;
+            if *pos < s.len() {
+                return;
+            }
+        }
     }
 
     fn peek(&mut self) -> Option<char> {
-        self.rest = self.rest.trim_start();
-        self.rest.chars().next()
+        self.skip_ws();
+        self.current().chars().next()
+    }
+
+    fn peek_raw(&mut self) -> Option<char> {
+        self.pop_empty();
+        self.current().chars().next()
+    }
+
+    fn strip_prefix(&mut self, pat: &str) -> bool {
+        self.pop_empty();
+        if self.current().starts_with(pat) {
+            self.advance(pat.len());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn strip_ws_prefix(&mut self, pat: &str) -> bool {
+        self.skip_ws();
+        self.strip_prefix(pat)
+    }
+
+    fn starts_with_word(&mut self, word: &str) -> bool {
+        self.skip_ws();
+        let cur = self.current();
+        cur.starts_with(word)
+            && !cur[word.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+    }
+
+    /// Read raw text inside `{...}` preserving spaces (used by `\text`, `\href`,
+    /// array/cell options, and other Ritex `ENVS`).
+    fn read_env_arg(&mut self) -> Option<String> {
+        if !self.strip_ws_prefix("{") {
+            return None;
+        }
+        let mut out = String::new();
+        while let Some(c) = self.peek_raw() {
+            self.advance(c.len_utf8());
+            if c == '}' {
+                return Some(out);
+            }
+            if c == '{' {
+                return None;
+            }
+            out.push(c);
+        }
+        None
+    }
+
+    /// Read a balanced `{...}` raw string for `\define` body or macro arguments.
+    fn read_balanced_braces(&mut self) -> Option<String> {
+        if !self.strip_ws_prefix("{") {
+            return None;
+        }
+        let mut out = String::new();
+        let mut depth = 1usize;
+        while let Some(c) = self.peek_raw() {
+            self.advance(c.len_utf8());
+            match c {
+                '{' => {
+                    depth += 1;
+                    out.push(c);
+                }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(out);
+                    }
+                    out.push(c);
+                }
+                _ => out.push(c),
+            }
+        }
+        None
+    }
+
+    /// Read one raw macro argument: either `{...}` (braces stripped) or a single token.
+    fn read_macro_arg(&mut self) -> Option<String> {
+        let c = self.peek()?;
+        if c == '{' {
+            return self.read_balanced_braces();
+        }
+        if c == '\\' {
+            self.advance(1);
+            let cur = self.current();
+            let n = cur.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'*').count();
+            let n = if n == 0 { cur.chars().next()?.len_utf8() } else { n };
+            let name = cur[..n].to_owned();
+            self.advance(n);
+            return Some(format!("\\{name}"));
+        }
+        self.advance(c.len_utf8());
+        Some(c.to_string())
+    }
+
+    fn read_command_name(&mut self) -> Option<String> {
+        self.pop_empty();
+        let cur = self.current();
+        let n = cur.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'*').count();
+        let n = if n == 0 { cur.chars().next()?.len_utf8() } else { n };
+        let name = cur[..n].to_owned();
+        self.advance(n);
+        Some(name)
+    }
+
+    fn parse_define(&mut self) -> Option<()> {
+        if !self.strip_ws_prefix("{") {
+            return None;
+        }
+        if !self.strip_ws_prefix("\\") {
+            return None;
+        }
+        let name = self.read_command_name()?;
+        if name.is_empty() || !name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        if !self.strip_ws_prefix("}") {
+            return None;
+        }
+        let arity = if self.strip_ws_prefix("[") {
+            self.skip_ws();
+            let cur = self.current();
+            let digits = cur.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return None;
+            }
+            let n: usize = cur[..digits].parse().ok()?;
+            self.advance(digits);
+            if !self.strip_ws_prefix("]") || n > 3 {
+                return None;
+            }
+            n
+        } else {
+            0
+        };
+        let body = self.read_balanced_braces()?;
+        self.macros.insert(name, (arity, format!("{{{body}}}")));
+        self.saw_define = true;
+        Some(())
     }
 
     fn sequence(&mut self, depth: usize) -> Option<String> {
         let mut result = String::new();
         let mut unary = true;
         while let Some(c) = self.peek() {
-            if matches!(c, '}' | '&') || self.rest.starts_with(r"\\") || self.rest.starts_with("\\right") && !self.rest[6..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+            if matches!(c, '}' | '&')
+                || self.current().starts_with(r"\\")
+                || self.starts_with_word("\\right")
+            {
                 break;
             }
+            if self.starts_with_word("\\define") {
+                self.advance(7);
+                self.parse_define()?;
+                continue;
+            }
             let base = self.atom(depth, unary)?;
-            unary = "+-*/=<>".contains(c);
+            unary = "+-*/=<>".contains(c) || base == r#"<mspace width="mediummathspace"/>"#;
             let mut sub = None;
             let mut sup = None;
             while let Some(op @ ('^' | '_')) = self.peek() {
-                self.rest = &self.rest[1..];
+                self.advance(1);
                 let slot = if op == '_' { &mut sub } else { &mut sup };
                 if slot.replace(self.atom(depth, false)?).is_some() {
                     return None;
@@ -1141,83 +1343,162 @@ impl<'a> Equation<'a> {
         Some(result)
     }
 
-    fn delimiter(&mut self) -> Option<String> {
-        let c = self.peek()?;
-        if let Some(tail) = self.rest.strip_prefix(r"\{") {
-            self.rest = tail;
-            return Some("<mo>{</mo>".into());
+    fn optional_delimiter(&mut self) -> String {
+        let Some(c) = self.peek() else { return String::new() };
+        if self.strip_prefix(r"\{") {
+            return "<mo>{</mo>".into();
         }
-        if let Some(tail) = self.rest.strip_prefix(r"\}") {
-            self.rest = tail;
-            return Some("<mo>}</mo>".into());
+        if self.strip_prefix(r"\}") {
+            return "<mo>}</mo>".into();
         }
         if !"()[]|.".contains(c) {
+            return String::new();
+        }
+        self.advance(1);
+        if c == '.' { String::new() } else { format!("<mo>{c}</mo>") }
+    }
+
+    fn array_opt(&mut self, cell_only: bool) -> Option<String> {
+        let _ = self.peek()?;
+        if !self.strip_prefix("\\") {
             return None;
         }
-        self.rest = &self.rest[1..];
-        Some(if c == '.' { String::new() } else { format!("<mo>{c}</mo>") })
+        let name = self.read_command_name()?;
+        let val = self.read_env_arg()?;
+        let val = val.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        match (cell_only, name.as_str()) {
+            (_, "colalign") => Some(format!("columnalign='{val}'")),
+            (_, "rowalign") => Some(format!("rowalign='{val}'")),
+            (_, "rowspan") => Some(format!("rowspan='{val}'")),
+            (_, "colspan") => Some(format!("columnspan='{val}'")),
+            (false, "align") => Some(format!("align='{val}'")),
+            (false, "padding") => Some(format!("rowspacing='{val}' columnspacing='{val}'")),
+            (false, "equalrows") => Some(format!("equalrows='{val}'")),
+            (false, "equalcols") => Some(format!("equalcolumns='{val}'")),
+            (false, "collines") => Some(format!("columnlines='{val}'")),
+            (false, "rowlines") => Some(format!("rowlines='{val}'")),
+            (false, "frame") => Some(format!("frame='{val}'")),
+            _ => None,
+        }
+    }
+
+    fn parse_opts_block(&mut self, cell_only: bool) -> Option<String> {
+        if !self.strip_ws_prefix("{") {
+            return None;
+        }
+        let mut opts = String::new();
+        while let Some(c) = self.peek() {
+            if c == '}' {
+                self.advance(1);
+                return Some(opts);
+            }
+            opts.push_str(&self.array_opt(cell_only)?);
+        }
+        None
     }
 
     fn array(&mut self, depth: usize) -> Option<String> {
-        self.rest = self.rest.trim_start().strip_prefix('{')?;
-        let mut table = String::from("<mrow><mtable><mtr>");
+        if !self.strip_ws_prefix("{") {
+            return None;
+        }
+        let table_opts = if self.starts_with_word("\\arrayopts") {
+            self.advance(10);
+            self.parse_opts_block(false)?
+        } else {
+            String::new()
+        };
+        let mut table = if table_opts.is_empty() {
+            String::from("<mrow><mtable><mtr>")
+        } else {
+            format!("<mrow><mtable {table_opts}><mtr>")
+        };
         loop {
+            let mut cell_opts = String::new();
+            if self.starts_with_word("\\cellopts") {
+                self.advance(9);
+                cell_opts.push_str(&self.parse_opts_block(true)?);
+            } else if self.starts_with_word("\\rowspan") || self.starts_with_word("\\colspan") {
+                cell_opts.push_str(&self.array_opt(true)?);
+            }
             let cell = self.sequence(depth + 1)?;
-            table.push_str(&format!("<mtd>{cell}</mtd>"));
-            if let Some(next) = self.rest.strip_prefix('&') {
-                self.rest = next;
-            } else if let Some(next) = self.rest.strip_prefix(r"\\") {
-                table.push_str("</mtr><mtr>");
-                self.rest = next;
+            if cell_opts.is_empty() {
+                table.push_str(&format!("<mtd>{cell}</mtd>"));
             } else {
-                self.rest = self.rest.strip_prefix('}')?;
+                table.push_str(&format!("<mtd {cell_opts}>{cell}</mtd>"));
+            }
+            if self.strip_ws_prefix("&") {
+                continue;
+            } else if self.strip_ws_prefix(r"\\") {
+                table.push_str("</mtr><mtr>");
+            } else if self.strip_ws_prefix("}") {
                 table.push_str("</mtr></mtable></mrow>");
                 return Some(table);
+            } else {
+                return None;
             }
         }
     }
 
     fn atom(&mut self, depth: usize, first: bool) -> Option<String> {
-        if depth > 32 {
+        if depth > 64 {
             return None;
         }
         let c = self.peek()?;
-        let input = self.rest;
-        self.rest = &input[c.len_utf8()..];
         Some(match c {
             '{' => {
+                self.advance(1);
                 let row = self.sequence(depth + 1)?;
-                self.rest = self.rest.strip_prefix('}')?;
+                if !self.strip_ws_prefix("}") {
+                    return None;
+                }
                 format!("<mrow>{row}</mrow>")
             }
             '0'..='9' => {
-                let digits = input.bytes().take_while(u8::is_ascii_digit).count();
-                let (n, tail) = input.split_at(digits);
-                self.rest = tail;
+                let cur = self.current();
+                let digits = cur.bytes().take_while(u8::is_ascii_digit).count();
+                let n = cur[..digits].to_owned();
+                self.advance(digits);
                 format!("<mn>{n}</mn>")
             }
             'a'..='z' | 'A'..='Z' => {
-                let n = input.bytes().take_while(u8::is_ascii_alphabetic).count();
-                let (word, tail) = input.split_at(n);
-                self.rest = tail;
-                word.chars().map(|c| format!("<mi>{c}</mi>")).collect()
+                let cur = self.current();
+                let n = cur.bytes().take_while(u8::is_ascii_alphabetic).count();
+                let word = cur[..n].to_owned();
+                self.advance(n);
+                word.chars().map(|ch| format!("<mi>{ch}</mi>")).collect()
             }
-            '(' | ')' | '[' | ']' | '|' => format!("<mo stretchy='false'>{c}</mo>"),
-            '+' | '=' | '/' | '*' | '.' | ',' | '!' | ':' | ';' | '?' | '%' | '\'' => format!("<mo>{c}</mo>"),
-            '<' => "<mo>&lt;</mo>".into(),
-            '>' => "<mo>&gt;</mo>".into(),
-            '-' if first => r#"<mo lspace="verythinmathspace" rspace="0em">&minus;</mo>"#.into(),
-            '-' => "<mo>&minus;</mo>".into(),
+            '(' | ')' | '[' | ']' | '|' => {
+                self.advance(1);
+                format!("<mo stretchy='false'>{c}</mo>")
+            }
+            '+' | '=' | '/' | '*' | '.' | ',' | '!' | ':' | ';' | '?' | '%' | '\'' => {
+                self.advance(1);
+                format!("<mo>{c}</mo>")
+            }
+            '<' => {
+                self.advance(1);
+                "<mo>&lt;</mo>".into()
+            }
+            '>' => {
+                self.advance(1);
+                "<mo>&gt;</mo>".into()
+            }
+            '-' => {
+                self.advance(1);
+                if first {
+                    r#"<mo lspace="verythinmathspace" rspace="0em">&minus;</mo>"#.into()
+                } else {
+                    "<mo>&minus;</mo>".into()
+                }
+            }
             '\\' => {
-                let n = self.rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'*').count();
-                let n = if n == 0 { self.rest.chars().next()?.len_utf8() } else { n };
-                let (name, tail) = self.rest.split_at(n);
-                self.rest = tail;
-                match name {
+                self.advance(1);
+                let name = self.read_command_name()?;
+                match name.as_str() {
                     "frac" | "binom" | "overset" | "underset" | "root" => {
                         let a = self.atom(depth + 1, true)?;
                         let b = self.atom(depth + 1, true)?;
-                        match name {
+                        match name.as_str() {
                             "frac" => format!("<mfrac>{a}{b}</mfrac>"),
                             "binom" => format!(r#"<mfrac linethickness="0">{a}{b}</mfrac>"#),
                             "overset" => format!("<mover>{b}{a}</mover>"),
@@ -1230,6 +1511,8 @@ impl<'a> Equation<'a> {
                     "," => r#"<mspace width="thinmathspace"/>"#.into(),
                     " " => r#"<mspace width="mediummathspace"/>"#.into(),
                     "phantom" => format!("<mphantom>{}</mphantom>", self.atom(depth + 1, true)?),
+                    "toggle" | "fghighlight" | "bghighlight" | "tensor" | "multiscripts"
+                    | "statusline" | "ulap" | "llap" | "rlap" | "dlap" => self.atom(depth + 1, true)?,
                     "underoverset" => {
                         let under = self.atom(depth + 1, true)?;
                         let over = self.atom(depth + 1, true)?;
@@ -1244,7 +1527,7 @@ impl<'a> Equation<'a> {
                     "vec" | "widevec" | "dot" | "ddot" | "tilde" | "widetilde" | "check"
                     | "widecheck" | "hat" | "widehat" | "bar" | "closure" | "overline"
                     | "widebar" | "overbrace" | "underbrace" => {
-                        let accent = match name {
+                        let accent = match name.as_str() {
                             "vec" | "widevec" => "RightVector",
                             "dot" => "dot",
                             "ddot" => "Dot",
@@ -1261,29 +1544,39 @@ impl<'a> Equation<'a> {
                     }
                     "sqrt" => format!("<msqrt>{}</msqrt>", self.atom(depth + 1, true)?),
                     "left" => {
-                        let left = self.delimiter()?;
+                        let left = self.optional_delimiter();
                         let row = self.sequence(depth + 1)?;
-                        self.rest = self.rest.strip_prefix("\\right")?;
-                        let right = self.delimiter()?;
-                        format!("<mrow>{left}{row}{right}</mrow>")
-                    }
-                    "mathbb" | "mathfr" | "mathcal" | "text" | "mathrm" | "mathbf" | "mathit" | "mathop" => {
-                        let (text, tail) = self.rest.trim_start().strip_prefix('{')?.split_once('}')?;
-                        if text.contains(['{', '\\']) || !text.is_ascii() {
+                        if !self.starts_with_word("\\right") {
                             return None;
                         }
-                        self.rest = tail;
-                        let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-                        match name {
+                        self.advance(6);
+                        let right = self.optional_delimiter();
+                        format!("<mrow>{left}{row}{right}</mrow>")
+                    }
+                    "mathbb" | "mathfr" | "mathcal" | "text" | "mathrm" | "mathbf" | "mathit"
+                    | "mathop" | "href" => {
+                        let raw = self.read_env_arg()?;
+                        if !raw.is_ascii() {
+                            return None;
+                        }
+                        let text = raw.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+                        match name.as_str() {
                             "mathbb" | "mathfr" | "mathcal" => {
                                 if !text.bytes().all(|b| b.is_ascii_alphabetic()) {
                                     return None;
                                 }
-                                let suffix = match name { "mathbb" => "opf", "mathfr" => "fr", _ => "scr" };
+                                let suffix = match name.as_str() {
+                                    "mathbb" => "opf",
+                                    "mathfr" => "fr",
+                                    _ => "scr",
+                                };
                                 let letters: String = text.chars().map(|c| format!("&{c}{suffix};")).collect();
                                 format!("<mi>{letters}</mi>")
                             }
                             "text" => format!("<mtext>{text}</mtext>"),
+                            "href" => format!(
+                                r#"<mrow xlink:type="simple" xlink:show="replace" xlink:href="{text}">{text}</mrow>"#
+                            ),
                             "mathbf" => format!(r#"<mstyle fontweight="bold">{text}</mstyle>"#),
                             "mathit" => format!(r#"<mstyle fontstyle="italic">{text}</mstyle>"#),
                             "mathop" => format!(r#"<mo lspace="0em" rspace="thinmathspace">{text}</mo>"#),
@@ -1291,11 +1584,24 @@ impl<'a> Equation<'a> {
                         }
                     }
                     _ => {
+                        if let Some((arity, template)) = self.macros.get(&name).cloned() {
+                            if self.expansions >= 256 {
+                                return None;
+                            }
+                            self.expansions += 1;
+                            let mut expanded = template;
+                            for idx in 1..=arity {
+                                let arg = self.read_macro_arg()?;
+                                expanded = expanded.replace(&format!("#{idx}"), &arg);
+                            }
+                            self.stack.push((expanded, 0));
+                            return self.atom(depth + 1, first);
+                        }
                         static SYMBOLS: OnceLock<HashMap<String, String>> = OnceLock::new();
                         let symbols = SYMBOLS.get_or_init(|| {
                             serde_json::from_str(include_str!("ritex_symbols.json")).expect("Ritex symbol table")
                         });
-                        symbols.get(name)?.clone()
+                        symbols.get(&name)?.clone()
                     }
                 }
             }
@@ -1316,8 +1622,29 @@ pub fn quiz_equation_accessibility(html: &str) -> Result<String, Unsupported> {
             if name != "img" || !has_class(attrs, "equation_image") {
                 continue;
             }
-            let Some(math) = get_attr(attrs, "data-equation-content")
-                .or_else(|| get_attr(attrs, "alt")).and_then(Equation::mathml) else { continue };
+            let Some(eq) = get_attr(attrs, "data-equation-content")
+                .or_else(|| get_attr(attrs, "alt"))
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            // `lib/user_content.rb:69`: strip prior adjacent `hidden-readable` spans.
+            while let Some(next_idx) = (i + 1..frag.nodes[p].children.len()).find(|&k| {
+                matches!(frag.nodes[frag.nodes[p].children[k]].kind, FKind::Element { .. })
+            }) {
+                let next_id = frag.nodes[p].children[next_idx];
+                let is_hidden = matches!(
+                    &frag.nodes[next_id].kind,
+                    FKind::Element { attrs, .. } if get_attr(attrs, "class") == Some("hidden-readable")
+                );
+                if is_hidden {
+                    frag.nodes[p].children.remove(next_idx);
+                } else {
+                    break;
+                }
+            }
+            let Some(math) = Equation::mathml(&eq) else { continue };
             let mut spoken = Frag::parse(&format!(
                 r#"<span class="hidden-readable"><math xmlns="http://www.w3.org/1998/Math/MathML" display="inline">{math}</math></span>"#
             ))?;
@@ -2580,5 +2907,47 @@ mod css_size_tests {
         for (input, want) in cases {
             assert_eq!(css_size(Some(input)), want, "{input:?}");
         }
+    }
+
+    #[test]
+    fn ritex_macros_arrays_and_delimiters_match_gem() {
+        let cases: &[(&str, Option<&str>)] = &[
+            (r"\text{if \alpha}", Some(r"<mtext>if \alpha</mtext>")),
+            (r"\href{http://example.com}", Some(r#"<mrow xlink:type="simple" xlink:show="replace" xlink:href="http://example.com">http://example.com</mrow>"#)),
+            (r"\toggle{x}", Some("<mrow><mi>x</mi></mrow>")),
+            (r"\fghighlight{x}", Some("<mrow><mi>x</mi></mrow>")),
+            (r"\tensor{x}", Some("<mrow><mi>x</mi></mrow>")),
+            (r"\rlap{x}", Some("<mrow><mi>x</mi></mrow>")),
+            (r"\text{for}\ -\infty", Some(r#"<mtext>for</mtext><mspace width="mediummathspace"/><mo lspace="verythinmathspace" rspace="0em">&minus;</mo><mn>&infin;</mn>"#)),
+            (r"\left \frac{x}{y} \right|_{x=0}", Some("<msub><mrow><mfrac><mrow><mi>x</mi></mrow><mrow><mi>y</mi></mrow></mfrac><mo>|</mo></mrow><mrow><mi>x</mi><mo>=</mo><mn>0</mn></mrow></msub>")),
+            (r"\left ( x \right + 3", Some("<mrow><mo>(</mo><mi>x</mi></mrow><mo>+</mo><mn>3</mn>")),
+            (r"\left ( x \right", Some("<mrow><mo>(</mo><mi>x</mi></mrow>")),
+            (r"\define{\goat}{\mathbb{GOAT}} \goat_3", Some("<msub><mrow><mi>&Gopf;&Oopf;&Aopf;&Topf;</mi></mrow><mn>3</mn></msub>")),
+            (r"\define{\boat}[1]{#1-x} \boat{\boat{N}}", Some("<mrow><mrow><mi>N</mi><mo>&minus;</mo><mi>x</mi></mrow><mo>&minus;</mo><mi>x</mi></mrow>")),
+            (r"\define{\float}[2]{\frac{\alpha-#1}{\beta-#2}} \float{\delta}{\gamma}", Some("<mrow><mfrac><mrow><mi>&alpha;</mi><mo>&minus;</mo><mi>&delta;</mi></mrow><mrow><mi>&beta;</mi><mo>&minus;</mo><mi>&gamma;</mi></mrow></mfrac></mrow>")),
+            (r"\define{\exp}[1]{E_\theta\left[#1\right]} \exp{\hat{\theta}}", Some("<mrow><msub><mi>E</mi><mi>&theta;</mi></msub><mrow><mo>[</mo><mover><mrow><mi>&theta;</mi></mrow><mo>&Hat;</mo></mover><mo>]</mo></mrow></mrow>")),
+            (r"\define{\tri}[3]{#1+#2+#3} \tri{a}{b}{c}", Some("<mrow><mi>a</mi><mo>+</mo><mi>b</mi><mo>+</mo><mi>c</mi></mrow>")),
+            (r"\define   { \goat  }{3+4}", Some("")),
+            (r"\array{ \arrayopts{\colalign{left center right}} a & b & c \\ 100000 & 100000 & 10000}", Some("<mrow><mtable columnalign='left center right'><mtr><mtd><mi>a</mi></mtd><mtd><mi>b</mi></mtd><mtd><mi>c</mi></mtd></mtr><mtr><mtd><mn>100000</mn></mtd><mtd><mn>100000</mn></mtd><mtd><mn>10000</mn></mtd></mtr></mtable></mrow>")),
+            (r"\array{\arrayopts{\frame{solid}\padding{20}\equalrows{true}\equalcols{true}\rowlines{solid}\collines{solid}\align{top}} a}", Some("<mrow><mtable frame='solid'rowspacing='20' columnspacing='20'equalrows='true'equalcolumns='true'rowlines='solid'columnlines='solid'align='top'><mtr><mtd><mi>a</mi></mtd></mtr></mtable></mrow>")),
+            (r"\array{\cellopts{\rowspan{2}} a & b \\ c}", Some("<mrow><mtable><mtr><mtd rowspan='2'><mi>a</mi></mtd><mtd><mi>b</mi></mtd></mtr><mtr><mtd><mi>c</mi></mtd></mtr></mtable></mrow>")),
+            (r"\array{\rowspan{2} a & b \\ c}", Some("<mrow><mtable><mtr><mtd rowspan='2'><mi>a</mi></mtd><mtd><mi>b</mi></mtd></mtr><mtr><mtd><mi>c</mi></mtd></mtr></mtable></mrow>")),
+            (r"\array{\cellopts{\colspan{2}} a \\ b & c}", Some("<mrow><mtable><mtr><mtd columnspan='2'><mi>a</mi></mtd></mtr><mtr><mtd><mi>b</mi></mtd><mtd><mi>c</mi></mtd></mtr></mtable></mrow>")),
+            (r"\array{\colspan{2} a \\ b & c}", Some("<mrow><mtable><mtr><mtd columnspan='2'><mi>a</mi></mtd></mtr><mtr><mtd><mi>b</mi></mtd><mtd><mi>c</mi></mtd></mtr></mtable></mrow>")),
+            (r"\array{\rowopts{\rowalign{top}} a & b \\ c & d}", None),
+            (r"\scriptsize{x}", None),
+            (r"\space{1}{2}{3}", None),
+        ];
+        for (input, want) in cases {
+            assert_eq!(Equation::mathml(input).as_deref(), *want, "{input}");
+        }
+        // Verify Frag::parse handles multiple arrayopts without spaces and strips stale hidden-readable spans.
+        let html = r#"<img class="equation_image" data-equation-content="\array{\arrayopts{\colalign{left center right}\frame{solid}\padding{20}} a &amp; b &amp; c \\ 100 &amp; 200 &amp; 300}"><span class="hidden-readable">old</span>"#;
+        let out = quiz_equation_accessibility(html).unwrap();
+        assert!(!out.contains(">old<"), "should strip prior hidden-readable: {out}");
+        assert!(out.contains(r#"columnalign="left center right""#), "{out}");
+        assert!(out.contains(r#"frame="solid""#), "{out}");
+        assert!(out.contains(r#"rowspacing="20""#), "{out}");
+        assert!(out.contains(r#"columnspacing="20""#), "{out}");
     }
 }

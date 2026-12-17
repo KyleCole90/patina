@@ -1443,6 +1443,7 @@ pub(super) async fn quizzes_show_inner(
         body
     } else {
         render_show_content(ShowContentArgs {
+            locale: shell.locale.as_str(),
         preview,
         master_locked,
         regrade_warning: regrade_warning.as_deref(),
@@ -1664,6 +1665,7 @@ fn render_show_right_side(
 }
 
 struct ShowContentArgs<'a> {
+    locale: &'a str,
     /// `params[:preview]` (with the preview submission loaded)
     preview: bool,
     /// Restricted blueprint child content (`is_locked`, `editing_restricted?`).
@@ -2427,12 +2429,14 @@ fn render_date_td(out: &mut String, raw: Option<WideTime>, display: &str, now: N
 
 fn render_student_details(out: &mut String, a: &ShowContentArgs<'_>) {
     let q = a.quiz;
+    let l = a.locale;
     out.push_str("<base target=\"_top\" />\n<ul id=\"quiz_student_details\">\n");
 
     // Due
-    out.push_str("<li>\n<span class=\"title\">Due</span>\n<span class=\"value\">\n");
+    let lbl_due = html_escape(&crate::i18n::t(l, "quizzes.quizzes.quiz_details.headers.due", "Due", &[]));
+    let _ = write!(out, "<li>\n<span class=\"title\">{lbl_due}</span>\n<span class=\"value\">\n");
     if a.multiple_due_dates_for_student {
-        out.push_str("Multiple Due Dates");
+        out.push_str(&html_escape(&crate::i18n::t(l, "quizzes.quizzes.quiz_details.multiple_due_dates", "Multiple Due Dates", &[])));
     } else if let Some(due_at) = a.eff_due_at {
         let ds = format_quiz_date(due_at, a.now, datetime_string_local);
         let title = format_quiz_date(due_at, a.now, crate::page::dates::title);
@@ -2441,7 +2445,7 @@ fn render_student_details(out: &mut String, a: &ShowContentArgs<'_>) {
             "<span data-tooltip data-html-tooltip-title=\"{title}\">\n{ds}\n</span>"
         );
     } else {
-        out.push_str("No due date");
+        out.push_str(&html_escape(&crate::i18n::t(l, "quizzes.quizzes.quiz_details.no_due_date", "No due date", &[])));
     }
     out.push_str("\n</span>\n</li>\n");
 
@@ -2451,30 +2455,33 @@ fn render_student_details(out: &mut String, a: &ShowContentArgs<'_>) {
     } else {
         ""
     };
+    let lbl_points = html_escape(&crate::i18n::t(l, "quizzes.quizzes.quiz_details.headers.points", "Points", &[]));
     let pts_val = render_score(q.points_possible);
     let _ = write!(
         out,
-        "<li style=\"{pts_style}\">\n<span class=\"title\">Points</span>\n<span class=\"value\">{pts_val}</span>\n</li>\n"
+        "<li style=\"{pts_style}\">\n<span class=\"title\">{lbl_points}</span>\n<span class=\"value\">{pts_val}</span>\n</li>\n"
     );
 
     // Questions
+    let lbl_questions = html_escape(&crate::i18n::t(l, "quizzes.quizzes.quiz_details.headers.questions", "Questions", &[]));
     let q_count = q.question_count.unwrap_or(0);
     let _ = write!(
         out,
-        "<li>\n<span class=\"title\">Questions</span>\n<span class=\"value\">{q_count}</span>\n</li>\n"
+        "<li>\n<span class=\"title\">{lbl_questions}</span>\n<span class=\"value\">{q_count}</span>\n</li>\n"
     );
 
     // Available dates (`shared/_available_dates.html.erb`)
     if (a.eff_lock_at.is_some() || a.eff_unlock_at.is_some()) && !a.in_paced {
-        out.push_str("<li>\n<span class=\"title\">Available</span>\n<span class=\"value\">\n");
+        let lbl_avail = html_escape(&crate::i18n::t(l, "shared.available_dates.available", "Available", &[]));
+        let _ = write!(out, "<li>\n<span class=\"title\">{lbl_avail}</span>\n<span class=\"value\">\n");
         match (a.eff_unlock_at, a.eff_lock_at) {
-            (Some(u), Some(l)) => {
-                let secs = l.seconds_since(u);
+            (Some(u), Some(l_at)) => {
+                let secs = l_at.seconds_since(u);
                 let _ = write!(
                     out,
                     "{} - {}",
                     format_quiz_date(u, a.now, datetime_string_local),
-                    format_quiz_date(l, a.now, datetime_string_local)
+                    format_quiz_date(l_at, a.now, datetime_string_local)
                 );
                 if secs <= 86_400 {
                     let _ = write!(
@@ -2484,11 +2491,15 @@ fn render_student_details(out: &mut String, a: &ShowContentArgs<'_>) {
                     );
                 }
             }
-            (None, Some(l)) => {
-                let _ = write!(out, "until {}", format_quiz_date(l, a.now, datetime_string_local));
+            (None, Some(l_at)) => {
+                let d = format_quiz_date(l_at, a.now, datetime_string_local);
+                let s = crate::i18n::t(l, "shared.available_dates.until_date", "until %{date}", &[("date", &d)]);
+                out.push_str(&s);
             }
             (Some(u), None) => {
-                let _ = write!(out, "after {}", format_quiz_date(u, a.now, datetime_string_local));
+                let d = format_quiz_date(u, a.now, datetime_string_local);
+                let s = crate::i18n::t(l, "shared.available_dates.after_date", "after %{date}", &[("date", &d)]);
+                out.push_str(&s);
             }
             (None, None) => {}
         }
@@ -2496,31 +2507,34 @@ fn render_student_details(out: &mut String, a: &ShowContentArgs<'_>) {
     }
 
     // Time Limit
-    out.push_str("<li>\n<span class=\"title\">Time Limit</span>\n<span class=\"value\">\n");
+    let lbl_tl = html_escape(&crate::i18n::t(l, "quizzes.quizzes.quiz_details.headers.time_limit", "Time Limit", &[]));
+    let _ = write!(out, "<li>\n<span class=\"title\">{lbl_tl}</span>\n<span class=\"value\">\n");
     if let Some(tl) = q.time_limit {
         let total = tl + a.submission.and_then(|s| s.extra_time).unwrap_or(0);
         out.push_str(&time_limit_label(total));
     } else {
-        out.push_str("None");
+        out.push_str(&html_escape(&crate::i18n::t(l, "quizzes.quizzes.quiz_details.none", "None", &[])));
     }
     out.push_str("\n</span>\n</li>\n");
 
     // Allowed Attempts
     if let Some(aa) = q.allowed_attempts {
         if aa != 1 {
-            out.push_str("<li>\n<span class=\"title\">Allowed Attempts</span>\n<span class=\"value\">\n");
+            let lbl_aa = html_escape(&crate::i18n::t(l, "quizzes.quizzes.quiz_details.allowed_attempts", "Allowed Attempts", &[]));
+            let _ = write!(out, "<li>\n<span class=\"title\">{lbl_aa}</span>\n<span class=\"value\">\n");
             if aa > 0 {
                 let extra = a.submission.and_then(|s| s.extra_attempts).unwrap_or(0);
                 let _ = write!(out, "{}", aa + extra);
             } else {
-                out.push_str("Unlimited");
+                out.push_str(&html_escape(&crate::i18n::t(l, "quizzes.quizzes.quiz_details.unlimited", "Unlimited", &[])));
             }
             out.push_str("\n</span>\n</li>\n");
         }
     }
 
     if super::common::requires_lockdown_browser(q.require_lockdown_browser) {
-        out.push_str("<li>\n<span class=\"value\">Requires Respondus LockDown Browser</span>\n</li>\n");
+        let lbl_ldb = html_escape(&crate::i18n::t(l, "quizzes.quizzes.quiz_details.requires_lockdown", "Requires Respondus LockDown Browser", &[]));
+        let _ = write!(out, "<li>\n<span class=\"value\">{lbl_ldb}</span>\n</li>\n");
     }
     out.push_str("</ul>\n");
 
@@ -2529,9 +2543,11 @@ fn render_student_details(out: &mut String, a: &ShowContentArgs<'_>) {
     if show_instructions {
         // `@quiz.description.present?`
         if let Some(desc) = a.description_html.filter(|_| q.description.as_deref().is_some_and(|d| !d.trim().is_empty())) {
+            let lbl_inst = html_escape(&crate::i18n::t(l, "quizzes.quizzes.quiz_details.headers.instructions", "Instructions", &[]));
+            let lbl_aria = html_escape(&crate::i18n::t(l, "quizzes.quizzes.quiz_details.labels.quiz_instructions", "Quiz Instructions", &[]));
             let _ = write!(
                 out,
-                "<h2>Instructions</h2>\n<div class=\"description user_content\" role=\"region\" aria-label=\"Quiz Instructions\">\n{desc}\n</div>\n"
+                "<h2>{lbl_inst}</h2>\n<div class=\"description user_content\" role=\"region\" aria-label=\"{lbl_aria}\">\n{desc}\n</div>\n"
             );
         }
     }

@@ -112,6 +112,9 @@ pub struct Page {
     pub header_title: Option<String>,
     /// `provide :meta_description` (`<meta name="description">` in `_head`).
     pub meta_description: Option<String>,
+    /// Override `shell.locale` when rendering outside `around_action :set_locale`
+    /// (e.g. Rails `rescue_from ActionController::UnknownFormat` renders in `:en`).
+    pub locale_override: Option<&'static str>,
     /// `@allow_robot_indexing` omits the default noindex tag in `_head`.
     pub allow_robot_indexing: bool,
     /// `@include_recaptcha` loads the localized registration script.

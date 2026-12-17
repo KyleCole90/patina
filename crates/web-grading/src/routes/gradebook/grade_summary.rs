@@ -1742,7 +1742,9 @@ async fn handle_grade_summary(
         0.0
     };
 
+    let l = shell.locale.as_str();
     let right_side = render_right_side(
+        l,
         exclude_total,
         rqd,
         grading_standard_enabled,
@@ -1771,6 +1773,7 @@ async fn handle_grade_summary(
     }
 
     let (content, needs_progress_pill) = render_grade_summary_body(
+        l,
         &checkpoints,
         &course,
         &student,
@@ -1822,16 +1825,24 @@ async fn handle_grade_summary(
     if needs_progress_pill {
         js_bundles.push("progress_pill");
     }
-    let mut crumbs = vec![Crumb::link("Grades", format!("/courses/{}/grades", course.id))];
+    let grades_crumb = crate::i18n::t_inferred(l, "Grades", &[]);
+    let mut crumbs = vec![Crumb::link(grades_crumb, format!("/courses/{}/grades", course.id))];
     if !instui_nav {
         crumbs.push(Crumb::link(
             student_name,
             format!("/courses/{}/grades/{}", course.id, student.user_id),
         ));
     }
+    let page_title_prefix = crate::i18n::t(
+        l,
+        "gradebooks.grade_summary.page_title",
+        "Grades for %{student}",
+        &[("student", student_name)],
+    );
+    let page_title = crate::i18n::join_title(l, &[&page_title_prefix, course_name]);
 
     let mut page = ctx.page_k5_mode(&shell, Page {
-        title: Some(format!("Grades for {student_name}: {course_name}")),
+        title: Some(page_title),
         js_bundles,
         css_bundles: vec!["grade_summary"],
         env,
@@ -1970,6 +1981,7 @@ async fn standard_base_scheme_json(
 }
 
 fn render_right_side(
+    l: &str,
     exclude_total: bool,
     rqd: bool,
     grading_standard_enabled: bool,
@@ -1982,13 +1994,23 @@ fn render_right_side(
 ) -> String {
     let mut out = String::from("<div id=\"student-grades-right-content\" style=\"display: none;\">\n");
     if exclude_total {
-        out.push_str(
+        let disabled_msg = html_escape(&crate::i18n::t(
+            l,
+            "gradebooks.grade_summary.labels.final_grade_hidden",
+            "Calculation of totals has been disabled",
+            &[],
+        ));
+        out.push_str(&format!(
             "  <div id=\"student-grades-final\" class=\"student_assignment final_grade\" style=\"font-size: 1.2em;\">\n\
-             Calculation of totals has been disabled\n\
-             </div>\n",
-        );
+             {disabled_msg}\n\
+             </div>\n"
+        ));
     } else {
-        out.push_str("  <div class=\"student_assignment final_grade\">\n    Total:\n");
+        let total_lbl = html_escape(&crate::i18n::before_label(
+            l,
+            &crate::i18n::t(l, "gradebooks.grade_summary.total", "Total", &[]),
+        ));
+        out.push_str(&format!("  <div class=\"student_assignment final_grade\">\n    {total_lbl}\n"));
         if !rqd {
             out.push_str("    <span class=\"grade\"></span>\n");
             if grading_standard_enabled {
@@ -2000,38 +2022,48 @@ fn render_right_side(
         out.push_str("  </div>\n");
     }
     if editable {
-        out.push_str(
+        let show_whatif = html_escape(&crate::i18n::t_inferred(l, "Show Saved \"What-If\" Scores", &[]));
+        let note_official = html_escape(&crate::i18n::t_inferred(l, "*NOTE*: This is NOT your official score.", &[]));
+        let revert_actual = html_escape(&crate::i18n::t_inferred(l, "Revert to Actual Score", &[]));
+        out.push_str(&format!(
             "  <div id=\"student-grades-whatif\" class=\"show_guess_grades student-grades-revert-guess-button\">\n\
-             <button type=\"button\" class=\"btn button-sidebar-wide show_guess_grades_link\"> <i class=\"icon-check-plus\"></i> Show Saved &quot;What-If&quot; Scores</button>\n\
+             <button type=\"button\" class=\"btn button-sidebar-wide show_guess_grades_link\"> <i class=\"icon-check-plus\"></i> {show_whatif}</button>\n\
              </div>\n\
              <div id=\"student-grades-revert\" class=\"revert_all_scores student-grades-revert-guess-button\">\n\
-             *NOTE*: This is NOT your official score.<br/>\n\
-             <button href=\"#\" id=\"revert-all-to-actual-score\" class=\"btn revert_all_scores_link\"><i class=\"icon-reply-2\"></i> Revert to Actual Score</button>\n\
-             </div>\n",
-        );
+             {note_official}<br/>\n\
+             <button href=\"#\" id=\"revert-all-to-actual-score\" class=\"btn revert_all_scores_link\"><i class=\"icon-reply-2\"></i> {revert_actual}</button>\n\
+             </div>\n"
+        ));
     }
-    out.push_str(
+    let show_all = html_escape(&crate::i18n::t_inferred(l, "Show All Details", &[]));
+    out.push_str(&format!(
         "  <div id=\"student-grades-show-all\" class=\"show_all_details\">\n\
-         <button type=\"button\" class=\"Button\" id=\"show_all_details_button\">Show All Details</button>\n\
+         <button type=\"button\" class=\"Button\" id=\"show_all_details_button\">{show_all}</button>\n\
          </div>\n\
-         <div id=\"assignments-not-weighted\">\n",
-    );
+         <div id=\"assignments-not-weighted\">\n"
+    ));
     if aggregate_by_gp {
-        out.push_str(
-            "<div aria-label=\"Grading Period Weights\">\n\
-             <h2>Grading periods are weighted</h2>\n\
+        let gp_weights_aria = html_escape(&crate::i18n::t_inferred(l, "Grading Period Weights", &[]));
+        let gp_weighted_h2 = html_escape(&crate::i18n::t_inferred(l, "Grading periods are weighted", &[]));
+        let gp_col = html_escape(&crate::i18n::t_inferred(l, "Grading Period", &[]));
+        let wt_col = html_escape(&crate::i18n::t_inferred(l, "Weight", &[]));
+        let no_gp = html_escape(&crate::i18n::t_inferred(l, "No Grading Periods Set Up", &[]));
+        out.push_str(&format!(
+            "<div aria-label=\"{gp_weights_aria}\">\n\
+             <h2>{gp_weighted_h2}</h2>\n\
              <table class=\"summary\">\n\
-             <thead><tr><th scope='col'>Grading Period</th><th scope='col'>Weight</th></tr></thead>\n\
-             <tbody>\n",
-        );
+             <thead><tr><th scope='col'>{gp_col}</th><th scope='col'>{wt_col}</th></tr></thead>\n\
+             <tbody>\n"
+        ));
         if gp_rows.is_empty() {
-            out.push_str("<tr><th scope='row' colspan=\"2\">No Grading Periods Set Up</th></tr>\n");
+            out.push_str(&format!("<tr><th scope='row' colspan=\"2\">{no_gp}</th></tr>\n"));
         } else {
+            let none_lbl = html_escape(&crate::i18n::t(l, "courses.sidebar_periods_weighting.none", "none", &[]));
             for p in gp_rows {
-                let pname = html_escape(p.title.as_deref().unwrap_or("Grading Period"));
+                let pname = p.title.as_deref().map(html_escape).unwrap_or_else(|| gp_col.clone());
                 let w_str = match p.weight {
                     Some(w) => ruby_pct(w),
-                    None => "none".to_string(),
+                    None => none_lbl.clone(),
                 };
                 out.push_str(&format!(
                     "<tr><th scope='row'>{pname}</th><td>{w_str}</td></tr>\n"
@@ -2040,57 +2072,85 @@ fn render_right_side(
         }
         out.push_str("</tbody></table>\n</div>\n");
     } else {
-        out.push_str("<div aria-label=\"Assignment Weights\">\n");
+        let aw_aria = html_escape(&crate::i18n::t_inferred(l, "Assignment Weights", &[]));
+        out.push_str(&format!("<div aria-label=\"{aw_aria}\">\n"));
         if is_weighted {
-            out.push_str(
-                "<h2>Assignments are weighted by group:</h2>\n\
+            let weighted_h2 = html_escape(&crate::i18n::before_label(
+                l,
+                &crate::i18n::t(l, "courses.sidebar_weighting.assignments_weighting", "Assignments are weighted by group", &[]),
+            ));
+            let grp_col = html_escape(&crate::i18n::t(l, "courses.sidebar_weighting.headings.group", "Group", &[]));
+            let wt_col = html_escape(&crate::i18n::t(l, "courses.sidebar_weighting.headings.weight", "Weight", &[]));
+            let no_grps = html_escape(&crate::i18n::t(l, "courses.sidebar_weighting.no_groups", "No Groups Set Up", &[]));
+            let def_grp = html_escape(&crate::i18n::t(l, "courses.sidebar_weighting.default_name", "Group", &[]));
+            let none_lbl = html_escape(&crate::i18n::t(l, "courses.sidebar_weighting.none", "None", &[]));
+            let total_col = html_escape(&crate::i18n::t(l, "courses.sidebar_weighting.headings.total", "Total", &[]));
+            out.push_str(&format!(
+                "<h2>{weighted_h2}</h2>\n\
                  <table class=\"summary\">\n\
-                 <thead><tr><th scope='col'>Group</th><th scope='col'>Weight</th></tr></thead>\n\
-                 <tbody>\n",
-            );
+                 <thead><tr><th scope='col'>{grp_col}</th><th scope='col'>{wt_col}</th></tr></thead>\n\
+                 <tbody>\n"
+            ));
             if groups.is_empty() {
-                out.push_str("<tr><th scope='row' colspan=\"2\">No Groups Set Up</th></tr>\n");
+                out.push_str(&format!("<tr><th scope='row' colspan=\"2\">{no_grps}</th></tr>\n"));
             } else {
                 let mut tally = 0.0_f64;
                 for g in groups {
-                    let gname = html_escape(g.name.as_deref().unwrap_or("Group"));
+                    let gname = g.name.as_deref().map(html_escape).unwrap_or_else(|| def_grp.clone());
                     let w_str = match g.group_weight {
                         Some(w) => {
                             tally += w;
                             ruby_pct(w)
                         }
-                        None => "None".to_string(),
+                        None => none_lbl.clone(),
                     };
                     out.push_str(&format!(
                         "<tr><th scope='row'>{gname}</th><td>{w_str}</td></tr>\n"
                     ));
                 }
                 out.push_str(&format!(
-                    "<tr style=\"font-weight: bold;\"><th scope='row'>Total</th><td>{}</td></tr>\n",
+                    "<tr style=\"font-weight: bold;\"><th scope='row'>{total_col}</th><td>{}</td></tr>\n",
                     ruby_pct(tally)
                 ));
             }
             out.push_str("</tbody></table>\n");
         } else {
-            out.push_str("<h2>Course assignments are not weighted.</h2>\n");
+            let not_w = html_escape(&crate::i18n::t(
+                l,
+                "courses.sidebar_weighting.not_weighted",
+                "Course assignments are not weighted.",
+                &[],
+            ));
+            out.push_str(&format!("<h2>{not_w}</h2>\n"));
         }
         out.push_str("</div>\n");
     }
     if !no_calculations {
-        out.push_str(
+        let only_graded = html_escape(&crate::i18n::t(
+            l,
+            "gradebooks.grade_summary.labels.only_graded",
+            "Calculate based only on graded assignments",
+            &[],
+        ));
+        out.push_str(&format!(
             "<div id=\"only_consider_graded_assignments_wrapper\" class=\"ic-Form-control ic-Form-control--checkbox\">\n\
              <input type=\"checkbox\" id=\"only_consider_graded_assignments\" checked=\"true\"/>\n\
-             <label class=\"ic-Label\" for=\"only_consider_graded_assignments\">Calculate based only on graded assignments</label>\n\
-             </div>\n",
-        );
+             <label class=\"ic-Label\" for=\"only_consider_graded_assignments\">{only_graded}</label>\n\
+             </div>\n"
+        ));
     }
     out.push_str("</div>\n");
     if editable && !rqd {
-        out.push_str(
+        let whatif_instructions = html_escape(&crate::i18n::t_inferred(
+            l,
+            "You can view your grades based on What-If scores so that you know how grades will be affected by upcoming or resubmitted assignments. You can test scores for an assignment that already includes a score, or an assignment that has yet to be graded.",
+            &[],
+        ));
+        out.push_str(&format!(
             "<div id=\"whatif-score-description\">\n\
-             You can view your grades based on What-If scores so that you know how grades will be affected by upcoming or resubmitted assignments. You can test scores for an assignment that already includes a score, or an assignment that has yet to be graded.\n\
-             </div>\n",
-        );
+             {whatif_instructions}\n\
+             </div>\n"
+        ));
     }
     out.push_str("</div>");
     out
@@ -2190,6 +2250,7 @@ struct Checkpoints {
 }
 
 fn render_grade_summary_body(
+    l: &str,
     checkpoints: &Checkpoints,
     course: &CourseRow,
     student: &GradeSummaryStudentRow,
@@ -2236,7 +2297,7 @@ fn render_grade_summary_body(
     enhanced_stats: bool,
     stats_visible_to_all: bool,
 ) -> (String, bool) {
-    let student_name_esc = html_escape(student.user_name.as_deref().unwrap_or(""));
+    let student_name_raw = student.user_name.as_deref().unwrap_or("");
     let cid = course.id;
     let sid = student.user_id;
     let mut out = String::with_capacity(8192);
@@ -2244,40 +2305,58 @@ fn render_grade_summary_body(
     out.push_str("<div id=\"print-grades-container\" class=\"ic-Action-header\" style=\"margin-bottom: 2.25rem\">\n");
     out.push_str("  <div class=\"ic-Action-header__Primary\">\n");
     if instui_nav {
-        out.push_str("    <h1 class=\"ic-Action-header__Heading ic-Action-header-title\">\n      Grades\n    </h1>\n");
+        let grades_h1 = html_escape(&crate::i18n::t_inferred(l, "Grades", &[]));
+        out.push_str(&format!("    <h1 class=\"ic-Action-header__Heading ic-Action-header-title\">\n      {grades_h1}\n    </h1>\n"));
     } else {
+        let grades_for_h1 = html_escape(&crate::i18n::t_inferred(l, "Grades for %{student}", &[("student", student_name_raw)]));
         out.push_str(&format!(
-            "    <h1 class=\"ic-Action-header__Heading\">\n      Grades for {student_name_esc}\n    </h1>\n"
+            "    <h1 class=\"ic-Action-header__Heading\">\n      {grades_for_h1}\n    </h1>\n"
         ));
     }
     if !use_responsive {
         out.push_str("    <div class=\"col-xs-6\" ></div>\n");
     }
+    let print_grades = html_escape(&crate::i18n::t_inferred(l, "Print Grades", &[]));
     out.push_str("  </div>\n");
-    out.push_str(
+    out.push_str(&format!(
         "  <div id=\"print-grades-button-container\" class=\"ic-Action-header__Secondary\">\n\
-         <a role=\"button\" id=\"print-grades-button\" class=\"Button print-grades icon-printer\" href=\"javascript:window.print()\">\n  Print Grades\n</a>\n\
+         <a role=\"button\" id=\"print-grades-button\" class=\"Button print-grades icon-printer\" href=\"javascript:window.print()\">\n  {print_grades}\n</a>\n\
          </div>\n\
          <div id=\"ClearBadgeCountsButton\" class=\"ic-Action-header__Secondary\"></div>\n\
          </div>\n\
-         <div id=\"GradeSummarySelectMenuGroup\"></div>\n",
-    );
+         <div id=\"GradeSummarySelectMenuGroup\"></div>\n"
+    ));
     if student_og_enabled {
-        out.push_str(
+        let asgs_tab = html_escape(&crate::i18n::t(l, "gradebooks.grade_summary.assignments", "Assignments", &[]));
+        let lm_tab = html_escape(&crate::i18n::t(l, "gradebooks.grade_summary.learning_outcomes", "Learning Mastery", &[]));
+        let col_t = html_escape(&crate::i18n::t(l, "gradebooks.grade_summary.collapse_title", "Collapse", &[]));
+        let col_sr = html_escape(&crate::i18n::t(l, "gradebooks.grade_summary.collapse", "Collapse all learning mastery outcome groups.", &[]));
+        let exp_t = html_escape(&crate::i18n::t(l, "gradebooks.grade_summary.expand_title", "Expand", &[]));
+        let exp_sr = html_escape(&crate::i18n::t(l, "gradebooks.grade_summary.expand", "Expand all learning mastery outcome groups.", &[]));
+        out.push_str(&format!(
             "<ul id=\"navpills\">\n\
-             <li><a href=\"#assignments\">Assignments</a></li>\n\
-             <li><a href=\"#outcomes\">Learning Mastery</a></li>\n\
+             <li><a href=\"#assignments\">{asgs_tab}</a></li>\n\
+             <li><a href=\"#outcomes\">{lm_tab}</a></li>\n\
              </ul>\n\
              <div class=\"outcome-toggles\">\n\
-             <a class=\"btn btn-small icon-collapse\" title=\"Collapse\" disabled='disabled' aria-disabled='true' aria-controls='groups' href=\"#\"><span class=\"screenreader-only\">Collapse all learning mastery outcome groups.</span></a>\n\
-             <a class=\"btn btn-small icon-expand\" title=\"Expand\" aria-controls='groups' aria-disabled='false' href=\"#\"><span class=\"screenreader-only\">Expand all learning mastery outcome groups.</span></a>\n\
+             <a class=\"btn btn-small icon-collapse\" title=\"{col_t}\" disabled='disabled' aria-disabled='true' aria-controls='groups' href=\"#\"><span class=\"screenreader-only\">{col_sr}</span></a>\n\
+             <a class=\"btn btn-small icon-expand\" title=\"{exp_t}\" aria-controls='groups' aria-disabled='false' href=\"#\"><span class=\"screenreader-only\">{exp_sr}</span></a>\n\
              </div>\n\
              <div id=\"outcomes\"></div>\n\
-             <div id=\"outcome-detail-view-mount-point\"></div>\n",
-        );
+             <div id=\"outcome-detail-view-mount-point\"></div>\n"
+        ));
     }
 
     let mut needs_progress_pill = false;
+    let hidden_text_owned = html_escape(&crate::i18n::t_inferred(l, "Instructor has not posted this grade", &[]));
+    let hidden_text = hidden_text_owned.as_str();
+    let click_to_change = html_escape(&crate::i18n::t(
+        l,
+        "gradebooks.grade_summary.click_to_change",
+        "Click to test a different score",
+        &[],
+    ));
+    let total_label = html_escape(&crate::i18n::t(l, "gradebooks.grade_summary.total", "Total", &[]));
     out.push_str("<div id=\"assignments\">\n");
     if summary_upgrade || rqd {
         out.push_str("  <div id=\"grade-summary-react\"></div>\n");
@@ -2293,25 +2372,41 @@ fn render_grade_summary_body(
                 .iter()
                 .any(|ea| ea.row.suppress_assignment.unwrap_or(false))
         {
-            out.push_str("<p data-testid=\"suppressed-assignment-notification\">* Some items are hidden from grades view. For more information, contact your teacher.</p>\n");
+            let sup_msg = html_escape(&crate::i18n::t_inferred(
+                l,
+                "* Some items are hidden from grades view. For more information, contact your teacher.",
+                &[],
+            ));
+            out.push_str(&format!("<p data-testid=\"suppressed-assignment-notification\">{sup_msg}</p>\n"));
         }
         if editable && !rqd {
-            out.push_str("<caption class=\"screenreader-only\">You can view your grades based on What-If scores so that you know how grades will be affected by upcoming or resubmitted assignments. You can test scores for an assignment that already includes a score, or an assignment that has yet to be graded.</caption>\n");
+            let whatif_instructions = html_escape(&crate::i18n::t_inferred(
+                l,
+                "You can view your grades based on What-If scores so that you know how grades will be affected by upcoming or resubmitted assignments. You can test scores for an assignment that already includes a score, or an assignment that has yet to be graded.",
+                &[],
+            ));
+            out.push_str(&format!("<caption class=\"screenreader-only\">{whatif_instructions}</caption>\n"));
         }
-        out.push_str(
+        let th_name = html_escape(&crate::i18n::t(l, "gradebooks.grade_summary.headers.name", "Name", &[]));
+        let th_due = html_escape(&crate::i18n::t(l, "gradebooks.grade_summary.headers.due", "Due", &[]));
+        let th_submitted = html_escape(&crate::i18n::t(l, "gradebooks.grade_summary.headers.submitted", "Submitted", &[]));
+        let th_status = html_escape(&crate::i18n::t_inferred(l, "Status", &[]));
+        let th_score = html_escape(&crate::i18n::t(l, "gradebooks.grade_summary.headers.score", "Score", &[]));
+        let th_details = html_escape(&crate::i18n::t(l, "gradebooks.grade_summary.headers.details", "Details", &[]));
+        let th_progress = html_escape(&crate::i18n::t(l, "gradebooks.grade_summary.headers.submission_progress_status", "Submission Progress Status", &[]));
+        out.push_str(&format!(
             "<thead>\n<tr>\n\
-             <th scope=\"col\">Name</th>\n\
-             <th scope=\"col\">Due</th>\n\
-             <th scope=\"col\">Submitted</th>\n\
-             <th scope=\"col\" class=\"status\">Status</th>\n\
-             <th scope=\"col\" class=\"assignment_score\">Score</th>\n\
+             <th scope=\"col\">{th_name}</th>\n\
+             <th scope=\"col\">{th_due}</th>\n\
+             <th scope=\"col\">{th_submitted}</th>\n\
+             <th scope=\"col\" class=\"status\">{th_status}</th>\n\
+             <th scope=\"col\" class=\"assignment_score\">{th_score}</th>\n\
              <th scope=\"col\" id=\"asset_processors_header\"> <!-- React content --></th>\n\
-             <th scope=\"col\"><span class=\"screenreader-only\">Details</span></th>\n\
-             <th scope=\"col\"><span class=\"screenreader-only\">Submission Progress Status</span></th>\n\
-             </tr>\n</thead>\n",
-        );
+             <th scope=\"col\"><span class=\"screenreader-only\">{th_details}</span></th>\n\
+             <th scope=\"col\"><span class=\"screenreader-only\">{th_progress}</span></th>\n\
+             </tr>\n</thead>\n"
+        ));
 
-        let hidden_text = "Instructor has not posted this grade";
         let student_view = !can_manage_grades;
         let fake_student = student.enrollment_type == "StudentViewEnrollment";
 
@@ -2443,9 +2538,9 @@ fn render_grade_summary_body(
             // Score cell
             let unchangeable = !editable;
             let td_title = if unchangeable {
-                " title=\"\""
+                " title=\"\"".to_string()
             } else {
-                " title=\"Click to test a different score\""
+                format!(" title=\"{click_to_change}\"")
             };
             let tabindex = if unchangeable { "" } else { " tabindex=\"0\"" };
             let gtype = a.grading_type.as_deref().unwrap_or("points");
@@ -2489,7 +2584,7 @@ fn render_grade_summary_body(
                 let teaser = if hide || sub.is_some_and(|s| s.workflow_state == "pending_review") {
                     hidden_text
                 } else {
-                    "Click to test a different score"
+                    click_to_change.as_str()
                 };
                 out.push_str(&format!("<span class=\"tooltip_text score_teaser\">\n  {teaser}\n</span>\n"));
             }
@@ -2497,7 +2592,7 @@ fn render_grade_summary_body(
             if hide {
                 out.push_str(&format!("<i class=\"icon-off\" title=\"{hidden_text}\"></i>\n"));
             } else {
-                let sr_click = if unchangeable { "" } else { "Click to test a different score" };
+                let sr_click = if unchangeable { "" } else { click_to_change.as_str() };
                 out.push_str(&format!(
                     "<span class=\"screenreader-only\" role=\"button\">\n  {sr_click}\n</span>\n"
                 ));
@@ -2588,11 +2683,13 @@ fn render_grade_summary_body(
             } else {
                 "aria-hidden='true' role='presentation' tabindex='-1' style='visibility: hidden;'"
             };
-            let cmt_count_text = if sub_comments.len() == 1 {
-                "1 comment".to_string()
-            } else {
-                format!("{} comments", sub_comments.len())
-            };
+            let cmt_count_text = html_escape(&crate::i18n::t_count_inferred(
+                l,
+                "1 comment",
+                "%{count} comments",
+                sub_comments.len() as i64,
+                &[],
+            ));
             let cmt_count_span = if sub.is_some() {
                 sub_comments.len().to_string()
             } else {
@@ -2653,15 +2750,20 @@ fn render_grade_summary_body(
                 String::new()
             };
 
+            let lbl_omit = html_escape(&crate::i18n::t_inferred(l, "This assignment does not count toward the final grade.", &[]));
+            let lbl_grade_info = html_escape(&crate::i18n::t_inferred(l, "Grade Info", &[]));
+            let lbl_scoring = html_escape(&crate::i18n::t_inferred(l, "See scoring details", &[]));
+            let lbl_rubric = html_escape(&crate::i18n::t_inferred(l, "See rubric results", &[]));
+            let lbl_comments = html_escape(&crate::i18n::t_inferred(l, "Read comments", &[]));
             out.push_str(&format!(
                 "<td class=\"details\">\n\
-                 <a href=\"#\" class=\"toggle_final_grade_info tooltip\" aria-label=\"This assignment does not count toward the final grade.\" {omit_attrs} >\n\
-                 <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text\">Grade Info</span>\n</span>\n<i class=\"icon-warning standalone-icon\"></i>\n</a>\n\
-                 <a href=\"#\" class=\"toggle_score_details_link tooltip\" aria-label=\"See scoring details\" {score_attrs} >\n\
-                 <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text\">See scoring details</span>\n</span>\n<i class=\"icon-check-plus standalone-icon\"></i>\n</a>\n\
-                 <a href=\"#\" role=\"button\" class=\"toggle_rubric_assessments_link tooltip\" aria-label=\"See rubric results\" aria-expanded='false' aria-controls=\"rubric_{}\" tabindex='0' style=\"{rubric_link_style}\">\n\
-                 <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text\">See rubric results</span>\n</span>\n<i class=\"icon-rubric\"></i>\n{rubric_unread_dot}</a>\n\
-                 <a href=\"#\" id=\"assignment_comment_{}\" class=\"toggle_comments_link tooltip\" aria-label=\"Read comments\" aria-haspopup=\"true\" aria-describedby=\"comment_count_for_assignment_{}\" {cmt_attrs} >\n\
+                 <a href=\"#\" class=\"toggle_final_grade_info tooltip\" aria-label=\"{lbl_omit}\" {omit_attrs} >\n\
+                 <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text\">{lbl_grade_info}</span>\n</span>\n<i class=\"icon-warning standalone-icon\"></i>\n</a>\n\
+                 <a href=\"#\" class=\"toggle_score_details_link tooltip\" aria-label=\"{lbl_scoring}\" {score_attrs} >\n\
+                 <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text\">{lbl_scoring}</span>\n</span>\n<i class=\"icon-check-plus standalone-icon\"></i>\n</a>\n\
+                 <a href=\"#\" role=\"button\" class=\"toggle_rubric_assessments_link tooltip\" aria-label=\"{lbl_rubric}\" aria-expanded='false' aria-controls=\"rubric_{}\" tabindex='0' style=\"{rubric_link_style}\">\n\
+                 <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text\">{lbl_rubric}</span>\n</span>\n<i class=\"icon-rubric\"></i>\n{rubric_unread_dot}</a>\n\
+                 <a href=\"#\" id=\"assignment_comment_{}\" class=\"toggle_comments_link tooltip\" aria-label=\"{lbl_comments}\" aria-haspopup=\"true\" aria-describedby=\"comment_count_for_assignment_{}\" {cmt_attrs} >\n\
                  <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text\" id=\"comment_count_for_assignment_{}\">\n  {cmt_count_text}\n</span>\n</span>\n<i class=\"icon-discussion standalone-icon\"></i>\n<span class=\"comment_count\">\n  {cmt_count_span}\n</span>\n{comment_unread_dot}</a>\n\
                  {plagiarism_html}</td>\n<td></td>\n</tr>\n",
                 a.id, a.id, a.id, a.id
@@ -2840,9 +2942,16 @@ fn render_grade_summary_body(
         // OR assignment group totals + final-grade total
         if aggregate_by_gp {
             for p in gp_rows {
+                needs_progress_pill = true;
                 let pname = html_escape(p.title.as_deref().unwrap_or(""));
                 let pw_str = p.weight.map(ruby_float_to_s).unwrap_or_default();
-                let pp_label = format!("{} of Final", ruby_pct(p.weight.unwrap_or(0.0)));
+                let pct = ruby_pct(p.weight.unwrap_or(0.0));
+                let pp_label = html_escape(&crate::i18n::t(
+                    l,
+                    "gradebooks.grade_summary.group_weight_of_final",
+                    "%{weight} of Final",
+                    &[("weight", &pct)],
+                ));
                 out.push_str(&format!(
                     "<tr class=\"student_assignment hard_coded group_total\" data-muted=\"true\" data-pending_quiz=\"false\" id=\"submission_period-{}\" >\n\
                      <th class=\"title\" scope=\"row\">\n  {pname}\n</th>\n\
@@ -2852,8 +2961,8 @@ fn render_grade_summary_body(
                      <span class=\"assignment_presenter_for_submission\" style=\"display: none;\"></span>\n\
                      <span class=\"react_pill_container\"></span>\n\
                      <span class=\"tooltip\">\n<span class=\"grade\" >\n\
-                     <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text score_teaser\">\n  Instructor has not posted this grade\n</span>\n</span>\n\
-                     <i class=\"icon-off\" title=\"Instructor has not posted this grade\"></i>\n\
+                     <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text score_teaser\">\n  {hidden_text}\n</span>\n</span>\n\
+                     <i class=\"icon-off\" title=\"{hidden_text}\"></i>\n\
                      </span>\n</span>\n\
                      <div style=\"display: none;\">\n\
                      <!-- Store the original points so we don't need to parse and guess at locale -->\n\
@@ -2881,11 +2990,18 @@ fn render_grade_summary_body(
             }
         } else {
             for g in groups {
+                needs_progress_pill = true;
                 let gname = html_escape(g.name.as_deref().unwrap_or(""));
                 let gw_str = g.group_weight.map(ruby_float_to_s).unwrap_or_default();
                 let rules_esc = html_escape(g.rules.as_deref().unwrap_or(""));
                 let pp_label = if is_weighted {
-                    format!("{} of Final", ruby_pct(g.group_weight.unwrap_or(0.0)))
+                    let pct = ruby_pct(g.group_weight.unwrap_or(0.0));
+                    html_escape(&crate::i18n::t(
+                        l,
+                        "gradebooks.grade_summary.group_weight_of_final",
+                        "%{weight} of Final",
+                        &[("weight", &pct)],
+                    ))
                 } else {
                     String::new()
                 };
@@ -2898,8 +3014,8 @@ fn render_grade_summary_body(
                      <span class=\"assignment_presenter_for_submission\" style=\"display: none;\"></span>\n\
                      <span class=\"react_pill_container\"></span>\n\
                      <span class=\"tooltip\">\n<span class=\"grade\" >\n\
-                     <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text score_teaser\">\n  Instructor has not posted this grade\n</span>\n</span>\n\
-                     <i class=\"icon-off\" title=\"Instructor has not posted this grade\"></i>\n\
+                     <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text score_teaser\">\n  {hidden_text}\n</span>\n</span>\n\
+                     <i class=\"icon-off\" title=\"{hidden_text}\"></i>\n\
                      </span>\n</span>\n\
                      <div style=\"display: none;\">\n\
                      <!-- Store the original points so we don't need to parse and guess at locale -->\n\
@@ -2928,17 +3044,18 @@ fn render_grade_summary_body(
         }
 
         if !exclude_total {
-            out.push_str(
+            needs_progress_pill = true;
+            out.push_str(&format!(
                 "<tr class=\"student_assignment hard_coded final_grade\" data-muted=\"true\" data-pending_quiz=\"false\" id=\"submission_final-grade\" >\n\
-                 <th class=\"title\" scope=\"row\">\n  Total\n</th>\n\
+                 <th class=\"title\" scope=\"row\">\n  {total_label}\n</th>\n\
                  <td class=\"due\">\n</td>\n<td class=\"submitted\">\n</td>\n<td class=\"status\" scope=\"row\">\n</td>\n\
                  <td class=\"assignment_score\" title=\"\">\n\
                  <div style=\"position: relative; height: 100%;\" class=\"score_holder\">\n\
                  <span class=\"assignment_presenter_for_submission\" style=\"display: none;\"></span>\n\
                  <span class=\"react_pill_container\"></span>\n\
                  <span class=\"tooltip\">\n<span class=\"grade\" >\n\
-                 <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text score_teaser\">\n  Instructor has not posted this grade\n</span>\n</span>\n\
-                 <i class=\"icon-off\" title=\"Instructor has not posted this grade\"></i>\n\
+                 <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text score_teaser\">\n  {hidden_text}\n</span>\n</span>\n\
+                 <i class=\"icon-off\" title=\"{hidden_text}\"></i>\n\
                  </span>\n</span>\n\
                  <div style=\"display: none;\">\n\
                  <!-- Store the original points so we don't need to parse and guess at locale -->\n\
@@ -2955,13 +3072,13 @@ fn render_grade_summary_body(
                  <span class=\"group_weight\"></span>\n\
                  <span class=\"rules\"></span>\n\
                  </div>\n</div>\n</td>\n\
-                 <td class=\"asset_processors_cell\" data-assignment-id=\"final-grade\" data-submission-id=\"\" data-assignment-name=\"Total\"></td>\n\
+                 <td class=\"asset_processors_cell\" data-assignment-id=\"final-grade\" data-submission-id=\"\" data-assignment-name=\"{total_label}\"></td>\n\
                  <td class=\"details\">\n<span class=\"possible points_possible\"></span>\n</td>\n<td></td>\n\
                  </tr>\n\
                  <tr id=\"final_grade_info_final-grade\" class=\"comments \" style=\"display: none;\">\n</tr>\n\
                  <tr id=\"grade_info_final-grade\" class=\"comments grade_details \" style=\"display: none;\">\n</td>\n</tr>\n\
-                 <tr id=\"rubric_final-grade\" class=\"rubric_assessments \" style=\"display: none;\">\n</tr>\n",
-            );
+                 <tr id=\"rubric_final-grade\" class=\"rubric_assessments \" style=\"display: none;\">\n</tr>\n"
+            ));
         }
         out.push_str("</table>\n");
     }
@@ -2975,11 +3092,13 @@ fn render_grade_summary_body(
     } else {
         "0".to_string()
     };
+    let enter_score_title = html_escape(&crate::i18n::t(l, "gradebooks.grade_summary.titles.enter_score", "Enter a score to test", &[]));
+    let revert_score_title = html_escape(&crate::i18n::t(l, "gradebooks.grade_summary.titles.revert_score", "Revert to original score", &[]));
     out.push_str(&format!(
         "<div id=\"total_groups_weight\" style=\"display: none;\">{tw_str}</div>\n\
          {RUBRIC_CRITERION_DIALOG}\n\
-         <input type=\"text\" style=\"width: 40px; display: none;\" id=\"grade_entry\" title=\"Enter a score to test\"/>\n\
-         <a href=\"#\" id=\"revert_score_template\" class=\"revert_score_link\" title=\"Revert to original score\"><i class=\"icon-reply-2\"></i></a>\n\
+         <input type=\"text\" style=\"width: 40px; display: none;\" id=\"grade_entry\" title=\"{enter_score_title}\"/>\n\
+         <a href=\"#\" id=\"revert_score_template\" class=\"revert_score_link\" title=\"{revert_score_title}\"><i class=\"icon-reply-2\"></i></a>\n\
          <a href=\"/courses/{cid}/assignments/%7B%7B%20assignment_id%20%7D%7D/submissions/{sid}\" class=\"update_submission_url\" style=\"display: none;\">&nbsp;</a>\n\
          </div>"
     ));

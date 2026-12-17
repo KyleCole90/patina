@@ -764,10 +764,11 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         if let Some(ctx_tz) = js_env.get("CONTEXT_TIMEZONE").and_then(Value::as_str) {
             head_scripts.push(a.path_to_asset(&format!("timezone/{ctx_tz}.js")));
         }
-        let bigeasy = crate::i18n::bigeasy_locale(&shell.locale);
+        let effective_locale = page.locale_override.unwrap_or(shell.locale.as_str());
+        let bigeasy = crate::i18n::bigeasy_locale(effective_locale);
         head_scripts.push(a.path_to_asset(&format!("timezone/{bigeasy}.js")));
         // `include_head_js`: the moment locale's chunks, unless English
-        let moment = crate::i18n::moment_locale(&shell.locale);
+        let moment = crate::i18n::moment_locale(effective_locale);
         if moment != "en" {
             head_scripts.extend(a.scripts_for(&format!("moment/locale/{moment}")));
         }
@@ -855,7 +856,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let mut seen = std::collections::HashSet::new();
     body.retain(|c| seen.insert(c.clone()));
 
-    let locale = shell.locale.as_str();
+    let locale = page.locale_override.unwrap_or(shell.locale.as_str());
     let tabs: Vec<Tpl> = page
         .tabs
         .iter()

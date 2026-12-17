@@ -1397,6 +1397,9 @@ async fn download(ctx: &crate::ctx::Ctx, service: &str, url: &str) -> Result<Str
 }
 
 const UK_FEDERATION: &str = "http://ukfederation.org.uk";
+const UK_FEDERATION_DEFAULT_URL: &str = "http://metadata.ukfederation.org.uk/ukfederation-metadata.xml";
+const INCOMMON_URN: &str = "urn:mace:incommon";
+const INCOMMON_DEFAULT_URL: &str = "https://mdq.incommon.org/";
 
 /// Bulk federation data is trusted only after verifying the whole
 /// EntitiesDescriptor against the configured pin and its expiration.
@@ -1407,8 +1410,13 @@ pub fn verify_federation(ctx: &crate::ctx::Ctx, xml: &str) -> Result<(), String>
         return Err("Expected a group of entities".into());
     }
     let until = group.attribute("validUntil").unwrap_or_default();
-    if !chrono::DateTime::parse_from_rfc3339(until).is_ok_and(|date| date.timestamp() > ctx.clock.now().timestamp()) {
-        return Err(format!("Problem with validUntil: {until}"));
+    match chrono::DateTime::parse_from_rfc3339(until) {
+        Ok(date) if date.timestamp() > ctx.clock.now().timestamp() => {}
+        Ok(date) => {
+            let formatted = date.with_timezone(&chrono::Utc).format("%Y-%m-%d %H:%M:%S UTC");
+            return Err(format!("Problem with validUntil: {formatted}"));
+        }
+        Err(_) => return Err(format!("Problem with validUntil: {until}")),
     }
     if !canvas_xmlsec::slo::signed(xml) {
         return Err("Not signed!".into());
@@ -1422,6 +1430,117 @@ pub fn verify_federation(ctx: &crate::ctx::Ctx, xml: &str) -> Result<(), String>
     Ok(())
 }
 
+/// `AuthenticationProvider::SAML::Federation.metadata` / `refresh_if_necessary`
+/// for UKFederation: reads/writes Zlib-deflated `ukfederation_metadata` and
+/// ETag `auth_provider_refresh_<md5(endpoint)>_etag` in Redis.
+pub async fn fetch_ukfederation_xml(
+    test_mode: bool,
+    endpoint: &str,
+    use_cached_on_304: bool,
+) -> Result<Option<String>, String> {
+    use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
+    use std::io::{Read, Write};
+
+    let mut redis = super::redis_client::RedisClient::connect(test_mode).ok();
+    let existing = if use_cached_on_304 {
+        redis.as_mut()
+            .and_then(|r| r.get_bytes("ukfederation_metadata").ok().flatten())
+            .and_then(|raw| {
+                let mut dec = ZlibDecoder::new(raw.as_slice());
+                let mut s = String::new();
+                dec.read_to_string(&mut s).ok().map(|_| s)
+            })
+    } else {
+        None
+    };
+    let force_fetch = use_cached_on_304 && existing.is_none();
+    let etag_key = format!(
+        "auth_provider_refresh_{}_etag",
+        crate::routes::migrations::md5_hex(endpoint.as_bytes()),
+    );
+    let etag = if !force_fetch {
+        redis.as_mut().and_then(|r| r.get(&etag_key).ok().flatten())
+    } else {
+        None
+    };
+    let headers: Vec<_> = etag
+        .as_deref()
+        .filter(|v| !v.chars().any(char::is_control))
+        .map(|v| ("If-None-Match", v))
+        .into_iter()
+        .collect();
+    let response = crate::canvas_http::request_checked("GET", endpoint, &headers, &[], test_mode)
+        .await
+        .map_err(|e| crate::canvas_http::ruby_error(&e, endpoint).1)?;
+    if response.status == 304 {
+        return Ok(existing);
+    }
+    if !(200..300).contains(&response.status) {
+        let reason = StatusCode::from_u16(response.status)
+            .ok()
+            .and_then(|s| s.canonical_reason())
+            .unwrap_or("");
+        return Err(format!("{} \"{reason}\"", response.status));
+    }
+    let etag = response.header("etag").map(str::to_owned);
+    let body = String::from_utf8(response.body).map_err(|_| "Invalid encoding".to_string())?;
+    if let Some(r) = redis.as_mut() {
+        if let Some(tag) = etag.as_deref() {
+            let _ = r.cmd(&["SET", &etag_key, tag]);
+        }
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        if enc.write_all(body.as_bytes()).is_ok()
+            && let Ok(deflated) = enc.finish()
+        {
+            let _ = r.cmd_bytes(&[b"SET", b"ukfederation_metadata", &deflated]);
+        }
+    }
+    Ok(Some(body))
+}
+
+fn group_has_entity(xml: &str, entity_id: &str) -> bool {
+    let Ok(doc) = canvas_xmlsec::parse(xml) else { return false };
+    doc.descendants().any(|n| {
+        n.has_tag_name((canvas_xmlsec::ns::MD, "EntityDescriptor"))
+            && n.attribute("entityID") == Some(entity_id)
+    })
+}
+
+fn store_synthetic_saml_metadata(ap: &mut AuthProviderRow) {
+    let mut settings = parse_settings_obj(&ap.settings);
+    let certs: Vec<String> = settings
+        .get("signing_certificates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    settings.insert("metadata".into(), json!(build_synthetic_saml_metadata(ap, &certs)));
+    settings.insert("metadata_source".into(), json!("generated"));
+    ap.settings = Value::Object(settings).to_string();
+}
+
+async fn normalize_federation_uri(ctx: &crate::ctx::Ctx, ap: &mut AuthProviderRow) -> Result<(), String> {
+    let Some(uri) = ap.metadata_uri.as_deref() else { return Ok(()) };
+    let uk_endpoint = canvas_db::settings::get(ctx.app.db.default_pool(), "ukfederation_metadata_url")
+        .await
+        .map_err(|_| "Missing federation endpoint")?
+        .unwrap_or_else(|| UK_FEDERATION_DEFAULT_URL.into());
+    if uri == uk_endpoint {
+        ap.metadata_uri = Some(UK_FEDERATION.into());
+        return Ok(());
+    }
+    let incommon_endpoint = canvas_db::settings::get(ctx.app.db.default_pool(), "incommon_metadata_query_url")
+        .await
+        .map_err(|_| "Missing federation endpoint")?
+        .unwrap_or_else(|| INCOMMON_DEFAULT_URL.into());
+    if uri == incommon_endpoint {
+        ap.metadata_uri = Some(INCOMMON_URN.into());
+    }
+    Ok(())
+}
+
 pub async fn effective_uri(ctx: &crate::ctx::Ctx, ap: &AuthProviderRow) -> Result<String, String> {
     let uri = ap.metadata_uri.as_deref().unwrap_or_default();
     if uri == UK_FEDERATION {
@@ -1429,14 +1548,14 @@ pub async fn effective_uri(ctx: &crate::ctx::Ctx, ap: &AuthProviderRow) -> Resul
             return Err("can't be blank".into());
         }
         return Ok(canvas_db::settings::get(ctx.app.db.default_pool(), "ukfederation_metadata_url").await
-            .map_err(|_| "Missing federation endpoint")?.unwrap_or_else(|| "http://metadata.ukfederation.org.uk/ukfederation-metadata.xml".into()));
+            .map_err(|_| "Missing federation endpoint")?.unwrap_or_else(|| UK_FEDERATION_DEFAULT_URL.into()));
     }
-    if uri != "urn:mace:incommon" {
+    if uri != INCOMMON_URN {
         return Ok(uri.to_string());
     }
     let endpoint = canvas_db::settings::get(ctx.app.db.default_pool(), "incommon_metadata_query_url").await
-        .map_err(|_| "Missing federation endpoint")?.unwrap_or_else(|| "https://mdq.incommon.org/".into());
-    let entity = ap.idp_entity_id.as_deref().filter(|s| !s.is_empty()).ok_or("can't be blank")?;
+        .map_err(|_| "Missing federation endpoint")?.unwrap_or_else(|| INCOMMON_DEFAULT_URL.into());
+    let entity = ap.idp_entity_id.as_deref().filter(|s| !s.trim().is_empty()).ok_or("can't be blank")?;
     Ok(format!("{}/entities/{}", endpoint.trim_end_matches('/'), super::saml_binding::www_form_escape(entity)))
 }
 
@@ -1460,6 +1579,10 @@ async fn apply_metadata(
         StatusCode::UNPROCESSABLE_ENTITY,
         json!({"errors": [{"field": field, "message": msg, "error_code": msg}]}),
     );
+    let invalid_code = |field: &str, msg: &str, code: &str| (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({"errors": [{"field": field, "message": msg, "error_code": code}]}),
+    );
     let changed_uri = old.and_then(|p| p.metadata_uri.as_ref()) != ap.metadata_uri.as_ref();
     let changed_id = old.and_then(|p| p.idp_entity_id.as_ref()) != ap.idp_entity_id.as_ref();
     match ap.auth_type.as_deref() {
@@ -1468,12 +1591,31 @@ async fn apply_metadata(
                 assign_saml(ap, &xml, "manual").map_err(|msg| invalid("metadata", &msg))?;
             }
             if ap.metadata_uri.is_some() && (changed_uri || changed_id) {
-                let uri = effective_uri(ctx, ap).await.map_err(|msg| invalid("idp_entity_id", &msg))?;
-                let xml = download(ctx, "saml_metadata_fetch", &uri).await.map_err(|msg| invalid("metadata_uri", &msg))?;
+                normalize_federation_uri(ctx, ap).await.map_err(|msg| invalid("metadata_uri", &msg))?;
+                let uri = effective_uri(ctx, ap).await.map_err(|msg| {
+                    if msg == "can't be blank" {
+                        invalid_code("idp_entity_id", &msg, "blank")
+                    } else {
+                        invalid("idp_entity_id", &msg)
+                    }
+                })?;
                 if ap.metadata_uri.as_deref() == Some(UK_FEDERATION) {
+                    let xml = fetch_ukfederation_xml(ctx.app.test_mode, &uri, true)
+                        .await
+                        .map_err(|msg| invalid("metadata_uri", &msg))?
+                        .ok_or_else(|| invalid("metadata_uri", "Invalid XML"))?;
                     verify_federation(ctx, &xml).map_err(|msg| invalid("metadata_uri", &msg))?;
+                    let entity_id = ap.idp_entity_id.as_deref().unwrap_or_default();
+                    if !group_has_entity(&xml, entity_id) {
+                        let msg = format!("Entity {entity_id} not found in UKFederation Metadata");
+                        return Err(invalid("idp_entity_id", &msg));
+                    }
+                    assign_saml(ap, &xml, "generated").map_err(|msg| invalid("metadata_uri", &msg))?;
+                    store_synthetic_saml_metadata(ap);
+                } else {
+                    let xml = download(ctx, "saml_metadata_fetch", &uri).await.map_err(|msg| invalid("metadata_uri", &msg))?;
+                    assign_saml(ap, &xml, "url").map_err(|msg| invalid("metadata_uri", &msg))?;
                 }
-                assign_saml(ap, &xml, "url").map_err(|msg| invalid("metadata_uri", &msg))?;
             }
         }
         Some("openid_connect") => {
@@ -2598,31 +2740,53 @@ async fn refresh_metadata_action(
 
 async fn refresh_provider(ctx: &crate::ctx::Ctx, mut ap: AuthProviderRow) -> Result<(), String> {
     let uri = effective_uri(ctx, &ap).await?;
-    let key = format!("auth_provider_refresh_{}_etag", crate::routes::migrations::md5_hex(uri.as_bytes()));
-    let mut redis = super::redis_client::RedisClient::connect(ctx.app.test_mode).ok();
-    let etag = redis.as_mut().and_then(|r| r.get(&key).ok().flatten());
-    let headers: Vec<_> = etag.as_deref().filter(|v| !v.chars().any(char::is_control))
-        .map(|v| ("If-None-Match", v)).into_iter().collect();
-    let response = crate::canvas_http::request_checked("GET", &uri, &headers, &[], ctx.app.test_mode)
-        .await.map_err(|e| crate::canvas_http::ruby_error(&e, &uri).1)?;
-    if response.status == 304 {
-        return Ok(());
-    }
-    if !(200..300).contains(&response.status) {
-        return Err(format!("HTTP {}", response.status));
-    }
-    if let (Some(r), Some(tag)) = (redis.as_mut(), response.header("ETag")) {
-        let _ = r.cmd(&["SET", &key, tag]);
-    }
-    let xml = std::str::from_utf8(&response.body).map_err(|_| "Invalid encoding")?;
-    if ap.metadata_uri.as_deref() == Some(UK_FEDERATION) {
-        verify_federation(ctx, xml)?;
-    }
+    let is_ukfed = ap.metadata_uri.as_deref() == Some(UK_FEDERATION);
+    let xml = if is_ukfed {
+        let Some(body) = fetch_ukfederation_xml(ctx.app.test_mode, &uri, false).await? else {
+            return Ok(());
+        };
+        verify_federation(ctx, &body)?;
+        body
+    } else {
+        let key = format!("auth_provider_refresh_{}_etag", crate::routes::migrations::md5_hex(uri.as_bytes()));
+        let mut redis = super::redis_client::RedisClient::connect(ctx.app.test_mode).ok();
+        let etag = redis.as_mut().and_then(|r| r.get(&key).ok().flatten());
+        let headers: Vec<_> = etag.as_deref().filter(|v| !v.chars().any(char::is_control))
+            .map(|v| ("If-None-Match", v)).into_iter().collect();
+        let response = crate::canvas_http::request_checked("GET", &uri, &headers, &[], ctx.app.test_mode)
+            .await.map_err(|e| crate::canvas_http::ruby_error(&e, &uri).1)?;
+        if response.status == 304 {
+            return Ok(());
+        }
+        if !(200..300).contains(&response.status) {
+            return Err(format!("HTTP {}", response.status));
+        }
+        if let (Some(r), Some(tag)) = (redis.as_mut(), response.header("ETag")) {
+            let _ = r.cmd(&["SET", &key, tag]);
+        }
+        String::from_utf8(response.body).map_err(|_| "Invalid encoding".to_string())?
+    };
     let original = parse_settings_obj(&ap.settings);
-    assign_saml(&mut ap, xml, "url")?;
-    if parse_settings_obj(&ap.settings) != original {
-        db::update_auth_provider(ctx.app.db.default_pool(), &ap, ctx.clock.now_naive())
-            .await.map_err(|e| e.to_string())?;
+    let old_urls = (ap.log_in_url.clone(), ap.log_out_url.clone(), ap.certificate_fingerprint.clone(), ap.identifier_format.clone());
+    if is_ukfed {
+        assign_saml(&mut ap, &xml, "generated")?;
+        let new_settings = parse_settings_obj(&ap.settings);
+        let changed = old_urls != (ap.log_in_url.clone(), ap.log_out_url.clone(), ap.certificate_fingerprint.clone(), ap.identifier_format.clone())
+            || original.get("signing_certificates") != new_settings.get("signing_certificates")
+            || original.get("signing_keys") != new_settings.get("signing_keys")
+            || original.get("sig_alg") != new_settings.get("sig_alg")
+            || original.get("metadata_source").and_then(Value::as_str) != Some("generated");
+        if changed {
+            store_synthetic_saml_metadata(&mut ap);
+            db::update_auth_provider(ctx.app.db.default_pool(), &ap, ctx.clock.now_naive())
+                .await.map_err(|e| e.to_string())?;
+        }
+    } else {
+        assign_saml(&mut ap, &xml, "url")?;
+        if parse_settings_obj(&ap.settings) != original {
+            db::update_auth_provider(ctx.app.db.default_pool(), &ap, ctx.clock.now_naive())
+                .await.map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }

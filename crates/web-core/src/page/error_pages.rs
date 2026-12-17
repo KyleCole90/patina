@@ -430,8 +430,10 @@ async fn render_raised_page(
         None
     };
     req.html_format = true;
-    let content = error_message_content(&req, &shell, bad_request, None).await?;
-    let l = shell.locale.as_str();
+    // Rails `around_action :set_locale` resets `I18n.locale = :en` in its
+    // `ensure` block before `rescue_from` renders 400/406/422/500 pages.
+    let l = "en";
+    let content = error_message_content(&req, &shell, bad_request, None, l).await?;
     // a non-HTML request renders the template with an empty `js_env`
     let mut page = *crate::after_write::take_page().unwrap_or_default();
     if !json_request {
@@ -439,6 +441,7 @@ async fn render_raised_page(
     } else {
         page.env.clear();
     }
+    page.locale_override = Some("en");
     page.title = Some(crate::i18n::t(l, title_key, "Page Error", &[]));
     page.body_classes.push("full-width");
     page.js_bundles.push("error_form");
@@ -552,6 +555,7 @@ async fn error_message_content(
     shell: &crate::page::Shell,
     bad_request: bool,
     message: Option<&str>,
+    l: &str,
 ) -> Result<String, Fallback> {
     let url = format!("{}://{}{}", req.scheme, req.host, req.fullpath);
     let roles = req.ctx.login.as_ref().map(|_| shell.roles().join(","));
@@ -559,7 +563,6 @@ async fn error_message_content(
         Some(l) => canvas_db::chrome_counts::user_email(req.ctx.app.db.default_pool(), l.user.id).await?,
         None => Some(String::new()),
     };
-    let l = shell.locale.as_str();
     let esc = crate::redirect::html_escape;
     let heading_key = if bad_request { "shared.errors.400_message.headings.page" } else { "shared.errors.500_message.headings.page" };
     let heading = esc(&crate::i18n::t(l, heading_key, "Page Error", &[]));
@@ -906,7 +909,8 @@ pub async fn render_request_error(
                 &loaded
             }
         };
-        let l = shell.locale.as_str();
+        let rescued_en = status != StatusCode::FORBIDDEN;
+        let l = if rescued_en { "en" } else { shell.locale.as_str() };
         let title_key = if status == StatusCode::BAD_REQUEST {
             "shared.errors.400_message.title"
         } else {
@@ -931,13 +935,14 @@ pub async fn render_request_error(
             (title, content, vec![])
         } else {
             let title = crate::i18n::t(l, title_key, "Page Error", &[]);
-            let content = error_message_content(req, shell, status == StatusCode::BAD_REQUEST, message).await?;
+            let content = error_message_content(req, shell, status == StatusCode::BAD_REQUEST, message, l).await?;
             (title, content, vec!["error_form"])
         };
         // `provide :page_title`: an `@page_title` the action set wins in `<title>`
         let mut p = crate::page::Page {
             title: Some(title.clone()),
             header_title: Some(title),
+            locale_override: rescued_en.then_some("en"),
             body_classes: vec!["full-width"],
             js_bundles,
             active_tab: nf.active_tab.map(Into::into),

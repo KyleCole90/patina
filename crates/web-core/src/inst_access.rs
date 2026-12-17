@@ -584,13 +584,33 @@ pub async fn load_login(
             (token.masquerading_user_uuid.as_deref(), token.masquerading_user_shard_id)
     {
         let default_shard = canvas_db::default_shard_id(pool).await?;
-        let scope = app.db.including(&[masq_shard]).await?;
-        let pool = scope.as_ref().map_or(pool, |db| db.default_pool());
-        let shard = if masq_shard == default_shard { 0 } else { masq_shard };
-        let Some(real_user) = users::find_active_by_uuid_on_shard(pool, masq_uuid, shard).await? else {
+        let is_default = masq_shard == 0 || masq_shard == default_shard;
+        let (mut real_user, real_pseudonym) = if is_default {
+            let Some(u) = users::find_active_by_uuid_on_shard(pool, masq_uuid, 0).await? else {
+                return Err(unauthorized());
+            };
+            let p = pseudonyms::sis_for(pool, u.id, root.id).await?;
+            (u, p)
+        } else if let Ok(Some(remote_pool)) = canvas_db::shards::shard_pool(pool, masq_shard).await {
+            let Some(u) = users::find_active_by_uuid_on_shard(&remote_pool, masq_uuid, 0).await? else {
+                return Err(unauthorized());
+            };
+            let root_gid = canvas_db::shards::global_id(default_shard, root.id);
+            let p = pseudonyms::sis_for(&remote_pool, u.id, root_gid).await?;
+            (u, p)
+        } else if let Some(scope) = app.db.including(&[masq_shard]).await? {
+            let scoped_pool = scope.default_pool();
+            let Some(u) = users::find_active_by_uuid_on_shard(scoped_pool, masq_uuid, masq_shard).await? else {
+                return Err(unauthorized());
+            };
+            let p = pseudonyms::sis_for(scoped_pool, u.id, root.id).await?;
+            (u, p)
+        } else {
             return Err(unauthorized());
         };
-        let real_pseudonym = pseudonyms::sis_for(pool, real_user.id, root.id).await?;
+        if !is_default {
+            real_user.id = canvas_db::shards::global_id(masq_shard, real_user.id);
+        }
         real = Some(Real {
             user: real_user,
             pseudonym: real_pseudonym,

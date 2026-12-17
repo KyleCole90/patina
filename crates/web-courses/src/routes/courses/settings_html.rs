@@ -1414,38 +1414,39 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     }
     right.push_str("</div>\n");
 
+    let l = shell.locale.as_str();
     // Build tabs array for SettingsTabs React mount
     let mut tabs_props = vec![
-        json!({ "id": "details", "title": "Course Details", "contentMount": "tab-details-mount" }),
-        json!({ "id": "sections", "title": "Sections", "contentMount": "tab-sections-mount" }),
+        json!({ "id": "details", "title": crate::i18n::t(l, "courses.settings.tabs.details", "Course Details", &[]), "contentMount": "tab-details-mount" }),
+        json!({ "id": "sections", "title": crate::i18n::t(l, "courses.settings.tabs.sections", "Sections", &[]), "contentMount": "tab-sections-mount" }),
     ];
     if can_update && !elementary_homeroom {
-        tabs_props.push(json!({ "id": "navigation", "title": "Navigation", "contentMount": "tab-navigation-mount" }));
+        tabs_props.push(json!({ "id": "navigation", "title": crate::i18n::t(l, "courses.settings.tabs.navigation", "Navigation", &[]), "contentMount": "tab-navigation-mount" }));
     }
     if !elementary_homeroom {
-        tabs_props.push(json!({ "id": "tools", "title": "Apps", "contentMount": "tab-tools-mount" }));
+        tabs_props.push(json!({ "id": "tools", "title": crate::i18n::t(l, "courses.settings.tabs.apps", "Apps", &[]), "contentMount": "tab-tools-mount" }));
     }
     if apps_tab {
-        tabs_props.push(json!({ "id": "apps", "title": "Apps (New)", "contentMount": "tab-apps-mount" }));
+        tabs_props.push(json!({ "id": "apps", "title": crate::i18n::t(l, "courses.settings.tabs.apps_new", "Apps (New)", &[]), "contentMount": "tab-apps-mount" }));
     }
     if publishing_enabled {
-        tabs_props.push(json!({ "id": "grade-publishing", "title": "Grade Syncing", "contentMount": "tab-grade-publishing-mount" }));
+        tabs_props.push(json!({ "id": "grade-publishing", "title": crate::i18n::t(l, "courses.settings.tabs.grade_syncing", "Grade Syncing", &[]), "contentMount": "tab-grade-publishing-mount" }));
     }
     let show_alerts_tab = enable_alerts && ctx.can("manage_interaction_alerts");
     if show_alerts_tab {
-        tabs_props.push(json!({ "id": "alerts", "title": "Alerts", "contentMount": "tab-alerts-mount" }));
+        tabs_props.push(json!({ "id": "alerts", "title": crate::i18n::t(l, "courses.settings.tabs.alerts", "Alerts", &[]), "contentMount": "tab-alerts-mount" }));
     }
     if ctx.can("view_feature_flags") && !elementary_homeroom {
-        tabs_props.push(json!({ "id": "features", "title": "Feature Options", "contentMount": "tab-features-mount" }));
+        tabs_props.push(json!({ "id": "features", "title": crate::i18n::t(l, "courses.settings.tabs.feature_options", "Feature Options", &[]), "contentMount": "tab-features-mount" }));
     }
     if can_update && msft_sync_flag {
-        tabs_props.push(json!({ "id": "integrations", "title": "Integrations", "contentMount": "tab-integrations-mount" }));
+        tabs_props.push(json!({ "id": "integrations", "title": crate::i18n::t(l, "courses.settings.tabs.integrations", "Integrations", &[]), "contentMount": "tab-integrations-mount" }));
     }
     if quiz_settings {
-        tabs_props.push(json!({ "id": "quiz_settings", "title": "Quiz Settings", "contentMount": "tab-quiz-settings-mount" }));
+        tabs_props.push(json!({ "id": "quiz_settings", "title": crate::i18n::t(l, "courses.settings.tabs.quiz_settings", "Quiz Settings", &[]), "contentMount": "tab-quiz-settings-mount" }));
     }
     if insights {
-        tabs_props.push(json!({ "id": "criteria", "title": "Course Criteria", "contentMount": "tab-criteria-mount" }));
+        tabs_props.push(json!({ "id": "criteria", "title": crate::i18n::t(l, "courses.settings.tabs.criteria", "Course Criteria", &[]), "contentMount": "tab-criteria-mount" }));
     }
     let tabs_props_json = serde_json::to_string(&json!({ "tabs": tabs_props })).unwrap_or_default();
 
@@ -1456,7 +1457,12 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         "<div id=\"course_settings_tabs_mount\" data-component=\"SettingsTabs\" data-props=\"{}\"></div>\n",
         html_escape(&tabs_props_json)
     );
-    content.push_str("<div id=\"course_details_tabs\" style=\"display: none;\">\n<h1 class=\"screenreader-only\">Course Settings</h1>\n  <div id=\"tab-details-mount\">\n    <h2>\n      Course Details\n");
+    let h1_settings = html_escape(&crate::i18n::t(l, "courses.settings.course_settings_title", "Course Settings", &[]));
+    let h2_details = html_escape(&crate::i18n::t(l, "courses.settings.headings.details", "Course Details", &[]));
+    let _ = write!(
+        content,
+        "<div id=\"course_details_tabs\" style=\"display: none;\">\n<h1 class=\"screenreader-only\">{h1_settings}</h1>\n  <div id=\"tab-details-mount\">\n    <h2>\n      {h2_details}\n"
+    );
     if !show_publish_controls {
         if unpublished {
             content.push_str("      <span id='course-status' class='published-status unpublished pull-right'>Course is Unpublished <i class=\"icon-unpublished\"></i></span>\n");
@@ -2263,8 +2269,10 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     }
     content.push_str("        </div>\n      </div>\n");
     if can_manage {
-        content.push_str(
-            "      <footer class=\"sticky-footer\">\n        <div>\n          <span class=\"course_form\"><div class=\"form-actions-sticky-footer\"><button type=\"submit\" class=\"btn btn-primary\">Update Course Details</button></div></span>\n        </div>\n      </footer>\n",
+        let btn_update = html_escape(&crate::i18n::t(l, "courses.settings.buttons.update_course", "Update Course Details", &[]));
+        let _ = write!(
+            content,
+            "      <footer class=\"sticky-footer\">\n        <div>\n          <span class=\"course_form\"><div class=\"form-actions-sticky-footer\"><button type=\"submit\" class=\"btn btn-primary\">{btn_update}</button></div></span>\n        </div>\n      </footer>\n"
         );
     }
     content.push_str("    </div>\n    </form>\n  </div>\n");
@@ -2593,15 +2601,20 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         js_bundles.push("horizon_toggle");
     }
 
+    let settings_page_title = crate::i18n::join_title(
+        l,
+        &[&crate::i18n::t(l, "courses.settings.page_title", "Course Details", &[]), course_name],
+    );
+    let settings_crumb = crate::i18n::t_inferred(l, "Settings", &[]);
     let page = ctx.page_k5_mode(
         &shell,
         Page {
-            title: Some(format!("Course Details: {course_name}")),
+            title: Some(settings_page_title),
             js_bundles,
             css_bundles,
             env,
             remotes: Some(Value::Object(remotes)),
-            crumbs: vec![Crumb::link("Settings", format!("/courses/{cid}/details"))],
+            crumbs: vec![Crumb::link(settings_crumb, format!("/courses/{cid}/details"))],
             active_tab: Some("settings".into()),
             context_in_env: true,
             content,

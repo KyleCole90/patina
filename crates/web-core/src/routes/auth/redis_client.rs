@@ -253,11 +253,16 @@ impl RedisClient {
     }
 
     pub fn cmd(&mut self, args: &[&str]) -> Result<Resp, String> {
+        let raw: Vec<&[u8]> = args.iter().map(|s| s.as_bytes()).collect();
+        self.cmd_bytes(&raw)
+    }
+
+    pub fn cmd_bytes(&mut self, args: &[&[u8]]) -> Result<Resp, String> {
         let mut buf = Vec::with_capacity(64);
         buf.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
         for arg in args {
             buf.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
-            buf.extend_from_slice(arg.as_bytes());
+            buf.extend_from_slice(arg);
             buf.extend_from_slice(b"\r\n");
         }
         self.reader
@@ -265,6 +270,13 @@ impl RedisClient {
             .write_all(&buf)
             .map_err(|e| format!("redis write: {e}"))?;
         self.read_resp()
+    }
+
+    pub fn get_bytes(&mut self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        match self.cmd_bytes(&[b"GET", key.as_bytes()])? {
+            Resp::Bulk(b) => Ok(b),
+            _ => Ok(None),
+        }
     }
 
     pub fn read_line(&mut self) -> Result<String, String> {
