@@ -232,6 +232,14 @@ pub fn encode(value: &Value) -> String {
     encode_ruby(&value.clone().into())
 }
 
+/// Encode a [`Value`] to Psych 5.3 / libyaml 0.2 YAML bytes without line
+/// wrapping (`to_yaml(line_width: -1)`).
+pub fn encode_unwrapped(value: &Value) -> String {
+    let mut emitter = Emitter::with_width(usize::MAX);
+    emitter.emit_ruby_document(&value.clone().into());
+    emitter.out
+}
+
 /// Extended Ruby value tree for Psych 5.3 YAML serialization of Ruby objects
 /// (such as `delayed_jobs.handler` payloads: `!ruby/struct:*`,
 /// `!ruby/ActiveRecord:*`, `!ruby/class`, `!ruby/module`, anchors/aliases, and
@@ -447,6 +455,7 @@ impl<'a> Parser<'a> {
             }
             MappingStart { anchor, tag, .. } => {
                 let mut entries = Vec::new();
+                let mut str_index: HashMap<String, usize> = HashMap::new();
                 loop {
                     let key = self.event()?;
                     if matches!(key, MappingEnd) { break; }
@@ -464,9 +473,9 @@ impl<'a> Parser<'a> {
                         self.aliases.truncate(before);
                     }
                     if literal {
-                        set_entry(&mut entries, key, val);
+                        set_entry_indexed(&mut entries, &mut str_index, key, val);
                     } else {
-                        insert_entry(&mut entries, key, val);
+                        insert_entry_indexed(&mut entries, &mut str_index, key, val);
                     }
                 }
                 (anchor, self.apply_tag_map(tag.as_deref(), entries)?)
@@ -676,6 +685,56 @@ fn insert_entry(entries: &mut Vec<(Value, Value)>, key: Value, val: Value) {
         }
     }
     set_entry(entries, key, val);
+}
+
+fn insert_entry_indexed(
+    entries: &mut Vec<(Value, Value)>,
+    str_index: &mut HashMap<String, usize>,
+    key: Value,
+    val: Value,
+) {
+    if key == Value::Str("<<".into()) {
+        let merged = match &val {
+            Value::Hash(e) | Value::HashWithIndifferentAccess(e) => Some(e.clone()),
+            Value::Array(items) if items.iter().all(|i| i.as_hash().is_some()) => {
+                let mut h = Vec::new();
+                let mut idx = HashMap::new();
+                for i in items.iter().rev() {
+                    for (k, v) in i.as_hash().unwrap() {
+                        insert_entry_indexed(&mut h, &mut idx, k.clone(), v.clone());
+                    }
+                }
+                Some(h)
+            }
+            _ => None,
+        };
+        if let Some(merged) = merged {
+            for (k, v) in merged {
+                insert_entry_indexed(entries, str_index, k, v);
+            }
+            return;
+        }
+    }
+    set_entry_indexed(entries, str_index, key, val);
+}
+
+fn set_entry_indexed(
+    entries: &mut Vec<(Value, Value)>,
+    str_index: &mut HashMap<String, usize>,
+    key: Value,
+    val: Value,
+) {
+    if let Value::Str(s) = &key {
+        if let Some(&pos) = str_index.get(s) {
+            entries[pos].1 = val;
+        } else {
+            let pos = entries.len();
+            str_index.insert(s.clone(), pos);
+            entries.push((key, val));
+        }
+    } else {
+        set_entry(entries, key, val);
+    }
 }
 
 fn set_entry(entries: &mut Vec<(Value, Value)>, key: Value, val: Value) {
@@ -1190,13 +1249,19 @@ enum ScalarStyle {
 struct Emitter {
     out: String,
     col: usize,
+    best_width: usize,
 }
 
 impl Emitter {
     fn new() -> Self {
+        Self::with_width(BEST_WIDTH)
+    }
+
+    fn with_width(best_width: usize) -> Self {
         Self {
             out: String::new(),
             col: 0,
+            best_width,
         }
     }
 
@@ -1259,7 +1324,7 @@ impl Emitter {
             let ch = s[i..].chars().next().unwrap();
             let clen = ch.len_utf8();
             if ch == ' ' {
-                if !spaces && self.col > BEST_WIDTH && i + clen < bytes.len() && bytes[i + clen] != b' ' {
+                if !spaces && self.col > self.best_width && i + clen < bytes.len() && bytes[i + clen] != b' ' {
                     self.push_char('\n');
                     self.push_indent(wrap_indent);
                 } else {
@@ -1286,7 +1351,7 @@ impl Emitter {
             let clen = ch.len_utf8();
             if ch == ' ' {
                 if !spaces
-                    && self.col > BEST_WIDTH
+                    && self.col > self.best_width
                     && i > 0
                     && i + clen < bytes.len()
                     && bytes[i + clen] != b' '
@@ -1340,7 +1405,6 @@ impl Emitter {
                 '"' => Some("\\\"".to_string()),
                 '\\' => Some("\\\\".to_string()),
                 '\u{0085}' => Some("\\N".to_string()),
-                '\u{00A0}' => Some("\\_".to_string()),
                 '\u{2028}' => Some("\\L".to_string()),
                 '\u{2029}' => Some("\\P".to_string()),
                 c if !is_libyaml_printable(c) => {
@@ -1362,7 +1426,7 @@ impl Emitter {
                 self.push_str(&esc);
                 spaces = false;
             } else if ch == ' ' {
-                if !spaces && self.col > BEST_WIDTH && i != 0 && i + clen != bytes.len() {
+                if !spaces && self.col > self.best_width && i != 0 && i + clen != bytes.len() {
                     self.push_char('\n');
                     self.push_indent(wrap_indent);
                     if bytes[i + clen] == b' ' {

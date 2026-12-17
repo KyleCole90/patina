@@ -80,7 +80,6 @@ fn ruby_tool(script: &str, mode: &str, args: &[String]) -> Result<()> {
 }
 
 const DOCS: &str = include_str!("docs.rb");
-const LOCALES: &str = include_str!("locales.rb");
 
 fn run(task: &str) -> Result<()> {
     if let Some(args) = task.strip_suffix(']').and_then(|s| s.split_once('[')) {
@@ -102,7 +101,7 @@ fn run(task: &str) -> Result<()> {
         }
         if matches!(name, "i18n:import" | "i18n:autoimport") {
             let params = values.split(',').map(str::to_owned).collect::<Vec<_>>();
-            return ruby_tool(LOCALES, &name[5..], &params);
+            return translations::import(&params, name == "i18n:autoimport");
         }
     }
     if let Some(path) = task
@@ -152,10 +151,12 @@ fn run(task: &str) -> Result<()> {
             assets::compile(task.ends_with("_dev"))
         }
         "doc:api" | "doc:openapi" => ruby_tool(DOCS, &task[4..], &[]),
-        "i18n:import" | "i18n:autoimport" | "i18n:lock" => ruby_tool(LOCALES, &task[5..], &[]),
+        "i18n:import" => translations::import(&[], false),
+        "i18n:autoimport" => translations::import(&[], true),
+        "i18n:lock" => translations::lock(&[]),
         "i18n:generate_lolz" => {
             translations::ruby("extract")?;
-            ruby_tool(LOCALES, "lolz", &[])
+            translations::generate_lolz_from_en_yml()
         }
         "db:generate_security_key" => setup::keys().map(|_| ()),
         "db:initial_setup"
@@ -216,7 +217,7 @@ fn main() -> ExitCode {
         && task == "i18n:lock"
         && separator == "--"
     {
-        return finish(ruby_tool(LOCALES, "lock", keys));
+        return finish(translations::lock(keys));
     }
     let [task] = args.as_slice() else {
         eprintln!("Usage: canvas TASK");

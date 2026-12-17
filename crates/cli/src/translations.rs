@@ -1,4 +1,9 @@
-//! Frontend translation bundles (I18nTasks::GenerateJs).
+//! Frontend translation bundles (I18nTasks::GenerateJs) and i18n CLI tasks.
+mod locales;
+mod yaml_ops;
+
+pub use locales::{generate_lolz_from_en_yml, import, lock};
+
 use crate::Result;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -362,31 +367,7 @@ pub fn export() -> Result<()> {
             "new/changed"
         }
     );
-    use std::io::Write;
-    let mut child = Command::new("bundle")
-        .args([
-            "exec",
-            "ruby",
-            "-e",
-            r#"
-require "active_support/all"
-require "i18n_tasks"
-Hash.include I18nTasks::HashExtensions
-base = STDIN.read
-old = base.empty? ? {} : YAML.safe_load(base).flatten_keys
-current = YAML.safe_load_file("config/locales/generated/en.yml").flatten_keys
-current.delete_if { |k, v| old[k] == v } unless base.empty?
-File.write("en.yml", current.expand_keys.to_yaml(line_width: -1))
-"#,
-        ])
-        .stdin(std::process::Stdio::piped())
-        .spawn()?;
-    let sent = child.stdin.take().unwrap().write_all(&previous);
-    let status = child.wait()?;
-    sent?;
-    if !status.success() {
-        return Err("translation export failed".into());
-    }
+    locales::write_export_diff(&previous)?;
     loop {
         match prompt("Commit and push current translations? (Y/N)")?
             .to_lowercase()
