@@ -706,6 +706,65 @@ where
     Ok(())
 }
 
+/// GraphQL can select a provisional grade without first adding the student
+/// to the moderation set. Reselecting the same grade leaves the selection
+/// timestamp alone and still records a new event.
+pub async fn select_provisional_grade(
+    pool: &PgPool,
+    assignment_id: i64,
+    student_id: i64,
+    submission_id: i64,
+    grade_id: i64,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let selection = selection_for_student(pool, assignment_id, student_id).await?;
+    let parent = assignment_id;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, parent).await?;
+    let assignment_id = scope.stored(assignment_id)?;
+    let student_id = scope.stored(student_id)?;
+    let submission_id = scope.stored(submission_id)?;
+    let grade_id = scope.stored(grade_id)?;
+    let user_id = scope.stored(user_id)?;
+    if let Some(selection) = selection {
+        let selected = scope.stored_opt(selection.selected_provisional_grade_id)?;
+        if selected != Some(grade_id) {
+            let selection_id = scope.stored(selection.id)?;
+            update_selection_grade(&mut *scope.tx, selection_id, grade_id, now).await?;
+        }
+    } else {
+        sqlx::query(
+            "INSERT INTO moderated_grading_selections
+                (assignment_id, student_id, selected_provisional_grade_id, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $4)
+             ON CONFLICT (assignment_id, student_id) DO UPDATE
+             SET selected_provisional_grade_id = $3, updated_at = $4
+             WHERE moderated_grading_selections.selected_provisional_grade_id IS DISTINCT FROM $3",
+        )
+        .bind(assignment_id)
+        .bind(student_id)
+        .bind(grade_id)
+        .bind(now)
+        .execute(&mut *scope.tx)
+        .await?;
+    }
+    scope.tx.commit().await?;
+
+    let mut scope = crate::shards::WriteScope::for_parent(pool, parent).await?;
+    let payload = format!(r#"{{"id":{grade_id},"student_id":{student_id}}}"#);
+    create_moderation_event(
+        &mut *scope.tx,
+        assignment_id,
+        Some(submission_id),
+        user_id,
+        "provisional_grade_selected",
+        &payload,
+        now,
+    )
+    .await?;
+    scope.tx.commit().await
+}
+
 pub async fn create_moderation_event<'e, E>(
     exec: E,
     assignment_id: i64,
