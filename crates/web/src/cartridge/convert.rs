@@ -64,31 +64,47 @@ impl ArchiveContents {
                 warnings: Vec::new(),
             });
         }
-        let cursor = Cursor::new(bytes);
-        let mut archive = ZipArchive::new(cursor)
-            .map_err(|e| format!("Error identifying package type: {e}"))?;
-        let mut raw_entries: Vec<(String, bool, Vec<u8>)> = Vec::new();
-        for i in 0..archive.len() {
-            let mut entry = archive
-                .by_index(i)
-                .map_err(|e| format!("Error identifying package type: {e}"))?;
-            let name = entry
-                .name()
-                .map_err(|e| format!("Error identifying package type: {e}"))?
-                .replace('\\', "/");
-            if is_ignored_zip_path(&name) {
-                continue;
-            }
-            if entry.is_dir() || name.ends_with('/') {
-                raw_entries.push((name, true, Vec::new()));
-            } else {
-                let mut data = Vec::new();
-                entry
-                    .read_to_end(&mut data)
-                    .map_err(|e| format!("Error extracting {name}: {e}"))?;
-                raw_entries.push((name, false, data));
-            }
+        if filename.to_ascii_lowercase().ends_with(".json") {
+            let mut files = BTreeMap::new();
+            let name = filename.rsplit('/').next().unwrap_or(filename).to_string();
+            files.insert(name, bytes.to_vec());
+            return Ok(Self {
+                files,
+                filename: filename.to_string(),
+                warnings: Vec::new(),
+            });
         }
+        let raw_entries: Vec<(String, bool, Vec<u8>)> =
+            if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+                extract_tar_gz(bytes)?
+            } else {
+                let cursor = Cursor::new(bytes);
+                let mut archive = ZipArchive::new(cursor)
+                    .map_err(|e| format!("Error identifying package type: {e}"))?;
+                let mut entries: Vec<(String, bool, Vec<u8>)> = Vec::new();
+                for i in 0..archive.len() {
+                    let mut entry = archive
+                        .by_index(i)
+                        .map_err(|e| format!("Error identifying package type: {e}"))?;
+                    let name = entry
+                        .name()
+                        .map_err(|e| format!("Error identifying package type: {e}"))?
+                        .replace('\\', "/");
+                    if is_ignored_zip_path(&name) {
+                        continue;
+                    }
+                    if entry.is_dir() || name.ends_with('/') {
+                        entries.push((name, true, Vec::new()));
+                    } else {
+                        let mut data = Vec::new();
+                        entry
+                            .read_to_end(&mut data)
+                            .map_err(|e| format!("Error extracting {name}: {e}"))?;
+                        entries.push((name, false, data));
+                    }
+                }
+                entries
+            };
         // Detect single top-level directory (`Canvas::Migration::Archive#nested_dir`).
         let nested_prefix = detect_nested_dir(&raw_entries);
         let mut files = BTreeMap::new();
@@ -130,6 +146,83 @@ fn is_ignored_zip_path(name: &str) -> bool {
     name.split('/').any(|part| {
         part == "__MACOSX" || part == ".DS_Store" || part.starts_with("._")
     })
+}
+
+fn extract_tar_gz(bytes: &[u8]) -> Result<Vec<(String, bool, Vec<u8>)>, String> {
+    let mut decoder = flate2::read::GzDecoder::new(Cursor::new(bytes));
+    let mut tar_bytes = Vec::new();
+    decoder
+        .read_to_end(&mut tar_bytes)
+        .map_err(|e| format!("Error identifying package type: {e}"))?;
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    let mut next_long_name: Option<String> = None;
+    let mut next_pax_path: Option<String> = None;
+    while pos + 512 <= tar_bytes.len() {
+        let hdr = &tar_bytes[pos..pos + 512];
+        pos += 512;
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let typeflag = hdr[156];
+        let size_str = std::str::from_utf8(&hdr[124..136])
+            .unwrap_or("")
+            .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+        let size = usize::from_str_radix(size_str, 8).unwrap_or(0);
+        let end = pos.saturating_add(size).min(tar_bytes.len());
+        let data = &tar_bytes[pos..end];
+        let padded = (size + 511) & !511;
+        pos = pos.saturating_add(padded);
+
+        if typeflag == b'L' {
+            let s = String::from_utf8_lossy(data)
+                .trim_end_matches('\0')
+                .to_string();
+            next_long_name = Some(s);
+            continue;
+        }
+        if typeflag == b'x' {
+            for line in String::from_utf8_lossy(data).lines() {
+                if let Some((_, rest)) = line.split_once(' ') {
+                    if let Some(p) = rest.strip_prefix("path=") {
+                        next_pax_path = Some(p.to_string());
+                    }
+                }
+            }
+            continue;
+        }
+        if typeflag == b'g' {
+            continue;
+        }
+        let raw_name = if let Some(p) = next_pax_path.take().or_else(|| next_long_name.take()) {
+            p
+        } else {
+            let name_part = String::from_utf8_lossy(&hdr[0..100])
+                .trim_end_matches('\0')
+                .to_string();
+            let prefix_part = String::from_utf8_lossy(&hdr[345..500])
+                .trim_end_matches('\0')
+                .to_string();
+            if prefix_part.is_empty() {
+                name_part
+            } else {
+                format!("{prefix_part}/{name_part}")
+            }
+        };
+        let clean = raw_name
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        if clean.is_empty() || is_ignored_zip_path(&clean) {
+            continue;
+        }
+        if typeflag == b'5' || clean.ends_with('/') {
+            entries.push((clean, true, Vec::new()));
+        } else if typeflag == b'0' || typeflag == 0 {
+            entries.push((clean, false, data.to_vec()));
+        }
+    }
+    Ok(entries)
 }
 
 fn detect_nested_dir(entries: &[(String, bool, Vec<u8>)]) -> Option<String> {
@@ -314,8 +407,8 @@ pub fn convert_archive(
         | PackageType::CommonCartridge12
         | PackageType::CommonCartridge13 => convert_standard_cartridge(archive, opts),
         PackageType::Qti => convert_qti_archive(archive, opts),
-        PackageType::Moodle19 => convert_moodle_1_9(archive, opts),
-        PackageType::Moodle2 => convert_moodle_2(archive, opts),
+        PackageType::Moodle19 => super::moodle::convert_moodle_1_9(archive, opts),
+        PackageType::Moodle2 => super::moodle::convert_moodle_2(archive, opts),
         PackageType::AcademicBenchmark => convert_academic_benchmark(archive, opts),
         PackageType::Unsupported(_) => Err("Unsupported content package".to_string()),
     }
@@ -468,7 +561,7 @@ fn decode_html_entities(s: &str) -> String {
 // Canvas Common Cartridge Converter (`CC::Importer::Canvas::Converter`)
 // =========================================================================
 
-fn convert_canvas_cartridge(
+pub(super) fn convert_canvas_cartridge(
     archive: &ArchiveContents,
     opts: &ConvertOptions,
 ) -> Result<ConvertResult, String> {
@@ -3073,300 +3166,6 @@ fn convert_qti_archive(
 }
 
 // =========================================================================
-// Moodle 1.9 & Moodle 2 Converters (`MoodleImporter::Converter`)
-// =========================================================================
-
-fn convert_moodle_1_9(
-    archive: &ArchiveContents,
-    opts: &ConvertOptions,
-) -> Result<ConvertResult, String> {
-    let xml = archive
-        .get_text("moodle.xml")
-        .ok_or_else(|| "missing moodle.xml".to_string())?;
-    let doc = Document::parse(&xml).map_err(|e| e.to_string())?;
-    let root = doc.root_element();
-    let course_node = desc(root, "COURSE");
-    let header = course_node.and_then(|c| child(c, "HEADER"));
-    let course_obj = json!({
-        "migration_id": header.and_then(|h| text_val(h, "ID")).unwrap_or_else(|| "moodle_course".into()),
-        "title": header.and_then(|h| text_val(h, "FULLNAME")),
-        "course_code": header.and_then(|h| text_val(h, "SHORTNAME")),
-        "syllabus_body": header.and_then(|h| text_val(h, "SUMMARY")),
-    });
-
-    let mut assignments = Vec::new();
-    let mut discussion_topics = Vec::new();
-    let mut announcements = Vec::new();
-    let mut wikis = Vec::new();
-    let mut modules = Vec::new();
-    let mut file_map = Map::new();
-
-    // Extract course_files/* into file_map
-    for path in archive.files.keys() {
-        if let Some(rel) = path.strip_prefix("course_files/") {
-            let mig = md5_hex(rel);
-            file_map.insert(
-                mig.clone(),
-                json!({
-                    "migration_id": mig,
-                    "path_name": rel,
-                    "file_name": rel.rsplit('/').next().unwrap_or(rel),
-                    "type": "FILE_TYPE",
-                }),
-            );
-        }
-    }
-
-    if let Some(mods_node) = course_node.and_then(|c| child(c, "MODULES")) {
-        for m in mods_node
-            .children()
-            .filter(|n| n.is_element() && n.tag_name().name() == "MOD")
-        {
-            let modtype = text_val(m, "MODTYPE").unwrap_or_default();
-            let mid = text_val(m, "ID").unwrap_or_default();
-            let name = text_val(m, "NAME");
-            match modtype.as_str() {
-                "assignment" => {
-                    assignments.push(json!({
-                        "migration_id": format!("moodle_asgn_{mid}"),
-                        "title": name,
-                        "description": text_val(m, "DESCRIPTION").or_else(|| text_val(m, "INTRO")),
-                        "points_possible": float_val(m, "GRADE"),
-                        "grading_type": "points",
-                        "workflow_state": "published",
-                    }));
-                }
-                "forum" => {
-                    let ftype = text_val(m, "TYPE").unwrap_or_default();
-                    let topic = json!({
-                        "migration_id": format!("moodle_forum_{mid}"),
-                        "title": name,
-                        "description": text_val(m, "INTRO"),
-                        "type": if ftype == "news" { "announcement" } else { "topic" },
-                        "workflow_state": "active",
-                    });
-                    if ftype == "news" {
-                        announcements.push(topic);
-                    } else {
-                        discussion_topics.push(topic);
-                    }
-                }
-                "resource" => {
-                    let rtype = text_val(m, "TYPE").unwrap_or_default();
-                    if rtype == "html" || rtype == "text" {
-                        wikis.push(json!({
-                            "migration_id": format!("moodle_page_{mid}"),
-                            "title": name,
-                            "text": text_val(m, "ALLTEXT").unwrap_or_default(),
-                            "workflow_state": "active",
-                        }));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if let Some(secs) = course_node.and_then(|c| child(c, "SECTIONS")) {
-        for (idx, s) in secs
-            .children()
-            .filter(|n| n.is_element() && n.tag_name().name() == "SECTION")
-            .enumerate()
-        {
-            let sid = text_val(s, "ID").unwrap_or_else(|| idx.to_string());
-            let title = text_val(s, "SUMMARY")
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| format!("Section {}", idx + 1));
-            modules.push(json!({
-                "migration_id": format!("moodle_sec_{sid}"),
-                "title": title,
-                "position": (idx + 1) as i64,
-                "workflow_state": "active",
-                "items": [],
-            }));
-        }
-    }
-
-    let mut all_files_buf = Cursor::new(Vec::new());
-    let all_files_zip = if file_map.is_empty() {
-        None
-    } else {
-        let mut zw = ZipWriter::new(&mut all_files_buf);
-        let zip_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        for (path, bytes) in &archive.files {
-            if let Some(rel) = path.strip_prefix("course_files/") {
-                zw.start_file(rel, zip_opts).map_err(|e| e.to_string())?;
-                zw.write_all(bytes).map_err(|e| e.to_string())?;
-            }
-        }
-        zw.finish().map_err(|e| e.to_string())?;
-        Some(all_files_buf.into_inner())
-    };
-
-    let folder = &opts.export_folder_path;
-    let mut full = json!({
-        "file_map": file_map,
-        "wikis": wikis,
-        "name": V::Null,
-        "export_folder_path": folder,
-        "course": course_obj,
-        "assignments": assignments,
-        "discussion_topics": discussion_topics,
-        "announcements": announcements,
-        "modules": modules,
-        "all_files_zip": if all_files_zip.is_some() { json!(format!("{folder}/all_files.zip")) } else { V::Null },
-        "full_export_file_path": format!("{folder}/course_export.json"),
-        "overview_file_path": format!("{folder}/export_overview.json"),
-    });
-    preprocess_assessment_question_banks(&mut full);
-    let overview_json = build_overview(&full, opts.selectable_outcomes);
-    Ok(ConvertResult {
-        course_json: full,
-        overview_json,
-        all_files_zip,
-        warnings: archive.warnings.clone(),
-        worker_class: "MoodleImporter::Converter",
-    })
-}
-
-fn convert_moodle_2(
-    archive: &ArchiveContents,
-    opts: &ConvertOptions,
-) -> Result<ConvertResult, String> {
-    let xml = archive
-        .get_text("moodle_backup.xml")
-        .ok_or_else(|| "missing moodle_backup.xml".to_string())?;
-    let doc = Document::parse(&xml).map_err(|e| e.to_string())?;
-    let root = doc.root_element();
-    let course_xml = archive.get_text("course/course.xml");
-    let course_obj = if let Some(cxml) = course_xml {
-        let cdoc = Document::parse(&cxml).map_err(|e| e.to_string())?;
-        let cr = cdoc.root_element();
-        json!({
-            "migration_id": cr.attribute("id").unwrap_or("moodle2_course"),
-            "title": text_val(cr, "fullname"),
-            "course_code": text_val(cr, "shortname"),
-            "syllabus_body": text_val(cr, "summary"),
-        })
-    } else {
-        json!({
-            "title": desc_text(root, "original_course_fullname"),
-            "course_code": desc_text(root, "original_course_shortname"),
-        })
-    };
-
-    let mut assignments = Vec::new();
-    let mut discussion_topics = Vec::new();
-    let mut announcements = Vec::new();
-    let mut wikis = Vec::new();
-    let mut modules = Vec::new();
-
-    for act in root
-        .descendants()
-        .filter(|n| n.is_element() && n.tag_name().name() == "activity")
-    {
-        let modname = text_val(act, "modulename").unwrap_or_default();
-        let dir = text_val(act, "directory").unwrap_or_default();
-        let mid = text_val(act, "moduleid").unwrap_or_default();
-        let title = text_val(act, "title");
-        let mod_xml_path = format!("{dir}/{modname}.xml");
-        let mod_xml = archive.get_text(&mod_xml_path);
-        let mod_doc = mod_xml.as_deref().and_then(|x| Document::parse(x).ok());
-        let mod_root = mod_doc.as_ref().map(|d| d.root_element());
-        let visible = archive
-            .get_text(&format!("{dir}/module.xml"))
-            .and_then(|x| {
-                Document::parse(&x)
-                    .ok()
-                    .and_then(|d| text_val(d.root_element(), "visible"))
-            })
-            .map(|v| v != "0")
-            .unwrap_or(true);
-
-        match modname.as_str() {
-            "assign" | "assignment" => {
-                let inner = mod_root.and_then(|r| child(r, &modname).or(Some(r)));
-                assignments.push(json!({
-                    "migration_id": format!("moodle2_asgn_{mid}"),
-                    "title": inner.and_then(|i| text_val(i, "name")).or(title),
-                    "description": inner.and_then(|i| text_val(i, "intro")).unwrap_or_default(),
-                    "points_possible": inner.and_then(|i| float_val(i, "grade")),
-                    "grading_type": "points",
-                    "workflow_state": if visible { "published" } else { "unpublished" },
-                }));
-            }
-            "forum" => {
-                let inner = mod_root.and_then(|r| child(r, "forum").or(Some(r)));
-                let ftype = inner.and_then(|i| text_val(i, "type")).unwrap_or_default();
-                let item = json!({
-                    "migration_id": format!("moodle2_forum_{mid}"),
-                    "title": inner.and_then(|i| text_val(i, "name")).or(title),
-                    "description": inner.and_then(|i| text_val(i, "intro")).unwrap_or_default(),
-                    "type": if ftype == "news" { "announcement" } else { "topic" },
-                    "workflow_state": if visible { "active" } else { "unpublished" },
-                });
-                if ftype == "news" {
-                    announcements.push(item);
-                } else {
-                    discussion_topics.push(item);
-                }
-            }
-            "page" => {
-                let inner = mod_root.and_then(|r| child(r, "page").or(Some(r)));
-                wikis.push(json!({
-                    "migration_id": format!("moodle2_page_{mid}"),
-                    "title": inner.and_then(|i| text_val(i, "name")).or(title),
-                    "text": inner.and_then(|i| text_val(i, "content")).unwrap_or_default(),
-                    "workflow_state": if visible { "active" } else { "unpublished" },
-                }));
-            }
-            _ => {}
-        }
-    }
-
-    for (idx, sec) in root
-        .descendants()
-        .filter(|n| n.is_element() && n.tag_name().name() == "section")
-        .enumerate()
-    {
-        let sid = text_val(sec, "sectionid").unwrap_or_else(|| idx.to_string());
-        let title = text_val(sec, "title").unwrap_or_else(|| format!("Section {}", idx + 1));
-        modules.push(json!({
-            "migration_id": format!("moodle2_sec_{sid}"),
-            "title": title,
-            "position": (idx + 1) as i64,
-            "workflow_state": "active",
-            "items": [],
-        }));
-    }
-
-    let folder = &opts.export_folder_path;
-    let mut full = json!({
-        "file_map": {},
-        "wikis": wikis,
-        "name": V::Null,
-        "export_folder_path": folder,
-        "course": course_obj,
-        "assignments": assignments,
-        "discussion_topics": discussion_topics,
-        "announcements": announcements,
-        "modules": modules,
-        "all_files_zip": V::Null,
-        "full_export_file_path": format!("{folder}/course_export.json"),
-        "overview_file_path": format!("{folder}/export_overview.json"),
-    });
-    preprocess_assessment_question_banks(&mut full);
-    let overview_json = build_overview(&full, opts.selectable_outcomes);
-    Ok(ConvertResult {
-        course_json: full,
-        overview_json,
-        all_files_zip: None,
-        warnings: archive.warnings.clone(),
-        worker_class: "MoodleImporter::Converter",
-    })
-}
-
-// =========================================================================
 // Academic Benchmark Converter (`AcademicBenchmark::Converter`)
 // =========================================================================
 
@@ -3374,6 +3173,17 @@ fn convert_academic_benchmark(
     archive: &ArchiveContents,
     opts: &ConvertOptions,
 ) -> Result<ConvertResult, String> {
+    let empty_overrides = Map::new();
+    for bytes in archive.files.values() {
+        let trimmed = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
+        if matches!(trimmed, Some(b'[') | Some(b'{')) {
+            return super::academic_benchmark::convert_from_json_bytes(
+                bytes,
+                &empty_overrides,
+                opts,
+            );
+        }
+    }
     let mut learning_outcomes = Vec::new();
     for bytes in archive.files.values() {
         let text = String::from_utf8_lossy(bytes);
@@ -3398,7 +3208,7 @@ fn convert_academic_benchmark(
                     "title": title,
                     "type": "learning_outcome",
                     "description": title,
-                    "is_global_outcome": true,
+                    "is_global_standard": true,
                 }));
             }
         }

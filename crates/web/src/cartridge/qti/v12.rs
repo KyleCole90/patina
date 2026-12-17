@@ -772,13 +772,28 @@ fn convert_qti_12_item(
             .iter()
             .filter(|a| a.get("weight").and_then(Value::as_i64).unwrap_or(0) > 0)
             .count();
-        let qtype = if let Some(mt) = meta_qtype {
+        let mut qtype = if let Some(mt) = meta_qtype {
             mt
         } else if correct_count == 1 {
             "multiple_choice_question"
         } else {
             "multiple_answers_question"
         };
+        if qtype == "true_false_question" {
+            let has_true = answers.iter().any(|a| {
+                a.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.to_ascii_lowercase().contains("true"))
+            });
+            let has_false = answers.iter().any(|a| {
+                a.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.to_ascii_lowercase().contains("false"))
+            });
+            if !(answers.len() == 2 && has_true && has_false) {
+                qtype = "multiple_choice_question";
+            }
+        }
         q.insert("question_type".into(), json!(qtype));
         q.insert(
             "answers".into(),
@@ -803,10 +818,12 @@ fn convert_qti_12_item(
                 }
             }
         }
-        let qtype = if !answers.is_empty() {
-            meta_qtype.unwrap_or("short_answer_question")
-        } else {
-            meta_qtype.unwrap_or("essay_question")
+        let qtype = match meta_qtype {
+            Some("embedded_answers_question") => "essay_question",
+            Some("short_answer_question") if answers.is_empty() => "essay_question",
+            Some(mt) => mt,
+            None if !answers.is_empty() => "short_answer_question",
+            None => "essay_question",
         };
         q.insert("question_type".into(), json!(qtype));
         q.insert("answers".into(), Value::Array(answers));

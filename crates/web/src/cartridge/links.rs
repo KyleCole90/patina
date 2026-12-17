@@ -288,7 +288,9 @@ impl ImportLinkResolver {
             .replace("%24CANVAS_OBJECT_REFERENCE%24", OBJECT_TOKEN)
             .replace("%24CANVAS_COURSE_REFERENCE%24", COURSE_TOKEN)
             .replace("%24WIKI_REFERENCE%24", WIKI_TOKEN)
-            .replace("%24IMS-CC-FILEBASE%24", WEB_CONTENT_TOKEN);
+            .replace("%24IMS-CC-FILEBASE%24", WEB_CONTENT_TOKEN)
+            .replace("$IMS_CC_FILEBASE$", WEB_CONTENT_TOKEN)
+            .replace("%24IMS_CC_FILEBASE%24", WEB_CONTENT_TOKEN);
         let cid = self.course_id;
         if let Some(rest) = unescaped.strip_prefix(&format!("{COURSE_TOKEN}/")) {
             return Some(format!("/courses/{cid}/{rest}"));

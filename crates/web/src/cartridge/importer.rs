@@ -39,8 +39,22 @@ pub const COURSE_COPY_TAG: &str = "Canvas::Migration::Worker::CourseCopyWorker#p
 // YAML Settings Helpers
 // =========================================================================
 
-fn parse_settings_json(raw: Option<&str>) -> V {
+fn yaml_hash_entries_lenient(raw: Option<&str>) -> Vec<(R, R)> {
     let entries = yaml_settings::yaml_hash_entries(raw);
+    if !entries.is_empty() {
+        return entries;
+    }
+    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Vec::new();
+    };
+    match canvas_core::yaml::decode_job(raw) {
+        Ok(R::Hash(e) | R::HashWithIndifferentAccess(e)) => e,
+        _ => Vec::new(),
+    }
+}
+
+fn parse_settings_json(raw: Option<&str>) -> V {
+    let entries = yaml_hash_entries_lenient(raw);
     ruby_entries_to_json(&entries)
 }
 
@@ -63,7 +77,7 @@ pub fn ruby_to_json(v: &R) -> V {
         R::Bool(b) => json!(b),
         R::Int(i) => json!(i),
         R::Float(f) => json!(f),
-        R::Str(s) | R::Symbol(s) => json!(s),
+        R::Str(s) | R::Symbol(s) | R::Class(s) | R::Module(s) => json!(s),
         R::Array(arr) => V::Array(arr.iter().map(ruby_to_json).collect()),
         R::Hash(entries) | R::HashWithIndifferentAccess(entries) => ruby_entries_to_json(entries),
         R::Object { class, ivars } => {
@@ -103,7 +117,7 @@ pub fn json_to_ruby(v: &V) -> R {
 }
 
 fn update_yaml_settings(raw: Option<&str>, updates: &[(&str, R)]) -> String {
-    let mut entries = yaml_settings::yaml_hash_entries(raw);
+    let mut entries = yaml_hash_entries_lenient(raw);
     let hwia = raw.is_some_and(|s| {
         s.starts_with("--- !ruby/hash:ActiveSupport::HashWithIndifferentAccess")
     });
@@ -122,7 +136,7 @@ fn update_yaml_settings(raw: Option<&str>, updates: &[(&str, R)]) -> String {
 }
 
 fn capture_cm_job_id(raw: Option<&str>, job_id: i64) -> String {
-    let entries = yaml_settings::yaml_hash_entries(raw);
+    let entries = yaml_hash_entries_lenient(raw);
     let mut ids = match yaml_settings::hash_get(&entries, "job_ids") {
         Some(R::Array(ids)) => ids.clone(),
         _ => vec![],
@@ -403,6 +417,11 @@ pub async fn perform_cc_worker(env: &Env<'_>, migration_id: i64, job_id: i64) ->
         let issue_type = if msg.contains("Unsupported content package")
             || msg.contains("File required")
             || msg.contains("Error identifying package")
+            || msg.contains("User isn't allowed to edit global outcomes")
+            || msg.contains("A partner ID is required")
+            || msg.contains("A partner key is required")
+            || msg.contains("partner_id & partner_key are required")
+            || msg.contains("No outcome file or guid given")
         {
             "warning"
         } else {
@@ -411,6 +430,50 @@ pub async fn perform_cc_worker(env: &Env<'_>, migration_id: i64, job_id: i64) ->
         let _ = fail_content_migration(env, cm.id, &msg, issue_type).await;
     }
     run
+}
+
+async fn discussion_checkpoints_enabled(env: &Env<'_>, cm: &Migration) -> Result<bool, JobError> {
+    let account_id: Option<i64> = match cm.context_type.as_deref() {
+        Some("Account") => Some(cm.context_id),
+        Some("Course") => {
+            sqlx::query_scalar("SELECT account_id FROM public.courses WHERE id=$1")
+                .bind(cm.context_id)
+                .fetch_optional(env.pool)
+                .await?
+        }
+        Some("Group") => {
+            sqlx::query_scalar("SELECT account_id FROM public.groups WHERE id=$1")
+                .bind(cm.context_id)
+                .fetch_optional(env.pool)
+                .await?
+        }
+        _ => cm.root_account_id,
+    };
+    let Some(acct_id) = account_id.or(cm.root_account_id) else {
+        return Ok(false);
+    };
+    let root = cm.root_account_id.unwrap_or(acct_id);
+    let flags = canvas_flags::Env {
+        pool: env.pool,
+        registry: env.flags,
+        local: env.local,
+        site_admin_id: canvas_db::accounts::special(env.pool, "site_admin")
+            .await?
+            .map(|a| a.id),
+        domain_root_account_id: Some(root),
+    };
+    let target = match canvas_flags::Target::load(
+        &flags,
+        canvas_db::feature_flags::ContextRef::Account(acct_id),
+    )
+    .await?
+    {
+        Some(t) => t,
+        None => return Ok(false),
+    };
+    Ok(flags
+        .feature_enabled(&target, "discussion_checkpoints")
+        .await?)
 }
 
 async fn run_cc_worker_inner(
@@ -425,33 +488,14 @@ async fn run_cc_worker_inner(
     let for_course_copy = cm.migration_type.as_deref() == Some("course_copy_importer");
     let import_immediately = is_truthy(settings.get("import_immediately"))
         || cm.migration_type.as_deref() == Some("course_copy_importer");
+    let no_archive_file = is_truthy(settings.get("no_archive_file"));
+    let explicit_converter = settings.get("converter_class").and_then(V::as_str);
 
     set_cm_progress(env.pool, cm.id, pid, 1.0, now).await?;
 
-    let (bytes, filename) = load_cm_archive_bytes(env, store, cm, settings).await?;
-    let archive = ArchiveContents::from_bytes(&bytes, &filename).map_err(JobError::new)?;
-
-    let pkg_type = if let Some(cls) = settings.get("converter_class").and_then(V::as_str) {
-        match cls {
-            "CC::Importer::Canvas::Converter" => PackageType::CanvasCartridge,
-            "CC::Importer::Standard::Converter" => PackageType::CommonCartridge13,
-            "Qti::Converter" => PackageType::Qti,
-            "MoodleImporter::Converter" => {
-                if archive.has("moodle_backup.xml") {
-                    PackageType::Moodle2
-                } else {
-                    PackageType::Moodle19
-                }
-            }
-            "AcademicBenchmark::Converter" => PackageType::AcademicBenchmark,
-            _ => convert::identify_package(&archive).map_err(JobError::new)?,
-        }
-    } else {
-        convert::identify_package(&archive).map_err(JobError::new)?
-    };
-
+    let disc_checkpoints = discussion_checkpoints_enabled(env, cm).await.unwrap_or(false);
     let conv_opts = ConvertOptions {
-        is_discussion_checkpoints_enabled: true,
+        is_discussion_checkpoints_enabled: disc_checkpoints,
         convert_html_to_pages: false,
         qti_enabled: true,
         deletions: settings.get("deletions").cloned(),
@@ -459,7 +503,64 @@ async fn run_cc_worker_inner(
         selectable_outcomes: true,
     };
 
-    let result = convert::convert_archive(&archive, &pkg_type, &conv_opts).map_err(JobError::new)?;
+    let has_file_source = cm.attachment_id.is_some()
+        || settings
+            .get("file_url")
+            .and_then(V::as_str)
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+
+    let result = if explicit_converter == Some("AcademicBenchmark::Converter")
+        || (no_archive_file && cm.migration_type.as_deref() == Some("academic_benchmark_importer"))
+    {
+        let archive_bytes = if has_file_source {
+            let (bytes, _filename) = load_cm_archive_bytes(env, store, cm, settings).await?;
+            Some(bytes)
+        } else if !no_archive_file {
+            return Err(JobError::new("File required for content migration."));
+        } else {
+            None
+        };
+        super::academic_benchmark::convert_academic_benchmark_async(
+            env,
+            cm.user_id,
+            settings,
+            archive_bytes.as_deref(),
+            &conv_opts,
+        )
+        .await?
+    } else if no_archive_file && !has_file_source {
+        if explicit_converter.is_none() {
+            return Err(JobError::new(
+                "converter_class required for content migration with no file",
+            ));
+        }
+        return Err(JobError::new("File required for content migration."));
+    } else {
+        let (bytes, filename) = load_cm_archive_bytes(env, store, cm, settings).await?;
+        let archive = ArchiveContents::from_bytes(&bytes, &filename).map_err(JobError::new)?;
+
+        let pkg_type = if let Some(cls) = explicit_converter {
+            match cls {
+                "CC::Importer::Canvas::Converter" => PackageType::CanvasCartridge,
+                "CC::Importer::Standard::Converter" => PackageType::CommonCartridge13,
+                "Qti::Converter" => PackageType::Qti,
+                "MoodleImporter::Converter" => {
+                    if archive.has("moodle_backup.xml") {
+                        PackageType::Moodle2
+                    } else {
+                        PackageType::Moodle19
+                    }
+                }
+                "AcademicBenchmark::Converter" => PackageType::AcademicBenchmark,
+                _ => convert::identify_package(&archive).map_err(JobError::new)?,
+            }
+        } else {
+            convert::identify_package(&archive).map_err(JobError::new)?
+        };
+
+        convert::convert_archive(&archive, &pkg_type, &conv_opts).map_err(JobError::new)?
+    };
     for w in &result.warnings {
         add_migration_issue(env.pool, cm.id, w, "warning", None, now).await?;
     }
@@ -1438,6 +1539,8 @@ struct ImportState {
     modules: HashMap<String, i64>,
     module_items: HashMap<String, i64>,
     calendar_events: HashMap<String, i64>,
+    // Track (content_type, id) -> (title, workflow_state) for ContentTag asset syncing
+    asset_meta: HashMap<(&'static str, i64), (String, String)>,
     // Track imported assets by Ruby class name
     imported_assets: BTreeMap<String, Vec<i64>>,
     // Track HTML fields to resolve links on after all objects exist
@@ -1502,6 +1605,7 @@ impl ImportState {
             modules: HashMap::new(),
             module_items: HashMap::new(),
             calendar_events: HashMap::new(),
+            asset_meta: HashMap::new(),
             imported_assets: BTreeMap::new(),
             html_targets: Vec::new(),
             warnings: Vec::new(),
@@ -1922,7 +2026,7 @@ async fn import_files(
             .and_then(V::as_str)
             .unwrap_or("uncategorized");
 
-        let existing: Option<i64> = sqlx::query_scalar(
+        let existing: Option<i64> = match sqlx::query_scalar(
             "SELECT id FROM public.attachments
              WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND file_state<>'deleted'
              LIMIT 1",
@@ -1930,14 +2034,32 @@ async fn import_files(
         .bind(state.context_id)
         .bind(mig_id)
         .fetch_optional(pool)
-        .await?;
+        .await?
+        {
+            Some(id) => Some(id),
+            None => {
+                // Match Rails `Attachment.find_from_path(hash[:path_name], context)`
+                sqlx::query_scalar(
+                    "SELECT id FROM public.attachments
+                     WHERE context_type='Course' AND context_id=$1 AND folder_id=$2
+                       AND display_name=$3 AND file_state<>'deleted'
+                     LIMIT 1",
+                )
+                .bind(state.context_id)
+                .bind(folder_id)
+                .bind(display_name)
+                .fetch_optional(pool)
+                .await?
+            }
+        };
 
         let att_id = if let Some(eid) = existing {
             let md5 = fs::md5_hex(bytes);
             sqlx::query(
                 "UPDATE public.attachments
                  SET folder_id=$2, display_name=$3, locked=$4, file_state=$5,
-                     lock_at=$6, unlock_at=$7, category=$8, size=$9, md5=$10, updated_at=$11
+                     lock_at=$6, unlock_at=$7, category=$8, size=$9, md5=$10,
+                     migration_id=$11, updated_at=$12
                  WHERE id=$1",
             )
             .bind(eid)
@@ -1950,9 +2072,12 @@ async fn import_files(
             .bind(category)
             .bind(bytes.len() as i64)
             .bind(&md5)
+            .bind(mig_id)
             .bind(state.now)
             .execute(pool)
             .await?;
+            // Previous migration_id pointing to this attachment is superseded (matches Rails DB lookup)
+            state.attachments.retain(|_, v| *v != eid);
             if let Some(row) = files::attachment_by_id(pool, eid).await? {
                 store
                     .write_attachment(&row, bytes, state.now)
@@ -2165,14 +2290,31 @@ async fn import_assessment_questions(
             .get("question_name")
             .and_then(V::as_str)
             .unwrap_or("Question");
-        let qdata_yaml = encode_ruby(&json_to_ruby(q));
+        let mut q_clean = q.clone();
+        let mut import_warnings: Vec<String> = Vec::new();
+        if let Some(obj) = q_clean.as_object_mut() {
+            if let Some(V::Array(ws)) = obj.remove("import_warnings") {
+                for w in ws {
+                    if let Some(s) = w.as_str() {
+                        import_warnings.push(s.to_string());
+                    }
+                }
+            }
+            for err_key in ["import_error", "qti_error"] {
+                if let Some(V::String(s)) = obj.remove(err_key) {
+                    if !s.is_empty() {
+                        import_warnings.push(s);
+                    }
+                }
+            }
+        }
+        let qdata_yaml = encode_ruby(&json_to_ruby(&q_clean));
         let existing: Option<i64> = sqlx::query_scalar(
             "SELECT id FROM public.assessment_questions
-             WHERE context_type=$1 AND context_id=$2 AND migration_id=$3 AND workflow_state<>'deleted'
+             WHERE assessment_question_bank_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
              LIMIT 1",
         )
-        .bind(&state.context_type)
-        .bind(state.context_id)
+        .bind(bank_id)
         .bind(mig_id)
         .fetch_optional(pool)
         .await?;
@@ -2211,6 +2353,9 @@ async fn import_assessment_questions(
         };
         state.assessment_questions.insert(mig_id.to_string(), qid);
         state.record_imported("AssessmentQuestion", qid);
+        for w in import_warnings {
+            add_migration_issue(pool, state.cm_id, &w, "warning", None, state.now).await?;
+        }
     }
     Ok(())
 }
@@ -2226,11 +2371,75 @@ async fn import_learning_outcomes(
     if items.is_empty() {
         return Ok(());
     }
-    let root_group_id = ensure_root_outcome_group(pool, state).await?;
+    let has_global = items
+        .iter()
+        .any(|i| i.get("is_global_standard").and_then(V::as_bool) == Some(true));
+    let can_manage_global = if has_global {
+        super::academic_benchmark::user_can_manage_global_outcomes(pool, state.user_id, state.now)
+            .await?
+    } else {
+        false
+    };
+    let mut context_root_group: Option<i64> = None;
+    let mut global_root_group: Option<i64> = None;
     for item in items {
-        import_outcome_node(pool, state, item, root_group_id, root_group_id).await?;
+        let is_global = item.get("is_global_standard").and_then(V::as_bool) == Some(true);
+        let root_group_id = if is_global {
+            if !can_manage_global {
+                let title = item.get("title").and_then(V::as_str).unwrap_or("");
+                state.warnings.push(format!(
+                    "You're not allowed to manage global outcomes, can't add \"{title}\""
+                ));
+                continue;
+            }
+            if let Some(id) = global_root_group {
+                id
+            } else {
+                let id = ensure_global_root_outcome_group(pool, state.now).await?;
+                global_root_group = Some(id);
+                id
+            }
+        } else if let Some(id) = context_root_group {
+            id
+        } else {
+            let id = ensure_root_outcome_group(pool, state).await?;
+            context_root_group = Some(id);
+            id
+        };
+        import_outcome_node(pool, state, item, root_group_id, root_group_id, is_global, can_manage_global).await?;
     }
     Ok(())
+}
+
+async fn ensure_global_root_outcome_group(
+    pool: &PgPool,
+    now: NaiveDateTime,
+) -> Result<i64, JobError> {
+    if let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM public.learning_outcome_groups
+         WHERE context_id IS NULL AND learning_outcome_group_id IS NULL AND workflow_state = 'active'
+         LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(id);
+    }
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.learning_outcome_groups
+         (context_type, context_id, title, workflow_state, root_account_id, created_at, updated_at)
+         VALUES (NULL, NULL, 'ROOT', 'active', 0, $1, $1) RETURNING id",
+    )
+    .bind(now)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE public.learning_outcome_groups SET root_learning_outcome_group_id=$1 WHERE id=$1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(id)
 }
 
 async fn ensure_root_outcome_group(pool: &PgPool, state: &ImportState) -> Result<i64, JobError> {
@@ -2272,44 +2481,123 @@ fn import_outcome_node<'a>(
     node: &'a V,
     parent_group_id: i64,
     root_group_id: i64,
+    parent_global: bool,
+    can_manage_global: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), JobError>> + Send + 'a>> {
     Box::pin(async move {
     let mig_id = node
         .get("migration_id")
         .and_then(V::as_str)
         .unwrap_or_default();
+    let is_global = node
+        .get("is_global_standard")
+        .and_then(V::as_bool)
+        .unwrap_or(parent_global);
+    if is_global && !can_manage_global {
+        let title = node.get("title").and_then(V::as_str).unwrap_or("");
+        state.warnings.push(format!(
+            "You're not allowed to manage global outcomes, can't add \"{title}\""
+        ));
+        return Ok(());
+    }
+    let low_grade = node.get("low_grade").and_then(V::as_str);
+    let high_grade = node.get("high_grade").and_then(V::as_str);
+
     if node.get("type").and_then(V::as_str) == Some("learning_outcome_group") {
-        let title = node.get("title").and_then(V::as_str).unwrap_or("Outcomes");
-        let desc = node.get("description").and_then(V::as_str);
         let vendor_guid = node.get("vendor_guid").and_then(V::as_str);
-        let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.learning_outcome_groups
-             WHERE context_type=$1 AND context_id=$2 AND migration_id=$3 AND workflow_state<>'deleted'
-             LIMIT 1",
-        )
-        .bind(&state.context_type)
-        .bind(state.context_id)
-        .bind(mig_id)
-        .fetch_optional(pool)
-        .await?;
+        let raw_title = node.get("title").and_then(V::as_str);
+        let raw_desc = node.get("description").and_then(V::as_str);
+        // UK "ENG" authority fallback matching LearningOutcomeGroupImporter#import_from_migration
+        let (title, desc) = if raw_title.map(|t| t.is_empty()).unwrap_or(true)
+            && vendor_guid == Some("ENG")
+        {
+            ("United Kingdom", Some("United Kingdom Authority"))
+        } else {
+            (raw_title.unwrap_or("Outcomes"), raw_desc)
+        };
+        let existing: Option<i64> = if is_global {
+            let mut found = None;
+            if !mig_id.is_empty() {
+                found = sqlx::query_scalar(
+                    "SELECT id FROM public.learning_outcome_groups
+                     WHERE context_id IS NULL AND migration_id=$1
+                     LIMIT 1",
+                )
+                .bind(mig_id)
+                .fetch_optional(pool)
+                .await?;
+            }
+            if found.is_none() {
+                if let Some(vg) = vendor_guid.filter(|s| !s.is_empty()) {
+                    found = sqlx::query_scalar(
+                        "SELECT id FROM public.learning_outcome_groups
+                         WHERE context_id IS NULL AND vendor_guid=$1
+                         LIMIT 1",
+                    )
+                    .bind(vg)
+                    .fetch_optional(pool)
+                    .await?;
+                }
+            }
+            found
+        } else {
+            sqlx::query_scalar(
+                "SELECT id FROM public.learning_outcome_groups
+                 WHERE context_type=$1 AND context_id=$2 AND migration_id=$3 AND workflow_state<>'deleted'
+                 LIMIT 1",
+            )
+            .bind(&state.context_type)
+            .bind(state.context_id)
+            .bind(mig_id)
+            .fetch_optional(pool)
+            .await?
+        };
         let gid = if let Some(id) = existing {
             sqlx::query(
-                "UPDATE public.learning_outcome_groups SET title=$2, description=$3, updated_at=$4 WHERE id=$1",
+                "UPDATE public.learning_outcome_groups
+                 SET title=$2, description=$3, vendor_guid=$4, low_grade=$5, high_grade=$6,
+                     learning_outcome_group_id=$7, root_learning_outcome_group_id=$8,
+                     workflow_state='active', updated_at=$9
+                 WHERE id=$1",
             )
             .bind(id)
             .bind(title)
             .bind(desc)
+            .bind(vendor_guid)
+            .bind(low_grade)
+            .bind(high_grade)
+            .bind(parent_group_id)
+            .bind(root_group_id)
             .bind(state.now)
             .execute(pool)
             .await?;
             id
+        } else if is_global {
+            sqlx::query_scalar(
+                "INSERT INTO public.learning_outcome_groups
+                 (context_type, context_id, title, description, learning_outcome_group_id,
+                  root_learning_outcome_group_id, workflow_state, migration_id, vendor_guid,
+                  low_grade, high_grade, root_account_id, created_at, updated_at)
+                 VALUES (NULL, NULL, $1, $2, $3, $4, 'active', $5, $6, $7, $8, 0, $9, $9) RETURNING id",
+            )
+            .bind(title)
+            .bind(desc)
+            .bind(parent_group_id)
+            .bind(root_group_id)
+            .bind(mig_id)
+            .bind(vendor_guid)
+            .bind(low_grade)
+            .bind(high_grade)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
         } else {
             sqlx::query_scalar(
                 "INSERT INTO public.learning_outcome_groups
                  (context_type, context_id, title, description, learning_outcome_group_id,
                   root_learning_outcome_group_id, workflow_state, migration_id, vendor_guid,
-                  root_account_id, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $10) RETURNING id",
+                  low_grade, high_grade, root_account_id, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $12) RETURNING id",
             )
             .bind(&state.context_type)
             .bind(state.context_id)
@@ -2319,6 +2607,8 @@ fn import_outcome_node<'a>(
             .bind(root_group_id)
             .bind(mig_id)
             .bind(vendor_guid)
+            .bind(low_grade)
+            .bind(high_grade)
             .bind(state.root_account_id)
             .bind(state.now)
             .fetch_one(pool)
@@ -2331,7 +2621,16 @@ fn import_outcome_node<'a>(
             .into_iter()
             .flatten()
         {
-            import_outcome_node(pool, state, child_node, gid, root_group_id).await?;
+            import_outcome_node(
+                pool,
+                state,
+                child_node,
+                gid,
+                root_group_id,
+                is_global,
+                can_manage_global,
+            )
+            .await?;
         }
     } else {
         if !state.import_object("learning_outcomes", mig_id) {
@@ -2351,28 +2650,52 @@ fn import_outcome_node<'a>(
                 "mastery_points": node.get("mastery_points").and_then(V::as_f64).unwrap_or(3.0),
                 "points_possible": node.get("points_possible").and_then(V::as_f64).unwrap_or(5.0),
                 "ratings": node.get("ratings").cloned().unwrap_or_else(|| json!([])),
+                "description": title,
             }
         })));
-        let ctx_code = format!(
-            "{}_{}",
-            state.context_type.to_ascii_lowercase(),
-            state.context_id
-        );
-        let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM public.learning_outcomes
-             WHERE context_type=$1 AND context_id=$2 AND migration_id=$3 AND workflow_state<>'deleted'
-             LIMIT 1",
-        )
-        .bind(&state.context_type)
-        .bind(state.context_id)
-        .bind(mig_id)
-        .fetch_optional(pool)
-        .await?;
+        let existing: Option<i64> = if is_global {
+            let mut found = None;
+            if !mig_id.is_empty() {
+                found = sqlx::query_scalar(
+                    "SELECT id FROM public.learning_outcomes
+                     WHERE context_id IS NULL AND migration_id=$1
+                     LIMIT 1",
+                )
+                .bind(mig_id)
+                .fetch_optional(pool)
+                .await?;
+            }
+            if found.is_none() {
+                if let Some(vg) = vendor_guid.filter(|s| !s.is_empty()) {
+                    found = sqlx::query_scalar(
+                        "SELECT id FROM public.learning_outcomes
+                         WHERE context_id IS NULL AND vendor_guid=$1
+                         LIMIT 1",
+                    )
+                    .bind(vg)
+                    .fetch_optional(pool)
+                    .await?;
+                }
+            }
+            found
+        } else {
+            sqlx::query_scalar(
+                "SELECT id FROM public.learning_outcomes
+                 WHERE context_type=$1 AND context_id=$2 AND migration_id=$3 AND workflow_state<>'deleted'
+                 LIMIT 1",
+            )
+            .bind(&state.context_type)
+            .bind(state.context_id)
+            .bind(mig_id)
+            .fetch_optional(pool)
+            .await?
+        };
         let oid = if let Some(id) = existing {
             sqlx::query(
                 "UPDATE public.learning_outcomes
                  SET short_description=$2, description=$3, data=$4, calculation_method=$5,
-                     calculation_int=$6, display_name=$7, updated_at=$8
+                     calculation_int=$6, display_name=$7, vendor_guid=$8, low_grade=$9, high_grade=$10,
+                     workflow_state='active', updated_at=$11
                  WHERE id=$1",
             )
             .bind(id)
@@ -2382,17 +2705,47 @@ fn import_outcome_node<'a>(
             .bind(calc_method)
             .bind(calc_int)
             .bind(friendly)
+            .bind(vendor_guid)
+            .bind(low_grade)
+            .bind(high_grade)
             .bind(state.now)
             .execute(pool)
             .await?;
             id
-        } else {
+        } else if is_global {
             sqlx::query_scalar(
                 "INSERT INTO public.learning_outcomes
                  (context_type, context_id, context_code, short_description, description, data,
-                  workflow_state, migration_id, vendor_guid, display_name, calculation_method,
-                  calculation_int, root_account_ids, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, ARRAY[$12]::bigint[], $13, $13)
+                  workflow_state, migration_id, vendor_guid, low_grade, high_grade, display_name,
+                  calculation_method, calculation_int, root_account_ids, created_at, updated_at)
+                 VALUES (NULL, NULL, NULL, $1, $2, $3, 'active', $4, $5, $6, $7, $8, $9, $10, ARRAY[]::bigint[], $11, $11)
+                 RETURNING id",
+            )
+            .bind(title)
+            .bind(desc)
+            .bind(&ratings_yaml)
+            .bind(mig_id)
+            .bind(vendor_guid)
+            .bind(low_grade)
+            .bind(high_grade)
+            .bind(friendly)
+            .bind(calc_method)
+            .bind(calc_int)
+            .bind(state.now)
+            .fetch_one(pool)
+            .await?
+        } else {
+            let ctx_code = format!(
+                "{}_{}",
+                state.context_type.to_ascii_lowercase(),
+                state.context_id
+            );
+            sqlx::query_scalar(
+                "INSERT INTO public.learning_outcomes
+                 (context_type, context_id, context_code, short_description, description, data,
+                  workflow_state, migration_id, vendor_guid, low_grade, high_grade, display_name,
+                  calculation_method, calculation_int, root_account_ids, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, ARRAY[$14]::bigint[], $15, $15)
                  RETURNING id",
             )
             .bind(&state.context_type)
@@ -2403,6 +2756,8 @@ fn import_outcome_node<'a>(
             .bind(&ratings_yaml)
             .bind(mig_id)
             .bind(vendor_guid)
+            .bind(low_grade)
+            .bind(high_grade)
             .bind(friendly)
             .bind(calc_method)
             .bind(calc_int)
@@ -2412,6 +2767,25 @@ fn import_outcome_node<'a>(
             .await?
         };
         // Link outcome to its group via content_tags
+        let (tag_ctx_type, tag_ctx_id, tag_ctx_code, tag_root_account_id) = if is_global {
+            (
+                "LearningOutcomeGroup".to_string(),
+                parent_group_id,
+                format!("learning_outcome_group_{parent_group_id}"),
+                0i64,
+            )
+        } else {
+            (
+                state.context_type.clone(),
+                state.context_id,
+                format!(
+                    "{}_{}",
+                    state.context_type.to_ascii_lowercase(),
+                    state.context_id
+                ),
+                state.root_account_id,
+            )
+        };
         let tag_exists: Option<i64> = sqlx::query_scalar(
             "SELECT id FROM public.content_tags
              WHERE context_type=$1 AND context_id=$2 AND content_type='LearningOutcome'
@@ -2419,34 +2793,39 @@ fn import_outcome_node<'a>(
                AND workflow_state<>'deleted'
              LIMIT 1",
         )
-        .bind(&state.context_type)
-        .bind(state.context_id)
+        .bind(&tag_ctx_type)
+        .bind(tag_ctx_id)
         .bind(oid)
         .bind(parent_group_id)
         .fetch_optional(pool)
         .await?;
-        if tag_exists.is_none() {
-            sqlx::query(
+        let tag_id = if let Some(tid) = tag_exists {
+            tid
+        } else {
+            sqlx::query_scalar(
                 "INSERT INTO public.content_tags
                  (content_type, content_id, context_type, context_id, context_code, title,
                   tag_type, workflow_state, associated_asset_type, associated_asset_id,
-                  learning_outcome_id, root_account_id, created_at, updated_at)
+                  learning_outcome_id, migration_id, root_account_id, created_at, updated_at)
                  VALUES ('LearningOutcome', $1, $2, $3, $4, $5, 'learning_outcome_association', 'active',
-                         'LearningOutcomeGroup', $6, $1, $7, $8, $8)",
+                         'LearningOutcomeGroup', $6, $1, $7, $8, $9, $9)
+                 RETURNING id",
             )
             .bind(oid)
-            .bind(&state.context_type)
-            .bind(state.context_id)
-            .bind(&ctx_code)
+            .bind(&tag_ctx_type)
+            .bind(tag_ctx_id)
+            .bind(&tag_ctx_code)
             .bind(title)
             .bind(parent_group_id)
-            .bind(state.root_account_id)
+            .bind(mig_id)
+            .bind(tag_root_account_id)
             .bind(state.now)
-            .execute(pool)
-            .await?;
-        }
+            .fetch_one(pool)
+            .await?
+        };
         state.learning_outcomes.insert(mig_id.to_string(), oid);
         state.record_imported("LearningOutcome", oid);
+        state.record_imported("ContentTag", tag_id);
     }
     Ok(())
     })
@@ -3079,8 +3458,21 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
                     .enumerate()
                 {
                     let qmig = gq.get("migration_id").and_then(V::as_str).unwrap_or("");
+                    let gq_type = gq.get("question_type").and_then(V::as_str).unwrap_or("");
                     let aq_id = state.assessment_questions.get(qmig).copied();
-                    let qdata = encode_ruby(&json_to_ruby(gq));
+                    let gq_val = if gq_type == "question_reference" {
+                        data.get("assessment_questions")
+                            .and_then(|aq| aq.get("assessment_questions"))
+                            .and_then(V::as_array)
+                            .and_then(|arr| {
+                                arr.iter()
+                                    .find(|x| x.get("migration_id").and_then(V::as_str) == Some(qmig))
+                            })
+                            .unwrap_or(gq)
+                    } else {
+                        gq
+                    };
+                    let qdata = encode_ruby(&json_to_ruby(gq_val));
                     sqlx::query(
                         "INSERT INTO public.quiz_questions
                          (quiz_id, quiz_group_id, assessment_question_id, question_data,
@@ -3150,6 +3542,126 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
         .execute(pool)
         .await?;
 
+        // Create backing Assignment for graded quizzes (`quiz_type == "assignment"`) when not already provided in `data["assignments"]`
+        let has_top_level_quiz_asgn = data
+            .get("assignments")
+            .and_then(V::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|a| a.get("quiz_migration_id").and_then(V::as_str) == Some(mig_id))
+            });
+        if quiz_type == "assignment" && !has_top_level_quiz_asgn {
+            let qa = q.get("assignment");
+            let a_title = qa
+                .and_then(|a| a.get("title"))
+                .and_then(V::as_str)
+                .unwrap_or(title);
+            let a_desc = qa
+                .and_then(|a| a.get("description"))
+                .and_then(V::as_str)
+                .or(desc);
+            let a_pts = qa
+                .and_then(|a| a.get("points_possible"))
+                .and_then(V::as_f64)
+                .or(pts)
+                .unwrap_or(total_pts);
+            let a_wf = if available { "published" } else { "unpublished" };
+            let a_ag_id = qa
+                .and_then(|a| a.get("assignment_group_migration_id"))
+                .and_then(V::as_str)
+                .and_then(|m| state.assignment_groups.get(m).copied())
+                .unwrap_or(ag_id);
+            let a_mig = qa.and_then(|a| a.get("migration_id")).and_then(V::as_str);
+            let existing_aid: Option<i64> = sqlx::query_scalar(
+                "SELECT assignment_id FROM public.quizzes WHERE id=$1",
+            )
+            .bind(quiz_id)
+            .fetch_one(pool)
+            .await?;
+            let asgn_id = if let Some(aid) = existing_aid {
+                sqlx::query(
+                    "UPDATE public.assignments
+                     SET title=$2, description=$3, points_possible=$4, workflow_state=$5,
+                         assignment_group_id=$6, updated_at=$7
+                     WHERE id=$1",
+                )
+                .bind(aid)
+                .bind(a_title)
+                .bind(a_desc)
+                .bind(a_pts)
+                .bind(a_wf)
+                .bind(a_ag_id)
+                .bind(state.now)
+                .execute(pool)
+                .await?;
+                aid
+            } else {
+                let uuid = canvas_web_core::routes::assignments::random_uuid_v4()
+                    .map_err(|e| JobError::new(e.0))?;
+                let mut tx = pool.begin().await?;
+                let created_id = assignments_store::create_assignment_in(
+                    &mut tx,
+                    &assignments_store::NewAssignmentRow {
+                        course_id: state.context_id,
+                        root_account_id: Some(state.root_account_id),
+                        assignment_group_id: a_ag_id,
+                        title: a_title,
+                        description: a_desc,
+                        position: None,
+                        points_possible: Some(a_pts),
+                        grading_type: "points",
+                        grading_standard_id: None,
+                        submission_types: "online_quiz",
+                        workflow_state: a_wf,
+                        due_at: due_at.map(Into::into),
+                        unlock_at: unlock_at.map(Into::into),
+                        lock_at: lock_at.map(Into::into),
+                        all_day: false,
+                        all_day_date: None,
+                        only_visible_to_overrides: false,
+                        omit_from_final_grade: false,
+                        hide_in_gradebook: false,
+                        post_to_sis: false,
+                        peer_reviews: false,
+                        automatic_peer_reviews: false,
+                        peer_review_count: 0,
+                        peer_reviews_due_at: None,
+                        intra_group_peer_reviews: false,
+                        anonymous_peer_reviews: false,
+                        group_category_id: None,
+                        grade_group_students_individually: false,
+                        allowed_attempts: None,
+                        allowed_extensions: None,
+                        important_dates: false,
+                        sis_source_id: None,
+                        integration_id: None,
+                        integration_data: None,
+                        lti_context_id: &uuid,
+                        time_zone_edited: None,
+                        muted: true,
+                        now: state.now,
+                    },
+                )
+                .await?;
+                if let Some(m) = a_mig {
+                    sqlx::query("UPDATE public.assignments SET migration_id=$2 WHERE id=$1")
+                        .bind(created_id)
+                        .bind(m)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                sqlx::query("UPDATE public.quizzes SET assignment_id=$2, updated_at=$3 WHERE id=$1")
+                    .bind(quiz_id)
+                    .bind(created_id)
+                    .bind(state.now)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                created_id
+            };
+            state.record_imported("Assignment", asgn_id);
+        }
+
         if let Some(d) = desc {
             state.html_targets.push(HtmlTarget {
                 table: "quizzes",
@@ -3160,6 +3672,10 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
             });
         }
         state.quizzes.insert(mig_id.to_string(), quiz_id);
+        state.asset_meta.insert(
+            ("Quizzes::Quiz", quiz_id),
+            (title.to_string(), if available { "active".into() } else { "unpublished".into() }),
+        );
         state.record_imported("Quizzes::Quiz", quiz_id);
     }
     Ok(())
@@ -3279,6 +3795,101 @@ async fn import_discussions_and_announcements(
                 .await?
             };
 
+            // Create backing Assignment for graded discussions (`topic["assignment"]`)
+            if let Some(da) = t.get("assignment").filter(|v| v.is_object()) {
+                let default_ag_id = ensure_default_assignment_group(pool, state).await?;
+                let a_ag_id = da
+                    .get("assignment_group_migration_id")
+                    .and_then(V::as_str)
+                    .and_then(|m| state.assignment_groups.get(m).copied())
+                    .unwrap_or(default_ag_id);
+                let a_title = da
+                    .get("title")
+                    .and_then(V::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(title);
+                let a_pts = da.get("points_possible").and_then(V::as_f64);
+                let a_gt = da
+                    .get("grading_type")
+                    .and_then(V::as_str)
+                    .unwrap_or("points");
+                let a_wf = match da.get("workflow_state").and_then(V::as_str) {
+                    Some("active") | None => {
+                        if wf == "unpublished" {
+                            "unpublished"
+                        } else {
+                            "published"
+                        }
+                    }
+                    Some(s) => s,
+                };
+                let a_mig = da.get("migration_id").and_then(V::as_str);
+                let uuid = canvas_web_core::routes::assignments::random_uuid_v4()
+                    .map_err(|e| JobError::new(e.0))?;
+                let mut tx = pool.begin().await?;
+                let created_id = assignments_store::create_assignment_in(
+                    &mut tx,
+                    &assignments_store::NewAssignmentRow {
+                        course_id: state.context_id,
+                        root_account_id: Some(state.root_account_id),
+                        assignment_group_id: a_ag_id,
+                        title: a_title,
+                        description: Some(""),
+                        position: None,
+                        points_possible: a_pts,
+                        grading_type: a_gt,
+                        grading_standard_id: None,
+                        submission_types: "discussion_topic",
+                        workflow_state: a_wf,
+                        due_at: state.shift(parse_ts(da.get("due_at").and_then(V::as_str))).map(Into::into),
+                        unlock_at: state.shift(parse_ts(da.get("unlock_at").and_then(V::as_str))).map(Into::into),
+                        lock_at: state.shift(parse_ts(da.get("lock_at").and_then(V::as_str))).map(Into::into),
+                        all_day: false,
+                        all_day_date: None,
+                        only_visible_to_overrides: false,
+                        omit_from_final_grade: false,
+                        hide_in_gradebook: false,
+                        post_to_sis: false,
+                        peer_reviews: false,
+                        automatic_peer_reviews: false,
+                        peer_review_count: 0,
+                        peer_reviews_due_at: None,
+                        intra_group_peer_reviews: false,
+                        anonymous_peer_reviews: false,
+                        group_category_id: None,
+                        grade_group_students_individually: false,
+                        allowed_attempts: None,
+                        allowed_extensions: None,
+                        important_dates: false,
+                        sis_source_id: None,
+                        integration_id: None,
+                        integration_data: None,
+                        lti_context_id: &uuid,
+                        time_zone_edited: None,
+                        muted: true,
+                        now: state.now,
+                    },
+                )
+                .await?;
+                if let Some(m) = a_mig {
+                    sqlx::query("UPDATE public.assignments SET migration_id=$2 WHERE id=$1")
+                        .bind(created_id)
+                        .bind(m)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                sqlx::query(
+                    "UPDATE public.discussion_topics SET assignment_id=$2, updated_at=$3 WHERE id=$1",
+                )
+                .bind(tid)
+                .bind(created_id)
+                .bind(state.now)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                state.record_imported("Assignment", created_id);
+            }
+
             state.html_targets.push(HtmlTarget {
                 table: "discussion_topics",
                 column: "message",
@@ -3291,6 +3902,10 @@ async fn import_discussions_and_announcements(
                 state.record_imported("Announcement", tid);
             } else {
                 state.discussion_topics.insert(mig_id.to_string(), tid);
+                state.asset_meta.insert(
+                    ("DiscussionTopic", tid),
+                    (title.to_string(), wf.to_string()),
+                );
                 state.record_imported("DiscussionTopic", tid);
             }
         }
@@ -3459,6 +4074,10 @@ async fn import_wiki_pages(
         state
             .wiki_pages
             .insert(mig_id.to_string(), (page_id, final_url));
+        state.asset_meta.insert(
+            ("WikiPage", page_id),
+            (title.to_string(), wf.to_string()),
+        );
         state.record_imported("WikiPage", page_id);
     }
     Ok(())
@@ -3503,10 +4122,10 @@ async fn import_assignments(
             .get("grading_type")
             .and_then(V::as_str)
             .unwrap_or("points");
-        let wf = a
-            .get("workflow_state")
-            .and_then(V::as_str)
-            .unwrap_or("unpublished");
+        let wf = match a.get("workflow_state").and_then(V::as_str) {
+            Some("active") | None => "published",
+            Some(s) => s,
+        };
         let due_at = state.shift(parse_ts(a.get("due_at").and_then(V::as_str)));
         let lock_at = state.shift(parse_ts(a.get("lock_at").and_then(V::as_str)));
         let unlock_at = state.shift(parse_ts(a.get("unlock_at").and_then(V::as_str)));
@@ -3705,6 +4324,13 @@ async fn import_assignments(
             });
         }
         state.assignments.insert(mig_id.to_string(), asgn_id);
+        state.asset_meta.insert(
+            ("Assignment", asgn_id),
+            (
+                title.to_string(),
+                if wf == "published" { "active".into() } else { wf.to_string() },
+            ),
+        );
         state.record_imported("Assignment", asgn_id);
     }
     Ok(())
@@ -3838,16 +4464,21 @@ async fn import_context_modules(
                 .map(|v| v as i32)
                 .unwrap_or((item_idx + 1) as i32);
             let indent = it.get("indent").and_then(V::as_i64).unwrap_or(0) as i32;
-            let item_wf = it
-                .get("workflow_state")
-                .and_then(V::as_str)
-                .unwrap_or("active");
+            let raw_item_wf = it.get("workflow_state").and_then(V::as_str);
             let new_tab = it.get("new_tab").and_then(V::as_bool).unwrap_or(false);
 
             let (content_type, content_id): (&str, Option<i64>) = match raw_type.to_ascii_uppercase().as_str() {
                 "ASSIGNMENT" => ("Assignment", state.assignments.get(link_id).copied()),
                 "WIKIPAGE" => ("WikiPage", state.wiki_pages.get(link_id).map(|(id, _)| *id)),
                 "DISCUSSIONTOPIC" | "DISCUSSION" => {
+                    if state.announcements.contains_key(link_id) {
+                        let msg = format!(
+                            "The announcement \"{title}\" could not be linked to the module \"{name}\""
+                        );
+                        add_migration_issue(pool, state.cm_id, &msg, "warning", None, state.now)
+                            .await?;
+                        continue;
+                    }
                     ("DiscussionTopic", state.discussion_topics.get(link_id).copied())
                 }
                 "QUIZ" | "QUIZZES::QUIZ" | "ASSESSMENT" => {
@@ -3864,6 +4495,27 @@ async fn import_context_modules(
             if !matches!(content_type, "ExternalUrl" | "ContextModuleSubHeader") && content_id.is_none() {
                 continue;
             }
+            // Match `ContentTag#sync_title_to_asset_title?` and `#sync_workflow_state_to_asset?`
+            let (title, item_wf): (String, String) = if let Some(cid) = content_id {
+                if let Some((asset_title, asset_wf)) = state.asset_meta.get(&(content_type, cid)) {
+                    let synced_title = if !asset_title.is_empty()
+                        && !matches!(content_type, "ContextExternalTool" | "Attachment")
+                    {
+                        asset_title.clone()
+                    } else {
+                        title.to_string()
+                    };
+                    (synced_title, asset_wf.clone())
+                } else {
+                    (title.to_string(), raw_item_wf.unwrap_or("active").to_string())
+                }
+            } else if content_type == "ContextModuleSubHeader" {
+                (title.to_string(), raw_item_wf.unwrap_or("unpublished").to_string())
+            } else {
+                (title.to_string(), raw_item_wf.unwrap_or("active").to_string())
+            };
+            let title = title.as_str();
+            let item_wf = item_wf.as_str();
             let existing_tag: Option<i64> = if !item_mig.is_empty() {
                 sqlx::query_scalar(
                     "SELECT id FROM public.content_tags

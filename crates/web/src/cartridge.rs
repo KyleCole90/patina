@@ -1,4 +1,5 @@
 //! Common Cartridge, QTI, and course content export/conversion/import pipeline.
+pub mod academic_benchmark;
 pub mod convert;
 pub mod export;
 mod import;
@@ -6,6 +7,9 @@ pub mod importer;
 pub use import::{Asset, import_assets};
 pub mod links;
 mod manifest;
+pub mod moodle;
+#[cfg(test)]
+mod moodle_ab_tests;
 pub mod qti;
 pub mod store;
 pub use manifest::{Manifest, Resource, Version, key};
