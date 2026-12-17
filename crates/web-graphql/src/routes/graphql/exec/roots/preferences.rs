@@ -3,6 +3,7 @@ mod comments;
 mod completion;
 mod create_draft;
 mod create_module;
+mod delete_topic;
 mod feedback;
 mod groups;
 mod messages;
@@ -304,6 +305,7 @@ fn prepare(op: &Op, vars: &Map<String, Value>, field: &Sel) -> Option<Value> {
                 ("resourceLinkLookupUuid","String"), ("submissionId","ID!"), ("url","String"),
             ],
         ),
+        "deleteDiscussionTopic" => ("DeleteDiscussionTopicInput!", &[("id", "ID!")]),
         "submitAutoGradeFeedback" => (
             "SubmitAutoGradeFeedbackInput!",
             &[
@@ -538,6 +540,11 @@ async fn apply(req: &GqlRequest, op: &Op, field: &Sel, input: Value) -> Outcome 
         }
         "createSubmissionDraft" => {
             if let Err(response) = create_draft::apply(req, op, field, input, &mut payload).await {
+                return response;
+            }
+        }
+        "deleteDiscussionTopic" => {
+            if let Err(response) = delete_topic::apply(req, field, &input, &mut payload).await {
                 return response;
             }
         }
