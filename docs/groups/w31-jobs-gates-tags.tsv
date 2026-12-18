@@ -1,0 +1,484 @@
+tag	registry file	evidence
+AccessToken#used!	web/src/job_handlers/grading.rs	w28-w30 gate
+AccessToken.invalidate_mobile_tokens!	jobs/src/registry/sis_accounts.rs	w28-w30 gate
+AccessToken.send_expiration_reminders	web/src/job_handlers/periodic.rs	w28-w30 gate
+Accessibility::CourseScanService.scan	jobs/src/registry/grading.rs	w28-w30 gate
+Accessibility::CourseStatisticCalculatorService.perform_calculation	jobs/src/registry/grading.rs	w28-w30 gate
+Accessibility::ResourceScannerService#scan_resource	jobs/src/registry/grading.rs	w28-w30 gate
+Accessibility::UserCourseScanService.perform_scan	jobs/src/registry/grading.rs	w28-w30 gate
+Account#all_courses	web/src/job_handlers/misc.rs	w28-w30 gate
+Account#clear_downstream_caches	web/src/job_handlers/sis_accounts.rs	w28-w30 gate
+Account#clear_k5_cache	web/src/job_handlers/sis_accounts.rs	w28-w30 gate
+Account#delete_horizon_tenants	jobs/src/registry/sis_accounts.rs	w28-w30 gate
+Account#provision_horizon_tenants	jobs/src/registry/sis_accounts.rs	w28-w30 gate
+Account#recompute_assignments_using_account_default	web/src/job_handlers/sis_accounts.rs	w28-w30 gate
+Account#regrade_affected_assignments	web/src/job_handlers/sis_accounts.rs	w28-w30 gate
+Account#update_account_associations	jobs/src/registry/sis_accounts.rs	w28-w30 gate
+Account#update_user_dashboards	jobs/src/registry/sis_accounts.rs	w28-w30 gate
+Account.invalidate_inherited_caches	web/src/job_handlers/sis_accounts.rs	w31 gate: homeroom
+Account.update_all_update_account_associations	jobs/src/registry/sis_accounts.rs	w28-w30 gate
+Account::BulkUpdate#remove_users	web/src/job_handlers/sis_accounts.rs	w28-w30 gate
+Account::BulkUpdate#update_users	web/src/job_handlers/sis_accounts.rs	w28-w30 gate
+AccountNotification#broadcast_messages	web/src/job_handlers/messaging.rs	w31 gate: messaging
+AccountNotification#create_alert	web/src/job_handlers/messaging.rs	w28-w30 gate
+AccountReport#delete_account_report_rows	jobs/src/registry/sis_accounts.rs	w28-w30 gate
+AccountReport#run_report	web/src/job_handlers/reports/worker.rs	w28-w30 gate
+AccountReport#run_report_without_delay	web/src/job_handlers/reports/worker.rs	w28-w30 gate
+AccountReport.delete_old_rows_and_runners	jobs/src/registry/maintenance.rs	w28-w30 gate
+AccountReports::GradeReports#run_account_report_runner	web/src/job_handlers/reports/worker.rs	w28-w30 gate
+AiExperiences::Jobs::AiExperienceProvisionJob.provision_account_for_ai_experiences	web/src/job_handlers/misc.rs	w28-w30 gate
+Alerts::DelayedAlertSender.evaluate_courses	web/src/job_handlers/periodic.rs	w31 gate: messaging
+Alerts::DelayedAlertSender.process	web/src/job_handlers/periodic.rs	w28-w30 gate
+Announcement#clear_invalid_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream_clear
+Announcement#create_observer_alerts	web/src/job_handlers/grading.rs	w28-w30 gate
+Announcement#create_participants_for_course	web/src/job_handlers/grading.rs	w28-w30 gate
+Announcement#create_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream
+Announcement#generate_embeddings	web/src/job_handlers/misc.rs	w28-w30 gate
+Announcement#generate_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream
+Announcement#partially_clear_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream_clear
+Announcement#sync_participants_with_visibility	web/src/job_handlers/grading.rs	w28-w30 gate
+Announcement#update_based_on_date	web/src/job_handlers/grading.rs	w28-w30 gate
+AssessmentRequest#create_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream
+AssessmentRequest#generate_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream
+AssetUserAccessLog.compact	jobs/src/registry/scheduled.rs	w28-w30 gate
+Assignment#call_outcome_alignment_service_clone	web/src/job_handlers/grading.rs	w28-w30 gate
+Assignment#clear_tool_settings_tools	jobs/src/registry/grading.rs	w28-w30 gate
+Assignment#do_auto_peer_review	web/src/job_handlers/grading.rs	w28-w30 gate
+Assignment#do_notifications!	web/src/job_handlers/grading.rs	w28-w30 gate
+Assignment#generate_comments_from_files	web/src/job_handlers/grading.rs	w28-w30 gate
+Assignment#generate_embeddings	web/src/job_handlers/misc.rs	w28-w30 gate
+Assignment#grade_students_in_group_by_ids	web/src/job_handlers/grading.rs	w28-w30 gate
+Assignment#hide_submissions	web/src/job_handlers/grading.rs	w28-w30 gate
+Assignment#multiple_module_actions	web/src/job_handlers/grading.rs	w28-w30 gate
+Assignment#post_scheduled_comments	web/src/job_handlers/grading.rs	w28-w30 gate
+Assignment#post_scheduled_submissions	web/src/job_handlers/grading.rs	w28-w30 gate
+Assignment#post_submissions	web/src/job_handlers/grading.rs	w28-w30 gate
+Assignment#recalculate_module_progressions	web/src/job_handlers/grading.rs	w28-w30 gate
+Assignment#run_if_overrides_changed!	web/src/job_handlers/grading.rs	w28-w30 gate
+Assignment#touch_assignment_and_submittable	jobs/src/registry/grading.rs	w28-w30 gate
+Assignment#update_student_submissions	jobs/src/registry/grading.rs	w28-w30 gate
+Assignment#update_submissions	jobs/src/registry/grading.rs	w28-w30 gate
+Assignment.clean_up_cloning_alignments	jobs/src/registry/cleanup.rs	w28-w30 gate
+Assignment.clean_up_duplicating_assignments	jobs/src/registry/cleanup.rs	w28-w30 gate
+Assignment.clean_up_importing_assignments	web/src/job_handlers/services.rs	w28-w30 gate
+Assignment.clean_up_migrating_assignments	jobs/src/registry/cleanup.rs	w28-w30 gate
+Assignment.disable_post_to_sis_if_grading_period_closed	jobs/src/registry/scheduled.rs	w28-w30 gate
+Assignment.remove_user_as_final_grader_immediately	web/src/job_handlers/grading.rs	w28-w30 gate
+Assignment::BulkUpdate#run	web/src/job_handlers/grading.rs	w28-w30 gate
+AssignmentUtil.process_due_date_reminder	web/src/job_handlers/grading.rs	w28-w30 gate
+Attachment#create_thumbnail_size	web/src/job_handlers/misc.rs	w28-w30 gate
+Attachment#delete_from_pine_job	web/src/job_handlers/misc.rs	w28-w30 gate
+Attachment#infer_encoding	migrate/src/jobs.rs	w31 gate: gradebook_bad_csv
+Attachment#ingest_to_pine	web/src/job_handlers/misc.rs	w28-w30 gate
+Attachment#safe_delete_unused_instfs_uuid	web/src/job_handlers/grading.rs	w28-w30 gate
+Attachment#submit_to_canvadocs	web/src/job_handlers/grading.rs	w28-w30 gate
+Attachment#touch	web/src/job_handlers/grading.rs	w28-w30 gate
+Attachment.destroy_files	web/src/job_handlers/misc.rs	w28-w30 gate
+Attachment.do_notifications	jobs/src/registry/messaging.rs	w28-w30 gate
+Attachment.migrate_attachments	jobs/src/registry/sis_accounts.rs	w28-w30 gate
+Attachment.submit_to_canvadocs	web/src/job_handlers/grading.rs	w28-w30 gate
+Attachments::GarbageCollector::ContentExportAndMigrationContextType.delete_content	web/src/job_handlers/periodic.rs	w28-w30 gate
+Attachments::GarbageCollector::ContentExportContextType.delete_content	web/src/job_handlers/periodic.rs	w31 gate: gc_instfs_dup
+Auditors::ActiveRecord::Partitioner.process	jobs/src/registry/partitions.rs	w28-w30 gate
+Auditors::ActiveRecord::Partitioner.prune	jobs/src/registry/partitions.rs	w28-w30 gate
+Auditors::GradeChange.bulk_record_submission_events	jobs/src/registry/grading.rs	w28-w30 gate
+Auditors::GradeChange.create_content_participations	jobs/src/registry/grading.rs	w28-w30 gate
+AuthenticationProvider::Apple#restore_soft_deleted_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::Apple#soft_delete_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::CAS#restore_soft_deleted_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::CAS#soft_delete_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::Canvas#restore_soft_deleted_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::Canvas#soft_delete_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::Clever#restore_soft_deleted_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::Clever#soft_delete_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::Facebook#restore_soft_deleted_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::Facebook#soft_delete_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::GitHub#restore_soft_deleted_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::GitHub#soft_delete_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::Google#restore_soft_deleted_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::Google#soft_delete_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::LDAP#restore_soft_deleted_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::LDAP#soft_delete_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::LDAP.ensure_tls_cert_validity	web/src/job_handlers/periodic/providers.rs	w28-w30 gate
+AuthenticationProvider::LinkedIn#restore_soft_deleted_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::LinkedIn#soft_delete_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::Microsoft#restore_soft_deleted_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::Microsoft#soft_delete_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::OpenIDConnect#restore_soft_deleted_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::OpenIDConnect#soft_delete_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::OpenIDConnect::DiscoveryRefresher.refresh_providers	web/src/job_handlers/periodic/providers.rs	w28-w30 gate
+AuthenticationProvider::OpenIDConnect::JwksRefresher.refresh_providers	web/src/job_handlers/periodic/providers.rs	w28-w30 gate
+AuthenticationProvider::SAML#restore_soft_deleted_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::SAML#soft_delete_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::SAML::MetadataRefresher.refresh_providers	web/src/job_handlers/periodic/providers.rs	w28-w30 gate
+AuthenticationProvider::SamlIdpDiscovery#restore_soft_deleted_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AuthenticationProvider::SamlIdpDiscovery#soft_delete_pseudonyms	web/src/job_handlers/grading.rs	w28-w30 gate
+AutoGradeOrchestrationService#run_auto_grader	web/src/job_handlers/grading.rs	w28-w30 gate
+BasicLTI::BasicOutcomes::LtiResponse.fetch_attachment_and_save_submission	web/src/job_handlers/grading.rs	w28-w30 gate
+BasicLTI::BasicOutcomes::LtiResponse::Legacy.fetch_attachment_and_save_submission	web/src/job_handlers/grading.rs	w28-w30 gate
+BigBlueButtonConference#invite_users_from_context	web/src/job_handlers/grading.rs	w28-w30 gate
+BounceNotificationProcessor#process	web/src/job_handlers/messaging.rs	w28-w30 gate
+BounceNotificationProcessor.process	web/src/job_handlers/messaging.rs	w28-w30 gate
+BrandConfig#clear_dependent_caches	migrate/src/jobs.rs	w28-w30 gate
+BrandConfig#save_and_sync_to_s3!	migrate/src/jobs.rs	w28-w30 gate
+BrandConfigReconciler.process	web/src/job_handlers/periodic.rs	w28-w30 gate
+BrandConfigReconciler.process_account_async	web/src/job_handlers/periodic.rs	w28-w30 gate
+BrandConfigRegenerator.process_sync	web/src/job_handlers/misc.rs	w28-w30 gate
+CC::Importer::CCWorker#perform	web/src/job_handlers/courses.rs	w28-w30 gate
+Canvas::LiveEvents.assignments_bulk_updated	web/src/job_handlers/services/live_events.rs	w28-w30 gate
+Canvas::LiveEvents.attachments_bulk_deleted	web/src/job_handlers/services/live_events.rs	w28-w30 gate
+Canvas::LiveEvents.heartbeat	web/src/job_handlers/live.rs	w28-w30 gate
+Canvas::LiveEvents.submissions_bulk_updated	web/src/job_handlers/services/live_events.rs	w28-w30 gate
+Canvas::LiveEvents.users_bulk_updated	web/src/job_handlers/services/live_events.rs	w28-w30 gate
+Canvas::Migration::Worker::CourseCopyWorker#perform	web/src/job_handlers/courses.rs	w28-w30 gate
+Canvas::Migration::Worker::ZipFileWorker#perform	web/src/job_handlers/courses.rs	w28 fixture only: w28 fixture gate (rust/scripts/jobs-courses archive.rb), not a full-DB gate
+CanvasHttp.delete	web/src/job_handlers/misc.rs	w28-w30 gate
+CanvasHttp.post	web/src/job_handlers/misc.rs	w28-w30 gate
+Collaboration#create_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream
+CommunicationChannel#send_otp_via_sms_gateway!	web/src/job_handlers/messaging.rs	w31 gate: conversations
+CommunicationChannel::BulkActions::ResetBounceCounts#reset_bounce_counts!	web/src/job_handlers/messaging.rs	w31 gate: messaging
+ConcludedGradingStandardSetter.preserve_grading_standard_inheritance	jobs/src/registry/sis_accounts.rs	w28-w30 gate
+ConditionalRelease::OverrideHandler.handle_grade_change	web/src/job_handlers/grading.rs	w28-w30 gate
+ConditionalRelease::Service.release_mastery_paths_content_in_course	web/src/job_handlers/courses.rs	w31 gate: courses
+ContentExport#export	web/src/job_handlers/courses.rs	w28-w30 gate
+ContentMigration#import_content	web/src/job_handlers/courses.rs	w28-w30 gate
+ContentMigration#queue_migration	web/src/job_handlers/courses.rs	w28 fixture only: w28 fixture gate (rust/scripts/jobs-courses retry.rb), not a full-DB gate
+ContentZipper.process_attachment	web/src/job_handlers/grading.rs	w28-w30 gate
+ContextExternalTool#mark_migration_completed	web/src/job_handlers/grading.rs	w28-w30 gate
+ContextExternalTool#migrate_content_to_1_3	web/src/job_handlers/grading.rs	w28-w30 gate
+ContextExternalTool#prepare_direct_batch_for_migration	web/src/job_handlers/grading.rs	w28-w30 gate
+ContextExternalTool#prepare_indirect_batch_for_migration	web/src/job_handlers/grading.rs	w28-w30 gate
+ContextExternalTool#update_unified_tool_id	migrate/src/jobs.rs	w28-w30 gate
+ContextModule#evaluate_all_progressions	web/src/job_handlers/grading.rs	w28-w30 gate
+ContextModule#update_downstreams	web/src/job_handlers/grading.rs	w28-w30 gate
+ContextModuleProgression#evaluate!	web/src/job_handlers/grading.rs	w28-w30 gate
+Conversation#reset_unread_counts	jobs/src/registry/messaging.rs	w28-w30 gate
+ConversationBatch#deliver	web/src/job_handlers/messaging.rs	w28-w30 gate
+ConversationBatchScrubber.scrub	jobs/src/registry/messaging.rs	w28-w30 gate
+ConversationMessage#create_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream
+ConversationMessage#trigger_out_of_office_auto_responses	web/src/job_handlers/messaging.rs	w31 gate: conversations
+ConversationParticipant#process_new_message	web/src/job_handlers/messaging.rs	w31 gate: conversations
+ConversationParticipant.do_batch_update	web/src/job_handlers/messaging.rs	w28-w30 gate
+Course#batch_update_context_modules	web/src/job_handlers/grading.rs	w28-w30 gate
+Course#bulk_assign_enrollment_paces	web/src/job_handlers/courses.rs	w28-w30 gate
+Course#clear_todo_list_cache	web/src/job_handlers/courses.rs	w28-w30 gate
+Course#expire_pending_grade_publishing_statuses	jobs/src/registry/courses.rs	w28-w30 gate
+Course#generate_csv	web/src/job_handlers/grading.rs	w28-w30 gate
+Course#ingest_horizon_content	web/src/job_handlers/courses.rs	w28 fixture only: w28 fixture gate (rust/scripts/jobs-courses horizon.rb), not a full-DB gate
+Course#invite_uninvited_students	web/src/job_handlers/courses.rs	w31 gate: courses
+Course#re_send_invitations!	web/src/job_handlers/courses.rs	w31 gate: courses
+Course#recompute_student_scores	jobs/src/registry/courses.rs	w28-w30 gate
+Course#recompute_student_scores_without_send_later	jobs/src/registry/courses.rs	w28-w30 gate
+Course#refresh_content_participation_counts	jobs/src/registry/grading.rs	w28-w30 gate
+Course#remap_enrollment_roles	jobs/src/registry/courses.rs	w28-w30 gate
+Course#resubmission_for	jobs/src/registry/grading.rs	w28-w30 gate
+Course#send_final_grades_to_endpoint	web/src/job_handlers/courses.rs	w28-w30 gate
+Course#sync_homeroom_enrollments	web/src/job_handlers/courses.rs	w31 gate: homeroom
+Course#touch_admins	web/src/job_handlers/courses.rs	w31 gate: courses
+Course#touch_content_if_public_visibility_changed	jobs/src/registry/courses.rs	w28-w30 gate
+Course#update_account_associations	web/src/job_handlers/courses.rs	w28-w30 gate
+Course.do_batch_update	web/src/job_handlers/courses.rs	w28-w30 gate
+Course.sync_with_homeroom	web/src/job_handlers/periodic.rs	w28-w30 gate
+Course.update_account_associations	web/src/job_handlers/courses.rs	w28-w30 gate
+CourseLinkValidator.process	web/src/job_handlers/misc.rs	w28-w30 gate
+CoursePace#publish	web/src/job_handlers/grading.rs	w28-w30 gate
+CoursePacing::RemoveOverridesService.call	web/src/job_handlers/courses.rs	w28-w30 gate
+CourseProgress.dispatch_live_event	web/src/job_handlers/misc.rs	w28-w30 gate
+CourseReport#run_report	web/src/job_handlers/courses.rs	w28-w30 gate
+CourseSection#delete_enrollments_if_deleted	web/src/job_handlers/courses.rs	w31 gate: courses
+CourseSection#ensure_enrollments_in_correct_section	web/src/job_handlers/courses.rs	w31 gate: courses
+CourseSection#remove_from_gradebook_filters	jobs/src/registry/courses.rs	w28-w30 gate
+CourseSection.carry_over_course_favorites	jobs/src/registry/courses.rs	w28-w30 gate
+Courses::HorizonService.convert_course_to_horizon	web/src/job_handlers/courses.rs	w28 fixture only: w28 fixture gate (rust/scripts/jobs-courses horizon.rb), not a full-DB gate
+Courses::TimetableEventBuilder#create_or_update_events	web/src/job_handlers/grading.rs	w28-w30 gate
+CustomGradebookColumnDatum.process_bulk_update_custom_columns	jobs/src/registry/grading.rs	w28-w30 gate
+DataFixup::AddAttachmentAssociationsToAllAssets.filter_data_and_process	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::AddAttachmentAssociationsToAllAssets.process_calendar_event_children_batch	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::AddAttachmentAssociationsToAllAssets.process_discussion_topic_children_batch	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::AddAttachmentAssociationsToAllAssets.run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::AddAttachmentAssociationsToAssets.process_model_and_create_attachment_association	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::AddAttachmentAssociationsToConversationMessages#process_range	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::AddAttachmentAssociationsToConversationMessages#run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::AddMediaDataAttributeToIframes.update_active_records	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::AddMediaIdAndStyleDisplayAttributesToIframes.update_active_records	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::AddRoleOverridesForNewPermission.run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::ApplyOverlaysToManualRegistrations#process_range	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::ApplyOverlaysToManualRegistrations#run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::BackfillManageRulesPermissions.run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::CleanLtiToolConfigurations#delete_audit_attachment	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::CleanLtiToolConfigurations#process_range	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::CleanLtiToolConfigurations#run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::ClearEmptyArrayPublicJwkOnDeveloperKeys#delete_audit_attachment	migrate/src/jobs.rs	w28-w30 gate
+DataFixup::ClearEmptyArrayPublicJwkOnDeveloperKeys#process_range	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::ClearEmptyArrayPublicJwkOnDeveloperKeys#run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::ClearFeatureFlags.run	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::CreateMediaObjectsForMediaAttachmentsLacking.extract_attachment_ids_and_fix	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::CreateMediaObjectsForMediaAttachmentsLacking.main_fix_method	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::CreateMissingSubAssignmentSubmissions.run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::FixDataInconsistencyInLearningOutcomes.update_learning_outcome	jobs/src/registry/grading.rs	w28-w30 gate
+DataFixup::FixLtiContextControlPaths#process_range	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::FixLtiContextControlPaths#run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::GetMediaFromNotoriousIntoInstfs.fix_these	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::ImportInstfsAttachments.run	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::Lti::BackfillForcedOnRegistrations#delete_audit_attachment	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::Lti::BackfillForcedOnRegistrations#process_range	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::Lti::BackfillForcedOnRegistrations#run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::Lti::BackfillInheritedRegistrations#delete_audit_attachment	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::Lti::BackfillInheritedRegistrations#process_range	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::Lti::BackfillInheritedRegistrations#run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::Lti::SetRegistrationInactiveForOffBindings#delete_audit_attachment	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::Lti::SetRegistrationInactiveForOffBindings#process_range	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::Lti::SetRegistrationInactiveForOffBindings#run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::MoveAttachmentAssociationsToReplacedAttachments#process_range	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::MoveAttachmentAssociationsToReplacedAttachments#run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::PopulateRootAccountIdOnModels.fill_nonexistent_associations_with_zeros	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::PopulateRootAccountIdOnModels.fill_with_zeros	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::PopulateRootAccountIdOnModels.populate_root_account_ids	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::PopulateRootAccountIdOnModels.populate_root_account_ids_override	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::PopulateRootAccountIdOnModels.populate_root_account_ids_override_table	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::PopulateRootAccountIdOnModels.run	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::PopulateSamlMetadata#process_range	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::PopulateSamlMetadata#run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::RecalculateAdminEnrollmentStatesForCourseDatesRegression#process_range	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::RecalculateAdminEnrollmentStatesForCourseDatesRegression#run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::RecalculateSectionOverrideDates.run_for_shard	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::RemoveCovidHelpLink.run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::RemoveSyllabusExternalLinkEnhancements#process_range	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::RemoveSyllabusExternalLinkEnhancements#run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::ReplaceMediaObjectLinksForMediaAttachmentLinks.update_active_records	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::ReplaceMediaObjectLinksForMediaAttachmentLinks.update_dataset	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::RevertExternalToolsShowScopes#process_range	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::RevertExternalToolsShowScopes#run	migrate/src/jobs.rs	w27 tool-migrate gate
+DataFixup::SetSizingForMediaAttachmentIframes.update_active_records	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::SetSizingForMediaAttachmentIframes.update_dataset	web/src/job_handlers/misc.rs	w28-w30 gate
+DataFixup::UpdateDeveloperKeyScopes.run_on_range	web/src/job_handlers/misc.rs	w28-w30 gate
+Delayed::Backend::ActiveRecord::Job::Failed.cleanup_old_jobs	jobs/src/registry/maintenance.rs	w28-w30 gate
+DelayedMessage.summarize	web/src/job_handlers/messaging.rs	w28-w30 gate
+DelayedMessageScrubber.scrub	jobs/src/registry/messaging.rs	w28-w30 gate
+DelayedNotification#process	web/src/job_handlers/messaging.rs	w28-w30 gate
+DelayedNotification.process	web/src/job_handlers/messaging.rs	w28-w30 gate
+DesignerEnrollment#add_to_favorites	web/src/job_handlers/grading.rs	w28-w30 gate
+DesignerEnrollment#re_send_confirmation_if_invited!	web/src/job_handlers/grading.rs	w28-w30 gate
+DeveloperKey#invalidate_access_tokens!	web/src/job_handlers/grading.rs	w28-w30 gate
+DeveloperKey#manage_external_tools_multi_shard	web/src/job_handlers/grading.rs	w28-w30 gate
+DeveloperKey#manage_external_tools_multi_shard_in_region	web/src/job_handlers/grading.rs	w28-w30 gate
+DeveloperKey#manage_external_tools_on_shard	migrate/src/jobs.rs	w28-w30 gate
+DifferentiationTag::Jobs::Workers::TagOverrideConverterWorker.perform	web/src/job_handlers/misc.rs	w28-w30 gate
+DiscussionEntry#broadcast_report_notification	web/src/job_handlers/messaging.rs	w31 gate: messaging
+DiscussionEntry#context_module_action	web/src/job_handlers/grading.rs	w28-w30 gate
+DiscussionEntry#create_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream
+DiscussionTopic#clear_invalid_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream_clear
+DiscussionTopic#create_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream
+DiscussionTopic#generate_embeddings	web/src/job_handlers/misc.rs	w28-w30 gate
+DiscussionTopic#generate_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream
+DiscussionTopic#partially_clear_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream_clear
+DiscussionTopic#recalculate_context_module_actions!	web/src/job_handlers/grading.rs	w28-w30 gate
+DiscussionTopic#refresh_subtopics	web/src/job_handlers/grading.rs	w28-w30 gate
+DiscussionTopic#update_based_on_date	web/src/job_handlers/grading.rs	w28-w30 gate
+DiscussionTopic::MaterializedView#update_materialized_view	web/src/job_handlers/grading.rs	w28-w30 gate
+DiscussionTopicInsight#generate	web/src/job_handlers/grading.rs	w28-w30 gate
+Enrollment.batch_add_to_favorites	jobs/src/registry/sis_accounts.rs	w28-w30 gate
+Enrollment.recompute_due_dates_and_scores	jobs/src/registry/sis_accounts.rs	w28-w30 gate
+Enrollment.recompute_final_score	jobs/src/registry/grading.rs	w28-w30 gate
+Enrollment::BatchStateUpdater.run_call_backs_for	web/src/job_handlers/sis_accounts.rs	w31 gate: courses
+Enrollment::BulkUpdate#bulk_enrollment	web/src/job_handlers/grading.rs	w28-w30 gate
+EnrollmentState.force_recalculation	web/src/job_handlers/sis_accounts.rs	w28-w30 gate
+EnrollmentState.invalidate_access_for_course	web/src/job_handlers/courses.rs	w31 gate: courses
+EnrollmentState.invalidate_states_for_course_or_section	web/src/job_handlers/courses.rs	w31 gate: courses
+EnrollmentState.invalidate_states_for_term	web/src/job_handlers/grading.rs	w28-w30 gate
+EnrollmentState.process_account_states_in_ranges	web/src/job_handlers/courses.rs	w28-w30 gate
+EnrollmentState.process_states_for_ids	web/src/job_handlers/courses.rs	w31 gate: courses
+EnrollmentState.process_term_states_in_ranges	web/src/job_handlers/courses.rs	w31 gate: courses
+EnrollmentState.recalculate_expired_states	web/src/job_handlers/periodic.rs	w28-w30 gate
+EnrollmentTerm#recompute_scores_for_batch	jobs/src/registry/grading.rs	w28-w30 gate
+EnrollmentTerm#touch_all_courses	web/src/job_handlers/grading.rs	w28-w30 gate
+EpubExport#convert_to_epub	web/src/job_handlers/courses.rs	w28-w30 gate
+EpubExport#export	web/src/job_handlers/courses.rs	w28-w30 gate
+EpubExport#generate	web/src/job_handlers/courses.rs	w28-w30 gate
+EpubExport#mark_exported	web/src/job_handlers/courses.rs	w28-w30 gate
+ErrorReport#send_to_external	web/src/job_handlers/grading.rs	w28-w30 gate
+ErrorReport.destroy_error_reports	jobs/src/registry/maintenance.rs	w28-w30 gate
+ExternalFeedAggregator.process	web/src/job_handlers/periodic.rs	w28-w30 gate
+Feature.remove_obsolete_flags	jobs/src/registry/cleanup.rs	w28-w30 gate
+Folder#clear_active_users_cache	web/src/job_handlers/grading.rs	w28-w30 gate
+Folder#clear_downstream_permissions	migrate/src/jobs.rs	w28-w30 gate
+Folder#clear_permissions_cache	web/src/job_handlers/grading.rs	w28-w30 gate
+Gradebook::ApplyScoreToUngradedSubmissions.process_apply_score	web/src/job_handlers/grading.rs	w28-w30 gate
+Gradebook::FinalGradeOverrides.process_bulk_update	web/src/job_handlers/grading.rs	w28-w30 gate
+GradebookImporter.create_from	web/src/job_handlers/grading.rs	w31 gate: gradebook_bad_csv
+GradingPeriod#disable_post_to_sis	jobs/src/registry/grading.rs	w28-w30 gate
+GradingPeriodGroup#cleanup_associations_and_recompute_scores	jobs/src/registry/grading.rs	w28-w30 gate
+GradingPeriodGroup#recompute_course_scores	jobs/src/registry/grading.rs	w28-w30 gate
+GroupAndMembershipImporter#import_groups_from_attachment	web/src/job_handlers/grading.rs	w28-w30 gate
+GroupCategory#assign_unassigned_members	web/src/job_handlers/grading.rs	w28-w30 gate
+Ignore.cleanup	jobs/src/registry/maintenance.rs	w28-w30 gate
+IncomingMailProcessor::IncomingMessageProcessor#process	web/src/job_handlers/messaging.rs	w28-w30 gate
+IncomingMailProcessor::IncomingMessageProcessor.queue_processors	web/src/job_handlers/messaging.rs	w28-w30 gate
+IncomingMailProcessor::Instrumentation.process	web/src/job_handlers/messaging.rs	w28-w30 gate
+InstitutionalTag#cascade_archive_associations	jobs/src/registry/sis_accounts.rs	w28-w30 gate
+InstitutionalTagCategory#cascade_archive_tags	jobs/src/registry/sis_accounts.rs	w28-w30 gate
+JobsV2Controller.run_unstucker!	web/src/job_handlers/grading.rs	w28-w30 gate
+LatePolicyApplicator#process	jobs/src/registry/grading.rs	w28-w30 gate
+LearningOutcome#update_associated_rubrics	web/src/job_handlers/grading.rs	w28-w30 gate
+LiveAssessments::Assessment#generate_submissions_for	web/src/job_handlers/grading.rs	w28-w30 gate
+Lti::AssetProcessorDiscussionNotifier.notify_asset_processors_of_discussion	web/src/job_handlers/grading.rs	w28-w30 gate
+Lti::AssetProcessorNotifier.notify_asset_processors	web/src/job_handlers/grading.rs	w28-w30 gate
+Lti::AssetProcessorTiiMigrationWorker#perform	web/src/job_handlers/misc.rs	w28-w30 gate
+Lti::LogoutService::Runner#perform	web/src/job_handlers/misc.rs	w28-w30 gate
+Lti::NavigationCache#invalidate_cache_key	web/src/job_handlers/grading.rs	w28-w30 gate
+Lti::ToolConfiguration#update_unified_tool_id	migrate/src/jobs.rs	w28-w30 gate
+LtiConference#invite_users_from_context	web/src/job_handlers/grading.rs	w28-w30 gate
+MasterCourses::MasterMigration#perform_exports	web/src/job_handlers/courses.rs	w28-w30 gate
+MasterCourses::MasterMigration.start_new_migration!	web/src/job_handlers/courses.rs	w28-w30 gate
+MasterCourses::MasterTemplate#destroy_subscriptions	web/src/job_handlers/courses.rs	w28-w30 gate
+MediaObject#request_captions	web/src/job_handlers/messaging.rs	w31 gate: captions
+MediaObject#retrieve_details	web/src/job_handlers/messaging.rs	w28-w30 gate
+MediaObject#retrieve_details_ensure_codecs	web/src/job_handlers/messaging.rs	w28-w30 gate
+MediaObject#update_title_on_kaltura	web/src/job_handlers/messaging.rs	w31 gate: captions
+MediaObject#updated_viewed_at_and_retrieve_details	web/src/job_handlers/messaging.rs	w31 gate: captions
+MediaObject.add_media_files	web/src/job_handlers/misc.rs	w28-w30 gate
+MediaObject.create_if_id_exists	web/src/job_handlers/messaging.rs	w28-w30 gate
+MediaObject.refresh_media_files	web/src/job_handlers/messaging.rs	w28-w30 gate
+MediaTrack#sync_asr_subtitles	web/src/job_handlers/messaging.rs	w28-w30 gate
+Mention#create_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream
+Message#create_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream
+MessageDispatcher.deliver_batch	web/src/job_handlers/messaging.rs	w28-w30 gate
+MessageDispatcher::DeliverWorker#perform	web/src/job_handlers/messaging.rs	w28-w30 gate
+Messages::Partitioner.process	jobs/src/registry/partitions.rs	w28-w30 gate
+Messages::Partitioner.prune	jobs/src/registry/partitions.rs	w28-w30 gate
+MicrosoftSync::StateMachineJob#run	web/src/job_handlers/microsoft_sync.rs	w28-w30 gate
+MicrosoftSync::StateMachineJob#run_later	web/src/job_handlers/microsoft_sync.rs	w28-w30 gate
+MicrosoftSync::UserMapping.delete_user_mappings_for_account	jobs/src/registry/sis_accounts.rs	w28-w30 gate
+MicrosoftSync::UserMapping.flag_as_needs_updating_if_using_email	jobs/src/registry/sis_accounts.rs	w28-w30 gate
+MissingPolicyApplicator.apply_missing_deductions	web/src/job_handlers/periodic.rs	w28-w30 gate
+MultiCache.validate_consul_event	web/src/job_handlers/services/ha_store.rs	w28-w30 gate
+Mutations::ImportOutcomes.execute	web/src/job_handlers/grading.rs	w28-w30 gate
+NotificationFailureProcessor.process	web/src/job_handlers/messaging.rs	w28-w30 gate
+Notifier#send_notification	jobs/src/registry/messaging.rs	w28-w30 gate
+ObserverAlert.clean_up_old_alerts	jobs/src/registry/maintenance.rs	w28-w30 gate
+ObserverAlert.create_assignment_missing_alerts	jobs/src/registry/scheduled.rs	w28-w30 gate
+ObserverEnrollment#add_to_favorites	web/src/job_handlers/grading.rs	w28-w30 gate
+ObserverEnrollment#re_send_confirmation_if_invited!	web/src/job_handlers/grading.rs	w28-w30 gate
+OriginalityReport.copy_to_group_submissions!	jobs/src/registry/grading.rs	w28-w30 gate
+OutcomeGroupsApiController.add_outcome_group_async	web/src/job_handlers/grading.rs	w28-w30 gate
+OutcomeImport#run	web/src/job_handlers/grading.rs	w28-w30 gate
+OutcomeProficiency#update_associated_rubrics	web/src/job_handlers/grading.rs	w28-w30 gate
+Outcomes::AccountOutcomeRollupOrchestrator.perform_rollup_calculation	web/src/job_handlers/grading.rs	w28-w30 gate
+Outcomes::CourseOutcomeRollupCalculationService.call	web/src/job_handlers/grading.rs	w28-w30 gate
+Outcomes::StudentOutcomeRollupCalculationService.call	web/src/job_handlers/grading.rs	w28-w30 gate
+OutcomesService::Service.toggle_feature_flag	web/src/job_handlers/grading.rs	w28-w30 gate
+PeriodicJobs.with_each_shard_by_database_in_region	jobs/src/registry/regional.rs	w28-w30 gate
+Pseudonym#ensure_global_lookup_record	web/src/job_handlers/sis_accounts.rs	w28-w30 gate
+Purgatory.expire_old_purgatories	web/src/job_handlers/periodic.rs	w28-w30 gate
+Quizzes::OutstandingQuizSubmissionManager#grade_by_ids	web/src/job_handlers/grading.rs	w28-w30 gate
+Quizzes::OutstandingQuizSubmissionManager.grade_by_course	web/src/job_handlers/grading.rs	w28-w30 gate
+Quizzes::Quiz#destroy_related_submissions	web/src/job_handlers/grading.rs	w28-w30 gate
+Quizzes::Quiz#run_if_overrides_changed!	web/src/job_handlers/grading.rs	w28-w30 gate
+Quizzes::Quiz#set_unpublished_question_count	jobs/src/registry/grading.rs	w28-w30 gate
+Quizzes::Quiz#update_existing_submissions	web/src/job_handlers/grading.rs	w28-w30 gate
+Quizzes::Quiz#update_learning_outcome_results	jobs/src/registry/grading.rs	w28-w30 gate
+Quizzes::Quiz#update_quiz_submission_end_at_times	jobs/src/registry/grading.rs	w28-w30 gate
+Quizzes::QuizRegrader::Regrader.regrade!	web/src/job_handlers/grading.rs	w28-w30 gate
+Quizzes::QuizStatistics#__process_csv_job	web/src/job_handlers/grading.rs	w28-w30 gate
+Quizzes::QuizSubmissionEventPartitioner.process	jobs/src/registry/partitions.rs	w28-w30 gate
+Quizzes::QuizSubmissionEventPartitioner.prune	jobs/src/registry/partitions.rs	w28-w30 gate
+Quizzes::SubmissionGrader#update_outcomes	web/src/job_handlers/grading.rs	w28-w30 gate
+Reporting::CountsReport.process_shard	jobs/src/registry/scheduled.rs	w28-w30 gate
+Rubric.process_generate_criteria_via_llm	web/src/job_handlers/grading.rs	w28-w30 gate
+Rubric.process_regenerate_criteria_via_llm	web/src/job_handlers/grading.rs	w28-w30 gate
+RubricAssessment#update_outcomes_for_assessment	web/src/job_handlers/grading.rs	w28-w30 gate
+RubricAssessmentImport#run	web/src/job_handlers/grading.rs	w28-w30 gate
+RubricImport#run	web/src/job_handlers/grading.rs	w28-w30 gate
+SIS::CSV::ImportRefactored#run_parallel_importer	web/src/job_handlers/sis_accounts.rs	w28-w30 gate
+ScheduledPost.process_scheduled_posts	web/src/job_handlers/grading.rs	w28-w30 gate
+ScheduledSmartAlert.queue_current_jobs	jobs/src/registry/scheduled.rs	w28-w30 gate
+ScoreStatisticsGenerator.update_score_statistics	jobs/src/registry/grading.rs	w28-w30 gate
+Services::SubmitHomeworkService::CopyWorker#perform	web/src/job_handlers/grading.rs	w28-w30 gate
+Services::SubmitHomeworkService::EmailWorker#perform	web/src/job_handlers/messaging.rs	w28-w30 gate
+Services::SubmitHomeworkService::SubmitWorker#perform	web/src/job_handlers/grading.rs	w28-w30 gate
+SessionPersistenceToken.delete_expired	jobs/src/registry/maintenance.rs	w28-w30 gate
+SimplyVersioned::Partitioner.process	jobs/src/registry/partitions.rs	w28-w30 gate
+SisBatch#do_batch_end_work	web/src/job_handlers/sis_accounts.rs	w28-w30 gate
+SisBatch#process_without_send_later	web/src/job_handlers/sis_accounts.rs	w28-w30 gate
+SisBatch#restore_states_for_batch	web/src/job_handlers/sis_accounts.rs	w28-w30 gate
+SisBatch#write_errors_to_file	web/src/job_handlers/sis_accounts.rs	w28-w30 gate
+SisBatch.process_all_for_account	web/src/job_handlers/sis_accounts.rs	w28-w30 gate
+SisBatchError.cleanup_old_errors	jobs/src/registry/maintenance.rs	w28-w30 gate
+SisBatchRollBackData.cleanup_expired_data	jobs/src/registry/maintenance.rs	w28-w30 gate
+SmartSearch.delete_old_embeddings	web/src/job_handlers/misc.rs	w28-w30 gate
+SmartSearch.index_course	web/src/job_handlers/misc.rs	w28-w30 gate
+StreamItem.delete_all_for	web/src/job_handlers/messaging.rs	w28-w30 gate
+StreamItem.destroy_stream_items_using_setting	web/src/job_handlers/messaging.rs	w28-w30 gate
+StreamItem.generate_or_update	web/src/job_handlers/messaging.rs	w31 gate: stream
+StreamItemCache.invalidate_all_recent_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream
+StudentEnrollment#add_to_favorites	web/src/job_handlers/grading.rs	w28-w30 gate
+StudentEnrollment#re_send_confirmation_if_invited!	web/src/job_handlers/grading.rs	w28-w30 gate
+StudentEnrollment#restore_submissions_and_scores_now	jobs/src/registry/grading.rs	w28-w30 gate
+StudentViewEnrollment#add_to_favorites	web/src/job_handlers/grading.rs	w28-w30 gate
+StudentViewEnrollment#re_send_confirmation_if_invited!	web/src/job_handlers/grading.rs	w28-w30 gate
+SubAssignment#update_submissions	jobs/src/registry/grading.rs	w28-w30 gate
+Submission#check_turnitin_status	web/src/job_handlers/grading.rs	w28-w30 gate
+Submission#check_vericite_status	web/src/job_handlers/grading.rs	w28-w30 gate
+Submission#context_module_action	web/src/job_handlers/grading.rs	w28-w30 gate
+Submission#extract_text	web/src/job_handlers/grading.rs	w28-w30 gate
+Submission#generate_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream
+Submission#get_web_snapshot	web/src/job_handlers/services.rs	w28-w30 gate
+Submission#submit_to_turnitin	web/src/job_handlers/grading.rs	w28-w30 gate
+Submission#submit_to_vericite	web/src/job_handlers/grading.rs	w28-w30 gate
+Submission#update_body_word_count	jobs/src/registry/grading.rs	w28-w30 gate
+Submission.process_bulk_update	web/src/job_handlers/grading.rs	w28-w30 gate
+SubmissionComment#create_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream
+SubmissionLifecycleManager#recompute	jobs/src/registry/grading.rs	w28-w30 gate
+SubmissionLifecycleManager#recompute_for_sis_import	jobs/src/registry/grading.rs	w28-w30 gate
+SubmissionLifecycleManager.recompute_users_for_course	jobs/src/registry/grading.rs	w28-w30 gate
+SummaryMessageConsolidator.process	jobs/src/registry/messaging.rs	w28-w30 gate
+SupportHelpers::AssetProcessorDiscussionNoticeResubmission#monitor_and_fix	web/src/job_handlers/misc.rs	w28-w30 gate
+SupportHelpers::AssetProcessorNoticeResubmission#monitor_and_fix	web/src/job_handlers/misc.rs	w28-w30 gate
+SupportHelpers::AssignmentResubmission#monitor_and_fix	web/src/job_handlers/misc.rs	w28-w30 gate
+SupportHelpers::PlagiarismPlatform::ServiceAppender#monitor_and_fix	web/src/job_handlers/misc.rs	w28-w30 gate
+SupportHelpers::SubmissionLifecycleManage::CourseFixer#monitor_and_fix	web/src/job_handlers/misc.rs	w28-w30 gate
+SupportHelpers::Tii::AssignmentFixer#monitor_and_fix	web/src/job_handlers/misc.rs	w28-w30 gate
+SupportHelpers::Tii::Error2305Fixer#monitor_and_fix	web/src/job_handlers/misc.rs	w28-w30 gate
+SupportHelpers::Tii::ExpiredAccountFixer#monitor_and_fix	web/src/job_handlers/misc.rs	w28-w30 gate
+SupportHelpers::Tii::LtiAttachmentFixer#monitor_and_fix	web/src/job_handlers/misc.rs	w28 fixture only: w28-jobs-misc table (brace shorthand); needs a Turnitin fake for a w31 case
+SupportHelpers::Tii::MD5Fixer#monitor_and_fix	web/src/job_handlers/misc.rs	w28-w30 gate
+SupportHelpers::Tii::ShardFixer#monitor_and_fix	web/src/job_handlers/misc.rs	w28-w30 gate
+SupportHelpers::Tii::StuckInPendingFixer#monitor_and_fix	web/src/job_handlers/misc.rs	w28-w30 gate
+TaEnrollment#add_to_favorites	web/src/job_handlers/grading.rs	w28-w30 gate
+TaEnrollment#re_send_confirmation_if_invited!	web/src/job_handlers/grading.rs	w28-w30 gate
+TeacherEnrollment#add_to_favorites	web/src/job_handlers/grading.rs	w28-w30 gate
+TeacherEnrollment#re_send_confirmation_if_invited!	web/src/job_handlers/grading.rs	w28-w30 gate
+Turnitin::OutcomeResponseProcessor#new_submission	web/src/job_handlers/grading.rs	w28-w30 gate
+Turnitin::OutcomeResponseProcessor#process	web/src/job_handlers/misc.rs	w28-w30 gate
+Turnitin::OutcomeResponseProcessor#update_originality_data	web/src/job_handlers/grading.rs	w28-w30 gate
+User#update_account_associations	jobs/src/registry/sis_accounts.rs	w28-w30 gate
+User#update_root_account_ids	jobs/src/registry/sis_accounts.rs	w31 gate: courses
+User.update_account_associations	jobs/src/registry/sis_accounts.rs	w28-w30 gate
+VideoCaptionService#check_if_captions_are_ready	web/src/job_handlers/messaging.rs	w31 gate: captions
+VideoCaptionService#poll_if_we_can_request_captions_yet	web/src/job_handlers/messaging.rs	w31 gate: captions
+VideoCaptionService#request_to_start_caption_generation	web/src/job_handlers/messaging.rs	w31 gate: captions
+WebConference#create_stream_items	web/src/job_handlers/messaging.rs	w31 gate: stream
+WebConference#invite_users_from_context	web/src/job_handlers/grading.rs	w28-w30 gate
+WebZipExport#convert_to_offline_web_zip	web/src/job_handlers/courses.rs	w28-w30 gate
+WebZipExport#export	web/src/job_handlers/courses.rs	w28-w30 gate
+WebZipExport#generate	web/src/job_handlers/courses.rs	w28-w30 gate
+WebZipExport#mark_exported	web/src/job_handlers/courses.rs	w28-w30 gate
+WikiPage#delete_from_pine_job	web/src/job_handlers/misc.rs	w28-w30 gate
+WikiPage#generate_embeddings	web/src/job_handlers/misc.rs	w28-w30 gate
+WikiPage#ingest_to_pine	web/src/job_handlers/misc.rs	w28-w30 gate
+WikiPage#publish_if_scheduled	web/src/job_handlers/grading.rs	w28-w30 gate
+WimbaConference#invite_users_from_context	web/src/job_handlers/grading.rs	w28-w30 gate
+YoutubeMigrationService.perform_all_conversions	web/src/job_handlers/misc.rs	w28-w30 gate
+YoutubeMigrationService.perform_conversion	web/src/job_handlers/misc.rs	w28-w30 gate
+YoutubeMigrationService.perform_selected_conversions	web/src/job_handlers/misc.rs	w28-w30 gate
+YoutubeMigrationService.process_stuck_scans	web/src/job_handlers/live.rs	w28-w30 gate
+YoutubeMigrationService.scan	web/src/job_handlers/misc.rs	w28-w30 gate
+periodic: BounceNotificationProcessor.process	web/src/job_handlers/messaging.rs	w28-w30 gate
+periodic: Canvas::LiveEvents#heartbeat	web/src/job_handlers/live.rs	w28-w30 gate
+periodic: Canvas::OAuth::KeyStorage.rotate_keys	web/src/job_handlers/rotation.rs	w28-w30 gate
+periodic: CanvasSecurity::ServicesJwt::KeyStorage.rotate_keys	web/src/job_handlers/rotation.rs	w28-w30 gate
+periodic: HaStore.validate_consul_event	web/src/job_handlers/services/ha_store.rs	w28-w30 gate
+periodic: IncomingMailProcessor::IncomingMessageProcessor#process	web/src/job_handlers/messaging.rs	w28-w30 gate
+periodic: IncomingMailProcessor::Instrumentation#process	web/src/job_handlers/services.rs	w28-w30 gate
+periodic: Lti::KeyStorage.rotate_keys	web/src/job_handlers/rotation.rs	w28-w30 gate
+periodic: NotificationFailureProcessor.process	web/src/job_handlers/messaging.rs	w28-w30 gate
