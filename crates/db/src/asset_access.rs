@@ -108,6 +108,23 @@ pub async fn log_submit(
     title: Option<&str>,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    log_level(pool, user_id, course_id, root_account_id, asset_code, asset_category, asset_group_code, title, false, now).await
+}
+
+/// `log_action`: "participate" bumps view_score too, "submit" doesn't.
+#[allow(clippy::too_many_arguments)]
+async fn log_level(
+    pool: &sqlx::PgPool,
+    user_id: i64,
+    course_id: i64,
+    root_account_id: i64,
+    asset_code: &str,
+    asset_category: &str,
+    asset_group_code: &str,
+    title: Option<&str>,
+    view: bool,
+    now: chrono::NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     let pool = pool.clone();
     let asset_code = local_asset_code(asset_code);
     let asset_category = asset_category.to_owned();
@@ -136,6 +153,7 @@ pub async fn log_submit(
                 { let mut scope = crate::shards::WriteScope::for_parent(pool, 0).await?; let __r = sqlx::query(
                     "UPDATE asset_user_accesses
                      SET participate_score = COALESCE(participate_score, 0) + 1, action_level = 'participate',
+                         view_score = CASE WHEN $6 THEN COALESCE(view_score, 0) + 1 ELSE view_score END,
                          last_access = $2, updated_at = $2,
                          asset_category = COALESCE(asset_category, $3), asset_group_code = COALESCE(asset_group_code, $4),
                          membership_type = COALESCE(membership_type, $5)
@@ -146,6 +164,7 @@ pub async fn log_submit(
                 .bind(asset_category)
                 .bind(asset_group_code)
                 .bind(membership_type.as_deref())
+                .bind(view)
                 .execute(&mut *scope.tx)
                 .await?; scope.tx.commit().await?; __r };
                 id
@@ -155,8 +174,8 @@ pub async fn log_submit(
                     "INSERT INTO asset_user_accesses
                        (asset_code, asset_group_code, user_id, context_id, context_type, last_access,
                         created_at, updated_at, asset_category, participate_score, action_level,
-                        display_name, membership_type, root_account_id)
-                     VALUES ($1, $2, $3, $4, 'Course', $5, $5, $5, $6, 1, 'participate', $7, $8, $9)
+                        display_name, membership_type, root_account_id, view_score)
+                     VALUES ($1, $2, $3, $4, 'Course', $5, $5, $5, $6, 1, 'participate', $7, $8, $9, $10)
                      RETURNING id",
                 )
                 .bind(asset_code)
@@ -168,6 +187,7 @@ pub async fn log_submit(
                 .bind(display_name(asset_code, title))
                 .bind(membership_type.as_deref())
                 .bind(scope.stored(root_account_id)?)
+                .bind(view.then_some(1.0_f64))
                 .fetch_one(&mut *scope.tx)
                 .await?; let __r = scope.returned(__raw)?; scope.tx.commit().await?; __r }
             }
@@ -193,6 +213,24 @@ pub async fn log_submit_assignment(
         .await?;
     let code = format!("assignment_{assignment_id}");
     log_submit(pool, user_id, course_id, root_account_id, &code, "assignments", "unknown", title.as_deref(), now).await
+}
+
+/// `log_asset_access(assignment, "assignments", nil, "participate")`, as
+/// GraphQLController#prep_page_view_for_submit logs it.
+pub async fn log_participate_assignment(
+    pool: &sqlx::PgPool,
+    user_id: i64,
+    course_id: i64,
+    root_account_id: i64,
+    assignment_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let title: Option<String> = sqlx::query_scalar("SELECT title FROM assignments WHERE id = $1")
+        .bind(assignment_id)
+        .fetch_one(pool)
+        .await?;
+    let code = format!("assignment_{assignment_id}");
+    log_level(pool, user_id, course_id, root_account_id, &code, "assignments", "unknown", title.as_deref(), true, now).await
 }
 
 /// `Context::ASSET_TYPES`, as asset string prefixes.

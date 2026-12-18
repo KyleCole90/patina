@@ -256,3 +256,60 @@ pub async fn comment_instructors(call: &crate::api::Call, course: i64, student: 
     })
     .await
 }
+
+/// Port of `Attachment.copy_attachments_to_submissions_folder(course, attachments)`.
+pub async fn copy_attachments_to_submissions_folder(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    course_name: &str,
+    fallback_root_account_id: i64,
+    attachments: &[sg::SubmitAttachmentRow],
+    now: chrono::NaiveDateTime,
+) -> Result<Vec<i64>, canvas_db::Error> {
+    let mut out = Vec::with_capacity(attachments.len());
+    for att in attachments {
+        let in_subs_folder = att
+            .folder_submission_context_code
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        if in_subs_folder && !sg::attachment_used_in_submission_history(pool, course_id, att).await? {
+            out.push(att.id);
+            continue;
+        }
+        let Some(ctx_type) = att.context_type.as_deref() else {
+            out.push(att.id);
+            continue;
+        };
+        let Some(ctx_id) = att.context_id else {
+            out.push(att.id);
+            continue;
+        };
+        if ctx_type != "User" && ctx_type != "Group" {
+            out.push(att.id);
+            continue;
+        }
+        let target_folder_id = sg::get_or_create_submissions_folder(
+            pool,
+            ctx_type,
+            ctx_id,
+            att.root_account_id.unwrap_or(fallback_root_account_id),
+            course_id,
+            course_name,
+            now,
+        )
+        .await?;
+        let key = crate::routes::migrations::cc_create_key(&format!("attachment_{}", att.id), "", false);
+        let new_id = canvas_db::assignments_store::copy_attachment_to_folder(
+            pool, att.id, ctx_type, ctx_id, target_folder_id, att.root_account_id.unwrap_or(fallback_root_account_id),
+            false, &key, &crate::file_store::generate_uuid(), now,
+        )
+        .await?;
+        let copy = canvas_db::files_store::attachment_by_id(pool, new_id)
+            .await?
+            .ok_or(canvas_db::Error::RowNotFound)?;
+        crate::file_store::handle_duplicates(pool, &copy, "rename", None, now).await?;
+        canvas_db::files_store::touch_context(pool, ctx_type, ctx_id, now).await?;
+        out.push(new_id);
+    }
+    Ok(out)
+}

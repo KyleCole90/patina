@@ -1361,6 +1361,7 @@ pub async fn insert_student_submission_comment_ext(
     media_comment_id: Option<&str>,
     media_comment_type: Option<&str>,
     group_comment_id: Option<&str>,
+    draft: bool,
     now: NaiveDateTime,
 ) -> Result<(i64, NaiveDateTime), sqlx::Error> {
     let att_ids_str = attachment_ids
@@ -1385,7 +1386,7 @@ pub async fn insert_student_submission_comment_ext(
              anonymous, assessment_request_id, attachment_ids, cached_attachments,
              media_comment_id, media_comment_type, group_comment_id,
              workflow_state, created_at, updated_at)
-         VALUES ($1, $2, 'Course', $3, $4, $5, $6, $7, $8, FALSE,
+         VALUES ($1, $2, 'Course', $3, $4, $5, $6, $7, $8, $17,
                  $9, $10, $11, $12, $13, $14, $15, 'active', $16, $16)
          RETURNING id, updated_at",
     )
@@ -1405,6 +1406,7 @@ pub async fn insert_student_submission_comment_ext(
     .bind(media_comment_type)
     .bind(group_comment_id)
     .bind(now)
+    .bind(draft)
     .fetch_one(&mut *scope.tx)
     .await?;
 

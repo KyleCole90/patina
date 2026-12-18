@@ -1819,7 +1819,7 @@ fn obj(pairs: Vec<(&str, Value)>, typename: &str) -> Value {
 /// `assignment(id:)` / `submission(id:)` (`GraphQLNodeLoader.load(ty)` of the
 /// prepared id): `Ok(Some(id))` to load, `Ok(None)` for a null field (including
 /// wrong Relay type), or `Err(error)` for `Invalid input` on field `key`.
-async fn node_id_arg(req: &GqlRequest, doc: &str, raw: &str, ty: &str, key: &str) -> Result<Result<Option<i64>, Value>, Fallback> {
+pub(super) async fn node_id_arg(req: &GqlRequest, doc: &str, raw: &str, ty: &str, key: &str) -> Result<Result<Option<i64>, Value>, Fallback> {
     use super::helpers::{Prepared, invalid_input_error, loader_id, prepare_relay_or_legacy_id};
     Ok(match prepare_relay_or_legacy_id(raw, ty) {
         Prepared::Id(t) => Ok(loader_id(req, &t, ty).await?),
@@ -1937,7 +1937,7 @@ pub(super) async fn assignment_can_read(
         .map_err(super::raised::db_err)
 }
 
-async fn resolve_student_assignment_node(
+pub(super) async fn resolve_student_assignment_node(
     req: &GqlRequest,
     a: &rdb::StudentAsgRow,
     read_as_admin: bool,

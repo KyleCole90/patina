@@ -48,6 +48,7 @@ mod ops_w16_notif;
 mod ops_w16_mentions;
 mod ops_w30;
 mod ops_w31_gradebook;
+mod ops_w31_assignments;
 
 use axum::Router;
 use axum::extract::{Request, State};
@@ -696,6 +697,7 @@ fn warm() {
         ops_people::warm();
         ops_w30::warm();
         ops_w31_gradebook::warm();
+        ops_w31_assignments::warm();
     });
 }
 
@@ -741,6 +743,7 @@ fn lookup(op_name: &str, doc_hash: &str, authenticated: bool) -> Option<Resolver
         .or_else(|| ops_people::lookup(key))
         .or_else(|| ops_w30::lookup(key))
         .or_else(|| ops_w31_gradebook::lookup(key))
+        .or_else(|| ops_w31_assignments::lookup(key))
 }
 
 struct Projection {

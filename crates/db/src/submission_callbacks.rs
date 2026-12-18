@@ -425,6 +425,7 @@ pub async fn enqueue_after_save_jobs_with_graders(
                 run_at: now,
                 strand: Some(&strand),
                 singleton: format!("update_body_word_count{sub_gid}"),
+                use_earliest: true,
             },
             default_shard,
             now,
@@ -454,6 +455,7 @@ pub async fn enqueue_after_save_jobs_with_graders(
             run_at: now,
             strand: None,
             singleton: format!("submission_context_module_action_{sub_gid}"),
+            use_earliest: false,
         },
         default_shard,
         now,
@@ -479,6 +481,7 @@ pub async fn touch_graders(pool: &PgPool, course_id: i64, now: NaiveDateTime) ->
             run_at: now + Duration::seconds(15),
             strand: None,
             singleton: format!("course_clear_cache_{course_gid}_admins"),
+            use_earliest: false,
         },
         default_shard,
         now,
@@ -508,6 +511,7 @@ async fn queue_websnap(
             now,
             None,
             None,
+            false,
             shard_id,
             now,
         )
@@ -543,6 +547,8 @@ struct Job<'a> {
     run_at: NaiveDateTime,
     strand: Option<&'a str>,
     singleton: String,
+    /// inst-jobs' default `on_conflict: :use_earliest` (else `:loose`)
+    use_earliest: bool,
 }
 
 fn record_shard_target(id: i64, default_shard: i64) -> (i64, Option<i64>) {
@@ -556,13 +562,13 @@ fn record_shard_target(id: i64, default_shard: i64) -> (i64, Option<i64>) {
     }
 }
 
-/// `delay(singleton:, on_conflict: :loose)` (and `:use_earliest`, which
-/// keeps the queued job's earlier `run_at`): a queued singleton wins.
+/// `delay(singleton:)`: with `:loose` a queued singleton wins; with
+/// `:use_earliest` it takes the earlier `run_at`.
 async fn enqueue(pool: &PgPool, job: Job<'_>, default_shard: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     let tag = format!("{}#{}", job.class, job.method);
     let (local_id, shard_id) = record_shard_target(job.id, default_shard);
     let h = handler(job.class, local_id, job.method, job.args, job.permanent_fail_cb);
-    insert_job(pool, &h, &tag, job.priority, job.run_at, job.strand, Some(&job.singleton), shard_id, now).await
+    insert_job(pool, &h, &tag, job.priority, job.run_at, job.strand, Some(&job.singleton), job.use_earliest, shard_id, now).await
 }
 
 /// A `Delayed::PerformableMethod` on a record, as Psych dumps it.
@@ -586,10 +592,14 @@ async fn insert_job(
     run_at: NaiveDateTime,
     strand: Option<&str>,
     singleton: Option<&str>,
+    use_earliest: bool,
     shard_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let conflict = if singleton.is_some() {
+    let conflict = if singleton.is_some() && use_earliest {
+        " ON CONFLICT (singleton) WHERE singleton IS NOT NULL AND locked_by IS NULL \
+         DO UPDATE SET run_at = EXCLUDED.run_at WHERE EXCLUDED.run_at < delayed_jobs.run_at"
+    } else if singleton.is_some() {
         " ON CONFLICT (singleton) WHERE singleton IS NOT NULL AND locked_by IS NULL DO NOTHING"
     } else {
         ""

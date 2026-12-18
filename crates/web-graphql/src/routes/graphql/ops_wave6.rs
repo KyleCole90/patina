@@ -1468,15 +1468,15 @@ pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
         }
         "CreateStudentSubmissionComment" => {
             if dh == h.create_student_sub_comment_plain {
-                Some(resolver!(handle_create_student_submission_comment, false, false))
+                Some(resolver!(handle_create_student_submission_comment, false, CommentDoc::Student))
             } else if dh == h.create_student_sub_comment_apollo {
-                Some(resolver!(handle_create_student_submission_comment, true, false))
+                Some(resolver!(handle_create_student_submission_comment, true, CommentDoc::Student))
             } else {
                 None
             }
         }
         "CreateInboxSubmissionComment" if dh == h.create_inbox_sub_comment => {
-            Some(resolver!(handle_create_student_submission_comment, true, true))
+            Some(resolver!(handle_create_student_submission_comment, true, CommentDoc::Inbox))
         }
         "GetSubmissionDetails" => {
             if dh == h.submission_details_plain {
@@ -1858,7 +1858,14 @@ pub(super) async fn avatar_url_for_user_opt(
 }
 
 fn graphql_exec_error(req: &GqlRequest, field: &str, message: &str) -> Outcome {
-    root_field_error(req, field, message)
+    if !req.raw_query.trim_start().starts_with("mutation") {
+        return root_field_error(req, field, message);
+    }
+    // a mutation's `data` keeps any root `__typename` the document selects
+    let error = super::helpers::error_at(&req.raw_query, &[field], message);
+    let data = super::exec::select(&req.raw_query, &req.variables, &[], &json!({"__typename": "Mutation", field: null}))
+        .map_err(Fallback::after_write)?;
+    Ok(req.call.json(json!({"errors": [error], "data": data})))
 }
 
 /// `legacyNode(_id:, type: User)` of `target`, another user than the
@@ -4309,15 +4316,27 @@ async fn handle_set_override_status(req: &GqlRequest, include_typename: bool) ->
 // 21. CreateStudentSubmissionComment
 // ============================================================================
 
-/// `inbox`: `CreateInboxSubmissionComment`, the inbox's document for the
-/// same mutation (`submissionId`/`body` variables, inbox payload fragment).
-async fn handle_create_student_submission_comment(
+/// The UI documents for `createSubmissionComment`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommentDoc {
+    /// `CreateStudentSubmissionComment` (`id`/`submissionAttempt` variables).
+    Student,
+    /// `CreateInboxSubmissionComment` (`submissionId`/`body` variables, inbox payload fragment).
+    Inbox,
+    /// `CreateSpeedGraderSubmissionComment` (`attempt`, `draftComment`); the
+    /// caller cuts the payload to the document.
+    SpeedGrader,
+}
+
+pub(super) async fn handle_create_student_submission_comment(
     req: &GqlRequest,
     include_typename: bool,
-    inbox: bool,
+    doc: CommentDoc,
 ) -> Outcome {
-    let Some(raw_sid) = var_id(&req.variables, if inbox { "submissionId" } else { "id" }) else {
-        return required_variable(req, if inbox { "submissionId" } else { "id" });
+    let inbox = doc == CommentDoc::Inbox;
+    let sg = doc == CommentDoc::SpeedGrader;
+    let Some(raw_sid) = var_id(&req.variables, if inbox || sg { "submissionId" } else { "id" }) else {
+        return required_variable(req, if inbox || sg { "submissionId" } else { "id" });
     };
     let sub_id = match prepared_find_id(req, &raw_sid, "Submission", "createSubmissionComment") {
         Ok(id) => id,
@@ -4363,7 +4382,8 @@ async fn handle_create_student_submission_comment(
         None => None,
     };
 
-    let mut attempt = var_i64(&req.variables, "submissionAttempt").map(|a| a as i32);
+    let mut attempt = var_i64(&req.variables, if sg { "attempt" } else { "submissionAttempt" }).map(|a| a as i32);
+    let draft = sg && var_bool(&req.variables, "draftComment").unwrap_or(false);
 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(sub) = gw6::find_submission_for_create_comment(pool, sub_id)
@@ -4510,6 +4530,9 @@ async fn handle_create_student_submission_comment(
         // The payload node's fallbacks, before anything is written.
         super::ops_reads::inbox_comment_node(req, sub.submission_id, None).await?;
     }
+    if sg && attempt.is_none() && super::ops_reads::flag_on_course(req, sub.course_id, "assignments_2_student").await? {
+        attempt = sub.attempt;
+    }
     if comment.is_empty() && media_object_id.is_none() {
         // `assignment.add_submission_comment` returns `[]`, then `nil.mark_read!` raises `NoMethodError`.
         return Err(Fallback::after_write(RubyError {
@@ -4534,6 +4557,11 @@ async fn handle_create_student_submission_comment(
         payload.insert("errors".into(), Value::Array(vec![Value::Object(e)]));
         add_typename(&mut payload, include_typename, "CreateSubmissionCommentPayload");
         let mut data = Map::new();
+        if sg {
+            data.insert("__typename".into(), Value::String("Mutation".into()));
+            data.insert("createSubmissionComment".into(), Value::Object(payload));
+            return super::ops_w31_assignments::answer(req, Value::Object(data), None);
+        }
         data.insert("createSubmissionComment".into(), Value::Object(payload));
         return Ok(req.call.json(data_response(data)));
     }
@@ -4555,7 +4583,7 @@ async fn handle_create_student_submission_comment(
         let is_instructor = gw6::is_course_instructor(pool, sub.course_id, req.user_id)
             .await
             .map_err(db_err)?;
-        let causes_posting = !post_manually && (is_instructor || can_read_as_admin);
+        let causes_posting = !draft && !post_manually && (is_instructor || can_read_as_admin);
         if causes_posting {
             (false, true)
         } else {
@@ -4647,6 +4675,27 @@ async fn handle_create_student_submission_comment(
         gw6::post_submission_for_comment(pool, sub.submission_id, now)
             .await
             .map_err(crate::api::Fallback::after_write)?;
+        // the posting save's `on_update_send_to_streams`: a grade from the
+        // last five minutes goes to the owner's stream
+        let posted = canvas_db::submissions_grading::load_submission_by_id(pool, sub.submission_id)
+            .await
+            .map_err(Fallback::after_write)?
+            .ok_or(Fallback::AFTER_WRITE)?;
+        // `update!(posted_at:)` runs the save's jobs (touch_graders, update_assignment)
+        let unchanged = canvas_db::submission_callbacks::SavedChanges {
+            attempt_changed: false,
+            body_changed: false,
+            suspend_assignment_callbacks: false,
+            skip_update_assignment: false,
+        };
+        canvas_db::submission_callbacks::enqueue_after_save_jobs(pool, &posted, sub.course_id, sub.root_account_id, &unchanged, now)
+            .await
+            .map_err(Fallback::after_write)?;
+        if posted.graded_at.and_then(|g| g.naive()).is_some_and(|g| g > now - chrono::TimeDelta::minutes(5)) {
+            canvas_db::submission_callbacks::stream_comment_on_loaded(pool, &posted, &[posted.user_id], now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
     }
 
     let targets: Vec<(i64, i64, Option<&str>)> = match &group_targets {
@@ -4685,6 +4734,7 @@ async fn handle_create_student_submission_comment(
             media_object_id.as_deref(),
             media_object_type,
             gcid_uuid,
+            draft,
             now,
         )
         .await
@@ -4696,6 +4746,8 @@ async fn handle_create_student_submission_comment(
             first_comment = Some((cid, updated_at));
         }
         if req.user_id != target_uid {
+            // `SubmissionComment#update_participation` skips drafts
+            if !draft {
             canvas_db::submissions_rows::participate_submission(
                 pool,
                 target_sid,
@@ -4709,6 +4761,7 @@ async fn handle_create_student_submission_comment(
             )
             .await
             .map_err(crate::api::Fallback::after_write)?;
+            }
             canvas_db::submission_callbacks::stream_comment_on_loaded(pool, &stream_submission, &[target_uid], now)
                 .await
                 .map_err(crate::api::Fallback::after_write)?;
@@ -4820,6 +4873,41 @@ async fn handle_create_student_submission_comment(
             Value::Object(m)
         })
         .collect();
+
+    if sg {
+        let comment_text = canvas_a11y::sanitize::html_text(&html_comment);
+        // `SubmissionCommentType#author`: hidden from other viewers when moderated
+        let author_val = if sub.moderated_grading && req.user_id != sub.user_id {
+            Value::Null
+        } else {
+            json!({
+                "__typename": "User",
+                "_id": req.user_id.to_string(),
+                "id": encode_relay_id("User", req.user_id),
+                "name": author.as_ref().and_then(|a| a.name.clone()),
+            })
+        };
+        let node = json!({
+            "__typename": "SubmissionComment",
+            "_id": cid.to_string(),
+            "id": encode_relay_id("SubmissionComment", cid),
+            "comment": comment_text,
+            "read": true,
+            "draft": draft,
+            "mediaCommentId": media_object_id,
+            "author": author_val,
+            "attachments": att_nodes,
+        });
+        let data = json!({
+            "__typename": "Mutation",
+            "createSubmissionComment": {
+                "__typename": "CreateSubmissionCommentPayload",
+                "submissionComment": node,
+                "errors": null,
+            }
+        });
+        return super::ops_w31_assignments::answer(req, data, None);
+    }
 
     let mut author_obj = Map::new();
     author_obj.insert("avatarUrl".into(), opt_str(avatar_url));

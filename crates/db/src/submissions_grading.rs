@@ -5531,6 +5531,37 @@ pub async fn submit_homework(
     opts: &SubmitHomeworkOpts<'_>,
     now: NaiveDateTime,
 ) -> Result<SubmitHomeworkResult, GradeError> {
+    submit_homework_with(pool, assignment_id, original_student_id, SubmitExtras::default(), opts, now).await
+}
+
+/// What `Mutations::CreateSubmission` adds to [`submit_homework`]'s opts.
+#[derive(Clone, Copy, Default)]
+pub struct SubmitExtras {
+    /// `opts[:proxied_student]`: the user submitting for the student
+    pub proxy_submitter: Option<i64>,
+    /// opts carry a `resource_link_lookup_uuid` key (nil included), which
+    /// `homework.attributes = opts` assigns before `attachment`
+    pub resource_link_key: bool,
+}
+
+/// `submit_homework` with lti's opts key assigned with the other opts.
+const SUBMIT_LEADING_LINK_KEY: &[&str] = &[
+    "assignment_id", "user_id", "body", "url", "submission_type", "media_comment_id", "media_comment_type",
+    "submitted_at", "attachment_ids", "late_policy_status", "seconds_late_override", "proxy_submitter_id",
+    "grade_matches_current_submission", "resource_link_lookup_uuid", "attachment_id", "processed",
+    "workflow_state", "group_id", "lti_user_id", "grade",
+];
+
+/// [`submit_homework`] with [`SubmitExtras`].
+pub async fn submit_homework_with(
+    pool: &PgPool,
+    assignment_id: i64,
+    original_student_id: i64,
+    extras: SubmitExtras,
+    opts: &SubmitHomeworkOpts<'_>,
+    now: NaiveDateTime,
+) -> Result<SubmitHomeworkResult, GradeError> {
+    let proxy_submitter = extras.proxy_submitter;
     let Some(asg) = load_grading_assignment(pool, assignment_id).await? else {
         return Err(GradeError::NotFound);
     };
@@ -5650,6 +5681,9 @@ pub async fn submit_homework(
             sub.seconds_late_override = None;
             sub.proxy_submitter_id = None;
         }
+        if proxy_submitter.is_some() {
+            sub.proxy_submitter_id = proxy_submitter;
+        }
 
         sub.grade_matches_current_submission = Some(sub.score.is_none());
         // Without a submission type AGS assigns only submitted_at.
@@ -5714,6 +5748,8 @@ pub async fn submit_homework(
             {
                 &["assignment_id", "user_id", "grade_matches_current_submission", "submitted_at", "attachment_id",
                   "processed", "workflow_state", "group_id", "lti_user_id", "resource_link_lookup_uuid", "grade"]
+            } else if extras.resource_link_key {
+                SUBMIT_LEADING_LINK_KEY
             } else {
                 SUBMIT_LEADING
             }),

@@ -2331,6 +2331,12 @@ pub enum UpdateEntry {
     Nested,
     /// `calendar_events_api#update`'s `@event.update(due_at:)`
     Calendar,
+    /// `Mutations::UpdateAssignment`: `update_api_assignment` on the row
+    /// `Assignment.find` loads (deleted ones too), without the controller's
+    /// `needs_grading_permission?` and `authorized_action` (the mutation
+    /// checks `:update` itself). `restored`: `ensure_restored` saved the
+    /// record first, so its version keeps the restore's lead.
+    Mutation { restored: bool },
 }
 
 pub async fn update_for_calendar(call: Call, course_id: i64, asg_id: i64) -> Outcome {
@@ -2354,7 +2360,7 @@ pub async fn update_action_as(
     caller: UpdateCaller<'_>,
     entry: UpdateEntry,
 ) -> Outcome {
-    let api_update = entry == UpdateEntry::Api;
+    let api_update = matches!(entry, UpdateEntry::Api | UpdateEntry::Mutation { .. });
     let wins = matches!(caller, UpdateCaller::Rest) && crate::api::locale::course_locale_wins_for(&call, &raw_course).await?;
     if !wins {
         english(&call, lang.as_deref()).await?;
@@ -2377,7 +2383,8 @@ pub async fn update_action_as(
     let cmeta = store::course_write_meta(pool, course.id).await?;
 
     let Some(existing) = store::assignment_meta(pool, course.id, asg_id,
-        entry == UpdateEntry::Calendar || matches!(caller, UpdateCaller::Topic { rest: false, .. })).await? else {
+        matches!(entry, UpdateEntry::Calendar | UpdateEntry::Mutation { .. })
+            || matches!(caller, UpdateCaller::Topic { rest: false, .. })).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
 
@@ -2434,10 +2441,11 @@ pub async fn update_action_as(
                 && ap.get("grading_standard_id").and_then(Param::text).and_then(|s| s.parse::<i64>().ok())
                     != existing.grading_standard_id)
     });
-    if changing_grade_attr && store::assignment_has_graded_submissions(pool, asg_id).await? && !can_grade {
+    let mutation = matches!(entry, UpdateEntry::Mutation { .. });
+    if !mutation && changing_grade_attr && store::assignment_has_graded_submissions(pool, asg_id).await? && !can_grade {
         return Ok(unauthorized(&call));
     }
-    if !can_update {
+    if !mutation && !can_update {
         return Ok(unauthorized(&call));
     }
     let Some(ap) = ap else {
@@ -3590,7 +3598,7 @@ pub async fn update_action_as(
         invalid.add_owned(Check::AnonymousBase, msg.clone(), Some(msg));
     }
     if !invalid.is_empty() {
-        if entry != UpdateEntry::Api {
+        if !api_update {
             return Ok(call.enc.render(StatusCode::BAD_REQUEST, invalid.render(entry == UpdateEntry::Nested)));
         }
         // Rails copies the source during attribute assignment, before validation.
@@ -3881,6 +3889,14 @@ pub async fn update_action_as(
         (!zone.is_utc()).then_some(&zone),
         &precise,
         match (api_update, ap.contains_key("due_at"), ap.contains_key("assignment_overrides")) {
+            (true, _, _) if entry == (UpdateEntry::Mutation { restored: true }) => RestLead::Lead(&[
+                "workflow_state", "final_grader_id", "grader_count", "grader_names_visible_to_final_grader",
+                "grader_comments_visible_to_graders", "graders_anonymous_to_graders",
+            ]),
+            (true, _, _) if matches!(entry, UpdateEntry::Mutation { .. }) && old_sub_types == "wiki_page" => RestLead::Lead(&[]),
+            (true, true, _) if matches!(entry, UpdateEntry::Mutation { .. }) => RestLead::Lead(&["due_at", "only_visible_to_overrides"]),
+            (true, false, true) if matches!(entry, UpdateEntry::Mutation { .. }) => RestLead::Lead(&["only_visible_to_overrides"]),
+            (true, false, false) if matches!(entry, UpdateEntry::Mutation { .. }) => RestLead::Lead(&["only_visible_to_overrides", "due_at"]),
             (true, _, _) if old_sub_types == "wiki_page" => RestLead::Page,
             (true, true, _) => RestLead::ApiDueAssigned,
             (true, false, overrides) => RestLead::Api { due_at: !overrides },
@@ -4420,6 +4436,9 @@ pub enum RestLead {
     DatesDueAssigned,
     /// apply_assignment_parameters reloads the page assignment first.
     ReloadedPage,
+    /// A caller's own lead: `Mutations::UpdateAssignment` assigns no
+    /// `context_id` or `hide_in_gradebook` before its save.
+    Lead(&'static [&'static str]),
 }
 
 /// [`write_update_versions`] with the REST version's times in a non-UTC `Time.zone`.
@@ -4544,6 +4563,7 @@ pub async fn write_update_versions_in(
                     RestLead::Page => &["context_id", "hide_in_gradebook"],
                     RestLead::ApiDueAssigned => &["context_id", "hide_in_gradebook", "due_at", "only_visible_to_overrides"],
                     RestLead::ReloadedPage => &[],
+                    RestLead::Lead(lead) => lead,
                     RestLead::DatesDueAssigned => &["context_id", "due_at", "only_visible_to_overrides"],
                 };
                 let mut out = post.clone();
