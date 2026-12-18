@@ -24,6 +24,12 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     if call.tag == "YoutubeMigrationService.process_stuck_scans" {
         return scans::process(env, call).await;
     }
+    if call.tag == TAGS[0] {
+        let job = canvas_jobs::ruby::PerformableMethod::on_module("Canvas::LiveEvents", "heartbeat");
+        if !canvas_jobs::periodic::region::send_async(env, job, Some("Canvas::LiveEvents#heartbeat")).await? {
+            return Ok(());
+        }
+    }
     let body = json!({"environment":dynamic_settings::rails_env(env.local),"region_code":"not_configured","region":"not_configured"});
     emit(env, call, "heartbeat", body).await
 }

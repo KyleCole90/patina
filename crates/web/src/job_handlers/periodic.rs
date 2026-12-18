@@ -61,7 +61,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             garbage::collect(env, true).await
         }
         "Attachments::GarbageCollector::ContentExportContextType.delete_content" => garbage::collect(env, false).await,
-        providers::FEDERATION | providers::TICK => providers::federation(env).await,
+        providers::FEDERATION | providers::TICK => providers::federation(env, call).await,
         tag if providers::TAGS.contains(&tag) => providers::run(env, call).await,
         "AccessToken.send_expiration_reminders" => reminders::run(env).await,
         "EnrollmentState.recalculate_expired_states" => expired_states(env).await,

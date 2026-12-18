@@ -17,11 +17,14 @@ pub struct ServerEntry {
     pub name: String,
     pub url: Option<String>,
     pub timezone: Option<String>,
+    pub region: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct DatabaseYml {
     pub servers: HashMap<String, ServerEntry>,
+    /// Server names in file order, as Switchman's `DatabaseServer.all`.
+    pub order: Vec<String>,
 }
 
 impl DatabaseYml {
@@ -52,6 +55,7 @@ impl DatabaseYml {
             return Err("expected mapping in config/database.yml".into());
         };
         let mut servers = HashMap::new();
+        let mut order = Vec::new();
         for (k, v) in entries {
             let Some(name) = k.as_str() else { continue };
             let Some(section) = v.as_hash() else { continue };
@@ -62,16 +66,19 @@ impl DatabaseYml {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            let region = v.get("region").and_then(scalar_string);
+            order.push(name.to_owned());
             servers.insert(
                 name.to_owned(),
                 ServerEntry {
                     name: name.to_owned(),
                     url,
                     timezone,
+                    region,
                 },
             );
         }
-        Ok(Self { servers })
+        Ok(Self { servers, order })
     }
 
     pub fn url_for(&self, server_id: &str) -> Option<&str> {
@@ -80,6 +87,10 @@ impl DatabaseYml {
 
     pub fn timezone_for(&self, server_id: &str) -> Option<&str> {
         self.servers.get(server_id).and_then(|s| s.timezone.as_deref())
+    }
+
+    pub fn region_for(&self, server_id: &str) -> Option<&str> {
+        self.servers.get(server_id).and_then(|s| s.region.as_deref())
     }
 }
 

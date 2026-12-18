@@ -13,6 +13,7 @@ mod maintenance;
 mod messaging;
 mod parse;
 mod partitions;
+mod regional;
 mod scheduled;
 pub use scheduled::MISSING_SUBMISSION;
 mod sis_accounts;
@@ -106,7 +107,7 @@ fn kernel_raise(args: &[RubyValue]) -> JobError {
     }
 }
 
-registry!(cleanup, courses, grading, maintenance, messaging, partitions, scheduled, sis_accounts);
+registry!(cleanup, courses, grading, maintenance, messaging, partitions, regional, scheduled, sis_accounts);
 
 #[test]
 fn every_tag_has_one_owner() {

@@ -2,7 +2,7 @@
 //! Reading the same Redis node after the grace period tests the listener.
 use super::{Call, Env, JobError, instrumentation};
 use canvas_core::yaml::{self, Value};
-use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions};
+use canvas_jobs::{periodic::region, ruby::PerformableMethod};
 use canvas_web_core::{
     dynamic_settings as settings,
     routes::auth::{
@@ -40,24 +40,19 @@ pub(super) async fn enabled(env: &Env<'_>) -> bool {
 
 pub(super) async fn run(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     let Some(conf) = config(env).await else { return Ok(()) };
-    if call.tag == TAGS[0] && !env.local {
-        let job = RubyJob::PerformableMethod(PerformableMethod::on_class("MultiCache", "validate_consul_event"));
-        let opts = RubyOptions {
-            singleton: Some("HaStore.validate_consul_event".into()),
-            shard_id: call.shard_id,
-            ..Default::default()
-        };
-        ruby::enqueue(&mut *env.pool.acquire().await?, &job, &opts, env.now())
-            .await
-            .map_err(|e| JobError::new(format!("{e:?}")))?;
-        return Ok(());
+    if call.tag == TAGS[0] {
+        let job = PerformableMethod::on_class("MultiCache", "validate_consul_event");
+        if !region::send_async(env, job, Some("HaStore.validate_consul_event")).await? {
+            return Ok(());
+        }
     }
     let url = conf
         .get("url")
         .and_then(|v| v.as_array().and_then(|a| a.first()).unwrap_or(v).as_str())
         .ok_or_else(|| JobError::new("HaStore Redis URL missing"))?;
     let mut redis = connect(url).await?;
-    let key = canvas_web_core::file_store::generate_uuid_v4_like();
+    // Canvas' cache shim prefixes every key with the Rails version.
+    let key = format!("rails80:{}", canvas_web_core::file_store::generate_uuid_v4_like());
     redis
         .checked(&["SET", &key, "1", "EX", "30"])
         .map_err(|_| JobError::new("HaStore write failed"))?;

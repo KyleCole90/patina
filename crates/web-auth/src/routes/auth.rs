@@ -38,7 +38,7 @@ mod qr_png;
 pub(crate) mod totp;
 mod provider_debugging;
 mod providers;
-pub use providers::{assign_discovery, assign_saml, build_synthetic_saml_metadata, effective_uri, fetch_ukfederation_xml, verify_federation};
+pub use providers::{assign_discovery, assign_saml, build_synthetic_saml_metadata, effective_uri, fetch_ukfederation_xml, verify_federation, verify_federation_at};
 pub(crate) mod pseudonyms;
 pub(crate) use pseudonyms::confirm_change_password;
 mod saml;

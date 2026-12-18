@@ -1404,6 +1404,11 @@ const INCOMMON_DEFAULT_URL: &str = "https://mdq.incommon.org/";
 /// Bulk federation data is trusted only after verifying the whole
 /// EntitiesDescriptor against the configured pin and its expiration.
 pub fn verify_federation(ctx: &crate::ctx::Ctx, xml: &str) -> Result<(), String> {
+    verify_federation_at(ctx.clock.now().timestamp(), xml)
+}
+
+/// [`verify_federation`] at a Unix time, for jobs without a request context.
+pub fn verify_federation_at(now: i64, xml: &str) -> Result<(), String> {
     let doc = canvas_xmlsec::parse(xml).map_err(|_| "Invalid XML")?;
     let group = doc.root_element();
     if !group.has_tag_name((canvas_xmlsec::ns::MD, "EntitiesDescriptor")) {
@@ -1411,7 +1416,7 @@ pub fn verify_federation(ctx: &crate::ctx::Ctx, xml: &str) -> Result<(), String>
     }
     let until = group.attribute("validUntil").unwrap_or_default();
     match chrono::DateTime::parse_from_rfc3339(until) {
-        Ok(date) if date.timestamp() > ctx.clock.now().timestamp() => {}
+        Ok(date) if date.timestamp() > now => {}
         Ok(date) => {
             let formatted = date.with_timezone(&chrono::Utc).format("%Y-%m-%d %H:%M:%S UTC");
             return Err(format!("Problem with validUntil: {formatted}"));

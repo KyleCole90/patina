@@ -1,7 +1,11 @@
 //! AuthenticationProvider::ProviderRefresher and LDAP certificate diagnostics.
 use super::{Call, Env, JobError};
 use canvas_db::auth_rows::{self as db, AuthProviderRow};
-use canvas_web_auth::routes::auth::{assign_saml, build_synthetic_saml_metadata, effective_uri, verify_federation};
+use canvas_jobs::periodic::region;
+use canvas_jobs::ruby::{PerformableMethod, RubyOptions, RubyValue as R};
+use canvas_web_auth::routes::auth::{
+    assign_saml, build_synthetic_saml_metadata, effective_uri, fetch_ukfederation_xml, verify_federation_at,
+};
 use canvas_web_core::{
     canvas_http,
     ctx::{Clock, Ctx},
@@ -169,7 +173,11 @@ async fn refresh(env: &Env<'_>, mut row: AuthProviderRow, jwks: bool) -> Result<
     save(env, row, settings).await
 }
 
-async fn save(env: &Env<'_>, row: AuthProviderRow, mut settings: Value) -> Result<(), JobError> {
+async fn save(env: &Env<'_>, row: AuthProviderRow, settings: Value) -> Result<(), JobError> {
+    save_on(env.pool, env, row, settings).await
+}
+
+async fn save_on(pool: &sqlx::PgPool, env: &Env<'_>, row: AuthProviderRow, mut settings: Value) -> Result<(), JobError> {
     if settings["federated_attributes"].is_null() {
         settings["federated_attributes"] = json!({})
     }
@@ -178,49 +186,97 @@ async fn save(env: &Env<'_>, row: AuthProviderRow, mut settings: Value) -> Resul
  certificate_fingerprint=$7,identifier_format=$8,updated_at=$9 WHERE id=$1 AND updated_at=$10 AND workflow_state<>'deleted'
  AND (settings,log_in_url,log_out_url,auth_base,idp_entity_id,certificate_fingerprint,identifier_format)
  IS DISTINCT FROM ($2,$3,$4,$5,$6,$7,$8)")
- .bind(row.id).bind(settings).bind(row.log_in_url).bind(row.log_out_url).bind(row.auth_base).bind(row.idp_entity_id).bind(row.certificate_fingerprint).bind(row.identifier_format).bind(env.now()).bind(row.updated_at).execute(env.pool).await?;
+ .bind(row.id).bind(settings).bind(row.log_in_url).bind(row.log_out_url).bind(row.auth_base).bind(row.idp_entity_id).bind(row.certificate_fingerprint).bind(row.identifier_format).bind(env.now()).bind(row.updated_at).execute(pool).await?;
     Ok(())
 }
 
-pub(super) async fn federation(env: &Env<'_>) -> Result<(), JobError> {
-    let refs:Vec<(i64,i64)>=sqlx::query_as("SELECT account_id,id FROM authentication_providers WHERE workflow_state<>'deleted' AND auth_type='saml' AND metadata_uri='http://ukfederation.org.uk' ORDER BY id").fetch_all(env.pool).await?;
-    let Some(&(root, _)) = refs.first() else { return Ok(()) };
-    let account = canvas_db::accounts::find(env.pool, root)
-        .await?
-        .ok_or_else(|| JobError::not_found("Account"))?;
-    let ctx = Ctx::for_service(super::super::app(), Clock::Frozen(env.now().and_utc()), account);
-    let url = canvas_db::settings::get(env.pool, "ukfederation_metadata_url")
+/// `DatabaseServer.send_in_each_region(UKFederation, :refresh_providers,
+/// shard_scope: Shard.in_current_region.where(jobs_held: false))`, or the
+/// job another region enqueued with that scope.
+pub(super) async fn federation(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
+    let login = env.login_pool();
+    if call.tag != TICK {
+        let shards: Vec<i64> = match call.keyword("shard_scope") {
+            Some(R::Array(shards)) => shards
+                .iter()
+                .filter_map(|s| match s {
+                    R::ActiveRecord { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .collect(),
+            _ => return Err(JobError::new("Invalid shard_scope")),
+        };
+        return refresh_federation(env, &shards).await;
+    }
+    // Switchman.region is nil, so in_current_region is every shard.
+    let scope: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.switchman_shards WHERE NOT coalesce(jobs_held, false) ORDER BY id",
+    )
+    .fetch_all(&login)
+    .await?;
+    let plan = region::plan(env, false).await?;
+    if plan.inline {
+        refresh_federation(env, &scope).await?;
+    }
+    let job = PerformableMethod::on_class("AuthenticationProvider::SAML::UKFederation", "refresh_providers").kwarg(
+        "shard_scope",
+        R::Array(scope.iter().map(|&id| R::ActiveRecord { class: "Switchman::Shard".into(), id }).collect()),
+    );
+    let opts = RubyOptions { singleton: Some(FEDERATION.into()), ..Default::default() };
+    plan.enqueue(env, job, &opts).await
+}
+
+/// `AuthenticationProvider::SAML::Federation.refresh_providers(shard_scope:)`.
+async fn refresh_federation(env: &Env<'_>, scope: &[i64]) -> Result<(), JobError> {
+    let login = env.login_pool();
+    // Shard.with_each_shard order: by database server, then id.
+    let shards: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.switchman_shards WHERE id = ANY($1) ORDER BY coalesce(database_server_id, ''), id",
+    )
+    .bind(scope)
+    .fetch_all(&login)
+    .await?;
+    let mut providers = vec![];
+    for &shard in &shards {
+        let pool = canvas_db::shards::shard_pool(&login, shard).await?.unwrap_or_else(|| login.clone());
+        let refs: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT account_id,id FROM authentication_providers WHERE workflow_state<>'deleted' AND auth_type='saml' AND metadata_uri='http://ukfederation.org.uk' ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await?;
+        providers.extend(refs.into_iter().map(|r| (pool.clone(), r)));
+    }
+    if scope.is_empty() {
+        let refs: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT account_id,id FROM authentication_providers WHERE workflow_state<>'deleted' AND auth_type='saml' AND metadata_uri='http://ukfederation.org.uk' ORDER BY id",
+        )
+        .fetch_all(&login)
+        .await?;
+        providers.extend(refs.into_iter().map(|r| (login.clone(), r)));
+    }
+    let shard_count: i64 = sqlx::query_scalar("SELECT count(*) FROM public.switchman_shards").fetch_one(&login).await?;
+    if shard_count <= 1 && providers.is_empty() {
+        return Ok(());
+    }
+    let url = canvas_db::settings::get(&login, "ukfederation_metadata_url")
         .await?
         .unwrap_or_else(|| "http://metadata.ukfederation.org.uk/ukfederation-metadata.xml".into());
-    let Some(body) = get(env, &url, true).await? else {
+    let Some(body) = fetch_ukfederation_xml(env.local, &url, false).await.map_err(JobError::new)? else {
         return Ok(());
     };
-    verify_federation(&ctx, &body).map_err(JobError::new)?;
-    for (account, id) in refs {
-        let Some(mut row) = db::find_active_auth_provider_by_id(env.pool, account, id).await? else {
+    verify_federation_at(env.now().and_utc().timestamp(), &body).map_err(JobError::new)?;
+    for (pool, (account, id)) in providers {
+        let Some(mut row) = db::find_active_auth_provider_by_id(&pool, account, id).await? else {
             continue;
         };
-        let old = row.clone();
         if let Err(reason) = assign_saml(&mut row, &body, "generated") {
             tracing::warn!(id, reason, "Skipping federation entity");
             continue;
         }
         let mut settings: Value =
             serde_json::from_str(&row.settings).map_err(|_| JobError::new("Invalid SAML settings"))?;
-        let previous: Value =
-            serde_json::from_str(&old.settings).map_err(|_| JobError::new("Invalid SAML settings"))?;
-        // The generated XML has a fresh random ID. Avoid touching an unchanged provider.
-        if previous["metadata_source"] == "generated"
-            && old.log_in_url == row.log_in_url
-            && old.log_out_url == row.log_out_url
-            && old.identifier_format == row.identifier_format
-            && old.certificate_fingerprint == row.certificate_fingerprint
-            && previous["signing_keys"] == settings["signing_keys"]
-            && previous["signing_certificates"] == settings["signing_certificates"]
-            && previous["sig_alg"] == settings["sig_alg"]
-        {
-            continue;
-        }
+        // populate_from_metadata reassigns settings keys, so Rails' `changed?`
+        // is always true and every provider is saved.
         let certs = settings["signing_certificates"]
             .as_array()
             .into_iter()
@@ -229,7 +285,7 @@ pub(super) async fn federation(env: &Env<'_>) -> Result<(), JobError> {
             .map(str::to_string)
             .collect::<Vec<_>>();
         settings["metadata"] = json!(build_synthetic_saml_metadata(&row, &certs));
-        if let Err(e) = save(env, row, settings).await {
+        if let Err(e) = save_on(&pool, env, row, settings).await {
             tracing::warn!(id, error = e.message, "Unable to save federation entity")
         }
     }

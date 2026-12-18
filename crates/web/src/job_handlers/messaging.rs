@@ -1,6 +1,7 @@
 use super::Call;
 use canvas_core::yaml::{self, Value as Y};
 use canvas_db::inbox_store as store;
+use canvas_jobs::periodic::region;
 use canvas_jobs::progress::{self, Event};
 use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions, RubyValue as R};
 use canvas_jobs::worker::{Env, JobError};
@@ -116,16 +117,29 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         ("DiscussionEntry#broadcast_report_notification", [reason]) => {
             instructors::report(env, call, reason).await
         }
-        // DatabaseServer.send_in_each_region invokes the class directly
-        // on the default database without configured regions.
+        // DatabaseServer.send_in_each_region(run_current_region_asynchronously:)
+        // invokes the class here only without configured regions.
         ("periodic: IncomingMailProcessor::IncomingMessageProcessor#process", []) => {
-            mailqueue::queue(env, call).await
+            let class = "IncomingMailProcessor::IncomingMessageProcessor";
+            let job = PerformableMethod::on_class(class, "queue_processors");
+            if region::send_async(env, job, Some(&format!("{class}.queue_processors"))).await? {
+                mailqueue::queue(env, call).await?;
+            }
+            Ok(())
         }
         (
             "periodic: BounceNotificationProcessor.process"
             | "periodic: NotificationFailureProcessor.process",
             [],
-        ) => failures::poll(env, call).await,
+        ) => {
+            let class = call.tag.trim_start_matches("periodic: ").trim_end_matches(".process");
+            let singleton = (class == "NotificationFailureProcessor").then_some("NotificationFailureProcessor.process");
+            if region::send_async(env, PerformableMethod::on_class(class, "process"), singleton).await? {
+                failures::poll(env, call).await?;
+            }
+            Ok(())
+        }
+        // write-safety-reset: a separate match arm; jobs never fall back to Rails.
         (tag, _)
             if tag.starts_with("DiscussionTopic#")
                 || tag.starts_with("Announcement#")

@@ -78,6 +78,61 @@ mod tests {
     }
 }
 
+/// The default (login) database, where `switchman_shards` lives.
+fn login_pool() -> Result<sqlx::PgPool> {
+    static POOL: std::sync::OnceLock<sqlx::PgPool> = std::sync::OnceLock::new();
+    if let Some(pool) = POOL.get() {
+        return Ok(pool.clone());
+    }
+    let url = std::env::var("CANVAS_DEFAULT_DATABASE_URL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("DATABASE_URL").ok())
+        .ok_or("DATABASE_URL required for a remote brand parent")?;
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect_lazy(&url)?;
+    Ok(POOL.get_or_init(|| pool).clone())
+}
+
+/// `BrandConfig#chain_of_ancestor_configs` variables, nearest first. A
+/// `shard~md5` parent lives on that shard, and its own unprefixed parents
+/// are relative to it (`BrandConfig#parent_shard`).
+async fn ancestor_variables(db: &mut PgConnection, id: &str) -> Result<Vec<String>> {
+    const ROW: &str = "SELECT variables, parent_md5 FROM brand_configs WHERE md5=$1";
+    let mut out = vec![];
+    let mut remote: Option<(i64, sqlx::PgPool)> = None;
+    let mut md5 = id.to_owned();
+    let mut seen = std::collections::HashSet::new();
+    while seen.insert((remote.as_ref().map(|r| r.0), md5.clone())) {
+        let query = sqlx::query_as::<_, (Option<String>, Option<String>)>(ROW).bind(&md5);
+        let row = match &remote {
+            None => query.fetch_optional(&mut *db).await?,
+            Some((_, pool)) => query.fetch_optional(pool).await?,
+        };
+        let Some((variables, parent)) = row else { break };
+        out.extend(variables);
+        let Some(parent) = parent else { break };
+        match parent.split_once('~') {
+            Some((shard, local)) => {
+                let shard: i64 = shard.parse()?;
+                let login = login_pool()?;
+                // Shard.lookup: a missing shard has no parent.
+                let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.switchman_shards WHERE id=$1)")
+                    .bind(shard)
+                    .fetch_one(&login)
+                    .await?;
+                if !exists {
+                    break;
+                }
+                let pool = canvas_db::shards::shard_pool(&login, shard).await?.unwrap_or(login);
+                remote = Some((shard, pool));
+                md5 = local.to_owned();
+            }
+            None => md5 = parent,
+        }
+    }
+    Ok(out)
+}
+
 pub async fn regenerate(db: &mut PgConnection, environment: &str) -> Result<()> {
     let rows: Vec<String> = sqlx::query_scalar("SELECT md5 FROM brand_configs ORDER BY md5")
         .fetch_all(&mut *db)
@@ -98,10 +153,7 @@ pub async fn save_files(db: &mut PgConnection, environment: &str, id: &str) -> R
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Invalid brand digest".into());
     }
-    let chain:Vec<String>=sqlx::query_scalar("WITH RECURSIVE configs AS (
-        SELECT md5,parent_md5,variables FROM brand_configs WHERE md5=$1 UNION
-        SELECT b.md5,b.parent_md5,b.variables FROM brand_configs b JOIN configs c ON b.md5=c.parent_md5)
-        SELECT variables FROM configs WHERE variables IS NOT NULL").bind(id).fetch_all(&mut *db).await?;
+    let chain = ancestor_variables(db, id).await?;
     let mut variables = HashMap::new();
     for raw in chain {
         let entries = match yaml::decode(&raw).map_err(|e| format!("{e:?}"))? {

@@ -1,11 +1,11 @@
 //! Delayed::Periodic audit and the per-database fan-out callbacks in
 //! config/initializers/periodic_jobs.rb. Times are UTC on the default DB.
 mod cron;
+pub mod region;
 use chrono::{Datelike, NaiveDateTime, TimeDelta};
 use sqlx::PgConnection;
 
-use crate::queue::{EnqueueError, Strand};
-use crate::ruby::{self, PerformableMethod, RubyJob, RubyOptions, RubyValue as R, Sender};
+use crate::ruby::{self, RubyValue as R};
 use crate::worker::{Env, JobError};
 
 struct Schedule {
@@ -162,76 +162,38 @@ impl Schedule {
         Ok(())
     }
 
-    async fn fan_out(&self, env: &Env<'_>, shard_id: Option<i64>, database: &str) -> Result<(), JobError> {
+    async fn fan_out(&self, env: &Env<'_>) -> Result<(), JobError> {
         let now = env.now();
         let (class, method) = self.target.rsplit_once('.').unwrap();
         if method == "prune" && now.day() < 3 {
             return Ok(());
         }
-        let strand = format!("{}:{database}", self.target);
-        let mut tx = env.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(half_md5_as_bigint($1))")
-            .bind(&strand)
-            .execute(&mut *tx)
-            .await?;
-        let pending: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM delayed_jobs WHERE strand=$1 AND shard_id IS NOT DISTINCT FROM $2 AND locked_by IS NULL)")
-            .bind(&strand).bind(shard_id).fetch_one(&mut *tx).await?;
-        if pending {
-            return Ok(());
-        }
-        let mut call = PerformableMethod::on_class(class, method);
-        if env.local {
-            call = call.sender(Sender::SameClass);
-        }
-        match method {
+        let args = match method {
             "destroy_error_reports" | "cleanup_old_jobs" => {
-                call = call.arg(ruby::naive_utc_to_time_with_zone(
-                    now - TimeDelta::seconds(3 * 2_629_746),
-                ));
+                vec![ruby::naive_utc_to_time_with_zone(now - TimeDelta::seconds(3 * 2_629_746))]
             }
-            "delete_expired" => {
-                call = call.arg(R::Object {
-                    class: "ActiveSupport::Duration".into(),
-                    ivars: vec![
-                        (R::Str("value".into()), R::Int(2_629_746)),
-                        (
-                            R::Str("parts".into()),
-                            R::Hash(vec![(R::Symbol("months".into()), R::Int(1))]),
-                        ),
-                    ],
-                });
-            }
-            _ => {}
+            "delete_expired" => vec![R::Object {
+                class: "ActiveSupport::Duration".into(),
+                ivars: vec![
+                    (R::Str("value".into()), R::Int(2_629_746)),
+                    (
+                        R::Str("parts".into()),
+                        R::Hash(vec![(R::Symbol("months".into()), R::Int(1))]),
+                    ),
+                ],
+            }],
+            _ => vec![],
+        };
+        region::FanOut {
+            class: class.into(),
+            method: method.into(),
+            args,
+            jitter: self.jitter.into(),
+            local_offset: self.local_offset,
+            job_cluster: method == "cleanup_old_jobs",
         }
-        let base = if self.local_offset {
-            now + database_zone(database, env.local).map_or(TimeDelta::zero(), |zone| local_delay(&zone, now))
-        } else {
-            now
-        };
-        let run_at = if self.jitter > 0 {
-            let micros: i64 = sqlx::query_scalar("SELECT ((10 + random() * ($1::int - 10)) * 1000000)::bigint")
-                .bind(self.jitter)
-                .fetch_one(&mut *tx)
-                .await?;
-            base + TimeDelta::microseconds(micros)
-        } else {
-            base
-        };
-        let opts = RubyOptions {
-            priority: 40,
-            strand: Strand::One(strand),
-            run_at: Some(run_at),
-            shard_id,
-            ..Default::default()
-        };
-        ruby::enqueue(&mut tx, &RubyJob::PerformableMethod(call), &opts, now)
-            .await
-            .map_err(|e| match e {
-                EnqueueError::Db(e) => JobError::from(e),
-                EnqueueError::Invalid(message) => JobError::new(message),
-            })?;
-        tx.commit().await?;
-        Ok(())
+        .send(env)
+        .await
     }
 }
 
@@ -250,8 +212,9 @@ pub async fn audit(env: &Env<'_>) -> Result<(), sqlx::Error> {
                 continue;
             }
             if job.tag=="periodic: HaStore.validate_consul_event" && !ha{continue}
-            if job.tag=="periodic: AuthenticationProvider::SAML::UKFederation.refresh_providers" &&
-              !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM authentication_providers WHERE auth_type='saml' AND workflow_state<>'deleted' AND metadata_uri='http://ukfederation.org.uk')").fetch_one(&mut *tx).await?{continue}
+            // Production eager-loads Federation.descendants; the test
+            // environment never registers the UKFederation cron.
+            if job.tag=="periodic: AuthenticationProvider::SAML::UKFederation.refresh_providers" && env.local {continue}
             job.schedule(&mut tx, env.now(), shard_id, &overrides).await?;
         }
     }
@@ -269,8 +232,6 @@ pub(crate) async fn perform(
         .iter()
         .find(|s| s.tag == tag && s.handler.trim_end() == handler.trim_end())
         .ok_or_else(|| JobError::new("Invalid periodic job"))?;
-    let database = std::env::var("CANVAS_DATABASE_SERVER_ID")
-        .unwrap_or_else(|_| if env.local { "test".into() } else { "production".into() });
     let result = if job.target.is_empty() {
         let name = R::Str(tag.trim_start_matches("periodic: ").into());
         crate::registry::Call {
@@ -285,7 +246,7 @@ pub(crate) async fn perform(
         .perform(env)
         .await
     } else {
-        job.fan_out(env, shard_id, &database).await
+        job.fan_out(env).await
     };
     // Delayed::Periodic#perform reschedules in ensure, including on failure.
     let mut conn = env.pool.acquire().await?;

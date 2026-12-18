@@ -57,9 +57,6 @@ pub(super) async fn run(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
 }
 
 async fn reconcile(env: &Env<'_>, call: &Call, root: i64) -> Result<(), JobError> {
-    let admin = canvas_db::accounts::special(env.pool, "site_admin")
-        .await?
-        .map_or(0, |a| a.id);
     let mut failed = std::collections::HashSet::new();
     for _ in 0..5 {
         let rows:Vec<(bool,i64,i64,String)>=sqlx::query_as("WITH RECURSIVE tree AS (
@@ -74,7 +71,7 @@ async fn reconcile(env: &Env<'_>, call: &Call, root: i64) -> Result<(), JobError
             if failed.contains(&(shared, id)) {
                 continue;
             }
-            match repair(env, call, admin, account, (shared, id), &old).await {
+            match repair(env, call, account, (shared, id), &old).await {
                 Ok(updated) => changed |= updated,
                 Err(e) => {
                     failed.insert((shared, id));
@@ -89,10 +86,61 @@ async fn reconcile(env: &Env<'_>, call: &Call, root: i64) -> Result<(), JobError
     Ok(())
 }
 
+/// `account.first_parent_brand_config` with its shard: the first ancestor
+/// on this shard with a theme, else Site Admin's (on the default shard).
+async fn first_parent(env: &Env<'_>, account: i64, current: i64) -> Result<(Option<String>, Option<(Value, i64)>), JobError> {
+    let json = |s: String| serde_json::from_str::<Value>(&s).map_err(|e| JobError::new(e.to_string()));
+    let local: Option<String> = sqlx::query_scalar(
+        "WITH RECURSIVE chain AS (
+           SELECT id, parent_account_id, brand_config_md5, 0 AS depth FROM accounts WHERE id = $1
+           UNION ALL SELECT a.id, a.parent_account_id, a.brand_config_md5, c.depth + 1 FROM accounts a
+           JOIN chain c ON a.id = c.parent_account_id WHERE c.depth < 50)
+         SELECT brand_config_md5 FROM chain WHERE depth > 0 AND brand_config_md5 IS NOT NULL ORDER BY depth LIMIT 1",
+    )
+    .bind(account)
+    .fetch_optional(env.pool)
+    .await?;
+    if let Some(md5) = &local {
+        let config = db::config_json(env.pool, md5).await?.map(json).transpose()?;
+        return Ok((local, config.map(|c| (c, current))));
+    }
+    let login = env.login_pool();
+    let Some(admin) = canvas_db::accounts::special(&login, "site_admin").await? else {
+        return Ok((None, None));
+    };
+    let md5: Option<String> = sqlx::query_scalar("SELECT brand_config_md5 FROM accounts WHERE id=$1")
+        .bind(admin.id)
+        .fetch_one(&login)
+        .await?;
+    let Some(md5) = md5 else { return Ok((None, None)) };
+    let config = db::config_json(&login, &md5).await?.map(json).transpose()?;
+    let default = canvas_db::default_shard_id(&login).await?;
+    Ok((None, config.map(|c| (c, default))))
+}
+
+/// `BrandConfig#parent`: the parent on its own shard (`shard~md5`).
+async fn parent_exists(env: &Env<'_>, parent_md5: &str, current: i64) -> Result<bool, JobError> {
+    let (shard, md5) = match parent_md5.split_once('~') {
+        Some((shard, md5)) => (shard.parse::<i64>().map_err(|_| JobError::new("Invalid parent shard"))?, md5),
+        None => (current, parent_md5),
+    };
+    let login = env.login_pool();
+    let pool = if shard == current {
+        env.pool.clone()
+    } else {
+        match canvas_db::shards::shard_pool(&login, shard).await? {
+            Some(pool) => pool,
+            None if shard == canvas_db::default_shard_id(&login).await? => login,
+            // Shard.lookup found nothing.
+            None => return Ok(false),
+        }
+    };
+    Ok(db::config_json(&pool, md5).await?.is_some())
+}
+
 async fn repair(
     env: &Env<'_>,
     call: &Call,
-    admin: i64,
     account: i64,
     (shared, id): (bool, i64),
     old: &str,
@@ -101,18 +149,27 @@ async fn repair(
     let Some(config) = db::config_json(env.pool, old).await?.map(json).transpose()? else {
         return Ok(false);
     };
-    let parent = db::parent_config(env.pool, account, admin)
-        .await?
-        .map(json)
-        .transpose()?;
-    let md5 = parent.as_ref().and_then(|v| v["md5"].as_str());
     let Some(previous) = config["parent_md5"].as_str() else {
         return Ok(false);
     };
-    // Never orphan a remote parent based only on the contents of this database.
-    if previous.contains('~') || Some(previous) == md5 {
+    let current = env.current_shard_id().await?;
+    let local_parent = previous.rsplit('~').next().unwrap_or(previous);
+    let (batch, parent) = first_parent(env, account, current).await?;
+    let parent_md5 = parent.as_ref().and_then(|(v, _)| v["md5"].as_str());
+    // detect_account_issues / detect_stale_shared_brand_configs
+    let orphaned = !shared
+        && db::config_json(env.pool, local_parent).await?.is_none()
+        && !parent_exists(env, previous, current).await?;
+    let stale = Some(local_parent) != batch.as_deref() && Some(local_parent) != parent_md5;
+    if !orphaned && !stale {
         return Ok(false);
     }
+    // BrandConfig#clone_with_new_parent
+    let md5 = parent.as_ref().and_then(|(v, shard)| {
+        let md5 = v["md5"].as_str()?;
+        Some(if *shard == current { md5.to_owned() } else { format!("{shard}~{md5}") })
+    });
+    let md5 = md5.as_deref();
     let mut vars = raised::yaml(config["variables"].as_str().unwrap_or("--- {}")).map_err(|e| JobError::new(e.0))?;
     if let Y::Hash(entries) = vars {
         vars = Y::HashWithIndifferentAccess(entries)

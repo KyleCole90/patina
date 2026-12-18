@@ -9,6 +9,7 @@ use canvas_jobs::{
 };
 use canvas_web_core::{
     ctx::{Clock, Ctx},
+    i18n,
     notifications as mail,
     redirect::html_escape,
     routes::auth::redis_client::RedisClient,
@@ -157,7 +158,7 @@ async fn evaluate(env: &Env<'_>, course: i64) -> Result<(), JobError> {
                     _ => {}
                 }
             }
-            deliver(env, root, course, alert.id, *student, name, &ids, &rules).await?;
+            deliver(env, root, course, alert.id, *student, name, &ids, &rules, (&alert.context_type, alert.context_id)).await?;
         }
     }
     Ok(())
@@ -173,6 +174,7 @@ async fn deliver(
     name: &str,
     ids: &[i64],
     rules: &[(String, f64)],
+    context: (&str, i64),
 ) -> Result<(), JobError> {
     let Some(n) = ns::notification_by_name(env.pool, "Alert").await? else {
         return Ok(());
@@ -185,44 +187,89 @@ async fn deliver(
     let ctx = Ctx::for_service(super::super::app(), Clock::Frozen(now.and_utc()), account);
     let base = mail::base_url(&ctx);
     let url = format!("{base}/courses/{course}");
-    let subject = format!("Alert: {name}");
     let from = mail::outgoing_email_default_name(env.pool, root)
         .await
         .map_err(|e| JobError::new(e.0))?;
-    let render = |uid, summary| {
-        let who = if uid == student { "you" } else { name };
-        let what = if rules.len() == 1 {
-            "condition has"
-        } else {
-            "conditions have"
-        };
-        let greeting = format!("An alert has been triggered for {who} because the following {what} been met:");
-        let mut text = format!("\n{greeting}\n");
-        let mut html = format!("\n<p>\n{}\n</p>\n\n", html_escape(&greeting));
-        for (kind, n) in rules {
-            let line = match (kind.as_str(), summary) {
-                ("Interaction", true) => format!("No student/teacher interaction for {n:?} or more days"),
-                ("Interaction", false) => format!("No student/teacher interaction for {n:?} days"),
-                ("UngradedCount", true) => format!("{n:?} or more assignments have not been graded"),
-                ("UngradedCount", false) => format!("{n:?} or more submissions have not been graded"),
-                (_, true) => format!("One or more submissions have been left ungraded for {n:?} or more days"),
-                (_, false) => format!("A submission has been left ungraded for {n:?} days"),
-            };
-            text.push_str(&format!("  {line}\n"));
-            html.push_str(&format!("  <p><em style=\"color: #ff0000;\">{line}</em></p>\n"));
-        }
-        (text, html)
+    // infer_locale(user:, context: alert.context)
+    let (context_locale, account_locale) = match context {
+        ("Course", id) => ns::course_default_locale(env.pool, id).await?,
+        (_, id) => (None, account_default_locale(env.pool, id).await?),
     };
-    let footer = format!("<a href=\"{url}\">\n    You can view it here\n  </a>");
+    let locale_of = |uid: i64| {
+        mail::infer_course_locale(
+            context_locale.as_deref(),
+            plan.user_locales.get(&uid).map(String::as_str),
+            account_locale.as_deref(),
+        )
+        .to_owned()
+    };
+    // app/messages/alert.{email,email.html,summary}.erb
+    let render = |uid: i64, locale: &str, scope: &str| {
+        let key = |k: &str| format!("messages.alert.{scope}.{k}");
+        let subject = i18n::t(locale, &key("subject"), "Alert: %{user_name}", &[("user_name", name)]);
+        let greeting = if uid == student {
+            i18n::t_count(
+                locale,
+                &key("body_student"),
+                "An alert has been triggered for you because the following condition has been met:",
+                "An alert has been triggered for you because the following conditions have been met:",
+                rules.len() as i64,
+                &[],
+            )
+        } else {
+            i18n::t_count(
+                locale,
+                &key("body"),
+                "An alert has been triggered for %{student} because the following condition has been met:",
+                "An alert has been triggered for %{student} because the following conditions have been met:",
+                rules.len() as i64,
+                &[("student", name)],
+            )
+        };
+        let lines: Vec<String> = rules
+            .iter()
+            .map(|(kind, n)| {
+                let count = number(locale, *n);
+                // The summary passes n(threshold), a String, as :count, which
+                // always picks the plural form.
+                let (k, default) = match (kind.as_str(), scope) {
+                    ("Interaction", "summary") => ("interaction_description.other", "No student/teacher interaction for %{count} or more days"),
+                    ("Interaction", _) => ("interaction_description", "No student/teacher interaction for %{count} days"),
+                    ("UngradedCount", "summary") => ("ungraded_count_description.other", "%{count} or more assignments have not been graded"),
+                    ("UngradedCount", _) => ("ungraded_count_description", "%{count} or more submissions have not been graded"),
+                    (_, "summary") => ("ungraded_timespan_description.other", "One or more submissions have been left ungraded for %{count} or more days"),
+                    _ => ("ungraded_timespan_description", "A submission has been left ungraded for %{count} days"),
+                };
+                i18n::t(locale, &key(k), default, &[("count", &count)])
+            })
+            .collect();
+        (subject, greeting, lines)
+    };
+    let text = |uid: i64, locale: &str, scope: &str| {
+        let (subject, greeting, lines) = render(uid, locale, scope);
+        let mut body = format!("\n{greeting}\n");
+        for line in lines {
+            body.push_str(&format!("  {line}\n"));
+        }
+        (subject, body)
+    };
     let rendered: Vec<_> = plan
         .deliveries
         .iter()
         .map(|d| {
-            let (text, html) = render(d.user_id, false);
+            let locale = locale_of(d.user_id);
+            let (subject, body) = text(d.user_id, &locale, "email");
+            let (_, greeting, lines) = render(d.user_id, &locale, "email.html");
+            let mut html = format!("\n<p>\n{}\n</p>\n\n", html_escape(&greeting));
+            for line in lines {
+                html.push_str(&format!("  <p><em style=\"color: #ff0000;\">{}</em></p>\n", html_escape(&line)));
+            }
+            let view = i18n::t(&locale, "messages.alert.email.html.view_here", "You can view it here", &[]);
+            let footer = format!("<a href=\"{url}\">\n    {}\n  </a>", html_escape(&view));
             ns::Rendered {
-                subject: subject.clone(),
-                body: mail::with_footer(&base, &format!("{text}\n{url}\n")),
-                html_body: mail::layout(&base, &html, Some(&footer)),
+                subject,
+                body: mail::with_footer_loc(&base, &locale, &format!("{body}\n{url}\n")),
+                html_body: mail::layout_loc(&base, &locale, &html, Some(&footer)),
                 url: Some(url.clone()),
                 from_name: Some(from.clone()),
                 reply_to_name: None,
@@ -232,9 +279,10 @@ async fn deliver(
     let mut summaries = vec![];
     let shard = env.current_shard_id().await?;
     for s in &plan.summaries {
+        let (subject, body) = text(s.user_id, &locale_of(s.user_id), "summary");
         summaries.push(ns::SummaryText {
-            subject: subject.clone(),
-            body: render(s.user_id, true).0,
+            subject,
+            body,
             url: Some(url.clone()),
             send_at: mail::summary_send_at(s, shard, now).map_err(|e| JobError::new(e.0))?,
         });
@@ -254,4 +302,39 @@ async fn deliver(
     )
     .await?;
     Ok(())
+}
+
+/// `Account.recursive_default_locale_for_id`.
+async fn account_default_locale(pool: &sqlx::PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE chain AS (
+           SELECT id, parent_account_id, default_locale, 0 AS depth FROM accounts WHERE id = $1
+           UNION ALL SELECT a.id, a.parent_account_id, a.default_locale, c.depth + 1 FROM accounts a
+           JOIN chain c ON a.id = c.parent_account_id WHERE c.depth < 32)
+         SELECT default_locale FROM chain WHERE default_locale <> '' ORDER BY depth LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `n(number)`: `ActiveSupport::NumberHelper.number_to_delimited` of a
+/// Float in `locale`.
+fn number(locale: &str, n: f64) -> String {
+    let raw = format!("{n:?}");
+    let (int, frac) = raw.split_once('.').unwrap_or((&raw, ""));
+    let (sign, digits) = int.strip_prefix('-').map_or(("", int), |d| ("-", d));
+    let delimiter = i18n::lookup(locale, "number.format.delimiter").unwrap_or_else(|| ",".into());
+    let mut out = String::from(sign);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push_str(&delimiter);
+        }
+        out.push(c);
+    }
+    if !frac.is_empty() {
+        out.push_str(&i18n::lookup(locale, "number.format.separator").unwrap_or_else(|| ".".into()));
+        out.push_str(frac);
+    }
+    out
 }
