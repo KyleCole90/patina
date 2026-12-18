@@ -77,6 +77,8 @@ snap = open(SNAP).read()
 SEED_TS = datetime.datetime.fromtimestamp(os.path.getmtime(SNAP), datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 TS = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?")
+# random 40-char tokens (attachments.uuid, courses.uuid)
+TOKEN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]{40}(?![A-Za-z0-9])")
 
 
 def psql(sql):
@@ -88,7 +90,29 @@ def psql(sql):
 def mask(row):
     # random uuids, and wall-clock times after the seed that no request froze
     return TS.sub(lambda m: "<now>" if m.group(0)[:19] > SEED_TS and not m.group(0).startswith("2026-12-12")
-                  else m.group(0), UUID.sub("<uuid>", row))
+                  else m.group(0), TOKEN.sub("<token>", UUID.sub("<uuid>", row)))
+
+
+def first_diff(a, b, path="$"):
+    """The first JSON path where two response bodies differ, with both values."""
+    if type(a) is not type(b):
+        return f"{path}: {json.dumps(a)[:200]} vs {json.dumps(b)[:200]}"
+    if isinstance(a, dict):
+        if list(a) != list(b):
+            return f"{path} keys: {list(a)} vs {list(b)}"
+        return next((r for k in a if (r := first_diff(a[k], b[k], f"{path}.{k}"))), None)
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return f"{path} len {len(a)} vs {len(b)}: {json.dumps(a)[:200]} vs {json.dumps(b)[:200]}"
+        return next((r for i, (x, y) in enumerate(zip(a, b)) if (r := first_diff(x, y, f"{path}[{i}]"))), None)
+    return None if a == b else f"{path}: {json.dumps(a)[:200]} vs {json.dumps(b)[:200]}"
+
+
+def body_diff(a, b):
+    try:
+        return first_diff(json.loads(norm(a)), json.loads(norm(b)))
+    except Exception:
+        return None
 
 
 def first_diff(a, b, path="$"):
