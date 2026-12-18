@@ -9,7 +9,7 @@ use std::{
 };
 
 pub struct Bucket {
-    endpoint: String,
+    bucket: String,
     region: String,
     credentials: String,
 }
@@ -40,16 +40,26 @@ impl Bucket {
             Err(e) => return Err(e.into()),
         };
         let section = get(&config, environment).unwrap_or(&Value::Nil);
-        let setting = |key: &str, var: &str| {
-            env::var(var).ok().or_else(|| match get(section, key) {
-                Some(Value::Str(s)) => Some(s.clone()),
-                _ => None,
-            })
+        // Canvas::Cdn.config merges Rails.application.credentials.canvas_cdn_creds
+        // over the yml; aws-sdk falls back to the environment for the rest.
+        let creds = canvas_web_core::vault::credential("canvas_cdn_creds", environment == "test")
+            .ok()
+            .flatten();
+        let setting = |key: &str| {
+            creds
+                .as_ref()
+                .and_then(|c| c[key].as_str().map(str::to_owned))
+                .or_else(|| match get(section, key) {
+                    Some(Value::Str(s)) => Some(s.clone()),
+                    _ => None,
+                })
         };
-        let Some(bucket) = setting("bucket", "CANVAS_CDN_BUCKET") else {
+        let Some(bucket) = setting("bucket") else {
             return Ok(None);
         };
-        let region = setting("region", "AWS_REGION").unwrap_or_else(|| "us-east-1".into());
+        let region = setting("region")
+            .or_else(|| env::var("AWS_REGION").ok())
+            .unwrap_or_else(|| "us-east-1".into());
         if ![&bucket, &region].iter().all(|s| {
             !s.is_empty()
                 && s.bytes()
@@ -57,19 +67,18 @@ impl Bucket {
         }) {
             return Err("Invalid S3 bucket or region".into());
         }
-        let endpoint = env::var("CANVAS_CDN_ENDPOINT")
-            .map(|s| format!("{}/{bucket}", s.trim_end_matches('/')))
-            .unwrap_or_else(|_| format!("https://{bucket}.s3.{region}.amazonaws.com"));
-        let key =
-            setting("aws_access_key_id", "AWS_ACCESS_KEY_ID").ok_or("Missing CDN access key")?;
-        let secret = setting("aws_secret_access_key", "AWS_SECRET_ACCESS_KEY")
+        let key = setting("aws_access_key_id")
+            .or_else(|| env::var("AWS_ACCESS_KEY_ID").ok())
+            .ok_or("Missing CDN access key")?;
+        let secret = setting("aws_secret_access_key")
+            .or_else(|| env::var("AWS_SECRET_ACCESS_KEY").ok())
             .ok_or("Missing CDN secret key")?;
         let credentials = format!("{key}:{secret}");
         if credentials.contains(['"', '\\', '\n', '\r']) {
             return Err("Invalid CDN credentials".into());
         }
         Ok(Some(Self {
-            endpoint,
+            bucket,
             region,
             credentials,
         }))
@@ -125,12 +134,11 @@ impl Bucket {
     }
 
     pub fn upload(&self, path: &Path, id: &str, mime: &str) -> Result<()> {
-        let url = format!(
-            "{}/dist/brandable_css/{}/{}",
-            self.endpoint,
-            id,
+        let key = format!(
+            "dist/brandable_css/{id}/{}",
             path.file_name().unwrap().to_string_lossy()
         );
+        let url = canvas_web_core::aws_sigv4::s3_object_url(&self.bucket, &self.region, &key);
         let mut status = self.request(&url, None)?;
         if status == 404 {
             status = self.request(&url, Some((path, mime)))?;
