@@ -60,7 +60,8 @@ enum CloneErr {
     InvalidUrl,
     Timeout,
     OverQuota { size: i64 },
-    Unexpected { detail: String },
+    /// `body`: `CanvasHttp::Error#body`, the message it was raised with.
+    Unexpected { detail: String, body: Option<String> },
 }
 
 fn field<'a>(value: &'a R, key: &str) -> Option<&'a R> {
@@ -568,7 +569,8 @@ pub(in crate::job_handlers) async fn clone_url(
                         url,
                         Some(*code),
                         body_head.as_deref(),
-                        &format!("Invalid response code, expected 200 got {code} for {url}"),
+                        // `InvalidResponseCodeError.new(code, body_head).message`
+                        body_head.as_deref().unwrap_or("CanvasHttp::InvalidResponseCodeError"),
                     )
                     .await;
                     format!("Invalid response code, expected 200 got {code} for {url}")
@@ -580,8 +582,8 @@ pub(in crate::job_handlers) async fn clone_url(
                     let bytes = i18n::delimited("en", *size);
                     format!("file size exceeds quota limits: {bytes} bytes")
                 }
-                CloneErr::Unexpected { detail } => {
-                    capture_clone_error(env, job_id, url, None, Some(detail.as_str()), detail)
+                CloneErr::Unexpected { detail, body } => {
+                    capture_clone_error(env, job_id, url, None, body.as_deref(), detail)
                         .await;
                     format!("An unknown error occurred downloading from {url}")
                 }
@@ -650,8 +652,10 @@ async fn clone_url_inner(
         Err(HttpError::OpenTimeout | HttpError::ReadTimeout) => return Err(CloneErr::Timeout),
         Err(HttpError::Url) => return Err(CloneErr::InvalidUrl),
         Err(other) => {
-            let (_, detail) = canvas_http::ruby_error(&other, &normalized_url);
-            return Err(CloneErr::Unexpected { detail });
+            let (class, detail) = canvas_http::ruby_error(&other, &normalized_url);
+            // Only a `CanvasHttp::Error` raised with a message has a body.
+            let body = (class.starts_with("CanvasHttp::") && detail != class).then(|| detail.clone());
+            return Err(CloneErr::Unexpected { detail, body });
         }
     };
 
@@ -678,12 +682,14 @@ async fn clone_url_inner(
     .await;
 
     let store = LocalStore::from_env(env.local).map_err(|e| CloneErr::Unexpected {
+        body: None,
         detail: e.0.to_string(),
     })?;
 
     let instfs_cfg = file_store::instfs_enabled(pool, env.local)
         .await
         .map_err(|e| CloneErr::Unexpected {
+            body: None,
             detail: e.to_string(),
         })?;
 
@@ -706,6 +712,7 @@ async fn clone_url_inner(
             .store_attachment(pool, &temp, &resp.body, now)
             .await
             .map_err(|e| CloneErr::Unexpected {
+                body: None,
                 detail: e.to_string(),
             })?;
         sqlx::query_as::<_, files::AttachmentRow>(&format!(
@@ -724,6 +731,7 @@ async fn clone_url_inner(
         .fetch_one(pool)
         .await
         .map_err(|e| CloneErr::Unexpected {
+            body: None,
             detail: e.to_string(),
         })?
     } else {
@@ -735,7 +743,7 @@ async fn clone_url_inner(
             .unwrap_or(&uri_basename);
         let orig_name = strip_timestamp_prefix(orig_name);
         let mut stored_filename = zipper::stored_name(orig_name, now)
-            .map_err(|e| CloneErr::Unexpected { detail: e.message })?;
+            .map_err(|e| CloneErr::Unexpected { body: None, detail: e.message })?;
         if !stored_filename.contains('.') {
             if let Some(ext) = file_store::extension_for_mime(&content_type) {
                 stored_filename.push('.');
@@ -772,6 +780,7 @@ async fn clone_url_inner(
                 .write_attachment(&to_write, &resp.body, now)
                 .await
                 .map_err(|e| CloneErr::Unexpected {
+                    body: None,
                     detail: e.to_string(),
                 })?;
             (Some(stored_filename), None)
@@ -798,6 +807,7 @@ async fn clone_url_inner(
         .fetch_one(pool)
         .await
         .map_err(|e| CloneErr::Unexpected {
+            body: None,
             detail: e.to_string(),
         })?
     };
@@ -818,12 +828,14 @@ async fn clone_url_inner(
             let site_admin = canvas_db::accounts::special(pool, "site_admin")
                 .await
                 .map_err(|e| CloneErr::Unexpected {
+                    body: None,
                     detail: e.to_string(),
                 })?
                 .map(|a| a.id);
             let (quota, used) = files::get_quota(pool, qct, qid, site_admin)
                 .await
                 .map_err(|e| CloneErr::Unexpected {
+                    body: None,
                     detail: e.to_string(),
                 })?;
             if quota < used.saturating_add(size) {
@@ -836,6 +848,7 @@ async fn clone_url_inner(
     saved_att = files::mark_attachment_available(pool, saved_att.id, now)
         .await
         .map_err(|e| CloneErr::Unexpected {
+            body: None,
             detail: e.to_string(),
         })?;
     maybe_set_need_notify(pool, &saved_att).await;
@@ -853,11 +866,13 @@ async fn clone_url_inner(
             Y::Int(saved_att.id),
         )]));
         let mut conn = pool.acquire().await.map_err(|e| CloneErr::Unexpected {
+            body: None,
             detail: e.to_string(),
         })?;
         progress::set_results(&mut conn, pid, &results_yaml, now)
             .await
             .map_err(|e| CloneErr::Unexpected {
+                body: None,
                 detail: e.to_string(),
             })?;
     }
@@ -887,6 +902,7 @@ async fn clone_url_inner(
         file_store::handle_duplicates(pool, &saved_att, &exec.duplicate_handling, None, now)
             .await
             .map_err(|e| CloneErr::Unexpected {
+                body: None,
                 detail: e.to_string(),
             })?;
     if exec.duplicate_handling == "overwrite" {

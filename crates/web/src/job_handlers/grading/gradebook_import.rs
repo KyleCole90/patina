@@ -328,7 +328,15 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| JobError::not_found("GradebookUpload"))?;
-    let input = csv::gradebook(env, *file).await?;
+    // `rescue CSV::MalformedCSVError => e`: report at :info, then
+    // `raise Delayed::RetriableError, "Gradebook import did not parse cleanly"`.
+    let input = csv::gradebook(env, *file).await.map_err(|e| {
+        if e.class == "CSV::MalformedCSVError" {
+            JobError::retriable("Gradebook import did not parse cleanly").caused_by(&e)
+        } else {
+            e
+        }
+    })?;
     let Some((head, rows)) = input.split_first() else {
         return invalid(env, *p).await;
     };

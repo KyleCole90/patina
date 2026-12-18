@@ -73,12 +73,13 @@ pub(super) async fn collect(env: &Env<'_>, migration: bool) -> Result<(), JobErr
                     to_delete.extend(children.iter().filter_map(|&(c, expired)| expired.then_some(c)));
                 }
                 Err(err) => {
-                    // Canvas::Errors.capture_exception(:attachment_garbage_collector, e)
+                    // Canvas::Errors.capture_exception(:attachment_garbage_collector, e),
+                    // from a `Parallel.each(in_threads:)` thread
                     let fields = vec![
                         (Y::Str("inst.team".into()), Y::Str("unknown".into())),
                         (Y::Str("type".into()), Y::Str("attachment_garbage_collector".into())),
                     ];
-                    let _ = crate::job_handlers::grading::capture::capture(
+                    let _ = crate::job_handlers::grading::capture::capture_in_thread(
                         env,
                         "attachment_garbage_collector",
                         &err.message,
@@ -191,10 +192,30 @@ async fn copy_to_child(env: &Env<'_>, store: &Store, row: &AttachmentRow, child:
     let now = env.now();
     let mut uuid = None;
     let mut filename = row.filename.clone();
+    // Set when the content was downloaded and stored instead of cloned:
+    // `store_for_attachment` digests the data (SHA-512) and keeps its size.
+    let mut stored: Option<(String, i64)> = None;
     match store {
         Store::InstFs(inst) => {
             let src = row.instfs_uuid.as_deref().unwrap_or_default();
-            uuid = Some(inst.duplicate(src, env.local).await.map_err(|e| JobError::new(e.0))?);
+            uuid = Some(match inst.duplicate_file(src, env.local).await {
+                Ok(id) => id,
+                // service_side_clone rescues InstFS::DuplicationError (:warn);
+                // copy_attachment_content then stores `open`'s download.
+                Err(("InstFS::DuplicationError", _)) => {
+                    let bytes = instfs_download(env, inst, row).await?;
+                    let (host, secret) = (inst.host.as_str(), inst.secret.as_slice());
+                    let name = row.display_name.as_deref().filter(|n| !n.is_empty()).or(row.filename.as_deref()).unwrap_or("attachment");
+                    let content_type = row.content_type.as_deref().unwrap_or("application/octet-stream");
+                    let id = file_store::instfs_direct_upload(host, secret, name, content_type, &bytes, now, env.local)
+                        .await
+                        .map_err(|e| JobError::new(e.to_string()))?;
+                    use sha2::Digest;
+                    stored = Some((format!("{:x}", sha2::Sha512::digest(&bytes)), bytes.len() as i64));
+                    id
+                }
+                Err((class, message)) => return Err(JobError::raised(class, message)),
+            });
         }
         Store::Files(files) => {
             if let Some((bucket, key)) = files.s3_object(row) {
@@ -235,7 +256,8 @@ async fn copy_to_child(env: &Env<'_>, store: &Store, row: &AttachmentRow, child:
     }
     let (kind, context, infer): (Option<String>, Option<i64>, bool) = sqlx::query_as(
         "UPDATE attachments a SET root_attachment_id=NULL, filename=COALESCE($3,a.filename),
-             size=src.size, md5=src.md5, content_type=COALESCE(a.content_type,src.content_type),
+             size=CASE WHEN $6::text IS NULL THEN src.size ELSE COALESCE(a.size,$7) END, md5=COALESCE($6,src.md5),
+             content_type=COALESCE(a.content_type,src.content_type),
              instfs_uuid=COALESCE($4,a.instfs_uuid), workflow_state='processed', updated_at=$5
          FROM attachments src WHERE src.id=$1 AND a.id=$2
          RETURNING a.context_type, a.context_id, COALESCE(a.encoding IS NULL AND a.content_type LIKE '%text%'
@@ -246,6 +268,8 @@ async fn copy_to_child(env: &Env<'_>, store: &Store, row: &AttachmentRow, child:
     .bind(filename)
     .bind(uuid.as_deref())
     .bind(now)
+    .bind(stored.as_ref().map(|(md5, _)| md5.as_str()))
+    .bind(stored.as_ref().map(|(_, size)| *size))
     .fetch_one(env.pool)
     .await?;
     sqlx::query("UPDATE attachments SET root_attachment_id=$2 WHERE root_attachment_id=$1 AND id<>$2")
@@ -264,6 +288,32 @@ async fn copy_to_child(env: &Env<'_>, store: &Store, row: &AttachmentRow, child:
             .map_err(|e| JobError::new(e.0))?;
     }
     Ok(())
+}
+
+/// `Attachment#streaming_download` from `public_url(internal: true)`: up to
+/// `STREAMING_DOWNLOAD_RETRIES` (5) tries, then `FailedResponse`.
+async fn instfs_download(env: &Env<'_>, inst: &InstFs, row: &AttachmentRow) -> Result<Vec<u8>, JobError> {
+    let uuid = row.instfs_uuid.as_deref().unwrap_or_default();
+    let name = row.display_name.as_deref().or(row.filename.as_deref());
+    let mut last = None;
+    for _ in 0..5 {
+        let url = inst.access_url(uuid, name);
+        let response = canvas_http::request_full("GET", &url, 3, env.local)
+            .await
+            .map_err(|e| {
+                let (class, message) = canvas_http::ruby_error(&e, &url);
+                JobError::raised(class, message)
+            })?;
+        if response.status == 200 {
+            return Ok(response.body);
+        }
+        last = Some(format!(
+            "Expected 200, got {}: {}",
+            response.status,
+            String::from_utf8_lossy(&response.body)
+        ));
+    }
+    Err(JobError::raised("Attachment::FailedResponse", last.unwrap_or_default()))
 }
 
 /// `destroy_att_with_retries(att)`: `destroy_content`, retrying S3 internal errors.

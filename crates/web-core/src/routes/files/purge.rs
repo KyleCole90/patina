@@ -45,20 +45,53 @@ impl InstFs {
     }
 
     pub async fn duplicate(&self, uuid: &str, test: bool) -> Result<String, Fallback> {
+        self.duplicate_file(uuid, test)
+            .await
+            .map_err(|(class, message)| Fallback::after_write(crate::after_write::RubyError { class, message }))
+    }
+
+    /// `InstFS.duplicate_file`. Errors are the Ruby exception's class and
+    /// message: transport errors, or `InstFS::DuplicationError`.
+    pub async fn duplicate_file(&self, uuid: &str, test: bool) -> Result<String, (&'static str, String)> {
         let url = self.signed_url(&format!("/files/{uuid}/duplicate"));
         let response = crate::canvas_http::request_full("POST", &url, 4, test)
             .await
-            .map_err(Fallback::after_write)?;
+            .map_err(|e| crate::canvas_http::ruby_error(&e, &url))?;
         if response.status == 201
             && let Ok(data) = serde_json::from_slice::<Value>(&response.body)
             && let Some(id) = data["id"].as_str()
         {
             return Ok(id.to_owned());
         }
-        Err(Fallback::after_write(crate::after_write::RubyError {
-            class: "InstFS::DuplicationError",
-            message: format!("received code \"{}\" from service", response.status),
-        }))
+        Err((
+            "InstFS::DuplicationError",
+            format!(
+                "received code \"{}\" from service, with message \"{}\"",
+                response.status,
+                String::from_utf8_lossy(&response.body)
+            ),
+        ))
+    }
+
+    /// `InstFS.authenticated_url(attachment, internal: true)`: the file at
+    /// `/files/<uuid>/<display name>` under an access token.
+    pub fn access_url(&self, uuid: &str, display_name: Option<&str>) -> String {
+        let mut path = format!("/files/{uuid}");
+        if let Some(name) = display_name {
+            path.push('/');
+            // Addressable::URI.encode_component(name, UNRESERVED)
+            for b in name.bytes() {
+                if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                    path.push(b as char);
+                } else {
+                    path.push_str(&format!("%{b:02X}"));
+                }
+            }
+        }
+        let claims = json!({"iat":self.now,"user_id":null,"resource":path,"host":null,
+            "jti":crate::page::uuid_v4(),"internal":true,"exp":self.now+86_400});
+        let token = super::safe_domain::sign_hs512(&claims, &self.secret);
+        format!("{}{path}?token={token}", self.host)
     }
 
     /// The credentials' `inst_fs` app_host and first secret, signing at `now`.

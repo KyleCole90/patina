@@ -7,6 +7,18 @@ pub(in crate::job_handlers) async fn capture(
     env: &Env<'_>,
     category: &str,
     message: &str,
+    fields: Vec<(Y, Y)>,
+) -> Result<i64, JobError> {
+    let fields = canvas_jobs::error_report::with_job_context(fields);
+    capture_in_thread(env, category, message, fields).await
+}
+
+/// `Canvas::Errors.capture` from a thread of the job's own
+/// (`Parallel.each(in_threads:)`), which has no job or request context.
+pub(in crate::job_handlers) async fn capture_in_thread(
+    env: &Env<'_>,
+    category: &str,
+    message: &str,
     mut fields: Vec<(Y, Y)>,
 ) -> Result<i64, JobError> {
     fields.extend([
@@ -14,7 +26,7 @@ pub(in crate::job_handlers) async fn capture(
         (Y::Str("hostname".into()), Y::Str(hostname())),
         (Y::Str("pid".into()), Y::Int(std::process::id().into())),
     ]);
-    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    let trace = canvas_jobs::worker::current_ruby_backtrace();
     sqlx::query_scalar(
         "INSERT INTO error_reports (backtrace,message,created_at,updated_at,email,data,category)
          VALUES ($1,$2,$3,$3,$4,$5,$6) RETURNING id"

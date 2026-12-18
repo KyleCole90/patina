@@ -57,6 +57,36 @@ pub fn job_fields(row: &JobRow, kind: Option<&str>, worker: bool) -> Vec<(Y, Y)>
     fields.into_iter().map(|(k, v)| (Y::Str(k.into()), v)).collect()
 }
 
+/// `CanvasErrors.capture` inside a job, flattened as `tags.merge(extras)`:
+/// the team and job tags, the caller's `type` tag, then `JobInfo`'s extras,
+/// `Thread.current[:context]` and the caller's data. Outside a job the
+/// fields are returned unchanged.
+pub fn with_job_context(fields: Vec<(Y, Y)>) -> Vec<(Y, Y)> {
+    let Some(row) = crate::worker::current_job() else { return fields };
+    let key = |k: &Y| match k {
+        Y::Str(s) => s.clone(),
+        _ => String::new(),
+    };
+    let kind = fields.iter().find(|(k, _)| key(k) == "type").and_then(|(_, v)| match v {
+        Y::Str(s) => Some(s.clone()),
+        _ => None,
+    });
+    let mut out = job_fields(&row, kind.as_deref(), false);
+    if let Some(id) = crate::worker::perform_context() {
+        out.extend([
+            (Y::Str("request_id".into()), Y::Str(id.to_string())),
+            (Y::Str("session_id".into()), Y::Str(format!("{}:{}", hostname(), std::process::id()))),
+        ]);
+    }
+    // A String `type` is `capture_exception`'s tag; a Symbol one is data.
+    out.extend(fields.into_iter().filter(|(k, v)| match key(k).as_str() {
+        "inst.team" | "request_id" | "session_id" => false,
+        "type" => !matches!(v, Y::Str(_)),
+        _ => true,
+    }));
+    out
+}
+
 /// `ActiveSupport` `String#truncate(1024, omission: "...<truncated>")`.
 fn truncate_1024(s: &str) -> String {
     const OMISSION: &str = "...<truncated>";
@@ -77,13 +107,23 @@ pub async fn log_exception(
     now: NaiveDateTime,
 ) -> Result<Option<i64>, sqlx::Error> {
     let Some(email) = UNKNOWN_EMAIL.get() else { return Ok(None) };
-    let message = truncate_1024(&error.message);
+    // `Reporter#log_exception`: each cause appends " caused by <message>"
+    // and a "<Caused>" line between the backtraces.
+    let full = match &error.cause {
+        Some(cause) => format!("{} caused by {cause}", error.message),
+        None => error.message.clone(),
+    };
+    let message = truncate_1024(&full);
     fields.extend([
         (Y::Str("exception_message".into()), Y::Str(message.clone())),
         (Y::Str("hostname".into()), Y::Str(hostname())),
         (Y::Str("pid".into()), Y::Int(std::process::id().into())),
     ]);
-    let backtrace: String = error.backtrace.chars().take(MAX_TEXT - 1).collect();
+    let backtrace = match error.cause {
+        Some(_) => format!("<Caused>\n{}", error.backtrace),
+        None => error.backtrace.clone(),
+    };
+    let backtrace: String = backtrace.chars().take(MAX_TEXT - 1).collect();
     sqlx::query_scalar(
         "INSERT INTO error_reports (backtrace, message, created_at, updated_at, email, data, category) \
          VALUES ($1, $2, $3, $3, $4, $5, $6) RETURNING id",
@@ -101,9 +141,10 @@ pub async fn log_exception(
 
 /// inst-jobs' `before(:error)` callback: `Canvas::Errors.capture(error,
 /// JobInfo.new(job, worker).to_h, level)`. Only `:error` level writes a
-/// report; `Delayed::Backend::RecordNotFound` is `:warn`.
+/// report; `Delayed::Backend::RecordNotFound` and `Delayed::RetriableError`
+/// are `:warn` (`:info` through the `:retry` callback).
 pub async fn job_failed(pool: &PgPool, row: &JobRow, error: &JobError, now: NaiveDateTime) {
-    if error.record_not_found {
+    if error.record_not_found || error.retriable {
         return;
     }
     if let Err(e) = log_exception(pool, &error.class, error, job_fields(row, None, true), now).await {

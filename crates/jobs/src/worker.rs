@@ -177,6 +177,21 @@ tokio::task_local! {
     static LOGIN_POOL: PgPool;
     static ACTIVE_SHARD: Option<i64>;
     static TEST_HOOKS: Arc<TestHooks>;
+    /// `Delayed::Worker.current_job`, set by `configure_for_job` around
+    /// `perform` and its failure handling.
+    static CURRENT_JOB: JobRow;
+    /// `Thread.current[:context]` (the job id), set only by Canvas'
+    /// `lifecycle.around(:perform)`.
+    static PERFORM_CONTEXT: i64;
+}
+
+pub fn current_job() -> Option<JobRow> {
+    CURRENT_JOB.try_with(Clone::clone).ok()
+}
+
+/// `Thread.current[:context]` inside `around(:perform)`: the job id.
+pub fn perform_context() -> Option<i64> {
+    PERFORM_CONTEXT.try_with(|id| *id).ok()
 }
 
 pub async fn with_test_hooks<F: Future>(hooks: Arc<TestHooks>, fut: F) -> F::Output {
@@ -261,6 +276,13 @@ pub struct JobError {
     /// `Delayed::Backend::RecordNotFound`: Canvas's `on_max_failures`
     /// deletes such a job instead of keeping it in `failed_jobs`.
     pub record_not_found: bool,
+    /// `Delayed::RetriableError`: inst-jobs runs the `:retry` callback while
+    /// attempts remain and `:error` after; Canvas captures both below
+    /// `:error`, so the job itself writes no ErrorReport.
+    pub retriable: bool,
+    /// The message of the exception rescued when this one was raised
+    /// (Ruby's `cause`); reports append it as ` caused by <message>`.
+    pub cause: Option<String>,
 }
 
 impl JobError {
@@ -276,6 +298,24 @@ impl JobError {
             class: class.into(),
             backtrace: ruby_backtrace(&std::backtrace::Backtrace::force_capture().to_string()),
             record_not_found: false,
+            retriable: false,
+            cause: None,
+        }
+    }
+
+    /// `raise Delayed::RetriableError, message`.
+    pub fn retriable(message: impl Into<String>) -> JobError {
+        JobError {
+            retriable: true,
+            ..JobError::raised("Delayed::RetriableError", message)
+        }
+    }
+
+    /// Raised while rescuing `cause` (Ruby sets `$!` as the new error's cause).
+    pub fn caused_by(self, cause: &JobError) -> JobError {
+        JobError {
+            cause: Some(cause.message.clone()),
+            ..self
         }
     }
 
@@ -290,6 +330,12 @@ impl JobError {
     pub fn last_error(&self) -> String {
         format!("{}\n{}", self.message, self.backtrace)
     }
+}
+
+/// The caller's backtrace as Ruby backtrace lines, for reports written
+/// outside a job failure (`Canvas::Errors.capture_exception`).
+pub fn current_ruby_backtrace() -> String {
+    ruby_backtrace(&std::backtrace::Backtrace::force_capture().to_string())
 }
 
 /// A Rust backtrace as Ruby backtrace lines. The Canvas frames are kept
@@ -421,6 +467,16 @@ pub async fn perform(env: &Env<'_>, row: JobRow) -> Result<Outcome, sqlx::Error>
 
 async fn perform_on_counted(
     env: &Env<'_>,
+    row: JobRow,
+    registered: bool,
+) -> Result<(Outcome, usize), sqlx::Error> {
+    CURRENT_JOB
+        .scope(row.clone(), perform_current_job(env, row, registered))
+        .await
+}
+
+async fn perform_current_job(
+    env: &Env<'_>,
     mut row: JobRow,
     registered: bool,
 ) -> Result<(Outcome, usize), sqlx::Error> {
@@ -444,7 +500,8 @@ async fn perform_on_counted(
         Some(sid) if !expired => canvas_db::shards::shard_pool(env.pool, sid).await?,
         _ => None,
     };
-    let result: Result<usize, JobError> = if let Some(ref spool) = shard_override {
+    let result: Result<usize, JobError> = PERFORM_CONTEXT.scope(effective_job_id(row.id), async {
+    if let Some(ref spool) = shard_override {
         let shard_env = Env {
             pool: spool,
             flags: env.flags,
@@ -487,7 +544,8 @@ async fn perform_on_counted(
             (None, None, false) => Err(JobError::new("Job failed to load: not a Rust handler")),
             (Some(job), None, false) => job.perform(env).await.map(|()| 1),
         }
-    };
+    }
+    }).await;
     let count = match result {
         Ok(c) => {
             queue::destroy(env.pool, row.id).await?;
@@ -515,49 +573,53 @@ async fn perform_on_counted(
                 queue::retry_later(env.pool, &row, now).await?;
                 return Ok((Outcome::Retrying, 1));
             }
-            if let Some(ref spool) = shard_override {
-                let shard_env = Env {
-                    pool: spool,
-                    flags: env.flags,
-                    local: env.local,
-                    now: env.now,
-                };
-                LOGIN_POOL
-                    .scope(env.pool.clone(), ACTIVE_SHARD.scope(row.shard_id, async {
-                        if let Some(job) = &job {
-                            job.on_permanent_failure(&shard_env, &error).await?;
-                        } else if let Some(Ok(call)) = &call {
-                            if let Some(id) = call.progress_id() {
-                                let pid_shard = canvas_core::id::GlobalId(id).shard();
-                                let local_pid = if pid_shard == 0 { id } else { canvas_core::id::GlobalId(id).local() };
-                                let message = progress_failure_message(&shard_env, &row, &error).await;
-                                if pid_shard > 0 {
-                                    let mut scope = canvas_db::shards::WriteScope::for_shard(&shard_env.login_pool(), pid_shard).await?;
-                                    crate::progress::set_message(&mut scope.tx, local_pid, &message, shard_env.now()).await?;
-                                    crate::progress::fire(&mut scope.tx, local_pid, crate::progress::Event::Fail, shard_env.now()).await?;
-                                    scope.tx.commit().await?;
-                                } else {
-                                    let mut conn = shard_env.pool.acquire().await?;
-                                    crate::progress::set_message(&mut conn, local_pid, &message, shard_env.now()).await?;
-                                    crate::progress::fire(&mut conn, local_pid, crate::progress::Event::Fail, shard_env.now()).await?;
+            // `reschedule` counted the attempt before `permanent_failure` runs.
+            CURRENT_JOB.scope(row.clone(), async {
+                if let Some(ref spool) = shard_override {
+                    let shard_env = Env {
+                        pool: spool,
+                        flags: env.flags,
+                        local: env.local,
+                        now: env.now,
+                    };
+                    LOGIN_POOL
+                        .scope(env.pool.clone(), ACTIVE_SHARD.scope(row.shard_id, async {
+                            if let Some(job) = &job {
+                                job.on_permanent_failure(&shard_env, &error).await?;
+                            } else if let Some(Ok(call)) = &call {
+                                if let Some(id) = call.progress_id() {
+                                    let pid_shard = canvas_core::id::GlobalId(id).shard();
+                                    let local_pid = if pid_shard == 0 { id } else { canvas_core::id::GlobalId(id).local() };
+                                    let message = progress_failure_message(&shard_env, &row, &error).await;
+                                    if pid_shard > 0 {
+                                        let mut scope = canvas_db::shards::WriteScope::for_shard(&shard_env.login_pool(), pid_shard).await?;
+                                        crate::progress::set_message(&mut scope.tx, local_pid, &message, shard_env.now()).await?;
+                                        crate::progress::fire(&mut scope.tx, local_pid, crate::progress::Event::Fail, shard_env.now()).await?;
+                                        scope.tx.commit().await?;
+                                    } else {
+                                        let mut conn = shard_env.pool.acquire().await?;
+                                        crate::progress::set_message(&mut conn, local_pid, &message, shard_env.now()).await?;
+                                        crate::progress::fire(&mut conn, local_pid, crate::progress::Event::Fail, shard_env.now()).await?;
+                                    }
                                 }
+                                call.on_permanent_failure(&shard_env, &error).await?;
                             }
-                            call.on_permanent_failure(&shard_env, &error).await?;
-                        }
-                        Ok::<_, sqlx::Error>(())
-                    }))
-                    .await?;
-            } else if let Some(job) = &job {
-                job.on_permanent_failure(env, &error).await?;
-            } else if let Some(Ok(call)) = &call {
-                if let Some(id) = call.progress_id() {
-                    let message = progress_failure_message(env, &row, &error).await;
-                    let mut conn = env.pool.acquire().await?;
-                    crate::progress::set_message(&mut conn, id, &message, env.now()).await?;
-                    crate::progress::fire(&mut conn, id, crate::progress::Event::Fail, env.now()).await?;
+                            Ok::<_, sqlx::Error>(())
+                        }))
+                        .await?;
+                } else if let Some(job) = &job {
+                    job.on_permanent_failure(env, &error).await?;
+                } else if let Some(Ok(call)) = &call {
+                    if let Some(id) = call.progress_id() {
+                        let message = progress_failure_message(env, &row, &error).await;
+                        let mut conn = env.pool.acquire().await?;
+                        crate::progress::set_message(&mut conn, id, &message, env.now()).await?;
+                        crate::progress::fire(&mut conn, id, crate::progress::Event::Fail, env.now()).await?;
+                    }
+                    call.on_permanent_failure(env, &error).await?;
                 }
-                call.on_permanent_failure(env, &error).await?;
-            }
+                Ok::<_, sqlx::Error>(())
+            }).await?;
             if error.record_not_found {
                 queue::destroy(env.pool, row.id).await?;
                 return Ok((Outcome::Dropped, 1));

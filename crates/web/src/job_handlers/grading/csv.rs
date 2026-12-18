@@ -55,13 +55,16 @@ async fn read(env: &Env<'_>, id: i64, format: Format) -> Result<Vec<Row>, JobErr
             Format::Rubric => false,
         };
         let delimiter = if semicolon { ';' } else { ',' };
-        parse(text, delimiter).map_err(JobError::new)
+        parse(text, delimiter).map_err(|e| JobError::raised("CSV::MalformedCSVError", e))
     })
     .await
     .map_err(|e| JobError::new(e.to_string()))?
 }
 
-fn parse(text: &str, delimiter: char) -> Result<Vec<Row>, &'static str> {
+/// Ruby's `CSV.parse`; errors carry `CSV::MalformedCSVError#message`,
+/// which names the 1-based row being read.
+fn parse(text: &str, delimiter: char) -> Result<Vec<Row>, String> {
+    let malformed = |what: &str, rows: &[Row]| format!("{what} in line {}.", rows.len() + 1);
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut chars = text.chars().peekable();
@@ -74,13 +77,13 @@ fn parse(text: &str, delimiter: char) -> Result<Vec<Row>, &'static str> {
                     Some('"') if chars.next_if_eq(&'"').is_some() => field.push('"'),
                     Some('"') => break,
                     Some(c) => field.push(c),
-                    None => return Err("Unclosed quoted field"),
+                    None => return Err(malformed("Unclosed quoted field", &rows)),
                 }
             }
         } else {
             while let Some(c) = chars.next_if(|c| *c != delimiter && !matches!(*c, '\r' | '\n')) {
                 if c == '"' {
-                    return Err("Illegal quoting");
+                    return Err(malformed("Illegal quoting", &rows));
                 }
                 field.push(c);
             }
@@ -99,7 +102,7 @@ fn parse(text: &str, delimiter: char) -> Result<Vec<Row>, &'static str> {
                 rows.push(std::mem::take(&mut row));
             }
             None => break,
-            _ => return Err("Unexpected characters after a quoted field"),
+            _ => return Err(malformed("Any value after quoted field isn't allowed", &rows)),
         }
     }
     if !row.is_empty() {
@@ -120,7 +123,11 @@ mod tests {
                 vec![Some("b,\nc\"d".into()), None]
             ]
         );
-        assert!(super::parse("\"unclosed", ',').is_err());
-        assert!(super::parse("un\"quoted", ',').is_err());
+        assert_eq!(super::parse("\"unclosed", ',').unwrap_err(), "Unclosed quoted field in line 1.");
+        assert_eq!(super::parse("a\nun\"quoted", ',').unwrap_err(), "Illegal quoting in line 2.");
+        assert_eq!(
+            super::parse("a\nb\n\"x \"y\",z", ',').unwrap_err(),
+            "Any value after quoted field isn't allowed in line 3."
+        );
     }
 }
