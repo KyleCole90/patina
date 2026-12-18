@@ -8,7 +8,8 @@ from the same restored seed and also diffs every public table.
 CASES.py defines CASES = [(label, doc, vars, pid[, "w"[, sql]])] and may
 set CLUSTER = [table, ...] (see run_write); doc is
 UI("Name", "apollo"|"plain"[, variant]) for a document from the UI inventory
-(docs.json from coverage/extract.py), or a document text. It may use S, the
+(docs.json from coverage/extract.py), a document text, or a dict sent as
+the raw JSON body. It may use S, the
 seed ids (gx_$SLOT.json from w30/seed.rb).
 Env: W30_DIR (out dir holding gx_/seed_ files and docs.json), RAILS_ONLY=1.
 """
@@ -38,8 +39,9 @@ def ip(n):
 
 
 def send(base, pid, d, v):
-    body = {"query": d, "variables": v}
-    m = re.search(r"^\s*(?:query|mutation)\s+(\w+)", d)
+    # a dict doc is the raw request body (persisted and malformed requests)
+    body = d if isinstance(d, dict) else {"query": d, "variables": v}
+    m = isinstance(d, str) and re.search(r"^\s*(?:query|mutation)\s+(\w+)", d)
     if m:
         body["operationName"] = m.group(1)
     h = {"Host": "www.example.com", "Content-Type": "application/json", "Accept": "application/json",
@@ -54,6 +56,8 @@ def send(base, pid, d, v):
             return r.status, r.read().decode(), r.headers
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode(), e.headers
+    except (ConnectionError, OSError) as e:  # a panicking handler drops the connection
+        return 0, f"<{type(e).__name__}>", {}
 
 
 def norm(b):
@@ -131,7 +135,7 @@ def run_write(base, pid, d, v, pre):
     return r, gate_db.tables(gate_db.snapshot(DB))
 
 
-ns = {"S": S, "UI": UI, "json": json, "__file__": os.path.abspath(sys.argv[1])}
+ns = {"S": S, "UI": UI, "json": json, "DOCS": DOCS, "__file__": os.path.abspath(sys.argv[1])}
 exec(open(sys.argv[1]).read(), ns)
 flt = sys.argv[2] if len(sys.argv) > 2 else ""
 W = int(os.environ.get("W", "500"))
