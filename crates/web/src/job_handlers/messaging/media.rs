@@ -157,7 +157,8 @@ async fn save_track(env: &Env<'_>, id: i64, state: &str, content: &str) -> Resul
 
 use canvas_core::yaml::{self, Value as Y};
 use canvas_db::files_store;
-use canvas_web_core::{canvas_http, file_store};
+use crate::job_handlers::grading::submit_homework::{CloneUrlExecutor, clone_url};
+use canvas_web_core::file_store;
 
 fn status(code: &str) -> &'static str {
     match code {
@@ -320,25 +321,25 @@ pub(super) async fn details(
             Some("pending_upload" | "errored")
         )
     });
-    if pending.is_none() && attempt.is_none() {
+    // ensure_attachment_media_info asks Kaltura for sources only for a
+    // pending attachment; retrieve_details_ensure_codecs then asks again in
+    // transcoded_details.
+    if let Some(att) = pending {
+        let sources = client
+            .media_sources(Some(&mo.media_id))
+            .await
+            .map_err(job_error)?;
+        if !sources.is_empty() {
+            download_attachment(env, call.job_id, &mo.media_id, &att, &sources, download).await?;
+        }
+    }
+    if attempt.is_none() {
         return Ok(());
     }
     let sources = client
         .media_sources(Some(&mo.media_id))
         .await
         .map_err(job_error)?;
-    if let Some(att) = pending {
-        if !sources.is_empty() {
-            download_attachment(env, &att, &sources, download).await?;
-            if att.media_entry_id.as_deref() != Some(&mo.media_id) {
-                sqlx::query("UPDATE attachments SET media_entry_id=$2 WHERE id=$1")
-                    .bind(att.id)
-                    .bind(&mo.media_id)
-                    .execute(env.pool)
-                    .await?;
-            }
-        }
-    }
     let transcoded = !sources.is_empty()
         && (mp4
             || (mp3
@@ -420,6 +421,8 @@ async fn attachment(
 
 async fn download_attachment(
     env: &Env<'_>,
+    job_id: i64,
+    media_id: &str,
     att: &files_store::AttachmentRow,
     sources: &[kaltura::Node],
     download: Option<String>,
@@ -441,43 +444,32 @@ async fn download_attachment(
             kaltura::get(src, "fileExt"),
         )
     };
-    let response = canvas_http::get(&url, 5, env.local)
-        .await
-        .map_err(|e| JobError::new(format!("media download: {e:?}")))?;
-    if !(200..300).contains(&response.status) {
-        return Err(JobError::new(format!(
-            "media download returned {}",
-            response.status
-        )));
+    // `updated_attachment.clone_url(url, :rename, false)`
+    let exec = CloneUrlExecutor {
+        url,
+        duplicate_handling: "rename".into(),
+        check_quota: false,
+        opts_progress_id: None,
+        quota_context: None,
+    };
+    let cloned = clone_url(env, job_id, att, &exec).await?.attachment;
+    let mut display = cloned.display_name.clone().unwrap_or_default();
+    if let Some(ext) = ext.filter(|e| !e.trim().is_empty()) {
+        if file_store::mimetype(&display) == "unknown/unknown" {
+            display = format!("{display}.{ext}");
+        }
     }
-    let mut display = att
-        .display_name
-        .clone()
-        .unwrap_or_else(|| "Untitled".into());
-    if let Some(ext) = ext.filter(|_| file_store::mimetype(&display) == "unknown/unknown") {
-        display.push('.');
-        display.push_str(ext);
-    }
-    let filename = file_store::sanitize_filename(&display);
-    if matches!(filename.as_str(), "." | ".." | "") {
-        return Err(JobError::new("invalid media filename"));
-    }
-    let store = file_store::LocalStore::from_env(env.local).map_err(job_error)?;
-    let file = store
-        .write(att.id, &filename, &response.body)
-        .map_err(|e| JobError::new(e.to_string()))?;
-    let saved = files_store::update_uploaded_attachment(
-        env.pool,
-        att.id,
-        &filename,
-        &display,
-        file_store::mimetype(&display),
-        file.size,
-        &file.md5,
-        env.now(),
+    sqlx::query(
+        "UPDATE attachments SET file_state=$2, display_name=$3, workflow_state='processed', \
+         media_entry_id=$4, updated_at=$5 WHERE id=$1",
     )
+    .bind(att.id)
+    .bind(&att.file_state)
+    .bind(&display)
+    .bind(media_id)
+    .bind(env.now())
+    .execute(env.pool)
     .await?;
-    file_store::handle_duplicates(env.pool, &saved, "rename", None, env.now()).await?;
     Ok(())
 }
 

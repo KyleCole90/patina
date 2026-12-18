@@ -13,7 +13,7 @@ use canvas_web_core::{
     canvas_http::{self, HttpError},
     file_store::{self, LocalStore},
     i18n,
-    routes::{auth::redis_client::RedisClient, files::thumbnail::dimensions_of},
+    routes::{auth::redis_client::RedisClient, files::thumbnail::dimensions_of, respondus},
     ruby_uri,
 };
 use chrono::NaiveDateTime;
@@ -25,12 +25,12 @@ pub(super) const SUBMIT_WORKER_TAG: &str = "Services::SubmitHomeworkService::Sub
 const FAILURE_FROM_NAME: &str = "notifications@instructure.com";
 const ATTACHMENT_UPLOAD_STATUS_TTL_SECS: i64 = 86_400;
 
-struct CloneUrlExecutor {
-    url: String,
-    duplicate_handling: String,
-    check_quota: bool,
-    opts_progress_id: Option<i64>,
-    quota_context: Option<(String, i64)>,
+pub(in crate::job_handlers) struct CloneUrlExecutor {
+    pub url: String,
+    pub duplicate_handling: String,
+    pub check_quota: bool,
+    pub opts_progress_id: Option<i64>,
+    pub quota_context: Option<(String, i64)>,
 }
 
 struct CopyWorkerPayload {
@@ -47,8 +47,8 @@ struct SubmitWorkerPayload {
     executor: CloneUrlExecutor,
 }
 
-struct CloneUrlOutcome {
-    attachment: files::AttachmentRow,
+pub(in crate::job_handlers) struct CloneUrlOutcome {
+    pub attachment: files::AttachmentRow,
     errored: bool,
     error_message: Option<String>,
 }
@@ -542,7 +542,7 @@ async fn submit_assignment_homework(
 /// Port of `Attachment#clone_url(url, duplicate_handling, check_quota, opts = {})`
 /// (`app/models/attachment.rb:2408-2461`) and `Attachment.clone_url_as_attachment`
 /// (`app/models/attachment.rb:2542-2588`).
-async fn clone_url(
+pub(in crate::job_handlers) async fn clone_url(
     env: &Env<'_>,
     job_id: i64,
     att: &files::AttachmentRow,
@@ -672,9 +672,10 @@ async fn clone_url_inner(
     let size = resp.body.len() as i64;
     let content_type = resolve_content_type(
         att.content_type.as_deref(),
-        &uri_basename,
+        &resp.body,
         resp.header("content-type"),
-    );
+    )
+    .await;
 
     let store = LocalStore::from_env(env.local).map_err(|e| CloneErr::Unexpected {
         detail: e.0.to_string(),
@@ -1308,32 +1309,32 @@ fn strip_timestamp_prefix(name: &str) -> &str {
     &name[i + 2..]
 }
 
-fn resolve_content_type(
+/// `uploaded_data=` keeps a known preflight type, else sniffs the tempfile
+/// (`detect_mimetype` -> `File.mime_type`). `clone_url_as_attachment` then
+/// falls back to the preflight type and the HTTP `Content-Type`.
+async fn resolve_content_type(
     preflight_ct: Option<&str>,
-    uri_basename: &str,
+    body: &[u8],
     http_content_type: Option<&str>,
 ) -> String {
-    // Keep preflight content_type if it was explicitly set (not blank / unknown/unknown).
-    if let Some(ct) = preflight_ct
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "unknown/unknown")
-    {
+    let preflight = preflight_ct.map(str::trim).filter(|s| !s.is_empty());
+    let known = respondus::known_mimetype_fu_mimes();
+    let detected = match preflight.filter(|c| known.contains(c)) {
+        Some(ct) => ct.to_string(),
+        None => respondus::sniff_mime(body).await,
+    };
+    if detected != "unknown/unknown" {
+        return detected;
+    }
+    if let Some(ct) = preflight.filter(|c| *c != "unknown/unknown") {
         return ct.to_string();
     }
-    // Otherwise detect from URI tempfile extension (matches `detect_mimetype(tmpfile)`).
-    let detected = file_store::mimetype(uri_basename);
-    if detected != "unknown/unknown" {
-        return detected.to_string();
-    }
-    // Fall back to HTTP response Content-Type header (stripped of `; charset=...`).
-    if let Some(hdr) = http_content_type
+    http_content_type
         .and_then(|s| s.split(';').next())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        return hdr.to_string();
-    }
-    "unknown/unknown".to_string()
+        .unwrap_or("unknown/unknown")
+        .to_string()
 }
 
 async fn attachment_upload_status_cache_key(pool: &canvas_db::PgPool, att_id: i64) -> Option<String> {
@@ -1384,24 +1385,17 @@ mod tests {
         assert_eq!(uri_path_basename("http://www.example.com"), "File");
     }
 
-    #[test]
-    fn resolve_content_type_precedence() {
+    #[tokio::test]
+    async fn resolve_content_type_precedence() {
+        let pdf = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n";
+        assert_eq!(resolve_content_type(Some("image/png"), pdf, Some("text/plain")).await, "image/png");
+        assert_eq!(resolve_content_type(Some("video/*"), pdf, None).await, "application/pdf");
+        assert_eq!(resolve_content_type(Some("video/*"), b"", None).await, "video/*");
         assert_eq!(
-            resolve_content_type(Some("image/png"), "test", Some("text/plain")),
-            "image/png"
-        );
-        assert_eq!(
-            resolve_content_type(Some("unknown/unknown"), "paper.pdf", Some("text/plain")),
-            "application/pdf"
-        );
-        assert_eq!(
-            resolve_content_type(Some("unknown/unknown"), "download", Some("text/csv; charset=utf-8")),
+            resolve_content_type(None, b"", Some("text/csv; charset=utf-8")).await,
             "text/csv"
         );
-        assert_eq!(
-            resolve_content_type(None, "download", None),
-            "unknown/unknown"
-        );
+        assert_eq!(resolve_content_type(None, b"", None).await, "unknown/unknown");
     }
 
     #[test]
