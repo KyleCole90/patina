@@ -8803,9 +8803,15 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
                 .map_err(super::raised::db_err)?,
             None => Vec::new(),
         };
+        let readers = match course_id_var {
+            Some(cid_v) => enrollment_readable_users(req, cid_v, &assessor_ids).await?,
+            None => HashSet::new(),
+        };
         let mut enr_by_user: HashMap<i64, Vec<String>> = HashMap::new();
         for (uid, ty) in enr_types_rows {
-            enr_by_user.entry(uid).or_default().push(ty);
+            if readers.contains(&uid) {
+                enr_by_user.entry(uid).or_default().push(ty);
+            }
         }
 
         let mut ra_nodes = Vec::with_capacity(page.edges.len());
@@ -8984,7 +8990,9 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
         (Value::Object(sm), ra_errors)
     } else {
         let mut errs = Vec::new();
-        if sub_id_opt.is_none() {
+        // a relay id of another type prepares to an ExecutionError value that
+        // finds nothing; only a non-base64 id raises `Invalid input`
+        if sub_id_opt.is_none() && super::helpers::relay_id_invalid_input(&raw_sid) {
             errs.push(super::helpers::invalid_input_error(&req.raw_query, &["submission"], &raw_sid));
         }
         (Value::Null, errs)
@@ -9419,9 +9427,8 @@ async fn submission_page<'a>(
     rows: &'a [ggdb::GradebookSubmissionRow],
 ) -> Result<super::helpers::ConnectionSlice<'a, ggdb::GradebookSubmissionRow>, Fallback> {
     let mut page = paginate_connection(rows, Some(100), cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
-    if rows.iter().any(|s| s.asgn_moderated_grading && s.asgn_grades_published_at.is_none())
-        && let Some(&(start, _)) = page.edges.first()
-    {
+    // Rails' connection has no ORDER BY: its page comes in the plan's order.
+    if let Some(&(start, _)) = page.edges.first() {
         let order = ggdb::rails_order_submission_ids(pool, course_id, user_ids, include_pr, start - 1)
             .await.map_err(super::raised::db_err)?;
         let by_id: HashMap<_, _> = rows.iter().map(|s| (s.id, s)).collect();
@@ -9596,4 +9603,38 @@ async fn mark_submission_comments_read(req: &GqlRequest, with_typename: bool) ->
     let mut data = Map::new();
     data.insert("markSubmissionCommentsRead".into(), Value::Object(payload));
     Ok(req.call.json(data_response(data)))
+}
+
+/// `UserType#enrollments` keeps the viewer's own enrollments and those the
+/// viewer can `:read`. `Enrollment#set_policy` grants `:read` by the
+/// enrollment's user and course only, so the answer is per user.
+pub(super) async fn enrollment_readable_users(req: &GqlRequest, course_id: i64, users: &[i64]) -> Result<HashSet<i64>, Fallback> {
+    let me = UserId(req.user_id);
+    if users.iter().all(|u| *u == req.user_id) {
+        return Ok(users.iter().copied().collect());
+    }
+    let pool = req.call.ctx.app.db.default_pool();
+    let mut scope_users: Vec<UserId> = users.iter().map(|u| UserId(*u)).collect();
+    scope_users.push(me);
+    let scope = GroupScope { users: scope_users, courses: vec![CourseId(course_id)], ..Default::default() };
+    let facts = load_groups(pool, &scope).await.map_err(super::raised::db_err)?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            users
+                .iter()
+                .copied()
+                .filter(|u| {
+                    *u == req.user_id
+                        || facts.group_facts.enrollments.values().any(|e| {
+                            e.course == CourseId(course_id) && e.user == UserId(*u) && p.grants(e, Some(me), "read")
+                        })
+                })
+                .collect()
+        })
+        .await
+        .map_err(super::raised::db_err)
 }

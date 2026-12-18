@@ -3904,8 +3904,9 @@ async fn learning_outcomes_child_groups(req: &GqlRequest, apollo: bool) -> Outco
             let mut rg = Map::new();
             rg.insert("_id".into(), Value::String(root_group.id.to_string()));
             rg.insert("title".into(), Value::String(root_group.title));
-            rg.insert("childGroups".into(), child_conn);
+            // GroupFragment's `__typename` comes before ChildGroupsFragment
             add_typename(&mut rg, apollo, "LearningOutcomeGroup");
+            rg.insert("childGroups".into(), child_conn);
 
             let mut m = Map::new();
             m.insert("_id".into(), Value::String(acct.id.to_string()));
@@ -3944,8 +3945,9 @@ async fn learning_outcomes_child_groups(req: &GqlRequest, apollo: bool) -> Outco
             let mut rg = Map::new();
             rg.insert("_id".into(), Value::String(root_group.id.to_string()));
             rg.insert("title".into(), Value::String(root_group.title));
-            rg.insert("childGroups".into(), child_conn);
+            // GroupFragment's `__typename` comes before ChildGroupsFragment
             add_typename(&mut rg, apollo, "LearningOutcomeGroup");
+            rg.insert("childGroups".into(), child_conn);
 
             let mut m = Map::new();
             m.insert("_id".into(), Value::String(course.id.to_string()));
@@ -5166,7 +5168,11 @@ pub(super) async fn shared_rubric(req: &GqlRequest, apollo: bool, owner: RubricO
     let Some(course) = load_owner_if_readable(req, owner, cid).await? else {
         return null_field(req, owner.root());
     };
-    let Ok(rid) = parse_relay_or_legacy_id(&raw_rid, "Rubric") else {
+    // A relay id of another type prepares to an ExecutionError value that
+    // `where(rubric_id:)` matches nothing with; only non-base64 raises.
+    let parsed = parse_relay_or_legacy_id(&raw_rid, "Rubric")
+        .or_else(|e| if super::helpers::relay_id_invalid_input(&raw_rid) { Err(e) } else { Ok(crate::api::find::NO_ROW) });
+    let Ok(rid) = parsed else {
         let mut course_obj = Map::new();
         course_obj.insert("rubricsConnection".into(), Value::Null);
         if apollo {

@@ -96,7 +96,7 @@ async fn generate_all_for(
     recipients: &[i64],
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    generate_for_recipients(pool, sub, leading, recipients, "read", now).await
+    generate(pool, sub, leading, recipients, None, now).await
 }
 
 /// IncomingMail touches the submission and notifies the instructors of
@@ -111,6 +111,14 @@ pub async fn send_mail_comment_to_stream(pool: &PgPool, id: i64, recipients: &[i
 
 pub async fn generate_for_recipients(
     pool: &PgPool, sub: &SubmissionFullRow, leading: &[&str], recipients: &[i64], instructor_state: &str, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    generate(pool, sub, leading, recipients, Some(instructor_state), now).await
+}
+
+/// `StreamItem.generate_all`: each instance's state is `submission.read_state(user)`
+/// unless the caller fixes the other recipients' state.
+async fn generate(
+    pool: &PgPool, sub: &SubmissionFullRow, leading: &[&str], recipients: &[i64], instructor_state: Option<&str>, now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let course_id = sub.course_id;
     let (data, suppress_assignment) = stream_data(pool, sub, leading, course_id).await?;
@@ -157,11 +165,12 @@ pub async fn generate_for_recipients(
         }
     };
 
-    let owner_state = if recipients.contains(&sub.user_id) {
-        Some(read_state(pool, sub).await?)
-    } else {
-        None
-    };
+    let mut states = std::collections::HashMap::new();
+    for &uid in recipients {
+        if uid == sub.user_id || instructor_state.is_none() {
+            states.insert(uid, read_state(pool, sub, uid).await?);
+        }
+    }
     for (_, group) in crate::shards::group_by_shard(recipients) {
         let mut scope = crate::shards::WriteScope::for_parent(pool, group[0]).await?;
         let local_item_id = scope.stored(item_id)?;
@@ -178,11 +187,7 @@ pub async fn generate_for_recipients(
             } else {
                 suppress_assignment
             };
-            let state = if uid == sub.user_id {
-                owner_state.unwrap_or("read")
-            } else {
-                instructor_state
-            };
+            let state = states.get(&uid).copied().or(instructor_state).unwrap_or("read");
             sqlx::query(
                 "INSERT INTO stream_item_instances (stream_item_id, user_id, hidden, workflow_state, context_type, context_id)
                  VALUES ($1, $2, $3, $4, 'Course', $5)",
@@ -285,7 +290,7 @@ pub async fn stream_data(pool: &PgPool, sub: &SubmissionFullRow, leading: &[&str
 /// `change_item_read_state`'s tail: `StreamItem.update_read_state_for_asset(self,
 /// read_state(user), user.id)` after `ContentParticipation.participate`.
 pub(crate) async fn update_stream_read_state(pool: &PgPool, sub: &SubmissionFullRow) -> Result<(), sqlx::Error> {
-    let state = read_state(pool, sub).await?;
+    let state = read_state(pool, sub, sub.user_id).await?;
     { let mut scope = crate::shards::WriteScope::for_parent(pool, sub.id).await?; let __r = sqlx::query(
         "UPDATE stream_item_instances SET workflow_state = $3
          WHERE id = (SELECT sii.id FROM stream_item_instances sii
@@ -301,14 +306,14 @@ pub(crate) async fn update_stream_read_state(pool: &PgPool, sub: &SubmissionFull
     Ok(())
 }
 
-/// `Submission#read_state(user)` for the submission's own student.
-async fn read_state(pool: &PgPool, sub: &SubmissionFullRow) -> Result<&'static str, sqlx::Error> {
+/// `Submission#read_state(user)`.
+async fn read_state(pool: &PgPool, sub: &SubmissionFullRow, user_id: i64) -> Result<&'static str, sqlx::Error> {
     let states: Vec<String> = sqlx::query_scalar(
         "SELECT workflow_state FROM content_participations
          WHERE content_type = 'Submission' AND content_id = $1 AND user_id = $2",
     )
     .bind(sub.id)
-    .bind(sub.user_id)
+    .bind(user_id)
     .fetch_all(pool)
     .await?;
     if !states.is_empty() {

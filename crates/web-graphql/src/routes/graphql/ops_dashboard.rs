@@ -1322,7 +1322,7 @@ async fn handle_get_user_course_work(req: &GqlRequest, include_typename: bool) -
         .collect();
 
     let total_count = filtered.len();
-    let slice = paginate_connection(
+    let mut slice = paginate_connection(
         &filtered,
         first,
         after,
@@ -1330,6 +1330,11 @@ async fn handle_get_user_course_work(req: &GqlRequest, include_typename: bool) -
         before,
         DEFAULT_MAX_PAGE_SIZE,
     );
+    // A relation, not an array: `RelationConnection#has_next_page` is true
+    // for any `before` past the first row.
+    if before.and_then(super::helpers::decode_cursor).is_some_and(|b| b > 0) {
+        slice.has_next_page = true;
+    }
 
     // Resolve overridden `assignment.dueAt` for rows on this page that have active overrides.
     let page_override_asgn_ids: Vec<i64> = slice

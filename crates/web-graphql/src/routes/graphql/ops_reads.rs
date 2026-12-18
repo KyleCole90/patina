@@ -559,7 +559,12 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     assessor_ids.sort_unstable();
     assessor_ids.dedup();
     let mut assessor_enrs: HashMap<i64, Vec<String>> = HashMap::new();
+    // `UserType#enrollments` lists only the enrollments the viewer may read
+    let readable = super::ops_grading::enrollment_readable_users(req, course_id, &assessor_ids).await?;
     for (uid, ty) in rdb::user_course_enrollment_types(pool, course_id, &assessor_ids).await.map_err(db_err)? {
+        if !readable.contains(&uid) {
+            continue;
+        }
         assessor_enrs.entry(uid).or_default().push(ty);
     }
     let mut ras_by_sub: HashMap<i64, Vec<&rdb::SubRubricAssessmentRow>> = HashMap::new();
@@ -670,7 +675,8 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
             let pp_ok = a.points_possible.is_some_and(|p| p > 0.0);
             let row = stats.get(&a.id);
             let count = row.map(|r| r.count).unwrap_or(0);
-            let can_view = pp_ok && count >= 5 && (me_read_as_admin || !hide_graphs);
+            // `can_view_score_statistics?`: instructors see them at any count
+            let can_view = pp_ok && (me_read_as_admin || (count >= 5 && !hide_graphs));
             let eligible = if me_read_as_admin {
                 true
             } else {

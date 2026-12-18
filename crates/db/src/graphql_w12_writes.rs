@@ -168,16 +168,19 @@ pub async fn insert_override_grade_change(
     grade_after: Option<&str>,
     grade_before: Option<&str>,
 ) -> Result<(), Error> {
-    sqlx::query(
-        "INSERT INTO auditor_grade_change_records ( \
+    // the monthly partition Canvas' partman writes to, with the request's id
+    let mut conn = pool.acquire().await?;
+    let table = crate::auditors::ensure_grade_change_partition(&mut conn, created_at).await?;
+    sqlx::query(&format!(
+        "INSERT INTO {table} ( \
            uuid, account_id, root_account_id, assignment_id, context_id, context_type, \
            event_type, excused_after, excused_before, grade_after, grade_before, \
            graded_anonymously, grader_id, points_possible_after, points_possible_before, \
            request_id, score_after, score_before, student_id, submission_id, \
            submission_version_number, created_at, grading_period_id \
          ) VALUES (gen_random_uuid()::text, $1, $2, NULL, $3, 'Course', 'grade_change', false, false, \
-           $10, $11, false, $4, NULL, NULL, 'MISSING', $5, $6, $7, NULL, 0, $8, $9)",
-    )
+           $10, $11, false, $4, NULL, NULL, gen_random_uuid()::text, $5, $6, $7, NULL, 0, $8, $9)",
+    ))
     .bind(account_id)
     .bind(root_account_id)
     .bind(course_id)
@@ -189,7 +192,7 @@ pub async fn insert_override_grade_change(
     .bind(grading_period_id)
     .bind(grade_after)
     .bind(grade_before)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }

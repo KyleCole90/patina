@@ -21,8 +21,14 @@ use serde_json::json;
 /// Run a static mutation through the same input and selection logic as
 /// directly supplied documents. The caller has already matched its hash.
 pub(in super::super) async fn registered_mutation(req: &GqlRequest, text: &'static str) -> Outcome {
-    let doc = parsed(text).expect("registered GraphQL mutation");
-    let op = flatten_op(&doc, None, &req.variables).expect("registered mutation fields");
+    // The request's own text, which hashes the same, places field errors
+    // where Rails does.
+    let own = async_graphql_parser::parse_query(&req.raw_query).ok();
+    let op = match own.as_ref().and_then(|d| flatten_op(d, None, &req.variables)) {
+        Some(op) => op,
+        None => flatten_op(&parsed(text).expect("registered GraphQL mutation"), None, &req.variables)
+            .expect("registered mutation fields"),
+    };
     preferences::execute(req, &op).await.expect("registered mutation resolver")
 }
 
