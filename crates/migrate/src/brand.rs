@@ -6,6 +6,51 @@ use std::{collections::HashMap, fs, path::PathBuf};
 
 type Defaults = Vec<(String, String, String)>;
 
+/// `BrandableCSS.default_variables_md5` and `variables_map` defaults, with
+/// image defaults as the asset helpers resolve them: fingerprinted through
+/// `public/dist/rev-manifest.json`, or unchanged where it is missing
+/// (`Canvas::Cdn::Registry::Gulp`, which raises only in production).
+fn theme(environment: &str) -> Result<(String, Defaults)> {
+    let config = yaml::decode(&fs::read_to_string("config/brandable_css.yml")?)
+        .map_err(|e| format!("{e:?}"))?
+        .as_json()
+        .map_err(|e| format!("{e:?}"))?;
+    let path = config["paths"]["brandable_variables_json"]
+        .as_str()
+        .ok_or("missing brandable_variables_json")?;
+    let groups: Vec<serde_json::Value> = serde_json::from_str(&fs::read_to_string(path)?)?;
+    let manifest = match fs::read_to_string("public/dist/rev-manifest.json") {
+        Ok(text) => serde_json::from_str(&text)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && environment != "production" => {
+            serde_json::Value::Null
+        }
+        Err(_) => return Err("you must run \"gulp rev\" first".into()),
+    };
+    let mut defaults = Defaults::new();
+    for variable in groups.iter().flat_map(|g| g["variables"].as_array().into_iter().flatten()) {
+        let name = variable["variable_name"].as_str().ok_or("missing variable name")?;
+        let kind = variable["type"].as_str().unwrap_or("");
+        let mut default = variable["default"].as_str().unwrap_or("").to_owned();
+        if kind == "image" {
+            let virt = default.trim_start_matches('/');
+            let virt = virt.strip_prefix("dist/").unwrap_or(virt);
+            if let Some(revved) = manifest[virt].as_str() {
+                default = format!("/dist/{revved}");
+            }
+        }
+        defaults.push((name.to_owned(), kind.to_owned(), default));
+    }
+    let json = defaults
+        .iter()
+        .map(|(k, _, v)| Ok(format!("{}:{}", serde_json::to_string(k)?, serde_json::to_string(v)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let json = format!("{{{}}}", json.join(","))
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
+    Ok((canvas_web_core::file_store::md5_hex(json.as_bytes()), defaults))
+}
+
 fn value(
     defaults: &Defaults,
     variables: &HashMap<String, String>,
@@ -13,17 +58,23 @@ fn value(
     css: bool,
 ) -> String {
     let (_, kind, default) = defaults.iter().find(|v| v.0 == name).unwrap();
-    let raw = variables
-        .get(name)
-        .filter(|v| !v.is_empty())
-        .unwrap_or(default);
-    if let Some(key) = default.strip_prefix('$').filter(|_| raw == default) {
-        return if css {
-            format!("var(--{key})")
-        } else {
-            value(defaults, variables, key, false)
-        };
-    }
+    let raw = match variables.get(name).filter(|v| !v.trim().is_empty()) {
+        Some(explicit) => explicit.as_str(),
+        None => {
+            if let Some(key) = default.strip_prefix('$') {
+                return if css {
+                    format!("var(--{key})")
+                } else {
+                    value(defaults, variables, key, false)
+                };
+            }
+            // the asset helpers want a default image without `/images/`
+            match kind.as_str() {
+                "image" => default.strip_prefix("/images/").unwrap_or(default),
+                _ => default,
+            }
+        }
+    };
     if css && kind == "image" {
         if raw.is_empty() {
             String::new()
@@ -31,7 +82,7 @@ fn value(
             format!("url('{raw}')")
         }
     } else {
-        raw.clone()
+        raw.to_owned()
     }
 }
 
@@ -145,8 +196,7 @@ pub async fn regenerate(db: &mut PgConnection, environment: &str) -> Result<()> 
 
 pub async fn save_files(db: &mut PgConnection, environment: &str, id: &str) -> Result<()> {
     let cdn = crate::cdn::Bucket::load(environment)?;
-    let (digest, defaults): (String, Defaults) =
-        serde_json::from_str(include_str!("../brand.json"))?;
+    let (digest, defaults) = theme(environment)?;
     let root = PathBuf::from(
         std::env::var_os("CANVAS_BRAND_DIR").unwrap_or_else(|| "public/dist/brandable_css".into()),
     );

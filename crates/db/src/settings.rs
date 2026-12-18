@@ -31,6 +31,32 @@ pub async fn get_or_set_nx(pool: &PgPool, name: &str, default: &str) -> Result<O
     get(pool, name).await
 }
 
+/// `Setting.set(name, value)` in the database: update the row, else insert
+/// it.
+pub async fn set(pool: &PgPool, name: &str, value: &str) -> Result<(), sqlx::Error> {
+    let mut tx = crate::shards::begin_write(pool).await?;
+    let updated = sqlx::query(
+        "UPDATE settings SET value = $2, updated_at = now() AT TIME ZONE 'UTC' \
+         WHERE name = $1 AND value IS DISTINCT FROM $2",
+    )
+    .bind(name)
+    .bind(value)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        sqlx::query(
+            "INSERT INTO settings (name, value, created_at, updated_at) \
+             SELECT $1, $2, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC' \
+             WHERE NOT EXISTS (SELECT 1 FROM settings WHERE name = $1)",
+        )
+        .bind(name)
+        .bind(value)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
+}
+
 /// `PluginSetting.find_by_name(name)`: `(settings, disabled)` if a row exists.
 pub async fn plugin_setting(
     pool: &PgPool,

@@ -28,13 +28,16 @@ pub async fn boot() -> Result<canvas_web::AppState, String> {
     let cookie_key = CookieKey::new(&secret).map_err(|e| format!("session secret: {e:?}"))?;
     canvas_web::session::configure(canvas_web::session::load_store_options(db.default_pool(), test_mode).await?);
     let encryption_keys = match env::var("ENCRYPTION_KEY") {
-        Ok(k) if k.len() >= 20 => canvas_web::EncryptionKeys::new(k, vec![]),
+        Ok(k) if k.len() >= 20 => {
+            canvas_web::EncryptionKeys::new(k, canvas_web::security_yml::previous_encryption_keys())
+        }
         _ => {
             return Err(
                 "ENCRYPTION_KEY must be at least 20 characters (config/security.yml)".into(),
             );
         }
     };
+    canvas_web::security_yml::validate_encryption_key(db.default_pool(), &encryption_keys).await?;
 
     let flags = load_flags(test_mode)?;
     let app = Arc::new(App {

@@ -104,6 +104,17 @@ pub fn reset_cache() {
     }
 }
 
+/// `PrefixProxy#check_cache`: rewrite the failsafe file when its value
+/// changed. Rails ignores a permission error writing it.
+fn check_cache(file: &std::path::Path, value: Option<&str>) {
+    use canvas_core::yaml::{self, Value};
+    let value = value.map_or(Value::Nil, |v| Value::Str(v.into()));
+    let cached = std::fs::read_to_string(file).ok().and_then(|t| yaml::decode(&t).ok());
+    if cached.as_ref() != Some(&value) {
+        let _ = std::fs::write(file, yaml::encode(&value));
+    }
+}
+
 fn canvas_root() -> PathBuf {
     PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()))
 }
@@ -218,6 +229,7 @@ pub struct Proxy {
     cluster: Option<String>,
     default_ttl: Duration,
     ignore_fallback_overrides: bool,
+    failsafe_cache: bool,
 }
 
 pub fn find(prefix: Option<&str>) -> Proxy {
@@ -228,6 +240,7 @@ pub fn find(prefix: Option<&str>) -> Proxy {
         cluster: None,
         default_ttl: DEFAULT_TTL,
         ignore_fallback_overrides: false,
+        failsafe_cache: false,
     }
 }
 
@@ -249,6 +262,13 @@ impl Proxy {
 
     pub fn ttl(mut self, ttl: Duration) -> Self {
         self.default_ttl = ttl;
+        self
+    }
+
+    /// `failsafe_cache: Rails.root.join("config")`: Consul's answer is kept
+    /// in `config/<key>.cached` and read back when Consul fails.
+    pub fn failsafe_cache(mut self) -> Self {
+        self.failsafe_cache = true;
         self
     }
 
@@ -380,13 +400,19 @@ impl Proxy {
             }
         }
 
+        let cache_file = self.failsafe_cache.then(|| canvas_root().join("config").join(format!("{key}.cached")));
         let mut retry_count: u32 = 1;
         loop {
             let attempt = self
                 .fetch_consul_once(cfg, &primary_keys, &fallback_keys, &tree_key, ttl, subtree_ttl)
                 .await;
             match attempt {
-                Ok(v) => return Ok(v),
+                Ok(v) => {
+                    if let Some(file) = &cache_file {
+                        check_cache(file, v.as_deref());
+                    }
+                    return Ok(v);
+                }
                 Err(err) => {
                     // Stale cache fallback (`fetch_without_expiration(CACHE_KEY_PREFIX + keys.first)`).
                     if let Some(first) = primary_keys.first()
@@ -411,6 +437,13 @@ impl Proxy {
                         g.circuit_tripped_at = Some(Instant::now());
                     }
 
+                    if let Some(file) = cache_file.as_ref().filter(|f| f.exists()) {
+                        return match std::fs::read_to_string(file).map(|t| canvas_core::yaml::decode(&t)) {
+                            Ok(Ok(canvas_core::yaml::Value::Str(v))) => Ok(Some(v)),
+                            Ok(Ok(canvas_core::yaml::Value::Nil)) => Ok(None),
+                            _ => Err(ConsulError(format!("unreadable {}", file.display()))),
+                        };
+                    }
                     if let Some(fs) = failsafe {
                         return Ok(fs);
                     }

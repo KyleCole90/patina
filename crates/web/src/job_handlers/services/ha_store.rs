@@ -5,10 +5,7 @@ use canvas_core::yaml::{self, Value};
 use canvas_jobs::{periodic::region, ruby::PerformableMethod};
 use canvas_web_core::{
     dynamic_settings as settings,
-    routes::auth::{
-        otp_mail::config_file,
-        redis_client::{RedisClient, Resp},
-    },
+    routes::auth::redis_client::{RedisClient, Resp},
 };
 use std::time::Duration;
 
@@ -18,7 +15,6 @@ pub(super) const TAGS: &[&str] = &[
 ];
 
 async fn config(env: &Env<'_>) -> Option<Value> {
-    config_file("statsd")?;
     let raw = settings::find(None)
         .tree("private")
         .get_failsafe(Some(env.pool), env.local, "ha_cache.yml")
@@ -34,8 +30,10 @@ async fn config(env: &Env<'_>) -> Option<Value> {
     Some(config)
 }
 
+/// The cron exists only with `InstStatsd.settings.present?`; a directly
+/// enqueued `MultiCache.validate_consul_event` runs regardless.
 pub(super) async fn enabled(env: &Env<'_>) -> bool {
-    config(env).await.is_some()
+    config(env).await.is_some() && crate::job_handlers::statsd::settings().await.is_some()
 }
 
 pub(super) async fn run(env: &Env<'_>, call: &Call) -> Result<(), JobError> {

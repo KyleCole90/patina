@@ -2164,15 +2164,17 @@ pub async fn insert_notification_policy_if_missing(
 /// `user.associated_accounts.shard(user)`: Switchman expands a user to
 /// `user.associated_shards`, which is `[Shard.default]` in OSS, so only the
 /// login shard's associations count, even for a user on another shard.
+/// Deleted accounts included and ordered by depth, as the association is.
 pub async fn user_associated_accounts(
     pool: &PgPool,
     user_id: i64,
 ) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT DISTINCT a.id, a.name
+        "SELECT a.id, a.name
          FROM accounts a
          INNER JOIN user_account_associations uaa ON uaa.account_id = a.id
-         WHERE uaa.user_id = $1 AND uaa.id < $2 AND a.workflow_state = 'active'",
+         WHERE uaa.user_id = $1 AND uaa.id < $2
+         ORDER BY uaa.depth",
     )
     .bind(user_id)
     .bind(canvas_core::id::IDS_PER_SHARD)

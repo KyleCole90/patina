@@ -13,6 +13,7 @@ pub mod reports;
 mod rotation;
 mod services;
 mod sis_accounts;
+mod statsd;
 
 static APP: std::sync::OnceLock<crate::AppState> = std::sync::OnceLock::new();
 

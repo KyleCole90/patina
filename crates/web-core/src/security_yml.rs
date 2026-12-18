@@ -99,6 +99,48 @@ pub fn rails_env_local() -> bool {
     matches!(rails_env().as_str(), "development" | "test")
 }
 
+/// `config["previous_encryption_keys"]`, as `CanvasSecurity.encryption_keys`
+/// appends them (`Array(...).map(&:to_s)`).
+pub fn previous_encryption_keys() -> Vec<String> {
+    previous_keys_from(&yml_text(), &rails_env())
+}
+
+fn previous_keys_from(yml: &str, env: &str) -> Vec<String> {
+    let doc = YamlLoader::load_from_str(yml).ok().and_then(|d| d.into_iter().next()).unwrap_or(Yaml::Null);
+    match lookup(&doc[env], "previous_encryption_keys") {
+        Some(Yaml::Array(a)) => a.iter().filter_map(scalar).collect(),
+        Some(v) => scalar(v).into_iter().collect(),
+        None => vec![],
+    }
+}
+
+/// `CanvasSecurity.validate_encryption_key(overwrite: ENV["UPDATE_ENCRYPTION_KEY_HASH"])`
+/// (`config/initializers/canvas_security.rb`): no key matching the stored
+/// hash aborts the boot; a missing hash, or the override, stores the
+/// current key's.
+pub async fn validate_encryption_key(
+    pool: &canvas_db::PgPool,
+    keys: &crate::EncryptionKeys,
+) -> Result<(), String> {
+    // Rails skips the check when the settings table can't be read.
+    let Ok(stored) = canvas_db::settings::get(pool, "encryption_key_hash").await else {
+        return Ok(());
+    };
+    let hash = |key: &str| crate::routes::inbox::sha1_hex(key.as_bytes());
+    if keys.iter().any(|k| stored.as_deref() == Some(hash(k).as_str())) {
+        return Ok(());
+    }
+    if stored.is_some() && std::env::var_os("UPDATE_ENCRYPTION_KEY_HASH").is_none() {
+        return Err("encryption key is incorrect. if you have intentionally changed it, \
+             you may want to run `rake db:reset_encryption_key_hash`"
+            .into());
+    }
+    // Rails ignores a failed write (the database may not exist yet). Its
+    // `MultiCache.delete("all_settings")` is not modeled; Rust reads rows.
+    let _ = canvas_db::settings::set(pool, "encryption_key_hash", &hash(keys.current())).await;
+    Ok(())
+}
+
 /// `CanvasSecurity.jwt_encryption_key`.
 pub fn jwt_encryption_key() -> Result<&'static str, Fallback> {
     // `jwt_keys_from` rejects an empty list.

@@ -902,11 +902,11 @@ impl SqsSession {
 }
 
 // ============================================================================
-// StatsD UDP reporting (`config/statsd.yml`)
+// StatsD UDP reporting (`InstStatsd.settings`)
 // ============================================================================
 
 pub(super) async fn emit_statsd(metric: &str, value: i64, kind: &str) {
-    let Some(raw) = otp_mail::config_file("statsd") else {
+    let Some(raw) = crate::job_handlers::statsd::settings().await else {
         return;
     };
     let cfg = yaml_to_json_simple(&raw);
