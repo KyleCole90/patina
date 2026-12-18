@@ -1759,10 +1759,13 @@ pub async fn get_quota(
                         "SELECT a.id
                          FROM user_account_associations uaa
                          JOIN accounts a ON a.id = uaa.account_id
-                         WHERE uaa.user_id = $1 AND a.workflow_state <> 'deleted'
+                         WHERE uaa.user_id = $1 AND uaa.id < $2 AND a.workflow_state <> 'deleted'
                            AND a.root_account_id = 0 AND a.id <> 0",
                     )
+                    // multishard `associated_root_accounts` spans `associated_shards`,
+                    // which is `[Shard.default]` in OSS: login-shard rows only.
                     .bind(context_id)
+                    .bind(canvas_core::id::IDS_PER_SHARD)
                     .fetch_all(pool)
                     .await?;
                     let filtered: Vec<i64> = root_ids
@@ -2463,68 +2466,112 @@ pub async fn update_folder(
     Ok(())
 }
 
+/// What `clone_for` and the copy's own callbacks set beyond the source's attributes.
+pub struct CopyAttrs<'a> {
+    /// `set_root_account`: `Attachment.current_root_account`, the domain root account.
+    pub root_account_id: i64,
+    /// `infer_namespace` fallback when the root attachment has none.
+    pub namespace: &'a str,
+    /// `CC::CCHelper.create_key(self)`.
+    pub migration_id: &'a str,
+    /// `set_need_notify`.
+    pub need_notify: bool,
+}
+
+/// `Folder#visible?`: the folder and all of its parents are visible.
+pub async fn folder_visible(pool: &PgPool, folder_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE chain AS (
+            SELECT id, parent_folder_id, workflow_state, 0 AS depth FROM folders WHERE id = $1
+            UNION ALL
+            SELECT f.id, f.parent_folder_id, f.workflow_state, c.depth + 1
+            FROM folders f JOIN chain c ON f.id = c.parent_folder_id WHERE c.depth < 50
+         )
+         SELECT COALESCE(bool_and(workflow_state = 'visible'), false) FROM chain",
+    )
+    .bind(folder_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// Clones an attachment row into a destination folder (sharing backing storage via `root_attachment_id`).
+/// `Attachment#clone_for(context, dup, force_copy: true)`: the source gets a `ClonedItem` on the
+/// request's shard first, and the copy keeps the source's attributes except EXCLUDED_COPY_ATTRIBUTES.
 #[allow(clippy::too_many_arguments)]
 pub async fn copy_attachment_row(
     pool: &PgPool,
     dest_folder: &FolderRow,
     src: &AttachmentRow,
-    viewer: Option<i64>,
     display_name: &str,
     new_uuid: &str,
     position: i32,
+    copy: &CopyAttrs<'_>,
     now: NaiveDateTime,
 ) -> Result<AttachmentRow, sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, dest_folder.id).await?;
-    let mut __res: AttachmentRow = {
+    let cloned_item_id = match src.cloned_item_id {
+        Some(cid) => cid,
+        None => {
+            let cid = ensure_cloned_item(pool, "Attachment", src.id, now).await?;
+            let mut tx = crate::shards::begin_translated(pool, src.id).await?;
+            sqlx::query("UPDATE attachments SET cloned_item_id = $1 WHERE id = $2")
+                .bind(cid)
+                .bind(src.id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            cid
+        }
+    };
     let root_att_id = src.root_attachment_id.unwrap_or(src.id);
-    let root_account_id = dest_folder.root_account_id.unwrap_or(0);
-    sqlx::query_as(&format!(
+    let mut tx = crate::shards::begin_translated(pool, dest_folder.id).await?;
+    let row: AttachmentRow = sqlx::query_as(&format!(
         "INSERT INTO attachments
             (context_type, context_id, root_account_id, folder_id, user_id,
-             filename, display_name, content_type, uuid, locked, file_state,
-             workflow_state, position, category, root_attachment_id, size, md5,
+             filename, display_name, content_type, uuid, locked, lock_at, unlock_at,
+             could_be_locked, file_state, workflow_state, position, category,
+             root_attachment_id, cloned_item_id, usage_rights_id, size, md5,
              encoding, media_entry_id, visibility_level, only_visible_to_overrides,
-             modified_at, created_at, updated_at)
+             modified_at, created_at, updated_at, namespace, migration_id, need_notify)
          VALUES ($1, $2, $3, $4, $5,
-                 $6, $7, $8, $9, $10, 'available',
-                 'processed', $11, $12, $13, $14, $15,
-                 $16, $17, 'inherit', false, $18, $18, $18)
+                 $6, $7, $8, $9, $10, $11, $12,
+                 $13, 'available', 'processed', $14, $15,
+                 $16, $17, $18, $19, $20,
+                 $21, $22, 'inherit', false, COALESCE($23, $24), $24, $24,
+                 COALESCE((SELECT r.namespace FROM attachments r WHERE r.id = $16), $25), $26, $27)
          RETURNING {ATTACHMENT_COLS}"
     ))
     .bind(&dest_folder.context_type)
     .bind(dest_folder.context_id)
-    .bind(root_account_id)
-    .bind(scope.stored(dest_folder.id)?)
-    .bind(scope.stored_opt(viewer)?)
+    .bind(copy.root_account_id)
+    .bind(dest_folder.id)
+    // `clone_for` excludes user_id and copy_file builds the copy without one
+    .bind(None::<i64>)
     .bind(&src.filename)
     .bind(display_name)
     .bind(&src.content_type)
     .bind(new_uuid)
     .bind(src.locked.unwrap_or(false))
+    .bind(&src.lock_at)
+    .bind(&src.unlock_at)
+    .bind(src.could_be_locked)
     .bind(position)
     .bind(&src.category)
     .bind(root_att_id)
+    .bind(cloned_item_id)
+    .bind(src.usage_rights_id)
     .bind(src.size)
     .bind(&src.md5)
     .bind(&src.encoding)
     .bind(&src.media_entry_id)
+    .bind(src.modified_at)
     .bind(now)
-    .fetch_one(&mut *scope.tx)
-    .await
-
-    }?;
-    __res.id = scope.returned(__res.id)?;
-    __res.context_id = scope.returned_opt(__res.context_id)?;
-    __res.folder_id = scope.returned_opt(__res.folder_id)?;
-    __res.user_id = scope.returned_opt(__res.user_id)?;
-    __res.root_attachment_id = scope.returned_opt(__res.root_attachment_id)?;
-    __res.cloned_item_id = scope.returned_opt(__res.cloned_item_id)?;
-    __res.replacement_attachment_id = scope.returned_opt(__res.replacement_attachment_id)?;
-    __res.usage_rights_id = scope.returned_opt(__res.usage_rights_id)?;
-    __res.root_account_id = scope.returned_opt(__res.root_account_id)?;
-    scope.tx.commit().await?;
-    Ok(__res)
+    .bind(copy.namespace)
+    .bind(copy.migration_id)
+    .bind(copy.need_notify.then_some(true))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row)
 }
 
 /// Updates an attachment's editable metadata fields and returns the updated row.
@@ -2795,23 +2842,20 @@ async fn ensure_cloned_item(
     item_id: i64,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, item_id).await?;
-    let __res = {
-    sqlx::query_scalar(
+    // `ClonedItem.create(original_item: self)` runs on Shard.current: the login shard in a request.
+    let mut tx = crate::shards::begin_write(pool).await?;
+    let id = sqlx::query_scalar(
         "INSERT INTO cloned_items (original_item_id, original_item_type, created_at, updated_at)
          VALUES ($1, $2, $3, $3)
          RETURNING id",
     )
-    .bind(scope.stored(item_id)?)
+    .bind(item_id)
     .bind(item_type)
     .bind(now)
-    .fetch_one(&mut *scope.tx)
-    .await
-
-    }?;
-    let __res = scope.returned(__res)?;
-    scope.tx.commit().await?;
-    Ok(__res)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
 }
 
 /// Recursively clones `src_folder` (and all its active subfolders and active files)
@@ -2850,7 +2894,7 @@ pub fn clone_folder<'a>(
                 let cid = ensure_cloned_item(pool, "Folder", src_folder.id, now).await?;
                 { let mut scope = crate::shards::WriteScope::for_parent(pool, src_folder.id).await?; let __r = sqlx::query("UPDATE folders SET cloned_item_id = $1,
                              updated_at = CASE WHEN $3 THEN $4 ELSE updated_at END WHERE id = $2")
-                    .bind(cid)
+                    .bind(scope.stored(cid)?)
                     .bind(scope.stored(src_folder.id)?)
                     .bind(touch_source)
                     .bind(now)

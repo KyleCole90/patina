@@ -2562,6 +2562,9 @@ async fn folder_copy_file(
         let Some(src) = fdb::attachment_by_id(pool, src_id).await? else {
             return Ok(call.error(ApiError::NotFound));
         };
+        if !same_shard(src.id, dest_folder.id) {
+            return Ok(cross_institution(&call));
+        }
         if !perm
             .ask(|p| {
                 p.grants(
@@ -2606,14 +2609,28 @@ async fn folder_copy_file(
         let now = call.ctx.clock.now_naive();
         let new_uuid = file_store::generate_uuid();
         let pos = fdb::next_attachment_position(pool, dest_folder.id).await?;
+        // `set_need_notify`: a newly available file in an available course or
+        // group, in a visible folder
+        let need_notify = match dest_folder.context_type.as_str() {
+            "Course" => fdb::find_course(pool, dest_folder.context_id).await?.is_some_and(|c| c.workflow_state == "available"),
+            "Group" => fdb::find_group(pool, dest_folder.context_id).await?.is_some_and(|g| g.workflow_state == "available"),
+            _ => false,
+        } && fdb::folder_visible(pool, dest_folder.id).await?;
+        let namespace = file_store::current_namespace(pool, call.ctx.domain_root_account.id, dest_folder.id).await?;
+        let migration_id = crate::routes::migrations::cc_create_key(&format!("attachment_{}", src.id), "", false);
         let new_att = fdb::copy_attachment_row(
             pool,
             &dest_folder,
             &src,
-            viewer,
             dname,
             &new_uuid,
             pos,
+            &fdb::CopyAttrs {
+                root_account_id: call.ctx.domain_root_account.id,
+                namespace: &namespace,
+                migration_id: &migration_id,
+                need_notify,
+            },
             now,
         )
         .await?;
@@ -2638,6 +2655,18 @@ async fn folder_copy_file(
         render_single_attachment(&call, final_att.id, None, None, &[], true, false, None).await.map_err(Fallback::after_write)
     })
     .await
+}
+
+/// Rails' `source.shard == dest_folder.shard` check in `copy_file` and `copy_folder`.
+fn same_shard(a: i64, b: i64) -> bool {
+    canvas_core::id::GlobalId(a).shard() == canvas_core::id::GlobalId(b).shard()
+}
+
+fn cross_institution(call: &Call) -> Response {
+    call.error(ApiError::Json(
+        StatusCode::BAD_REQUEST,
+        json!({ "message": "cannot copy across institutions" }),
+    ))
 }
 
 async fn folder_copy_folder(
@@ -2685,6 +2714,9 @@ async fn folder_copy_folder(
         let Some(src_folder) = fdb::folder_by_id(pool, src_id).await? else {
             return Ok(call.error(ApiError::NotFound));
         };
+        if !same_shard(src_folder.id, dest_folder.id) {
+            return Ok(cross_institution(&call));
+        }
         let dest_full = dest_folder.full_name.as_deref().unwrap_or("");
         let src_full = src_folder.full_name.as_deref().unwrap_or("");
         if src_folder.context_type == dest_folder.context_type

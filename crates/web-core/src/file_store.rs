@@ -901,7 +901,7 @@ pub async fn preflight_with_url_opts(
     let sis_upload = opts.context_type == "SisBatch";
     // `infer_namespace`: `Attachment.current_namespace`, the domain root account's
     let namespace_account = if sis_upload { opts.root_account_id } else { call.ctx.domain_root_account.id };
-    let namespace = Some(format!("account_{namespace_account}"));
+    let namespace = Some(current_namespace(pool, namespace_account, opts.context_id).await?);
     // `attachment.filename = infer_upload_filename(params)`, nil without one
     let has_filename = raw_name.is_some();
     let att = fdb::precreate_attachment(
@@ -3026,4 +3026,15 @@ mod stream_tests {
         // Incomplete boundary tail waits for more frames when not EOF.
         assert_eq!(find_part_boundary(b"hello\r\n--abc-", delim, false), None);
     }
+}
+
+/// `Account#file_namespace`, evaluated in `infer_namespace`'s
+/// `shard.activate` on the attachment's shard (the shard of `on`): the local
+/// id on the birth (login) shard, else the account's global asset string.
+pub async fn current_namespace(pool: &canvas_db::PgPool, account_id: i64, on: i64) -> Result<String, Fallback> {
+    if canvas_core::id::GlobalId(on).shard() == 0 {
+        return Ok(format!("account_{account_id}"));
+    }
+    let login = canvas_db::shards::default_shard_id(pool).await?;
+    Ok(format!("account_{}", canvas_db::shards::global_id(login, account_id)))
 }
