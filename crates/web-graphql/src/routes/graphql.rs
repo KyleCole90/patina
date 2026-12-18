@@ -25,6 +25,8 @@ macro_rules! resolver {
 }
 
 mod introspection;
+mod ruby_parse;
+mod validate;
 mod ops_batch2;
 mod ops_batch3;
 mod ops_extra;
@@ -472,6 +474,15 @@ async fn execute_request(
             doc.operations.iter().any(|(_, op)| !op.node.variable_definitions.is_empty())
         })
     {
+        // static validation runs before graphql-ruby reads the variables
+        if viewer_id.is_some()
+            && !canvas_db::graphql_tuning::graphql_tuning_overridden(call.ctx.app.db.default_pool())
+                .await
+                .map_err(raised::db_err)?
+            && let Some(body) = validate::errors(&query, None, None, validate::Tuning::DEFAULT)
+        {
+            return Ok(call.json(body));
+        }
         return Err(match ruby_class(raw) {
             "TrueClass" => Fallback::raised("NoMethodError", "undefined method '[]' for true".into()),
             "Float" => Fallback::raised("NoMethodError", "undefined method '[]' for an instance of Float".into()),
@@ -566,8 +577,15 @@ async fn run_projection(mut gql: GqlRequest) -> Outcome {
         {
             return outcome;
         }
-        // Rails coerces variables before it resolves any field: a missing or
-        // invalid variable is a 200 with errors whatever the selection.
+        // graphql-ruby parses, validates, coerces variables and analyzes the
+        // query before it resolves any field: those errors are a 200
+        // whatever the selection. `schema.execute` gets no operation name.
+        if gql.authenticated
+            && limits.is_some()
+            && let Some(body) = validate::errors(&gql.raw_query, None, Some(&gql.variables), validate::Tuning::DEFAULT)
+        {
+            return Ok(gql.call.json(body));
+        }
         if let Some(res) = variable_errors(&gql.call, &gql.raw_query, &gql.variables).await? {
             return Ok(res);
         }

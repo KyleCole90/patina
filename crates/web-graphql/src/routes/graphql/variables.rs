@@ -59,9 +59,8 @@ pub fn coerce(doc: &str, vars: &Map<String, Value>) -> Coerced {
 }
 
 pub(super) fn coerce_with_op(doc: &str, op_name: Option<&str>, vars: &Map<String, Value>, max_errors: usize) -> Coerced {
-    // Only registered documents and operations already parsed and
-    // selected by the projection planner reach variable coercion.
-    let defs = definitions(doc, op_name).expect("validated GraphQL operation");
+    // `validate::errors` answers a document graphql-ruby can't parse first
+    let Some(defs) = definitions(doc, op_name) else { return Coerced::Valid };
     let schema = schema();
     let mut errors = Vec::new();
     for d in defs {
@@ -340,6 +339,15 @@ pub(super) fn literal(ty: &str, value: &async_graphql_value::Value) -> Option<Va
     validate(schema(), &ty, Some(&value), 1).ok()?.is_empty().then_some(value)
 }
 
+/// `LiteralValidator` on a constant scalar literal: `Some(None)` valid,
+/// `Some(Some((explanation, coercion message)))` invalid, `None` a 500.
+pub(super) fn scalar_literal(name: &str, value: &Value) -> Option<Option<(String, Option<String>)>> {
+    match scalar(name, value) {
+        Ok(p) => Some(p.map(|p| (p.explanation, p.message))),
+        Err(Invalid::Date(_)) => None,
+    }
+}
+
 /// A scalar's `validate_non_null_input`.
 fn scalar(name: &str, value: &Value) -> Result<Option<Problem>, Invalid> {
     let fits = match name {
@@ -395,7 +403,7 @@ fn scalar(name: &str, value: &Value) -> Result<Option<Problem>, Invalid> {
 
 /// A JSON float as Ruby writes it, where Ruby and Rust agree: shortest
 /// round-trip digits with a signed exponent outside the decimal range.
-fn ruby_float(f: f64) -> String {
+pub(super) fn ruby_float(f: f64) -> String {
     if f != 0.0 && !(1e-4..1e15).contains(&f.abs()) {
         let e = format!("{f:e}");
         if let Some((m, exp)) = e.split_once('e') {
@@ -414,7 +422,7 @@ fn ruby_float(f: f64) -> String {
 
 /// `GraphQL::Language.serialize(value)` on a params value, as Canvas'
 /// generator writes it: `/` and non-ASCII escaped, and `<`, `>`, `&`.
-fn ruby_json(value: &Value) -> String {
+pub(super) fn ruby_json(value: &Value) -> String {
     match value {
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
