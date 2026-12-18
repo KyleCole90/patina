@@ -404,7 +404,8 @@ pub async fn instfs_read_attachment(
         None,
     )
     .map_err(|e| std::io::Error::other(e.0))?;
-    let resp = crate::canvas_http::get_with_headers(&url, &[])
+    // `streaming_download` reads through `CanvasHttp.get`.
+    let resp = crate::canvas_http::request_checked("GET", &url, &[], b"", test_mode)
         .await
         .map_err(|e| std::io::Error::other(format!("InstFS GET failed: {e:?}")))?;
     if resp.status != 200 {
@@ -455,10 +456,13 @@ pub async fn instfs_direct_upload(
     let mut last_status = 0u16;
     let mut last_body = String::new();
     for attempt in 0..max_tries {
-        let resp = crate::canvas_http::post_with_headers(
+        // `CanvasHttp.post`: the InstFS host must pass `insecure_host?`.
+        let resp = crate::canvas_http::request_checked(
+            "POST",
             &url,
             &[("Content-Type", ct_header.as_str())],
             &body,
+            test_mode,
         )
         .await
         .map_err(|e| std::io::Error::other(format!("InstFS upload error: {e:?}")))?;

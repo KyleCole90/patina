@@ -9,8 +9,8 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             let [R::Str(uuid)] = call.args.as_slice() else {
                 return Err(JobError::new("Expected InstFS UUID"));
             };
-            let (current, root): (Option<String>, i64) =
-                sqlx::query_as("SELECT instfs_uuid, root_account_id FROM attachments WHERE id=$1")
+            let current: Option<String> =
+                sqlx::query_scalar("SELECT instfs_uuid FROM attachments WHERE id=$1")
                     .bind(id)
                     .fetch_one(env.pool)
                     .await?;
@@ -25,25 +25,11 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             if shared {
                 return Ok(());
             }
-            let call = service(env, root).await?;
-            let fs = InstFs::load(&call).map_err(|e| JobError::new(e.0))?;
-            let url = fs.signed_url(&format!("/files/{uuid}"));
-            let response = canvas_web_core::canvas_http::request_full(
-                "DELETE",
-                &url,
-                4,
-                call.ctx.app.test_mode,
-            )
-            .await
-            .map_err(|e| JobError::new(format!("{e:?}")))?;
-            if response.status != 200 {
-                return Err(JobError::new(format!(
-                    "received code \"{}\" from service, with message \"{}\"",
-                    response.status,
-                    String::from_utf8_lossy(&response.body)
-                )));
-            }
-            Ok(())
+            let fs = InstFs::configured(env.local, env.now().and_utc().timestamp())
+                .map_err(|e| JobError::new(e.0))?;
+            fs.delete_file(uuid, env.local)
+                .await
+                .map_err(|(_, message)| JobError::new(message))
         }
         (R::ActiveRecord { id, .. }, "invite_users_from_context") => {
             let (ctx, ctx_id, title, root): (String,i64,String,i64) = sqlx::query_as(

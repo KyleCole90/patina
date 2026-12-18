@@ -171,6 +171,7 @@ async fn elementary(env: &Env<'_>, account: i64) -> Result<bool, JobError> {
 
 async fn purgatories(env: &Env<'_>) -> Result<(), JobError> {
     let cutoff = env.now() - TimeDelta::days(180);
+    let inst = canvas_web_core::routes::files::purge::InstFs::configured(env.local, env.now().and_utc().timestamp()).ok();
     loop {
         let rows:Vec<(i64,Option<String>)>=sqlx::query_as(
             "SELECT id,new_instfs_uuid FROM purgatories WHERE workflow_state='active' AND updated_at<$1 ORDER BY id LIMIT 1000"
@@ -182,8 +183,12 @@ async fn purgatories(env: &Env<'_>) -> Result<(), JobError> {
         for (id, uuid) in rows {
             if let Some(uuid) = uuid {
                 // Purgatory deliberately expires the row even when InstFS fails.
-                if !delete_instfs(env, &uuid).await {
-                    tracing::warn!(id, "Could not remove expired purgatory file from InstFS");
+                let deleted = match &inst {
+                    Some(inst) => inst.delete_file(&uuid, env.local).await.map_err(|(_, m)| m),
+                    None => Err("InstFS configuration".into()),
+                };
+                if let Err(error) = deleted {
+                    tracing::warn!(id, error, "error deleting purgatory from instfs");
                 }
             }
             ids.push(id);
@@ -193,20 +198,6 @@ async fn purgatories(env: &Env<'_>) -> Result<(), JobError> {
             .execute(env.pool)
             .await?;
     }
-}
-
-async fn delete_instfs(env: &Env<'_>, uuid: &str) -> bool {
-    let Ok((host, key)) = safe_domain::instfs_config(env.local) else {
-        return false;
-    };
-    if host.is_empty() || key.is_empty() {
-        return false;
-    }
-    let now = env.now().and_utc().timestamp();
-    let resource = format!("/files/{uuid}");
-    let token = safe_domain::sign_hs512(&serde_json::json!({"iat":now,"resource":resource,"exp":now+300}), &key);
-    let url = format!("{host}{resource}?token={token}");
-    matches!(canvas_web_core::canvas_http::request("DELETE",&url,0,env.local).await,Ok(response) if response.status==200)
 }
 
 pub(super) async fn site_feature(env: &Env<'_>, name: &str) -> Result<bool, JobError> {

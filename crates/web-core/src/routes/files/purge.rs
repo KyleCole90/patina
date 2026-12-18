@@ -61,16 +61,43 @@ impl InstFs {
         }))
     }
 
-    pub async fn delete(&self, uuid: &str, test: bool) -> Result<(), Fallback> {
+    /// The credentials' `inst_fs` app_host and first secret, signing at `now`.
+    pub fn configured(test: bool, now: i64) -> Result<Self, Fallback> {
+        let (host, secret) = super::safe_domain::instfs_config(test)?;
+        Ok(Self { host, secret, now })
+    }
+
+    /// `InstFS.delete_file`: `CanvasHttp.delete`, raising its transport errors
+    /// and `InstFS::DeletionError` on any status but 200. Errors are the Ruby
+    /// exception's class and message.
+    pub async fn delete_file(&self, uuid: &str, test: bool) -> Result<(), (&'static str, String)> {
         let url = self.signed_url(&format!("/files/{uuid}"));
-        let response = crate::canvas_http::request_full("DELETE", &url, 4, test)
+        let response = crate::canvas_http::request_full("DELETE", &url, 3, test)
             .await
-            .map_err(Fallback::after_write)?;
+            .map_err(|e| crate::canvas_http::ruby_error(&e, &url))?;
         if response.status != 200 {
-            // destroy_content rescues InstFS::DeletionError.
-            tracing::warn!(status = response.status, "InstFS file deletion failed");
+            return Err((
+                "InstFS::DeletionError",
+                format!(
+                    "received code \"{}\" from service, with message \"{}\"",
+                    response.status,
+                    String::from_utf8_lossy(&response.body)
+                ),
+            ));
         }
         Ok(())
+    }
+
+    /// `Attachment#destroy_content`: rescues only `InstFS::DeletionError`.
+    pub async fn delete(&self, uuid: &str, test: bool) -> Result<(), Fallback> {
+        match self.delete_file(uuid, test).await {
+            Ok(()) => Ok(()),
+            Err(("InstFS::DeletionError", message)) => {
+                tracing::warn!(message, "InstFS file deletion failed");
+                Ok(())
+            }
+            Err((class, message)) => Err(Fallback::after_write(crate::after_write::RubyError { class, message })),
+        }
     }
 }
 

@@ -8,9 +8,9 @@ use canvas_jobs::{
 use canvas_web_core::{
     canvas_http,
     file_store::{LocalStore, instfs_credentials, instfs_direct_upload, instfs_read_attachment, md5_hex},
-    routes::{auth::crypto::canvas_slug, files::safe_domain::sign_hs512},
+    routes::{auth::crypto::canvas_slug, files::purge::InstFs},
 };
-use chrono::{NaiveDateTime, TimeDelta, Utc};
+use chrono::{TimeDelta, Utc};
 use sqlx::{PgConnection, query_as, query_scalar};
 use std::time::Duration;
 
@@ -75,28 +75,6 @@ async fn instfs_enabled(db: &mut PgConnection, test: bool) -> Result<Option<(Str
     .fetch_optional(&mut *db)
     .await?;
     Ok(enabled.unwrap_or(false).then_some(creds))
-}
-
-async fn instfs_delete(host: &str, secret: &[u8], uuid: &str, now: NaiveDateTime) -> Result<()> {
-    let now_unix = now.and_utc().timestamp();
-    let claims = serde_json::json!({
-        "iat": now_unix,
-        "resource": format!("/files/{uuid}"),
-        "exp": now_unix + 300,
-    });
-    let token = sign_hs512(&claims, secret);
-    let url = format!("{}/files/{uuid}?token={token}", host.trim_end_matches('/'));
-    let resp = canvas_http::send_with_headers("DELETE", &url, &[], b"", Duration::from_secs(30))
-        .await
-        .map_err(|e| format!("InstFS DELETE failed: {e:?}"))?;
-    if resp.status != 200 {
-        eprintln!(
-            "InstFS file deletion failed for {uuid}: HTTP {} {}",
-            resp.status,
-            String::from_utf8_lossy(&resp.body)
-        );
-    }
-    Ok(())
 }
 
 async fn folder(db: &mut PgConnection, account: i64, local: bool) -> Result<i64> {
@@ -271,7 +249,12 @@ pub async fn expire(db: &mut PgConnection, id: i64) -> Result<()> {
     let now = Utc::now().naive_utc();
     if let Some(uuid) = instfs_uuid {
         if let Some((host, secret)) = instfs_credentials(test)? {
-            let _ = instfs_delete(&host, &secret, &uuid, now).await;
+            // destroy_content rescues only InstFS::DeletionError.
+            let inst = InstFs { host, secret, now: now.and_utc().timestamp() };
+            match inst.delete_file(&uuid, test).await {
+                Ok(()) | Err(("InstFS::DeletionError", _)) => {}
+                Err((class, message)) => return Err(format!("{class}: {message}").into()),
+            }
         }
     } else {
         let store = LocalStore::from_env(test).map_err(|_| "Invalid audit file storage")?;
