@@ -6324,7 +6324,6 @@ async fn render_classic_edit_or_new(
         "GROUP_CATEGORIES",
         "MASTER_COURSE_DATA",
         "SECTION_LIST",
-        "VALID_DATE_RANGE",
     ] {
         if let Some(v) = env.get_mut(k) {
             crate::page::env_helpers::localize_all_times(v, &zone);

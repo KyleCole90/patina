@@ -525,3 +525,12 @@ pub async fn has_manageable_course(
     .fetch_one(pool)
     .await
 }
+
+/// `EnrollmentTerm#name` for `load_all_contexts`' `term_for_course`.
+pub async fn enrollment_term_name(pool: &PgPool, term_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT name FROM enrollment_terms WHERE id = $1")
+        .bind(term_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}

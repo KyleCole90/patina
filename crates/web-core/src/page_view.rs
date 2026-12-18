@@ -176,11 +176,15 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     let remote_ip = crate::remote_ip::remote_ip(req.headers(), crate::remote_ip::peer(&req)).map(|ip| ip.to_string());
     let route = crate::route_actions::find(method.as_str(), req.uri().path());
     let path = req.uri().path().to_string();
+    let vary = crate::page::should_apply_vary(&path, req.headers());
     let user_request_param = req.uri().query().is_some_and(|q| q.split('&').any(|p| p.split('=').next() == Some("user_request")));
 
     let (mut res, accessed, aua_error) = canvas_db::asset_access::scope(next.run(req), |_| true).await;
     if let Some(e) = aua_error {
         tracing::error!(error = ?e, "asset user access");
+    }
+    if vary && res.extensions().get::<crate::page::LayoutRendered>().is_some() && !res.headers().contains_key(header::VARY) {
+        res.headers_mut().insert(header::VARY, HeaderValue::from_static("Accept"));
     }
     let st = slot.with(|s| Inner {
         request_id: s.request_id.clone(),

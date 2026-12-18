@@ -153,6 +153,8 @@ pub async fn authenticity_error(
 /// flash in the same cookie. A second session write in `sweep_flash`
 /// would send the request to Rails after we already logged the error.
 pub fn finish_error_session(ctx: &crate::ctx::Ctx, res: &mut Response, id: Option<i64>) {
+    // its `request.format = :html` sets the format param: no `Vary: Accept`
+    res.extensions_mut().remove::<crate::page::LayoutRendered>();
     let mut sess = if ctx.voided_session { SessionHash::default() } else { SessionHash::from_ctx(ctx) };
     // A read of an absent last_error_id also returns nil. Setting it
     // to nil does not dirty an otherwise unchanged existing session.

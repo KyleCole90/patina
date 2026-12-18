@@ -391,6 +391,10 @@ async fn course_roster_page(mut req: Req, raw_course: String, headers: axum::htt
     // `load_all_contexts(context: @context)` adds the course as `:current`
     let course_ctx_state = "active";
     let course_ctx_available = available;
+    // `term_for_course`: nil for the default term
+    let term = pedb::enrollment_term_name(pool, course.enrollment_term_id)
+        .await?
+        .filter(|n| n != "Default Term");
     let mut contexts_courses = Map::new();
     contexts_courses.insert(
         cid.to_string(),
@@ -399,7 +403,7 @@ async fn course_roster_page(mut req: Req, raw_course: String, headers: axum::htt
             "url": format!("{base_url}/courses/{cid}"),
             "name": course_name,
             "type": "course",
-            "term": Value::Null,
+            "term": term,
             "state": course_ctx_state,
             "available": course_ctx_available,
             "default_section_id": default_section_id,
@@ -456,7 +460,7 @@ async fn course_roster_page(mut req: Req, raw_course: String, headers: axum::htt
                 "id": s.id,
                 "name": s.name,
                 "type": "section",
-                "term": Value::Null,
+                "term": term,
                 "state": "active",
                 "parent": { "course": cid },
                 "context_name": course_name,

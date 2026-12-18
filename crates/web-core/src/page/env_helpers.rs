@@ -679,7 +679,7 @@ pub fn localize_times(obj: &mut Map<String, Value>, keys: &[&str], zone: &crate:
 
 /// [`localize_times`] for every `...Z` timestamp anywhere in `v`: for a
 /// `js_env` value Rails builds from `Time` attributes throughout (an API
-/// serializer's hash, `CourseDateRange`, `SECTION_LIST`).
+/// serializer's hash, `SECTION_LIST`).
 pub fn localize_all_times(v: &mut Value, zone: &crate::routes::calendar::tz::CalTz) {
     if zone.is_utc() {
         return;
@@ -691,7 +691,11 @@ pub fn localize_all_times(v: &mut Value, zone: &crate::routes::calendar::tz::Cal
             }
         }
         Value::Array(items) => items.iter_mut().for_each(|x| localize_all_times(x, zone)),
-        Value::Object(map) => map.values_mut().for_each(|x| localize_all_times(x, zone)),
+        // a `CourseDateRange` object serializes its times in UTC
+        Value::Object(map) => map
+            .iter_mut()
+            .filter(|(k, _)| k.as_str() != "VALID_DATE_RANGE")
+            .for_each(|(_, x)| localize_all_times(x, zone)),
         _ => {}
     }
 }

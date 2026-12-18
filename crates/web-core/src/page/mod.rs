@@ -569,18 +569,28 @@ enum Format {
 /// from the Accept header (`should_apply_vary_header?`). API routes default
 /// `:format` to json and a path extension sets it.
 pub fn vary_accept(parts: &Parts, res: &mut Response) {
-    let path = parts.uri.path();
+    if should_apply_vary(parts.uri.path(), &parts.headers) && !res.headers().contains_key(axum::http::header::VARY) {
+        res.headers_mut().insert(axum::http::header::VARY, axum::http::HeaderValue::from_static("Accept"));
+    }
+}
+
+/// `should_apply_vary_header?` for a request's path and headers.
+pub fn should_apply_vary(path: &str, headers: &axum::http::HeaderMap) -> bool {
     let format_param = path.starts_with("/api/") || path.rsplit('/').next().is_some_and(|seg| seg.contains('.'));
-    let h = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("");
     let accept = h("accept");
     let xhr = h("x-requested-with").eq_ignore_ascii_case("xmlhttprequest");
     // `BROWSER_LIKE_ACCEPTS`: `*/*` next to another type
     let browser_like = accept.split(',').count() > 1 && accept.split(',').any(|t| t.trim().starts_with("*/*"));
     let valid = !accept.is_empty() && (xhr || !browser_like);
-    if !format_param && valid && !res.headers().contains_key(axum::http::header::VARY) {
-        res.headers_mut().insert(axum::http::header::VARY, axum::http::HeaderValue::from_static("Accept"));
-    }
+    !format_param && valid
 }
+
+/// Marks a response the application layout rendered: `render` runs
+/// `_set_vary_header`, which the page-view layer applies with the
+/// request's headers.
+#[derive(Clone, Copy)]
+pub struct LayoutRendered;
 
 /// `respond_to` picks `format.html`.
 pub fn html_format(parts: &Parts) -> bool {

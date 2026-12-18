@@ -536,7 +536,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     // `js_env` writes a `TimeWithZone` in `Time.zone`; the page builders write UTC
     let zone = shell.zone()?;
     for (k, mut v) in page.env {
-        super::env_helpers::localize_all_times(&mut v, &zone);
+        if k != "VALID_DATE_RANGE" {
+            super::env_helpers::localize_all_times(&mut v, &zone);
+        }
         js_env.insert(k, v);
     }
     for (k, v) in page.extra_features {
@@ -1106,6 +1108,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     }
 
     let mut res = (StatusCode::OK, html).into_response();
+    res.extensions_mut().insert(super::LayoutRendered);
     let h = res.headers_mut();
     let set = |h: &mut axum::http::HeaderMap, k: &'static str, v: &str| {
         h.insert(k, HeaderValue::from_str(v).expect("header value"));
