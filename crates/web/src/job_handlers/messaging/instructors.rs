@@ -172,7 +172,7 @@ pub(super) async fn comment(env: &Env<'_>, id: i64) -> Result<(), JobError> {
     if users.is_empty() {
         return Ok(());
     }
-    submission_callbacks::generate_for_recipients(env.pool, &sub, &[], &users, "unread", env.now())
+    submission_callbacks::generate_for_recipients(env.pool, &sub, &[], &users, Some("unread"), env.now())
         .await?;
     streams::invalidate(env.local, users, Some("Course".into()), Some(sub.course_id)).await
 }

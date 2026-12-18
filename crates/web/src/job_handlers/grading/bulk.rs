@@ -504,7 +504,7 @@ pub(super) async fn comment(
                     "grade",
                 ],
                 &[student],
-                "read",
+                Some("read"),
                 now,
             )
             .await?;

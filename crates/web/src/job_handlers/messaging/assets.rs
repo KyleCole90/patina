@@ -231,7 +231,7 @@ pub(super) async fn submission(env: &Env<'_>, call: &Call) -> Result<(), JobErro
     let sub = submissions_grading::load_submission_by_id(env.pool, id)
         .await?
         .ok_or_else(|| JobError::not_found("Submission"))?;
-    submission_callbacks::generate_for_recipients(env.pool, &sub, &[], &users, "read", env.now())
+    submission_callbacks::generate_for_recipients(env.pool, &sub, &[], &users, None, env.now())
         .await?;
     streams::invalidate(env.local, users, Some("Course".into()), Some(sub.course_id)).await
 }

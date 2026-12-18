@@ -104,15 +104,17 @@ async fn generate_all_for(
 pub async fn send_mail_comment_to_stream(pool: &PgPool, id: i64, recipients: &[i64], now: NaiveDateTime) -> Result<(), sqlx::Error> {
     if recipients.is_empty() { return Ok(()); }
     if let Some(sub) = crate::submissions_grading::load_submission_by_id(pool, id).await? {
-        generate_for_recipients(pool, &sub, &["updated_at"], recipients, "unread", now).await?;
+        generate_for_recipients(pool, &sub, &["updated_at"], recipients, Some("unread"), now).await?;
     }
     Ok(())
 }
 
+/// `instructor_state: None` is `StreamItem.object_unread_for_user`, each
+/// recipient's own `Submission#read_state`.
 pub async fn generate_for_recipients(
-    pool: &PgPool, sub: &SubmissionFullRow, leading: &[&str], recipients: &[i64], instructor_state: &str, now: NaiveDateTime,
+    pool: &PgPool, sub: &SubmissionFullRow, leading: &[&str], recipients: &[i64], instructor_state: Option<&str>, now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    generate(pool, sub, leading, recipients, Some(instructor_state), now).await
+    generate(pool, sub, leading, recipients, instructor_state, now).await
 }
 
 /// `StreamItem.generate_all`: each instance's state is `submission.read_state(user)`
