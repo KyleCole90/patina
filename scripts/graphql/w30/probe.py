@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""w30 replay gate: probe.py CASES.py [filter]
+
+Sends each case to Rails and to Rust on slot $SLOT (default 1) and compares
+status and body (key order included). A write case ("w") runs on each server
+from the same restored seed and also diffs every public table.
+
+CASES.py defines CASES = [(label, doc, vars, pid[, "w"[, sql]])]; doc is
+UI("Name", "apollo"|"plain"[, variant]) for a document from the UI inventory
+(docs.json from coverage/extract.py), or a document text. It may use S, the
+seed ids (gx_$SLOT.json from w30/seed.rb).
+Env: W30_DIR (out dir holding gx_/seed_ files and docs.json), RAILS_ONLY=1.
+"""
+import datetime, json, os, re, subprocess, sys, urllib.error, urllib.request
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
+import gate_db
+from served import rust_served
+
+D = os.environ.get("W30_DIR", "/scratch/wave30/graphql-coverage/out/")
+SLOT = os.environ.get("SLOT", "1")
+S = json.load(open(os.path.join(D, f"gx_{SLOT}.json")))
+DOCS = json.load(open(os.path.join(D, "docs.json")))
+NOW = "2026-12-12T12:00:00Z"
+
+
+def UI(name, form="plain", variant=""):
+    for x in DOCS:
+        if x["name"] == name and x["variant"] == variant:
+            return x["apollo_doc" if form == "apollo" else "doc"]
+    raise KeyError(name)
+
+
+def ip(n):
+    r = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", n],
+                       capture_output=True, text=True)
+    return r.stdout.split()[0] if r.returncode == 0 and r.stdout.split() else None
+
+
+def send(base, pid, d, v):
+    body = {"query": d, "variables": v}
+    m = re.search(r"^\s*(?:query|mutation)\s+(\w+)", d)
+    if m:
+        body["operationName"] = m.group(1)
+    h = {"Host": "www.example.com", "Content-Type": "application/json", "Accept": "application/json",
+         "X-Canvas-Test-Reset": "1", "X-Canvas-Test-Forgery": "0", "X-Canvas-Test-Now": NOW,
+         "X-Canvas-Test-Time-Frozen": "1"}
+    if pid:
+        h["X-Canvas-Test-Pseudonym"] = str(pid)
+    req = urllib.request.Request(f"http://{base}:3000/api/graphql", data=json.dumps(body).encode(),
+                                 method="POST", headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return r.status, r.read().decode(), r.headers
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(), e.headers
+
+
+def norm(b):
+    try:
+        v = json.loads(b)
+    except Exception:
+        return b
+    if isinstance(v, dict) and "error_report_id" in v:
+        v["error_report_id"] = "<id>"
+    return json.dumps(v)
+
+
+DB = f"canvas_test_{SLOT}"
+REDIS = str(int(SLOT) + 1)
+SNAP = os.path.join(D, f"seed_{SLOT}.sql")
+snap = open(SNAP).read()
+SEED_TS = datetime.datetime.fromtimestamp(os.path.getmtime(SNAP), datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+TS = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?")
+
+
+def psql(sql):
+    if sql:
+        subprocess.run(["docker", "exec", "-i", gate_db.PG, "psql", "-U", "postgres", "-d", DB, "-q",
+                        "-v", "ON_ERROR_STOP=1"], input=sql, text=True, check=True, stdout=subprocess.DEVNULL)
+
+
+def mask(row):
+    # random uuids, and wall-clock times after the seed that no request froze
+    return TS.sub(lambda m: "<now>" if m.group(0)[:19] > SEED_TS and not m.group(0).startswith("2026-12-12")
+                  else m.group(0), UUID.sub("<uuid>", row))
+
+
+def db_diff(a, b):
+    a = {t: (c, sorted(map(mask, r))) for t, (c, r) in a.items()}
+    b = {t: (c, sorted(map(mask, r))) for t, (c, r) in b.items()}
+    out = []
+    for t in sorted(set(a) | set(b)):
+        if a.get(t) != b.get(t):
+            ra, rb = set(a.get(t, ("", []))[1]), set(b.get(t, ("", []))[1])
+            out.append(f"  table {t}: rails-only {sorted(ra - rb)[:3]} rust-only {sorted(rb - ra)[:3]}")
+    return out
+
+
+def run_write(base, pid, d, v, pre):
+    gate_db.restore(DB, snap, REDIS)
+    psql(pre)
+    r = send(base, pid, d, v)
+    return r, gate_db.tables(gate_db.snapshot(DB))
+
+
+ns = {"S": S, "UI": UI, "json": json}
+exec(open(sys.argv[1]).read(), ns)
+flt = sys.argv[2] if len(sys.argv) > 2 else ""
+W = int(os.environ.get("W", "500"))
+rails = ip(f"canvas-test-server-{SLOT}")
+rust = None if os.environ.get("RAILS_ONLY") else ip(f"canvas-rust-test-server-{SLOT}")
+ok = bad = served = 0
+for c in ns["CASES"]:
+    label, d, v, pid = c[:4]
+    if flt not in label:
+        continue
+    write = len(c) > 4 and c[4] == "w"
+    pre = c[5] if len(c) > 5 else ""
+    if write:
+        (rs, rb, _), ra = run_write(rails, pid, d, v, pre)
+        if not rust:
+            print(f"RAILS {label}: {rs} {norm(rb)[:W]}")
+            continue
+        (us, ub, uh), ua = run_write(rust, pid, d, v, pre)
+        dd = db_diff(ra, ua)
+    else:
+        psql(pre)
+        rs, rb, _ = send(rails, pid, d, v)
+        if not rust:
+            print(f"RAILS {label}: {rs} {norm(rb)[:W]}")
+            continue
+        us, ub, uh = send(rust, pid, d, v)
+        dd = []
+    by = rust_served(uh)
+    served += bool(by)
+    who = "rust" if by else "rails"
+    if rs != us or norm(rb) != norm(ub) or dd:
+        bad += 1
+        print(f"DIFF {label} ({who}): {rs} vs {us}\n  rails {norm(rb)[:W]}\n  rust  {norm(ub)[:W]}")
+        print("\n".join(dd))
+    else:
+        ok += 1
+        print(f"OK   {label} ({who}) {rs}{' DB same' if write else ''} {norm(rb)[:160]}")
+if any(len(c) > 4 and c[4] == "w" for c in ns["CASES"]):
+    gate_db.restore(DB, snap, REDIS)
+if rust:
+    print(f"SUMMARY: {ok}/{ok + bad} identical, {served} served by Rust")
+sys.exit(1 if bad else 0)
