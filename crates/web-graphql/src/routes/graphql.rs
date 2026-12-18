@@ -520,6 +520,20 @@ async fn execute_request(
         return Ok(res);
     }
 
+    // graphql-ruby's QueryComplexity runs once the variables coerce
+    if viewer_id.is_some()
+        && let Some(c) = exec::complexity::complexity(&query, &variables)
+        && c > exec::complexity::MAX_COMPLEXITY
+        && matches!(variables::coerce(&query, &variables), variables::Coerced::Valid)
+    {
+        let max = tuned_max_complexity(&call).await?;
+        if c > max {
+            let message = format!("Query has complexity of {c}, which exceeds max complexity of {max}");
+            return Ok(call.json(serde_json::json!({"errors": [{"message": message}]})));
+        }
+    }
+    let cursor_check = exec::cursors::may_rewrite(&query, &variables).then(|| (query.clone(), variables.clone()));
+
     // `set_time_zone`: `Types::DateTimeType` prints times in `Time.zone`
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let gql = GqlRequest {
@@ -539,13 +553,54 @@ async fn execute_request(
     // 3. Per-operation dispatch (checks BOTH operationName and normalized
     // document hash), then any other document over the fields those
     // documents resolve.
-    helpers::with_time_zone(zone, async {
+    let out = helpers::with_time_zone(zone, async {
         match lookup(&gql.op_name, &gql.doc_hash, gql.authenticated) {
             Some(resolve) => resolve(&gql).await,
             None => run_projection(gql).await,
         }
     })
-    .await
+    .await;
+    match cursor_check {
+        Some((doc, vars)) => rewrite_cursors(out, &doc, &vars).await,
+        None => out,
+    }
+}
+
+/// The `graphql_tuning` plugin's `max_complexity`, when it is set.
+async fn tuned_max_complexity(call: &Call) -> Result<i64, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    if let Some((true, Some(raw))) = canvas_db::gradebook_rows::plugin_setting_with_yaml(pool, "graphql_tuning")
+        .await.map_err(raised::db_err)?
+    {
+        let settings = api::raised::yaml(&raw)?;
+        if let Some(max) = settings.get("max_complexity").and_then(|v| {
+            v.as_i64().or_else(|| v.as_str().map(api::paginate::ruby_to_i))
+        }) {
+            return Ok(max);
+        }
+    }
+    Ok(exec::complexity::MAX_COMPLEXITY)
+}
+
+/// A resolver's 200 answer with graphql-ruby's errors for a cursor that
+/// does not decode (`exec::cursors`).
+async fn rewrite_cursors(out: Outcome, doc: &str, vars: &Map<String, Value>) -> Outcome {
+    let res = out?;
+    if res.status() != axum::http::StatusCode::OK {
+        return Ok(res);
+    }
+    let (mut parts, body) = res.into_parts();
+    // after the resolver ran: a mutation may have written
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.map_err(|_| Fallback::after_write("graphql: cursor body"))?;
+    let rewritten = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| exec::cursors::rewrite(doc, vars, &v));
+    let bytes = match rewritten {
+        Some(v) => {
+            parts.headers.remove(header::CONTENT_LENGTH);
+            serde_json::to_vec(&v).unwrap_or_default().into()
+        }
+        None => bytes,
+    };
+    Ok(Response::from_parts(parts, axum::body::Body::from(bytes)))
 }
 
 /// Only a dispatcher miss can select another resolver. In particular a

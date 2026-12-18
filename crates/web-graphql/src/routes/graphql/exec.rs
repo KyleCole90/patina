@@ -14,6 +14,8 @@
 //! error, a directive other than `@include`/`@skip`) gets `None` from
 //! [`plan`], before any resolver runs, so it still goes to Rails.
 
+pub(super) mod complexity;
+pub(super) mod cursors;
 pub(super) mod meta;
 pub(super) mod roots;
 
