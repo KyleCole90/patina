@@ -185,6 +185,11 @@ impl UserIdSlot {
 #[derive(Clone, Copy)]
 pub struct SweepFlash;
 
+/// An answer from before the `set_user_id_header` before_action
+/// (`verify_authenticity_token`, `check_pending_otp`): no `X-Canvas-User-Id`.
+#[derive(Clone, Copy)]
+pub struct NoUserIdHeader;
+
 /// What ran around the action, when the status alone doesn't say: a
 /// `before_action` that answered halts the chain, so no after_action
 /// (`discard_flash_if_xhr`) runs; an action that renders a 4xx still runs
@@ -274,8 +279,11 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         Some(Filters::Ran) => true,
         None => !failed,
     };
+    // `set_user_id_header` is also a before_action (after `load_user` and
+    // `check_pending_otp`), so a 4xx or 5xx still names the user, unless
+    // the answer came before it
     let mut seen = slot.take();
-    if failed {
+    if res.extensions().get::<NoUserIdHeader>().is_some() {
         seen.header = None;
     }
     // `load_user`'s `masked_authenticity_token`, unless the handler set the

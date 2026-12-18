@@ -128,16 +128,26 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
             rc.add_meta("tid", v);
         }
     }
+    // `set_response_headers`' `HostUrl.context_hosts` for an API response
+    let api_host = req.uri().path().starts_with("/api/").then(|| {
+        req.headers().get("x-canvas-test-host").and_then(|v| v.to_str().ok()).filter(|_| app.test_mode)
+            .unwrap_or("localhost").to_string()
+    });
     req.extensions_mut().insert(rc.clone());
     let mut res = canvas_db::shards::with_base_write_pool(
         app.db.default_pool().clone(),
         crate::after_write::scope(next.run(req)),
     )
     .await;
-    let (id, meta, sid) = rc.with(|i| (i.id.clone(), std::mem::take(&mut i.meta), i.session_id.clone()));
+    let (id, meta, sid, controller) =
+        rc.with(|i| (i.id.clone(), std::mem::take(&mut i.meta), i.session_id.clone(), i.request_meta));
     // the routing 404 commits no cookie
     let routing_error = res.extensions().get::<crate::proxy::RoutingError>().is_some();
+    let halted = matches!(res.extensions().get::<crate::session_sync::Filters>(), Some(crate::session_sync::Filters::Halted));
     let hs = res.headers_mut();
+    if controller || routing_error {
+        controller_headers(hs, api_host.as_deref().filter(|_| !halted));
+    }
     if let Some(sid) = &sid {
         if let Ok(v) = HeaderValue::from_str(sid) {
             hs.insert("x-session-id", v);
@@ -157,6 +167,33 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         hs.insert("x-canvas-meta", v);
     }
     res
+}
+
+/// What every controller response carries in Rails, unless the action set
+/// its own: `config.action_dispatch.default_headers` (config/application.rb
+/// drops `X-Frame-Options` and sets `Referrer-Policy`), and for an API
+/// response `set_response_headers`' `frame-ancestors` CSP, which
+/// `rescue_exception` also adds, so only a halted chain
+/// ([`crate::session_sync::Filters::Halted`]) lacks it. Static files and throttle rejections never
+/// reach a controller and get neither.
+fn controller_headers(hs: &mut axum::http::HeaderMap, csp_host: Option<&str>) {
+    for (k, v) in [
+        ("x-xss-protection", "1; mode=block"),
+        ("x-content-type-options", "nosniff"),
+        ("x-download-options", "noopen"),
+        ("x-permitted-cross-domain-policies", "none"),
+        ("referrer-policy", "no-referrer-when-downgrade"),
+    ] {
+        if !hs.contains_key(k) {
+            hs.insert(k, HeaderValue::from_static(v));
+        }
+    }
+    if let Some(host) = csp_host
+        && !hs.contains_key(header::CONTENT_SECURITY_POLICY)
+        && let Ok(v) = HeaderValue::from_str(&format!("frame-ancestors 'self' {host};"))
+    {
+        hs.insert(header::CONTENT_SECURITY_POLICY, v);
+    }
 }
 
 /// `X-Request-Start: t=<microseconds>`.

@@ -46,6 +46,7 @@ pub async fn pending_otp(ctx: &crate::ctx::Ctx, parts: &axum::http::request::Par
         let mut res = crate::api::Encoding::default().render(StatusCode::FORBIDDEN, serde_json::json!({ "message": msg }));
         res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         res.extensions_mut().insert(crate::session_sync::Filters::Halted);
+        res.extensions_mut().insert(crate::session_sync::NoUserIdHeader);
         return Ok(res);
     }
     let xhr = h("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
@@ -92,5 +93,6 @@ pub async fn pending_otp(ctx: &crate::ctx::Ctx, parts: &axum::http::request::Par
     };
     res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     res.extensions_mut().insert(crate::session_sync::Filters::Halted);
+        res.extensions_mut().insert(crate::session_sync::NoUserIdHeader);
     Ok(res)
 }

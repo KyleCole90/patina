@@ -81,6 +81,7 @@ async fn invalid_authenticity_inner(app: AppState, parts: Parts, body: Bytes) ->
         // `verify_authenticity_token` raises before `set_user_id_header`.
         res.headers_mut().remove("x-canvas-user-id");
         res.headers_mut().remove("x-canvas-real-user-id");
+        res.extensions_mut().insert(crate::session_sync::NoUserIdHeader);
         Ok(res)
     })
     .await

@@ -196,26 +196,32 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     }
     // the `after_action`s: a filter that rendered or an exception (Rust's
     // 4xx and 5xx answers) skips them
-    if res.status().is_client_error() || res.status().is_server_error() {
-        return res;
-    }
+    let failed = res.status().is_client_error() || res.status().is_server_error();
     let pool = app.db.default_pool();
     // `@context`: the action's own, else the page's or `get_context`'s
-    let own = action_context(pool, route, &path, st.user.as_ref()).await;
+    let own = if failed { None } else { action_context(pool, route, &path, st.user.as_ref()).await };
     // `set_response_headers`: `store_context_meta(@context)` (a new profile
-    // has no id yet)
-    if let Some(rc) = &rc {
+    // has no id yet). `rescue_exception` calls it too, and an action that
+    // rendered a 4xx ran its after_actions, so only a halted chain skips it.
+    let halted = matches!(res.extensions().get::<crate::session_sync::Filters>(), Some(crate::session_sync::Filters::Halted));
+    if let Some(rc) = rc.as_ref().filter(|_| !halted) {
         let meta = match own {
             Some(Context::Profile(user_id)) => {
                 Some(("UserProfile", page_views::existing_user_profile_id(pool, user_id).await.ok().flatten()))
             }
             Some(Context::Row(t, id)) => Some((t, Some(id))),
-            None => st.context.or_else(|| api_group_context(&path)).map(|(t, id)| (t, Some(id))),
+            None => st.context
+                .or_else(|| api_group_context(&path))
+                .or_else(|| api_account_context(&path))
+                .map(|(t, id)| (t, Some(id))),
         };
         if let Some((t, id)) = meta {
             rc.add_meta("t", t);
             rc.add_meta("i", id.map(|i| i.to_string()).unwrap_or_default());
         }
+    }
+    if failed {
+        return res;
     }
     let Some(u) = st.user else { return res };
     if st.disabled {
@@ -394,6 +400,14 @@ fn api_group_context(path: &str) -> Option<(&'static str, i64)> {
     let (id, sub) = rest.split_once('/')?;
     (!sub.is_empty()).then_some(())?;
     id.parse().ok().map(|id| ("Group", id))
+}
+
+/// `get_context`'s account for an `/api/v1/accounts/:account_id/...` route
+/// when nothing else named `@context`; it runs before the action's own
+/// authorization, so a 403 or 404 the action renders carries it too.
+fn api_account_context(path: &str) -> Option<(&'static str, i64)> {
+    let mut segs = path.strip_prefix("/api/v1/accounts/")?.split('/');
+    segs.next()?.parse().ok().map(|id| ("Account", id))
 }
 
 /// `add_interaction_seconds`'s `find_for_update`, `do_update` and save for a
