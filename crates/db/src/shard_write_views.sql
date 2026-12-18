@@ -10,7 +10,7 @@ WITH columns AS (
   SELECT c.relname AS tbl, a.attnum, a.attname AS col,
          a.atttypid = 'bigint'::regtype AND
          (a.attname = 'id' OR (right(a.attname, 3) = '_id'
-           AND a.attname NOT IN ('turnitin_id', 'shard_id', 'delayed_jobs_shard_id'))) AS sharded,
+           AND a.attname NOT IN ('turnitin_id', 'shard_id', 'delayed_jobs_shard_id', 'notification_id'))) AS sharded,
          (a.atttypid IN ('text'::regtype, 'varchar'::regtype) AND a.attname IN
            ('context_code', 'effective_context_code', 'sub_context_code',
             'asset_code', 'asset_group_code', 'submission_context_code'))

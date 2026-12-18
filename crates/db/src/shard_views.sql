@@ -5,7 +5,7 @@ WITH columns AS (
   SELECT c.relname AS tbl, a.attnum, a.attname AS col,
          a.atttypid = 'bigint'::regtype AND
          (a.attname = 'id' OR (right(a.attname, 3) = '_id'
-           AND a.attname NOT IN ('turnitin_id', 'shard_id', 'delayed_jobs_shard_id'))) AS sharded
+           AND a.attname NOT IN ('turnitin_id', 'shard_id', 'delayed_jobs_shard_id', 'notification_id'))) AS sharded
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
    WHERE c.relnamespace = 'public'::regnamespace

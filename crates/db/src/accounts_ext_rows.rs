@@ -187,6 +187,8 @@ pub async fn load_notification_roles(
     .await?)
 }
 
+/// `user.enrollments...shard(user.in_region_associated_shards)`: OSS
+/// `associated_shards` is `[Shard.default]`, so only login-shard rows count.
 pub async fn user_active_or_pending_enrollment_contexts(
     pool: &PgPool,
     user_id: i64,
@@ -198,16 +200,19 @@ pub async fn user_active_or_pending_enrollment_contexts(
          FROM enrollments e \
          JOIN enrollment_states es ON es.enrollment_id = e.id \
          JOIN courses c ON c.id = e.course_id \
-         WHERE e.user_id = $1 \
+         WHERE e.user_id = $1 AND e.id < $2 \
            AND es.restricted_access = FALSE \
            AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active') \
            AND c.workflow_state <> 'deleted'",
     )
     .bind(user_id)
+    .bind(canvas_core::id::IDS_PER_SHARD)
     .fetch_all(pool)
     .await?)
 }
 
+/// `user.account_users.active.shard(user.in_region_associated_shards)`:
+/// login-shard rows only, as for enrollments above.
 pub async fn user_active_account_roles(
     pool: &PgPool,
     user_id: i64,
@@ -218,11 +223,12 @@ pub async fn user_active_account_roles(
                 au.role_id \
          FROM account_users au \
          JOIN accounts a ON a.id = au.account_id \
-         WHERE au.user_id = $1 \
+         WHERE au.user_id = $1 AND au.id < $2 \
            AND au.workflow_state <> 'deleted' \
            AND a.workflow_state = 'active'",
     )
     .bind(user_id)
+    .bind(canvas_core::id::IDS_PER_SHARD)
     .fetch_all(pool)
     .await?)
 }
@@ -505,12 +511,14 @@ pub async fn update_user_preferences_yaml(
     yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), DbError> {
+    let mut tx = crate::shards::begin_translated(pool, user_id).await?;
     sqlx::query("UPDATE users SET preferences = $2, updated_at = $3 WHERE id = $1")
         .bind(user_id)
         .bind(yaml)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -536,6 +544,8 @@ pub async fn upsert_user_preference_value(
     key: &str,
     value_yaml: &str,
 ) -> Result<(), DbError> {
+    // the user's shard, like every `UserPreferenceValue` row
+    let mut tx = crate::shards::begin_translated(pool, user_id).await?;
     let updated = sqlx::query(
         "UPDATE user_preference_values SET value = $3 \
          WHERE user_id = $1 AND key = $2 AND sub_key IS NULL",
@@ -543,7 +553,7 @@ pub async fn upsert_user_preference_value(
     .bind(user_id)
     .bind(key)
     .bind(value_yaml)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     if updated == 0 {
@@ -554,9 +564,10 @@ pub async fn upsert_user_preference_value(
         .bind(user_id)
         .bind(key)
         .bind(value_yaml)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 

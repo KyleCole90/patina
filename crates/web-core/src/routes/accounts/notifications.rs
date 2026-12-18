@@ -80,6 +80,24 @@ pub async fn notifications_for_account(
     Ok(rows)
 }
 
+/// Drops the user's closed notifications from `current`, first clearing
+/// closed ids that are no longer current from the preference.
+async fn drop_closed(ctx: &Ctx, user_id: i64, current: &mut Vec<AccountNotificationRow>) -> Result<(), Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let closed = load_closed_notification_ids(pool, user_id).await?;
+    if closed.is_empty() {
+        return Ok(());
+    }
+    let current_ids: HashSet<i64> = current.iter().map(|n| n.id).collect();
+    if closed.iter().any(|id| !current_ids.contains(id)) {
+        let kept: Vec<i64> = closed.iter().copied().filter(|id| current_ids.contains(id)).collect();
+        save_closed_notification_ids(pool, user_id, &kept, ctx.clock.now_naive()).await?;
+    }
+    let closed_set: HashSet<i64> = closed.into_iter().collect();
+    current.retain(|n| !closed_set.contains(&n.id));
+    Ok(())
+}
+
 /// `AccountNotification.for_user_and_account(user, root_account)`.
 pub async fn notifications_for_user_and_account(
     ctx: &Ctx,
@@ -126,6 +144,9 @@ pub async fn notifications_for_user_and_account(
     };
 
     if current.is_empty() {
+        if !include_near_past {
+            drop_closed(ctx, user_id, &mut current).await?;
+        }
         return Ok(current);
     }
 
@@ -221,22 +242,7 @@ pub async fn notifications_for_user_and_account(
     current = filtered;
 
     if !include_near_past {
-        let closed = load_closed_notification_ids(pool, user_id).await?;
-        if !closed.is_empty() {
-            let current_ids: HashSet<i64> = current.iter().map(|n| n.id).collect();
-            let stale = closed.iter().any(|id| !current_ids.contains(id));
-            if stale {
-                let kept: Vec<i64> = closed
-                    .iter()
-                    .copied()
-                    .filter(|id| current_ids.contains(id))
-                    .collect();
-                save_closed_notification_ids(pool, user_id, &kept, ctx.clock.now_naive())
-                    .await?;
-            }
-            let closed_set: HashSet<i64> = closed.into_iter().collect();
-            current.retain(|n| !closed_set.contains(&n.id));
-        }
+        drop_closed(ctx, user_id, &mut current).await?;
     }
 
     let now = ctx.clock.now_naive();
@@ -372,12 +378,35 @@ pub async fn load_closed_notification_ids(
         let Some(items) = ext_val.as_array() else {
             return Ok(Vec::new());
         };
-        return Ok(items.iter().filter_map(YVal::as_i64).collect());
+        return closed_ids_from_user(pool, user_id, items.iter().filter_map(YVal::as_i64)).await;
     }
     let Some(items) = val.as_array() else {
         return Ok(Vec::new());
     };
-    Ok(items.iter().filter_map(YVal::as_i64).collect())
+    closed_ids_from_user(pool, user_id, items.iter().filter_map(YVal::as_i64)).await
+}
+
+/// `User#close_announcement` stores ids relative to the user's shard
+/// (`shard.activate { closed << announcement.id }`); requests compare
+/// login-relative ids.
+async fn closed_ids_from_user(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+    ids: impl Iterator<Item = i64>,
+) -> Result<Vec<i64>, Fallback> {
+    let (login, user_shard) = closed_ids_shards(pool, user_id).await?;
+    Ok(ids
+        .map(|id| canvas_db::shards::relative_to(id, user_shard, login))
+        .collect::<Result<_, _>>()?)
+}
+
+async fn closed_ids_shards(pool: &canvas_db::PgPool, user_id: i64) -> Result<(i64, i64), Fallback> {
+    let login = canvas_db::shards::default_shard_id(pool).await?;
+    let user_shard = match canvas_core::id::GlobalId(user_id).shard() {
+        0 => login,
+        s => s,
+    };
+    Ok((login, user_shard))
 }
 
 // write-safety: drops ids of expired notifications; Rails' rerun finds them dropped
@@ -399,7 +428,12 @@ pub async fn save_closed_notification_ids(
         },
         _ => Vec::new(),
     };
-    let seq = YVal::Array(ids.iter().map(|&id| YVal::Int(id)).collect());
+    let (login, user_shard) = closed_ids_shards(pool, user_id).await?;
+    let mut stored = Vec::with_capacity(ids.len());
+    for &id in ids {
+        stored.push(YVal::Int(canvas_db::shards::relative_to(id, login, user_shard)?));
+    }
+    let seq = YVal::Array(stored);
     let pref_val = if ids.is_empty() {
         seq
     } else {

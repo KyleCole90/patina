@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
-use crate::routes::auth::crypto::random_hex;
+use crate::routes::auth::crypto::canvas_slug;
 use crate::routes::auth::{
     Outcome, account_setting_bool, eval_policy, fmt_time, fmt_time_opt, parse_local_id,
     resolve_user_id, strip_json_ext,
@@ -430,7 +430,8 @@ async fn create_action(call: Call, raw_user_id: Option<String>) -> Outcome {
         "unconfirmed"
     };
     let now = call.ctx.clock.now_naive();
-    let conf_code = random_hex(20);
+    // `set_confirmation_code`: CanvasSlug.generate(nil, email? ? 25 : 4)
+    let conf_code = canvas_slug(None, if path_type == "email" { 25 } else { 4 });
     // `consider_building_pseudonym` (before_save): an active channel saves its
     // login first and clears the flag
     let login = match build_pseudonym && workflow_state == "active" {
@@ -502,7 +503,9 @@ async fn create_action(call: Call, raw_user_id: Option<String>) -> Outcome {
             let _ = db::register_user_and_set_tz(pool, target_user_id, Some("registered"), None, now).await;
         }
     } else if saved.confirmation_sent_count <= 2 && saved.bounce_count.unwrap_or(0) == 0 {
+        // `@cc.send_confirmation!(@domain_root_account)`
         let _ = db::increment_cc_confirmation_sent_count(pool, saved.id, now).await;
+        send_confirmation(&call, target_user_id, saved.id, now).await.map_err(Fallback::after_write)?;
     }
 
     crate::routes::users::sync_new_roots(&call, target_user_id, usize::from(gained))
@@ -512,6 +515,19 @@ async fn create_action(call: Call, raw_user_id: Option<String>) -> Outcome {
         .await
         .map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(communication_channel_json(&saved, show_bounce)))
+}
+
+/// The confirmation broadcast of `send_confirmation!`, when the notification exists.
+async fn send_confirmation(call: &Call, user_id: i64, cc_id: i64, now: chrono::NaiveDateTime) -> Result<(), Fallback> {
+    use canvas_db::confirmations_store as cdb;
+    let pool = call.ctx.app.db.default_pool();
+    let (Some(user), Some(cc)) = (cdb::user(pool, user_id).await?, cdb::channel(pool, user_id, cc_id).await?) else {
+        return Ok(());
+    };
+    if let Some(msg) = crate::routes::users::confirmations::message(&call.ctx, &user, &cc).await? {
+        msg.deliver(pool, user_id, &cc, now).await?;
+    }
+    Ok(())
 }
 
 /// `CommunicationChannel#destroy` retires the channel. Its after_commit

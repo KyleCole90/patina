@@ -2082,6 +2082,8 @@ pub struct NotificationPolicyRow {
     pub frequency: String,
 }
 
+/// `communication_channel.notification_policies.to_a`: unordered, so in the
+/// table's physical order like Rails (`category_index` lists in that order).
 pub async fn list_notification_policies(
     pool: &PgPool,
     cc_id: i64,
@@ -2089,8 +2091,7 @@ pub async fn list_notification_policies(
     sqlx::query_as(
         "SELECT id, notification_id, communication_channel_id, frequency
          FROM notification_policies
-         WHERE communication_channel_id = $1
-         ORDER BY id ASC",
+         WHERE communication_channel_id = $1",
     )
     .bind(cc_id)
     .fetch_all(pool)
@@ -2106,24 +2107,35 @@ pub async fn upsert_notification_policy(
 ) -> Result<NotificationPolicyRow, sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, cc_id).await?;
     let mut __res: NotificationPolicyRow = {
-    sqlx::query_as(
+    let changed: Option<NotificationPolicyRow> = sqlx::query_as(
         "INSERT INTO notification_policies
          (communication_channel_id, notification_id, frequency, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $4)
          ON CONFLICT (communication_channel_id, notification_id)
          DO UPDATE SET frequency = EXCLUDED.frequency, updated_at = EXCLUDED.updated_at
+         WHERE notification_policies.frequency IS DISTINCT FROM EXCLUDED.frequency
          RETURNING id, notification_id, communication_channel_id, frequency",
     )
     .bind(scope.stored(cc_id)?)
-    .bind(scope.stored(notification_id)?)
+    .bind(notification_id) // Notification is unsharded
     .bind(frequency)
     .bind(now)
-    .fetch_one(&mut *scope.tx)
-    .await
-
+    .fetch_optional(&mut *scope.tx)
+    .await?;
+    // `policy.save! if policy.changed?`: an unchanged row stays where it is
+    match changed {
+        Some(row) => Ok(row),
+        None => sqlx::query_as(
+            "SELECT id, notification_id, communication_channel_id, frequency FROM notification_policies
+             WHERE communication_channel_id = $1 AND notification_id = $2",
+        )
+        .bind(scope.stored(cc_id)?)
+        .bind(notification_id)
+        .fetch_one(&mut *scope.tx)
+        .await,
+    }
     }?;
     __res.id = scope.returned(__res.id)?;
-    __res.notification_id = scope.returned_opt(__res.notification_id)?;
     __res.communication_channel_id = scope.returned(__res.communication_channel_id)?;
     scope.tx.commit().await?;
     Ok(__res)
@@ -2147,7 +2159,7 @@ pub async fn insert_notification_policy_if_missing(
          RETURNING id, notification_id, communication_channel_id, frequency",
     )
     .bind(scope.stored(cc_id)?)
-    .bind(scope.stored(notification_id)?)
+    .bind(notification_id) // Notification is unsharded
     .bind(frequency)
     .bind(now)
     .fetch_one(&mut *scope.tx)
@@ -2155,7 +2167,6 @@ pub async fn insert_notification_policy_if_missing(
 
     }?;
     __res.id = scope.returned(__res.id)?;
-    __res.notification_id = scope.returned_opt(__res.notification_id)?;
     __res.communication_channel_id = scope.returned(__res.communication_channel_id)?;
     scope.tx.commit().await?;
     Ok(__res)

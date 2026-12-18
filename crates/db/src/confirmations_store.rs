@@ -129,6 +129,40 @@ impl ConfirmMessage {
     }
 }
 
+impl ConfirmMessage {
+    /// `send_confirmation!`'s broadcast after the channel saved in its own
+    /// transaction: the message on the user's shard, its job on the channel's.
+    pub async fn deliver(&self, pool: &PgPool, user_id: i64, cc: &ConfirmChannel, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+        use crate::notify_store::{Delivery, Plan};
+        let mut plan = Plan {
+            deliveries: vec![Delivery { user_id, channel_id: cc.id, to: cc.path.clone() }],
+            ..Plan::default()
+        };
+        plan.paths.insert(cc.id, self.path_type.to_owned());
+        let root = channel_root_account(pool, user_id, &cc.path).await?;
+        crate::notify_store::write(
+            pool, &self.notification, &plan, "CommunicationChannel", cc.id, root,
+            std::slice::from_ref(&self.rendered), now,
+        ).await?;
+        Ok(())
+    }
+}
+
+/// `Message#context_root_account` for a channel: `CommunicationChannel#context`
+/// is the account of the login matching the path, else of the user's first
+/// undeleted login; the message stores that account's root.
+async fn channel_root_account(pool: &PgPool, user_id: i64, path: &str) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(NULLIF(a.root_account_id, 0), a.id) FROM pseudonyms p JOIN accounts a ON a.id = p.account_id \
+         WHERE p.user_id = $1 AND (LOWER(p.unique_id) = LOWER($2) OR p.workflow_state <> 'deleted') \
+         ORDER BY LOWER(p.unique_id) = LOWER($2) DESC, p.position, p.id LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(path)
+    .fetch_optional(pool)
+    .await
+}
+
 /// The channel save, its optional login and the message and its job.
 /// Returns whether the user gained a root account association.
 pub async fn send(

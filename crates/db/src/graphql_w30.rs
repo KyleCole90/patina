@@ -152,7 +152,7 @@ pub async fn set_course_override(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, cc_id).await?;
-    let (cc, notification, course) = (scope.stored(cc_id)?, scope.stored(notification_id)?, scope.stored(course_id)?);
+    let (cc, notification, course) = (scope.stored(cc_id)?, notification_id, scope.stored(course_id)?);
     let found: Option<(i64, Option<String>)> = sqlx::query_as(
         "SELECT id, frequency FROM notification_policy_overrides
          WHERE communication_channel_id = $1 AND notification_id = $2 AND context_id = $3 AND context_type = 'Course'
