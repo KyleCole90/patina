@@ -370,8 +370,10 @@ async fn store(env: &Env<'_>, submission_id: i64, root_account_id: i64, name: &s
         .execute(pool)
         .await?;
     } else {
-        local.store_attachment(pool, &att, bytes, now).await.map_err(|e| error(&e))?;
-        submit_homework::run_after_attachment_saved(env, &att, &local, bytes, now).await;
+        // an InstFS-hosted attachment gets no local thumbnail
+        if local.store_attachment(pool, &att, bytes, now).await.map_err(|e| error(&e))?.is_none() {
+            submit_homework::run_after_attachment_saved(env, &att, &local, bytes, now).await;
+        }
     }
     Ok(att.id)
 }

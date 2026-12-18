@@ -3156,7 +3156,8 @@ async fn save_loaded_submission(
         LoadedChange::Screenshot(attachment_id) => {
             sub.attachment_id = Some(attachment_id);
             sub.processed = Some(true);
-            &["attachment_id", "processed", "workflow_state", "grade"][..]
+            // before_save `validate_single_submission` reads `self["url"]`
+            &["attachment_id", "processed", "workflow_state", "url", "grade"][..]
         }
         LoadedChange::Sticker(sticker) => {
             sub.sticker = sticker;
