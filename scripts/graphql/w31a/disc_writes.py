@@ -94,7 +94,8 @@ CASES += [
     ("cdt-sections", d, dict(base, specificSections=str(S["section"])), TP, w),
     ("cdt-badsection", d, dict(base, specificSections="999999"), TP, w),
     ("cdt-group", d, dict(base, groupCategoryId=str(S["group_category"])), TP, w),
-    ("cdt-badgroupcat", d, dict(base, groupCategoryId="999999"), TP, w),
+    # a 500 on both; its ErrorReport row holds a Ruby backtrace, so compare the response only
+    ("cdt-badgroupcat", d, dict(base, groupCategoryId="999999"), TP),
     ("cdt-graded", d, dict(base, assignment={"courseId": C, "name": "w31 graded", "pointsPossible": 5, "gradingType": "points"}), TP, w),
     ("cdt-group-ctx", d, dict(base, contextId=str(S["group"]), contextType="Group"), SP, w),
     ("cdt-badctx", d, dict(base, contextId="999999"), TP, w),

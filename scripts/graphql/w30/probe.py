@@ -87,10 +87,23 @@ def psql(sql):
                         "-v", "ON_ERROR_STOP=1"], input=sql, text=True, check=True, stdout=subprocess.DEVNULL)
 
 
-def mask(row):
-    # random uuids, and wall-clock times after the seed that no request froze
+XLOG = re.compile(r":xlog_location: [0-9A-F]+/[0-9A-F]+")
+# random per insert: Submission#anonymous_id
+RANDOM_COLS = {"submissions": ("anonymous_id",)}
+
+
+def mask(row, table="", cols=""):
+    # random uuids, WAL positions, random columns, and wall-clock times after
+    # the seed that no request froze
+    if table in RANDOM_COLS:
+        names, vals = cols.split(", "), row.split("\t")
+        for c in RANDOM_COLS[table]:
+            if c in names and names.index(c) < len(vals):
+                vals[names.index(c)] = "<random>"
+        row = "\t".join(vals)
+    row = XLOG.sub(":xlog_location: <xlog>", UUID.sub("<uuid>", row))
     return TS.sub(lambda m: "<now>" if m.group(0)[:19] > SEED_TS and not m.group(0).startswith("2026-12-12")
-                  else m.group(0), TOKEN.sub("<token>", UUID.sub("<uuid>", row)))
+                  else m.group(0), TOKEN.sub("<token>", row))
 
 
 def first_diff(a, b, path="$"):
@@ -138,8 +151,8 @@ def body_diff(a, b):
 
 
 def db_diff(a, b):
-    a = {t: (c, sorted(map(mask, r))) for t, (c, r) in a.items()}
-    b = {t: (c, sorted(map(mask, r))) for t, (c, r) in b.items()}
+    a = {t: (c, sorted(mask(x, t, c) for x in r)) for t, (c, r) in a.items()}
+    b = {t: (c, sorted(mask(x, t, c) for x in r)) for t, (c, r) in b.items()}
     out = []
     for t in sorted(set(a) | set(b)):
         if a.get(t) != b.get(t):
