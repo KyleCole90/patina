@@ -266,21 +266,45 @@ async fn update_root_account_ids(env: &Env<'_>, user: i64) -> Result<(), JobErro
         .fetch_optional(env.pool)
         .await?
     };
+    // `associated_shards` is only the default shard in OSS Switchman: a user
+    // homed on another shard is looked up there by global id, and the ids
+    // found are made relative to the user's shard
+    const IPS: i64 = canvas_core::id::IDS_PER_SHARD;
+    let login = env.login_pool();
+    let default = canvas_db::default_shard_id(&login).await?;
+    let home = env.shard_id().filter(|&s| default != 0 && s != default);
+    let (lookup_pool, lookup_user) = match home {
+        Some(s) => (&login, s * IPS + user),
+        None => (env.pool, user),
+    };
     let roots = if let Some(root) = student_root {
         vec![root]
     } else {
         // Deleted and pending users can have no live association rows.
-        sqlx::query_scalar(
+        let found: Vec<i64> = sqlx::query_scalar(
             "SELECT account_id FROM user_account_associations WHERE user_id = $1 AND account_id = root_account_id
              UNION SELECT account_id FROM pseudonyms WHERE user_id = $1 AND ($2 OR workflow_state = 'deleted')
              UNION SELECT root_account_id FROM enrollments WHERE user_id = $1 AND ($2 OR workflow_state = 'deleted')
              UNION SELECT root_account_id FROM account_users WHERE user_id = $1 AND ($2 OR workflow_state = 'deleted')
              ORDER BY 1",
         )
-        .bind(user)
+        .bind(lookup_user)
         .bind(matches!(state.as_str(), "deleted" | "creation_pending"))
-        .fetch_all(env.pool)
-        .await?
+        .fetch_all(lookup_pool)
+        .await?;
+        match home {
+            None => found,
+            Some(s) => {
+                let mut ids: Vec<i64> = found
+                    .into_iter()
+                    .map(|a| if a < IPS { default * IPS + a } else { a })
+                    .map(|g| if g / IPS == s { g % IPS } else { g })
+                    .collect();
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            }
+        }
     };
     if old.as_ref() == Some(&roots) {
         return Ok(());

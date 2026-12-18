@@ -194,6 +194,12 @@ pub fn perform_context() -> Option<i64> {
     PERFORM_CONTEXT.try_with(|id| *id).ok()
 }
 
+/// `shard.activate { ... }` inside a job: `fut` (built on an `Env` whose
+/// pool is that shard's) sees `shard_id` as the active shard.
+pub async fn on_shard<F: Future>(login: PgPool, shard_id: i64, fut: F) -> F::Output {
+    LOGIN_POOL.scope(login, ACTIVE_SHARD.scope(Some(shard_id), fut)).await
+}
+
 pub async fn with_test_hooks<F: Future>(hooks: Arc<TestHooks>, fut: F) -> F::Output {
     TEST_HOOKS.scope(hooks, fut).await
 }

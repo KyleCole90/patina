@@ -1130,7 +1130,9 @@ pub async fn list_sis_batches(
             qb.push(" AND workflow_state = ANY(").push_bind(s.to_vec()).push(")");
         }
     }
-    qb.push(" ORDER BY created_at DESC LIMIT ").push_bind(limit).push(" OFFSET ").push_bind(offset);
+    // `order(created_at: :desc)` leaves ties in physical order; Rails
+    // returned batches created in the same second newest first
+    qb.push(" ORDER BY created_at DESC, id DESC LIMIT ").push_bind(limit).push(" OFFSET ").push_bind(offset);
     qb.build_query_as().fetch_all(pool).await
 }
 
@@ -1185,7 +1187,9 @@ pub async fn insert_sis_batch(
     user_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<SisBatchRow, sqlx::Error> {
-    sqlx::query_as(&format!(
+    // saved on the account's shard
+    let mut tx = crate::shards::begin_translated(pool, account_id).await?;
+    let row = sqlx::query_as(&format!(
         "INSERT INTO sis_batches (account_id, workflow_state, progress, data, user_id, created_at, updated_at)
          VALUES ($1, 'initializing', 0, $2, $3, $4, $4) RETURNING {SIS_BATCH_COLS}"
     ))
@@ -1193,8 +1197,10 @@ pub async fn insert_sis_batch(
     .bind(data)
     .bind(user_id)
     .bind(now)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row)
 }
 
 pub struct UpdateSisBatch<'a> {
@@ -1211,7 +1217,8 @@ pub struct UpdateSisBatch<'a> {
 }
 
 pub async fn update_sis_batch(pool: &PgPool, u: &UpdateSisBatch<'_>) -> Result<SisBatchRow, sqlx::Error> {
-    sqlx::query_as(&format!(
+    let mut tx = crate::shards::begin_translated(pool, u.id).await?;
+    let row = sqlx::query_as(&format!(
         "UPDATE sis_batches SET \
          attachment_id = $2, workflow_state = $3, options = $4, batch_mode = $5, \
          batch_mode_term_id = $6, diffing_data_set_identifier = $7, diffing_remaster = $8, \
@@ -1228,8 +1235,10 @@ pub async fn update_sis_batch(pool: &PgPool, u: &UpdateSisBatch<'_>) -> Result<S
     .bind(u.diffing_remaster)
     .bind(u.change_threshold)
     .bind(u.now)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row)
 }
 
 pub async fn account_current_sis_batch_importing(pool: &PgPool, account_id: i64) -> Result<bool, sqlx::Error> {
@@ -1251,13 +1260,14 @@ pub async fn set_account_current_sis_batch(
     batch_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut tx = crate::shards::begin_translated(pool, account_id).await?;
     sqlx::query("UPDATE accounts SET current_sis_batch_id = $2, updated_at = $3 WHERE id = $1")
         .bind(account_id)
         .bind(batch_id)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    Ok(())
+    tx.commit().await
 }
 
 pub async fn abort_sis_batch_in_tx(

@@ -501,6 +501,23 @@ impl Batch {
 
 async fn process_account(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     let account = super::bulk::record(call.args.first(), "Account")?;
+    // `account.shard.activate`: a request on another shard enqueues the job
+    // on its own shard with the account's global id
+    let current = env.current_shard_id().await?;
+    let global = canvas_db::shards::global_id(current, account);
+    let home = global.div_euclid(canvas_core::id::IDS_PER_SHARD);
+    if home != 0 && home != current {
+        let local = global.rem_euclid(canvas_core::id::IDS_PER_SHARD);
+        let login = env.login_pool();
+        let pool = canvas_db::shards::shard_pool(&login, home).await?.ok_or_else(|| JobError::not_found("Shard"))?;
+        let shard_env = Env { pool: &pool, flags: env.flags, local: env.local, now: env.now };
+        let run = process_account_on(&shard_env, call, local, Some(home));
+        return canvas_jobs::worker::on_shard(login, home, run).await;
+    }
+    process_account_on(env, call, account, call.shard_id).await
+}
+
+async fn process_account_on(env: &Env<'_>, call: &Call, account: i64, shard: Option<i64>) -> Result<(), JobError> {
     let start = env.now();
     let ctrl = env.login_pool();
     let limit = canvas_db::settings::get(&ctrl, "max_time_per_sis_batch")
@@ -522,7 +539,7 @@ async fn process_account(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
         let mut batch = Batch {
             id,
             root: account,
-            shard: call.shard_id,
+            shard,
             job: call.job_id,
             data: hash(raw.as_deref())?,
             options: hash(options.as_deref())?,
@@ -548,7 +565,7 @@ async fn process_account(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
             return Ok(());
         }
         if (env.now() - start).num_seconds() > limit {
-            return parallel::requeue(env, account, call.shard_id).await;
+            return parallel::requeue(env, account, shard).await;
         }
     }
 }

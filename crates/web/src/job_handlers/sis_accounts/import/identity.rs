@@ -370,6 +370,7 @@ async fn remove_access(
 }
 
 async fn channel(
+    env: &Env<'_>,
     tx: &mut sqlx::PgConnection,
     row: &Row<'_>,
     user: i64,
@@ -409,6 +410,12 @@ async fn channel(
     };
     row.change(tx, "CommunicationChannel", id, before.as_deref(), target, now)
         .await?;
+    // `consider_building_notification_policies` when the channel turns active
+    if target == "active" && before.as_deref() != Some("active") {
+        let notifications: Vec<(i64, Option<String>)> =
+            sqlx::query_as("SELECT id, category FROM notifications ORDER BY id").fetch_all(&env.login_pool()).await?;
+        canvas_db::registration_rows::build_policies_from(&mut *tx, id, &notifications, false, now).await?;
+    }
     sqlx::query("UPDATE pseudonyms SET sis_communication_channel_id=$2,communication_channel_id=$2 WHERE id=$1")
         .bind(login)
         .bind(id)
@@ -711,7 +718,7 @@ pub(super) async fn user(env: &Env<'_>, row: &Row<'_>) -> Result<bool, JobError>
     row.change(&mut tx, "Pseudonym", id, previous, target, now).await?;
     if let Some(path) = row.optional("email") {
         if canvas_web_core::routes::users::email_address_valid(path) {
-            channel(&mut tx, row, user, id, path, target, now).await?;
+            channel(env, &mut tx, row, user, id, path, target, now).await?;
         } else {
             row.csv_warning(
                 env,

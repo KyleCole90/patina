@@ -454,6 +454,20 @@ pub(crate) async fn build_channel_policies(
     notifications_disabled: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let notifications: Vec<(i64, Option<String>)> =
+        sqlx::query_as("SELECT id, category FROM notifications ORDER BY id").fetch_all(&mut *tx).await?;
+    build_policies_from(tx, cc_id, &notifications, notifications_disabled, now).await
+}
+
+/// The same with the notifications given: `Notification` is unsharded, so
+/// a channel on another shard takes the default shard's list.
+pub async fn build_policies_from(
+    tx: &mut sqlx::PgConnection,
+    cc_id: i64,
+    notifications: &[(i64, Option<String>)],
+    notifications_disabled: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     let has_policies: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM notification_policies WHERE communication_channel_id = $1)")
             .bind(cc_id)
@@ -462,14 +476,12 @@ pub(crate) async fn build_channel_policies(
     if has_policies {
         return Ok(());
     }
-    let notifications: Vec<(i64, Option<String>)> =
-        sqlx::query_as("SELECT id, category FROM notifications").fetch_all(&mut *tx).await?;
     for (id, category) in notifications {
         sqlx::query(
             "INSERT INTO notification_policies (notification_id, communication_channel_id, frequency, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $4) ON CONFLICT DO NOTHING",
         )
-        .bind(id)
+        .bind(*id)
         .bind(cc_id)
         .bind(if notifications_disabled { "never" } else { crate::notify_store::default_frequency(category.as_deref().unwrap_or("")) })
         .bind(now)

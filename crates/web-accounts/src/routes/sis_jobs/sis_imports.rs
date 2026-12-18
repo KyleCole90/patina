@@ -463,13 +463,21 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
             let display_name = file_store::truncate_filename(&payload.raw_filename, 255);
             let uuid = file_store::generate_uuid();
             let md5 = file_store::md5_hex(&payload.bytes);
-            let ns = format!("account_{}", account.id);
+            // `Attachment.current_root_account` (the domain's) gives the root
+            // account and namespace; `file_namespace` is global off the birth shard
+            let domain_root = call.ctx.domain_root_account.id;
+            let ns = if canvas_core::id::GlobalId(account.id).shard() == 0 {
+                format!("account_{domain_root}")
+            } else {
+                let login = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
+                format!("account_{}", canvas_db::shards::global_id(login, domain_root))
+            };
             let att = fdb::insert_attachment(
                 pool,
                 &NewAttachment {
                     context_type: "SisBatch",
                     context_id: batch.id,
-                    root_account_id: account.id,
+                    root_account_id: domain_root,
                     folder_id: None,
                     user_id: None,
                     filename: &sanitized,
