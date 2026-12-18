@@ -2943,21 +2943,35 @@ pub async fn upsert_conversation_stream_item(
     let mut scope = crate::shards::WriteScope::for_parent(pool, conversation_id).await?;
     let local_yaml = scope.localize_yaml_ids(data_yaml);
     let (ct, cid) = context.map_or((None, None), |(t, i)| (Some(t), Some(i)));
-    let raw_stream_item_id: i64 = sqlx::query_scalar(
-        "INSERT INTO stream_items \
-         (asset_type, asset_id, context_type, context_id, data, created_at, updated_at) \
-         VALUES ('Conversation', $1, $2, $3, $4, $5, $5) \
-         ON CONFLICT (asset_type, asset_id) \
-         DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at \
-         RETURNING id",
+    // `generate_or_update` regenerates an existing item before inserting, so
+    // an update does not take a value from the id sequence.
+    let updated: Option<i64> = sqlx::query_scalar(
+        "UPDATE stream_items SET data = $2, updated_at = $3 \
+         WHERE asset_type = 'Conversation' AND asset_id = $1 RETURNING id",
     )
     .bind(scope.stored(conversation_id)?)
-    .bind(ct)
-    .bind(scope.stored_opt(cid)?)
     .bind(&local_yaml)
     .bind(now)
-    .fetch_one(&mut *scope.tx)
+    .fetch_optional(&mut *scope.tx)
     .await?;
+    let raw_stream_item_id: i64 = match updated {
+        Some(id) => id,
+        None => sqlx::query_scalar(
+            "INSERT INTO stream_items \
+             (asset_type, asset_id, context_type, context_id, data, created_at, updated_at) \
+             VALUES ('Conversation', $1, $2, $3, $4, $5, $5) \
+             ON CONFLICT (asset_type, asset_id) \
+             DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at \
+             RETURNING id",
+        )
+        .bind(scope.stored(conversation_id)?)
+        .bind(ct)
+        .bind(scope.stored_opt(cid)?)
+        .bind(&local_yaml)
+        .bind(now)
+        .fetch_one(&mut *scope.tx)
+        .await?,
+    };
     let stream_item_id = scope.returned(raw_stream_item_id)?;
     scope.tx.commit().await?;
 

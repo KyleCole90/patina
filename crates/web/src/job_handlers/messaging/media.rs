@@ -13,6 +13,16 @@ use canvas_web_files::routes::files::{convert_srt_to_wvtt, looks_like_ttml};
 use chrono::TimeDelta;
 
 pub(super) async fn client(env: &Env<'_>) -> Result<Client, JobError> {
+    let mut client = sessionless_client(env).await?;
+    client
+        .start_session(SessionType::Admin, None)
+        .await
+        .map_err(job_error)?;
+    Ok(client)
+}
+
+/// `CanvasKaltura::ClientV3.new` before `startSession`.
+pub(super) async fn sessionless_client(env: &Env<'_>) -> Result<Client, JobError> {
     let cfg = kaltura_config(env.pool)
         .await
         .map_err(job_error)?
@@ -22,12 +32,7 @@ pub(super) async fn client(env: &Env<'_>) -> Result<Client, JobError> {
         .await
         .map_err(job_error)?;
     let ctx = Ctx::for_service(app, Clock::Frozen(env.now().and_utc()), root);
-    let mut client = Client::new(&ctx, &cfg).map_err(job_error)?;
-    client
-        .start_session(SessionType::Admin, None)
-        .await
-        .map_err(job_error)?;
-    Ok(client)
+    Client::new(&ctx, &cfg).map_err(job_error)
 }
 
 pub(super) async fn update_title(env: &Env<'_>, id: i64) -> Result<(), JobError> {

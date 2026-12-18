@@ -379,10 +379,7 @@ async fn attempt(
             targets = vec![json!({"recipient":to,"access_token":token})];
             m.body.clone().unwrap_or_default()
         }
-        "email" => {
-            let default_shard = canvas_db::shards::default_shard_id(&env.login_pool()).await?;
-            render_mail(ctx, m, gid, default_shard, to)?
-        }
+        "email" => render_mail(ctx, m, gid, to)?,
         _ => return Ok(Outcome::Sending),
     };
     if *service {
@@ -433,7 +430,6 @@ fn render_mail(
     ctx: &Ctx,
     m: &Message,
     gid: i64,
-    default_shard: i64,
     to: &str,
 ) -> Result<String, JobError> {
     for value in [
@@ -450,12 +446,9 @@ fn render_mail(
             return Err(JobError::new("Invalid line break in message header"));
         }
     }
-    let id = GlobalId(gid);
-    let short = if id.shard() == 0 || id.shard() == default_shard {
-        id.local().to_string()
-    } else {
-        format!("{}~{}", id.shard(), id.local())
-    };
+    // `Shard.short_id_for(message.global_id)`: "S~L" on any real shard,
+    // the default one included.
+    let short = GlobalId(gid).to_param();
     let reply = mail::StoredReply {
         id: m.id,
         short_id: &short,

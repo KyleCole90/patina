@@ -510,7 +510,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                     if class != "User" {
                         return Err(JobError::new("Expected User"));
                     }
-                    return resend(&ctx, &course, *sender)
+                    return resend(&ctx, &course, *sender, env.now())
                         .await
                         .map_err(|e| JobError::new(e.0));
                 }
@@ -537,6 +537,7 @@ async fn resend(
     ctx: &canvas_web_core::ctx::Ctx,
     course: &db::CourseFull,
     sender: i64,
+    now: chrono::NaiveDateTime,
 ) -> Result<(), canvas_web_core::api::Fallback> {
     use canvas_policy::{
         enrollment_facts::GroupScope,
@@ -590,6 +591,9 @@ async fn resend(
             effective: "invited",
             re_send: true,
         };
+        // `re_send_confirmation!` saves the unchanged enrollment, so its
+        // after_save `recalculate_enrollment_state` still runs.
+        current_state::ensure_current(pool, id, now).await?;
         broadcast.plan(ctx, &save).await?;
         broadcast.send(ctx, id).await?;
     }

@@ -4,7 +4,7 @@ use super::{
 };
 use canvas_db::media_objects_rows::{self as store, MediaObjectRow};
 use canvas_jobs::ruby::Sender;
-use canvas_web_core::routes::files::kaltura;
+use canvas_web_core::routes::files::kaltura::{self, SessionType};
 use canvas_web_files::routes::files::{convert_srt_to_wvtt, is_valid_locale, looks_like_ttml};
 use chrono::TimeDelta;
 
@@ -65,7 +65,8 @@ pub(super) async fn request(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     let mo = store::find_media_object_by_id(env.pool, id)
         .await?
         .ok_or_else(|| JobError::not_found("MediaObject"))?;
-    let mut client = media::client(env).await?;
+    // `media_sources` starts its own session, as Rails' does.
+    let mut client = media::sessionless_client(env).await?;
     if client
         .media_sources(Some(&mo.media_id))
         .await
@@ -126,7 +127,8 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         [R::Int(a @ 1..)] => *a,
         _ => return Err(JobError::new("invalid caption attempt")),
     };
-    let client = media::client(env).await?;
+    // Rails' `kaltura_client` starts a new session on every call.
+    let mut client = media::client(env).await?;
     let mut fields = ivars.clone();
     let next = match call.method.as_str() {
         POLL => client
@@ -182,6 +184,10 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
                 .map(kaltura::node_to_hash)
                 .unwrap_or_default();
             if kaltura::get(&node, "status") == Some("2") {
+                client
+                    .start_session(SessionType::Admin, None)
+                    .await
+                    .map_err(job_error)?;
                 let content = client
                     .caption_asset_contents(caption)
                     .await

@@ -442,7 +442,8 @@ pub async fn suppressed(
 }
 
 /// `Message#outgoing_email_default_name_for_messages`: the root account's
-/// `outgoing_email_default_name` setting, defaulting to `"Instructure Canvas"`.
+/// `outgoing_email_default_name` setting, else `HostUrl.outgoing_email_default_name`
+/// (`outgoing_mail.yml`'s `default_name`, else `"Instructure Canvas"`).
 pub async fn outgoing_email_default_name(
     pool: &canvas_db::PgPool,
     root_account_id: i64,
@@ -454,7 +455,11 @@ pub async fn outgoing_email_default_name(
             return Ok(name.to_string());
         }
     }
-    Ok("Instructure Canvas".to_string())
+    Ok(crate::api::outgoing_mail::config()
+        .default_name
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Instructure Canvas".to_string()))
 }
 
 /// ActiveSupport's `Array#to_sentence` in English.

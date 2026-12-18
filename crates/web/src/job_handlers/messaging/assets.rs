@@ -3,7 +3,7 @@ use canvas_db::{
     assignment_versions as attrs, graphql_wave7 as stream, submission_callbacks,
     submissions_grading,
 };
-use canvas_web_core::routes::{calendar::tz::CalTz, graphql};
+use canvas_web_core::routes::graphql;
 
 type Attributes = Vec<(String, Y)>;
 
@@ -359,7 +359,8 @@ pub(super) async fn delete(
                         env.pool,
                         *id,
                         &short,
-                        graphql::StreamTimes::Fresh(&CalTz::utc()),
+                        // The job loads the topic from the database.
+                        graphql::StreamTimes::Loaded,
                         env.now(),
                     )
                     .await?;

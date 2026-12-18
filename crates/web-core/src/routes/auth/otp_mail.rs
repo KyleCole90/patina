@@ -399,9 +399,10 @@ async fn transaction<S: AsyncRead + AsyncWrite + Unpin>(
     command(io, &format!("MAIL FROM:<{from}>"), b"2").await?;
     command(io, &format!("RCPT TO:<{to}>"), b"2").await?;
     command(io, "DATA", b"3").await?;
-    // `Net::SMTP#data`'s dot-stuffing, then the terminating line
+    // `Net::SMTP#data`'s dot-stuffing, a CRLF only if the message lacks
+    // one, then the terminating line
     let mut data = String::new();
-    for line in message.split("\r\n") {
+    for line in message.strip_suffix("\r\n").unwrap_or(message).split("\r\n") {
         if line.starts_with('.') {
             data.push('.');
         }

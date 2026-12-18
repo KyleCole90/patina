@@ -4,7 +4,6 @@ use canvas_db::{
 };
 use canvas_policy::{coursework_facts::CourseworkScope, files_facts::FilesScope, ids::UserId};
 use canvas_web_core::routes::{
-    calendar::tz::CalTz,
     discussions::{self, DiscPerm, ResolvedContext, topic_stream},
     graphql::StreamTimes,
 };
@@ -89,7 +88,8 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         topic_id,
         &users,
         env.now(),
-        StreamTimes::Fresh(&CalTz::utc()),
+        // The job loads the topic from the database.
+        StreamTimes::Loaded,
         None,
     )
     .await

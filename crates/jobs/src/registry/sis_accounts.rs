@@ -285,12 +285,16 @@ async fn update_root_account_ids(env: &Env<'_>, user: i64) -> Result<(), JobErro
     if old.as_ref() == Some(&roots) {
         return Ok(());
     }
-    sqlx::query("UPDATE users SET root_account_ids = $2, updated_at = $3 WHERE id = $1")
-        .bind(user)
-        .bind(&roots)
-        .bind(env.now())
-        .execute(env.pool)
-        .await?;
+    // `fake_student?` read `preferences`, whose reader stores `{}` when nil,
+    // so `save!` writes it along with the ids.
+    sqlx::query(
+        "UPDATE users SET root_account_ids = $2, updated_at = $3, preferences = COALESCE(preferences, E'--- {}\\n') WHERE id = $1",
+    )
+    .bind(user)
+    .bind(&roots)
+    .bind(env.now())
+    .execute(env.pool)
+    .await?;
     sqlx::query("UPDATE communication_channels SET root_account_ids = $2 WHERE user_id = $1")
         .bind(user)
         .bind(&roots)
