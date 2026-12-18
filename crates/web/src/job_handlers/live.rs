@@ -88,25 +88,38 @@ pub(super) async fn kinesis(env: &Env<'_>) -> Result<Option<Kinesis>, JobError> 
             }
         }
         _ if env.local && config["custom_aws_credentials"] != true => return Ok(None),
-        _ => Creds::from_env().ok_or_else(|| JobError::new("Missing Kinesis credentials"))?,
+        _ => match Creds::from_env() {
+            Some(creds) => creds,
+            None => {
+                // aws-sdk resolves credentials on the first request, which
+                // runs on LiveEvents' async thread: the error is only logged.
+                tracing::error!("Exception making LiveEvents async call: unable to sign request without credentials set");
+                return Ok(None);
+            }
+        },
     };
     Ok(Some(Kinesis { stream: stream.to_owned(), region: region.to_owned(), endpoint, credentials }))
 }
 
 /// `Delayed::Job#live_events_context`: the running job and `Account.default`.
 pub(super) async fn job_context(env: &Env<'_>, call: &Call) -> Result<Map<String, Value>, JobError> {
-    let account = canvas_db::accounts::special(env.pool, "default")
+    // Built in the worker's `around(:perform)`, before `job.current_shard`
+    // is activated: the job row's global id is on the jobs (default) shard,
+    // and `Account.default` lives on `Shard.birth`.
+    let login = env.login_pool();
+    let account = canvas_db::accounts::special(&login, "default")
         .await?
         .ok_or_else(|| JobError::not_found("Default account"))?;
     let (uuid, guid): (Option<String>, Option<String>) =
         sqlx::query_as("SELECT uuid,lti_guid FROM accounts WHERE id=$1")
             .bind(account.id)
-            .fetch_one(env.pool)
+            .fetch_one(&login)
             .await?;
-    let base = env.current_shard_id().await? * canvas_core::id::IDS_PER_SHARD;
+    let shard = canvas_db::default_shard_id(&login).await?;
+    let global = |id| canvas_db::shards::global_id(shard, id).to_string();
     let Value::Object(context) = json!({
-        "job_id":(base+call.job_id).to_string(),"job_tag":call.tag,"producer":"canvas",
-        "root_account_id":(base+account.id).to_string(),"root_account_uuid":uuid,"root_account_lti_guid":guid,
+        "job_id":global(call.job_id),"job_tag":call.tag,"producer":"canvas",
+        "root_account_id":global(account.id),"root_account_uuid":uuid,"root_account_lti_guid":guid,
     }) else {
         unreachable!()
     };
@@ -168,12 +181,31 @@ pub(super) fn stringify_ids(value: &mut Value) {
 const RECORD_SIZE_LIMIT: usize = 1_000_000;
 const BATCH_BYTES: usize = 5_000_000;
 const BATCH_RECORDS: usize = 500;
+const RETRY_LIMIT: u32 = 3;
+/// aws-sdk-core's legacy retry mode: 3 retries, `2**n * 0.3s` apart.
+const SDK_RETRIES: u32 = 3;
+
+struct Pending {
+    data: String,
+    key: String,
+    size: usize,
+    event: String,
+    retries: u32,
+}
+
+/// Why a `PutRecords` call raised after the SDK's own retries.
+enum SendError {
+    Network(String),
+    Service(u16, String),
+}
 
 impl Kinesis {
-    /// `PutRecords` in batches, dropping records over the Kinesis size limit.
+    /// `LiveEvents::Client#post_event` for each event, then the
+    /// `AsyncWorker` thread's sends. Rails posts from that thread, so a
+    /// Kinesis failure never fails the job: it is logged and the records are
+    /// retried or dropped as `AsyncWorker#process_results` does.
     pub(super) async fn put(&self, env: &Env<'_>, events: Vec<Value>) -> Result<(), JobError> {
-        let mut batch: Vec<Value> = vec![];
-        let mut bytes = 0;
+        let mut queue = std::collections::VecDeque::new();
         for event in events {
             let data = event.to_string();
             let mut random = [0; 4];
@@ -184,18 +216,74 @@ impl Kinesis {
                 tracing::error!("Record size greater than {RECORD_SIZE_LIMIT}");
                 continue;
             }
-            if batch.len() == BATCH_RECORDS || bytes + size > BATCH_BYTES {
-                self.send(env, std::mem::take(&mut batch)).await?;
-                bytes = 0;
-            }
-            bytes += size;
-            batch.push(json!({"Data":STANDARD.encode(data),"PartitionKey":key}));
+            let name = event["attributes"]["event_name"].as_str().unwrap_or("event_name_not_found").to_string();
+            queue.push_back(Pending { data, key, size, event: name, retries: 0 });
         }
-        if batch.is_empty() { Ok(()) } else { self.send(env, batch).await }
+        while !queue.is_empty() {
+            let mut batch = vec![];
+            let mut bytes = 0;
+            while let Some(next) = queue.front() {
+                if batch.len() == BATCH_RECORDS || (!batch.is_empty() && bytes + next.size > BATCH_BYTES) {
+                    break;
+                }
+                bytes += next.size;
+                batch.push(queue.pop_front().unwrap());
+            }
+            let results = match self.send(env, &batch).await {
+                Ok(results) => results,
+                Err(SendError::Network(e) | SendError::Service(_, e)) => {
+                    tracing::error!("Exception making LiveEvents async call: {e}");
+                    continue;
+                }
+            };
+            for (mut record, result) in batch.into_iter().zip(results) {
+                let Some(code) = result["ErrorCode"].as_str().filter(|c| !c.is_empty()) else { continue };
+                // `next unless @retry_throttled_events`: Canvas sets it to
+                // `Setting.get(..., true) == true`, and Setting.get returns a
+                // String, so throttled records are always dropped.
+                if code == "ProvisionedThroughputExceededException" {
+                    continue;
+                }
+                record.retries += 1;
+                if record.retries <= RETRY_LIMIT {
+                    queue.push_back(record);
+                } else {
+                    tracing::error!(
+                        "Error posting event {} with partition key {}. Error Code: {code} | Error Message: This record has failed too many times an will no longer be retried. {}",
+                        record.event,
+                        record.key,
+                        result["ErrorMessage"].as_str().unwrap_or_default()
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
-    async fn send(&self, env: &Env<'_>, records: Vec<Value>) -> Result<(), JobError> {
+    /// One `PutRecords` call with the SDK's retries; returns its per-record results.
+    async fn send(&self, env: &Env<'_>, batch: &[Pending]) -> Result<Vec<Value>, SendError> {
+        let records: Vec<Value> =
+            batch.iter().map(|r| json!({"Data":STANDARD.encode(&r.data),"PartitionKey":r.key})).collect();
         let payload = json!({"StreamName":self.stream,"Records":records}).to_string();
+        let mut attempt = 0;
+        loop {
+            let error = match self.request(env, &payload).await {
+                Ok(results) => return Ok(results),
+                Err(e) => e,
+            };
+            let retryable = match &error {
+                SendError::Network(_) => true,
+                SendError::Service(status, _) => *status >= 500 || *status == 429,
+            };
+            if !retryable || attempt == SDK_RETRIES {
+                return Err(error);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300 << attempt)).await;
+            attempt += 1;
+        }
+    }
+
+    async fn request(&self, env: &Env<'_>, payload: &str) -> Result<Vec<Value>, SendError> {
         let headers = aws_sigv4::sign_post(
             &self.credentials,
             "kinesis",
@@ -211,16 +299,13 @@ impl Kinesis {
         let headers: Vec<_> = headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let response = canvas_http::service_request("POST", &self.endpoint, &headers, payload.as_bytes())
             .await
-            .map_err(|_| JobError::new("Kinesis request failed"))?;
+            .map_err(|e| SendError::Network(format!("{e:?}")))?;
+        let result: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
         if response.status != 200 {
-            return Err(JobError::new(format!("Kinesis HTTP {}", response.status)));
+            let message = result["message"].as_str().or(result["Message"].as_str()).unwrap_or_default();
+            return Err(SendError::Service(response.status, message.to_string()));
         }
-        let result: Value =
-            serde_json::from_slice(&response.body).map_err(|_| JobError::new("Invalid Kinesis response"))?;
-        if result["FailedRecordCount"].as_i64().unwrap_or(0) > 0 {
-            return Err(JobError::new("Kinesis record rejected"));
-        }
-        Ok(())
+        Ok(result["Records"].as_array().cloned().unwrap_or_default())
     }
 }
 
