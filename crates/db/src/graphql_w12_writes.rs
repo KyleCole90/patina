@@ -662,7 +662,7 @@ pub struct TopicUpdate<'a> {
 /// The `discussion_topic.save!` row write of `Mutations::UpdateDiscussionTopic`,
 /// plus `touch_context` (a `Course` or `Group`).
 pub async fn update_topic(pool: &PgPool, u: &TopicUpdate<'_>, context_type: &str, context_id: i64) -> Result<(), Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::shards::begin_translated(pool, u.id).await?;
     sqlx::query(
         "UPDATE discussion_topics SET title = $2, message = $3, discussion_type = $4, \
            require_initial_post = $5, allow_rating = $6, only_graders_can_rate = $7, \
