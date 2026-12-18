@@ -1,0 +1,15 @@
+# w31-jobs-gates
+
+Rails-vs-Rust jobs gate on slot 16, used by wave 31 (report:
+`rust/docs/groups/w31-jobs-gates.md`).
+
+To run it, copy this directory to a scratch dir and set `W` in
+`gate.py` and `D` in `infra.sh` to that dir. Set `REPO` in `gate.py`
+to the checkout that the Rails container mounts. Then run:
+
+    ./infra.sh                 # pg, redis, fakes, smtp on an --internal net
+    RUST_BIN=... ./gate.py     # all cases, or name some
+    ./infra.sh down
+
+`tags.py` lists every tag in the Rust job registry
+(`crates/jobs/src/registry`, web handlers, migrate, services).

@@ -4,17 +4,18 @@ d=$(cd "$(dirname "$0")" && pwd)
 root=/home/kyle/dev/canvas-lms
 cd "$root"
 
-export SLOT=3 SLOTS=3
-export CANVAS_TEST_SERVER_NAME=canvas-test-server-3
-export CANVAS_RUST_SERVER_NAME=canvas-rust-test-server-3
-export CANVAS_RUST_UPSTREAM=http://canvas-test-server-3:3000
+SLOT=${SLOT:-3}
+export SLOT SLOTS=$SLOT
+export CANVAS_TEST_SERVER_NAME=canvas-test-server-$SLOT
+export CANVAS_RUST_SERVER_NAME=canvas-rust-test-server-$SLOT
+export CANVAS_RUST_UPSTREAM=http://canvas-test-server-$SLOT:3000
 export CANVAS_RUST_BIN=${CANVAS_RUST_BIN:-/scratch/cargo/w29-jobs-copyworker/x86_64-unknown-linux-musl/gate/canvas-server}
-export CANVAS_RUST_SERVER_ARGS="-e PARALLEL_INDEX=4 -e CANVAS_DATABASE_TEST=canvas_test_3 -e USE_OPTIMIZED_JS=true -v $root/rust/config/file_store.yml:/usr/src/app/config/file_store.yml:ro -v $d/outgoing_mail.yml:/usr/src/app/config/outgoing_mail.yml:ro"
+export CANVAS_RUST_SERVER_ARGS="-e PARALLEL_INDEX=$((SLOT + 1)) -e CANVAS_DATABASE_TEST=canvas_test_$SLOT -e USE_OPTIMIZED_JS=true -v $root/rust/config/file_store.yml:/usr/src/app/config/file_store.yml:ro -v $d/outgoing_mail.yml:/usr/src/app/config/outgoing_mail.yml:ro"
 export CANVAS_TEST_SERVER_ARGS="$CANVAS_RUST_SERVER_ARGS -v /usr/src/app/log"
 
-NET=w29-copyworker-fakes-3
-FAKE=w29-copyworker-http-3
-SMTP=w29-copyworker-smtp-3
+NET=w29-copyworker-fakes-$SLOT
+FAKE=w29-copyworker-http-$SLOT
+SMTP=w29-copyworker-smtp-$SLOT
 MAIL_DIR=${MAIL_DIR:-/scratch/wave29/tail-fixes/mail}
 
 cleanup() {
@@ -49,4 +50,4 @@ docker network connect "$NET" "$CANVAS_RUST_SERVER_NAME"
 ip() { docker inspect -f '{{(index .NetworkSettings.Networks "canvas-lms_default").IPAddress}}' "$1"; }
 RUST_IP=$(ip "$CANVAS_RUST_SERVER_NAME")
 
-python3 -B "$d/gate1.py" canvas_test_3 4 "$CANVAS_TEST_SERVER_NAME" "http://${RUST_IP}:3000" "$root/tmp/files/test4" "$MAIL_DIR"
+python3 -B "$d/gate1.py" canvas_test_$SLOT $((SLOT + 1)) "$CANVAS_TEST_SERVER_NAME" "http://${RUST_IP}:3000" "$root/tmp/files/test$((SLOT + 1))" "$MAIL_DIR"

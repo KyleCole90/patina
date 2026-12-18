@@ -1,0 +1,7 @@
+# Gate-only mail config: both servers send to the loopback SMTP fake.
+test:
+  address: smtp.fake.test
+  port: 1025
+  domain: canvas.test
+  outgoing_address: canvas@canvas.test
+  default_name: Canvas Gate

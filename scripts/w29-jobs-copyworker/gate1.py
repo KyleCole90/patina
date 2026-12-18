@@ -137,9 +137,13 @@ def collect_mail():
 
 def run_rails_job(_job_id):
     rb = f"""
-require "delayed/testing"
+# The production worker loop (Delayed::Worker#run): configure_for_job sets
+# Delayed::Worker.current_job, which Canvas::Errors.capture reads.
 Timecop.freeze(Time.iso8601("{FROZEN_ISO}")) do
-  Delayed::Testing.drain
+  worker = Delayed::Worker.new
+  while (job = Delayed::Job.get_and_lock_next_available("spec run_jobs", Delayed::Settings.queue, 0, Delayed::MAX_PRIORITY))
+    worker.send(:configure_for_job, job) {{ worker.perform(job) }}
+  end
 end
 """
     proc = subprocess.run(
@@ -199,15 +203,15 @@ def normalize_table(table, cols_str, rows):
                 if row.get(k) and row[k] != r"\N":
                     row[k] = row[k].split(".")[0]
         elif table == "error_reports":
-            # inst-jobs' error callback reports every failed job with the
-            # BackgroundJob context; the Rust worker has no such hook yet
-            # (rust/docs/groups/w29-tail-fixes.md), so those rows are skipped.
-            if "process_type: BackgroundJob" in row.get("data", ""):
-                continue
+            # inst-jobs' before(:error) report (BackgroundJob context) is
+            # compared too; only the worker's host and pid vary.
             row["id"] = "<ID>"
             row["backtrace"] = "<BACKTRACE>"
-            if row.get("category") == "Services::SubmitHomeworkService::EmailWorker":
-                row["data"] = re.sub(r"(hostname|pid): [^\\\n]*", r"\1: <X>", row["data"])
+            if "process_type: BackgroundJob" in row.get("data", ""):
+                row["data"] = re.sub(r"(hostname|pid|session_id): [^\\\n]*", r"\1: <X>", row["data"])
+                row["data"] = re.sub(r"(worker_name: )[^\\\n]*", r"\1<X>", row["data"])
+            elif row.get("category") == "Services::SubmitHomeworkService::EmailWorker":
+                row["data"] = re.sub(r"(hostname|pid|session_id): [^\\\n]*", r"\1: <X>", row["data"])
             else:
                 row["data"] = "<DATA>"
             for k in ("created_at", "updated_at"):
@@ -325,8 +329,10 @@ def main():
                 diffs.append(f"    unmatched:\n{extra.decode(errors='replace')}")
         elif rails_mail:
             print(f"  {case}: {len(rails_mail)} identical email(s)")
+        reports = [r for r in gate_db.tables(rails_snap).get("error_reports", ("", []))[1]]
+        jobs = sum("process_type: BackgroundJob" in r for r in reports)
         if not diffs and res.get("ran", 0) >= 1:
-            print(f"PASS {case} (ran={res.get('ran')})")
+            print(f"PASS {case} (ran={res.get('ran')}, error_reports={len(reports)}, BackgroundJob={jobs})")
             passed += 1
         else:
             print(f"FAIL {case} (ran={res.get('ran')})")
