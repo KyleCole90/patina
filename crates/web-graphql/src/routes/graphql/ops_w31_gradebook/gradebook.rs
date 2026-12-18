@@ -17,7 +17,7 @@ use canvas_policy::ids::{CourseId, UserId};
 use serde_json::{Map, Value, json};
 
 use super::super::helpers::{
-    DEFAULT_MAX_PAGE_SIZE, DEFAULT_PAGE_SIZE, invalid_input_error, iso8601, opt_iso8601,
+    DEFAULT_MAX_PAGE_SIZE, DEFAULT_PAGE_SIZE, EnrollmentVisibility, VisibilityLevel, invalid_input_error, iso8601, opt_iso8601,
     paginate_connection, relay_id_invalid_input, root_id_arg, var_id, var_str,
 };
 use super::super::ops_grading::{ALLOWED_GRADING_TYPES, course_feature_enabled, filter_submission_types, json_f64};
@@ -224,16 +224,15 @@ pub(super) async fn gradebook(req: &GqlRequest) -> Outcome {
         if body.get("errors").is_some() || body["data"]["course"].is_null() {
             return answer(req, body["data"].clone(), body.get("errors").cloned());
         }
-        let mut value = body["data"]["course"][field].clone();
-        if field == "submissionsConnection" {
-            rails_order(req, course.id, &mut value).await?;
+        data.insert(field.into(), body["data"]["course"][field].clone());
+    }
+    rails_orders(req, &course, &facts, &mut data).await?;
+    for (field, value) in data.iter_mut() {
+        match field.as_str() {
+            "rootOutcomeGroup" => truncate_nodes(&mut value["outcomes"]),
+            "__typename" => {}
+            _ => truncate_nodes(value),
         }
-        if field == "rootOutcomeGroup" {
-            truncate_nodes(&mut value["outcomes"]);
-        } else {
-            truncate_nodes(&mut value);
-        }
-        data.insert(field.into(), value);
     }
     let listing = Listing { period: Period::All, submission_types: None, apply_overrides: true, first: None, after: None };
     if let Some(Value::Array(groups)) = data.get_mut("assignmentGroupsConnection").and_then(|c| c.get_mut("nodes")) {
@@ -248,22 +247,65 @@ pub(super) async fn gradebook(req: &GqlRequest) -> Outcome {
     answer(req, json!({"course": data}), None)
 }
 
-/// Submission `nodes` in the order Rails' unordered `submissions_connection`
-/// SQL reads them.
-async fn rails_order(req: &GqlRequest, course_id: i64, conn: &mut Value) -> Result<(), Fallback> {
-    let Some(Value::Array(nodes)) = conn.get_mut("nodes") else { return Ok(()) };
-    let mut users: Vec<i64> = nodes.iter().filter_map(|n| n["userId"].as_str()?.parse().ok()).collect();
-    if users.is_empty() {
-        return Ok(());
-    }
-    users.sort_unstable();
-    users.dedup();
+/// The enrollment and submission `nodes` in the order Rails' unordered
+/// reads return them: the plan decides it, so ask with Rails' own SQL.
+async fn rails_orders(req: &GqlRequest, course: &CourseRow, facts: &Facts, data: &mut Map<String, Value>) -> Result<(), Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let env = flag_env(&req.call).await?;
-    let include_pr = course_feature_enabled(&env, course_id, "peer_review_allocation_and_grading").await?;
-    let order = ggdb::rails_order_submission_ids(pool, course_id, &users, include_pr, 0).await.map_err(db_err)?;
-    let rank: HashMap<String, usize> = order.iter().enumerate().map(|(i, id)| (id.to_string(), i)).collect();
-    nodes.sort_by_key(|n| n["id"].as_str().and_then(|id| rank.get(id)).copied().unwrap_or(usize::MAX));
+    let now = req.call.ctx.clock.now_naive();
+    let me = Some(UserId(req.user_id));
+    let (read_roster, admin, staff) = PolicyFlags::new(&req.call.ctx.app.flags)
+        .settle(&env, |f| {
+            let p = Policy::new(facts, f, now);
+            let c = facts.courses.get(&CourseId(course.id));
+            let any = |rights: &[&str]| c.is_some_and(|c| rights.iter().any(|r| p.grants(c, me, r)));
+            (
+                any(&["read_roster"]),
+                any(&["read_as_admin", "view_all_grades", "manage_grades", "manage_students", "allow_course_admin_actions"]),
+                any(&["manage_grades", "view_all_grades"]),
+            )
+        })
+        .await
+        .map_err(db_err)?;
+    if let Some(Value::Array(nodes)) = data.get_mut("enrollmentsConnection").and_then(|c| c.get_mut("nodes")) {
+        let vis = EnrollmentVisibility::load(pool, course.id, req.user_id, read_roster, admin).await?;
+        let page = db::rails_enrollment_page(
+            pool,
+            course.id,
+            !vis.sees_student_view(),
+            &["active", "invited", "completed"],
+            None,
+            &["StudentEnrollment", "StudentViewEnrollment"],
+            DEFAULT_PAGE_SIZE,
+            0,
+        )
+        .await
+        .map_err(db_err)?;
+        let rank: HashMap<(String, String, String), usize> =
+            page.into_iter().enumerate().map(|(i, (_, u, s, w))| ((u.to_string(), s.to_string(), w), i)).collect();
+        let key = |n: &Value| {
+            let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+            (s(&n["user"]["id"]), s(&n["courseSectionId"]), s(&n["state"]))
+        };
+        nodes.sort_by_key(|n| rank.get(&key(n)).copied().unwrap_or(usize::MAX));
+    }
+    if let Some(Value::Array(nodes)) = data.get_mut("submissionsConnection").and_then(|c| c.get_mut("nodes")) {
+        // `CourseVisibleStudentUserIdsLoader`'s pluck, duplicates kept
+        let users = if !staff {
+            vec![req.user_id]
+        } else if EnrollmentVisibility::load(pool, course.id, req.user_id, false, true).await?.level == VisibilityLevel::Full {
+            db::rails_student_user_ids(pool, course.id).await.map_err(db_err)?
+        } else {
+            let mut ids: Vec<i64> = nodes.iter().filter_map(|n| n["userId"].as_str()?.parse().ok()).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        };
+        let include_pr = course_feature_enabled(&env, course.id, "peer_review_allocation_and_grading").await?;
+        let order = db::rails_submission_page(pool, course.id, &users, include_pr, DEFAULT_PAGE_SIZE).await.map_err(db_err)?;
+        let rank: HashMap<String, usize> = order.iter().enumerate().map(|(i, id)| (id.to_string(), i)).collect();
+        nodes.sort_by_key(|n| n["id"].as_str().and_then(|id| rank.get(id)).copied().unwrap_or(usize::MAX));
+    }
     Ok(())
 }
 

@@ -5,7 +5,8 @@ Sends each case to Rails and to Rust on slot $SLOT (default 1) and compares
 status and body (key order included). A write case ("w") runs on each server
 from the same restored seed and also diffs every public table.
 
-CASES.py defines CASES = [(label, doc, vars, pid[, "w"[, sql]])]; doc is
+CASES.py defines CASES = [(label, doc, vars, pid[, "w"[, sql]])] and may
+set CLUSTER = [table, ...] (see run_write); doc is
 UI("Name", "apollo"|"plain"[, variant]) for a document from the UI inventory
 (docs.json from coverage/extract.py), or a document text. It may use S, the
 seed ids (gx_$SLOT.json from w30/seed.rb).
@@ -121,6 +122,10 @@ def db_diff(a, b):
 
 def run_write(base, pid, d, v, pre):
     gate_db.restore(DB, snap, REDIS)
+    # DELETE + COPY leaves each run's heap layout to the free space map, and an
+    # unordered read (Rails' `all_enrollments`) follows it: rewrite the case
+    # file's CLUSTER tables in key order so both servers start from one layout.
+    psql("".join(f"CLUSTER {t} USING {t}_pkey;\n" for t in ns.get("CLUSTER", [])))
     psql(pre)
     r = send(base, pid, d, v)
     return r, gate_db.tables(gate_db.snapshot(DB))

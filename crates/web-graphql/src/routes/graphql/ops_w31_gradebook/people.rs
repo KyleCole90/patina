@@ -14,7 +14,7 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use serde_json::{Value, json};
 
 use super::super::helpers::{
-    DEFAULT_MAX_PAGE_SIZE, EnrollmentVisibility, iso8601, opt_iso8601, paginate_connection, parse_relay_or_legacy_id, var_i64,
+    DEFAULT_MAX_PAGE_SIZE, EnrollmentVisibility, encode_cursor, iso8601, opt_iso8601, paginate_connection, parse_relay_or_legacy_id, var_i64,
     var_str,
 };
 use super::super::ops_grading::json_f64;
@@ -126,11 +126,36 @@ pub(super) async fn enrollments(req: &GqlRequest) -> Outcome {
     }
     let pool = req.call.ctx.app.db.default_pool();
     let vis = EnrollmentVisibility::load(pool, course.id, req.user_id, rights.read_roster, rights.admin).await?;
-    let mut rows = db::roster_enrollments(pool, course.id, STUDENT_TYPES, STATES, user_ids(req).as_deref())
+    let filter_ids = user_ids(req);
+    let mut rows = db::roster_enrollments(pool, course.id, STUDENT_TYPES, STATES, filter_ids.as_deref())
         .await
         .map_err(db_err)?;
     rows.retain(|e| vis.admits(e.course_section_id, &e.kind, e.limit_privileges_to_course_section, e.user_id));
-    let page = paginate_connection(&rows, Some(100), var_str(&req.variables, "after"), None, None, DEFAULT_MAX_PAGE_SIZE);
+    let mut page = paginate_connection(&rows, Some(100), var_str(&req.variables, "after"), None, None, DEFAULT_MAX_PAGE_SIZE);
+    // Rails reads the page unordered, so its plan decides the order: ask with its SQL
+    if let Some(&(start, _)) = page.edges.first() {
+        let order = db::rails_enrollment_page(
+            pool,
+            course.id,
+            !vis.sees_student_view(),
+            STATES,
+            filter_ids.as_deref(),
+            STUDENT_TYPES,
+            100,
+            start - 1,
+        )
+        .await
+        .map_err(db_err)?;
+        let by_id: HashMap<i64, &RosterEnrollment> = rows.iter().map(|e| (e.id, e)).collect();
+        page.edges = order
+            .into_iter()
+            .filter_map(|(id, ..)| by_id.get(&id).copied())
+            .enumerate()
+            .map(|(i, e)| (start + i, e))
+            .collect();
+        page.start_cursor = page.edges.first().map(|(i, _)| encode_cursor(*i));
+        page.end_cursor = page.edges.last().map(|(i, _)| encode_cursor(*i));
+    }
 
     let ids: Vec<i64> = page.edges.iter().map(|(_, e)| e.id).collect();
     let scores = db::enrollment_scores(pool, &ids).await.map_err(db_err)?;

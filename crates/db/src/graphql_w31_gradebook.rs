@@ -420,3 +420,91 @@ pub async fn group_memberships(
     .fetch_all(pool)
     .await
 }
+
+/// `ids` as ActiveRecord inlines `where(col => ids)`.
+fn ar_in(col: &str, ids: &[i64]) -> String {
+    match ids {
+        [one] => format!("\"{col}\" = {one}"),
+        _ => format!("\"{col}\" IN ({})", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+fn ar_strs(items: &[&str]) -> String {
+    items.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", ")
+}
+
+/// `(id, user_id, course_section_id, workflow_state)` of a
+/// `Course#enrollmentsConnection` page, read with Rails' own SQL text (no
+/// ORDER BY) so the planner returns Rails' order.
+#[allow(clippy::too_many_arguments)]
+pub async fn rails_enrollment_page(
+    pool: &PgPool,
+    course_id: i64,
+    hide_student_view: bool,
+    states: &[&str],
+    user_ids: Option<&[i64]>,
+    types: &[&str],
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<(i64, i64, i64, String)>, sqlx::Error> {
+    use sqlx::Row;
+    let mut sql = format!("SELECT \"enrollments\".* FROM \"public\".\"enrollments\" WHERE \"enrollments\".\"course_id\" = {course_id}");
+    if hide_student_view {
+        sql.push_str(" AND (enrollments.type<>'StudentViewEnrollment')");
+    }
+    sql.push_str(&format!(" AND \"enrollments\".\"workflow_state\" IN ({})", ar_strs(states)));
+    if let Some(ids) = user_ids {
+        sql.push_str(&format!(" AND \"enrollments\".{}", ar_in("user_id", ids)));
+    }
+    sql.push_str(&format!(" AND \"enrollments\".\"type\" IN ({}) LIMIT {limit} OFFSET {offset}", ar_strs(types)));
+    sqlx::query(&sql)
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get("id")?, r.try_get("user_id")?, r.try_get("course_section_id")?, r.try_get("workflow_state")?)))
+        .collect()
+}
+
+/// `course.all_student_enrollments.pluck(:user_id)` in Rails' read order
+/// (a user with two enrollments twice).
+pub async fn rails_student_user_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(&format!(
+        "SELECT \"enrollments\".\"user_id\" FROM \"public\".\"enrollments\" WHERE \"enrollments\".\"course_id\" = {course_id} \
+         AND (enrollments.workflow_state<>'deleted' AND enrollments.type IN ('StudentEnrollment', 'StudentViewEnrollment'))"
+    ))
+    .fetch_all(pool)
+    .await
+}
+
+/// The submission ids of a `CourseType#submissions_connection` page in
+/// Rails' order: its own SQL, with `user_ids` as the loader plucked them
+/// (duplicates kept) and the assignment ids as `pluck(:id)` reads them.
+pub async fn rails_submission_page(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+    include_peer_review: bool,
+    limit: usize,
+) -> Result<Vec<i64>, sqlx::Error> {
+    use sqlx::Row;
+    let types = if include_peer_review { "IN ('Assignment', 'PeerReviewSubAssignment')" } else { "= 'Assignment'" };
+    let aids: Vec<i64> = sqlx::query_scalar(&format!(
+        "SELECT \"assignments\".\"id\" FROM \"public\".\"assignments\" WHERE \"assignments\".\"type\" {types} \
+         AND \"assignments\".\"context_id\" = {course_id} AND \"assignments\".\"context_type\" = 'Course' \
+         AND \"assignments\".\"workflow_state\" = 'published'"
+    ))
+    .fetch_all(pool)
+    .await?;
+    if user_ids.is_empty() || aids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT \"submissions\".* FROM \"public\".\"submissions\" INNER JOIN \"public\".\"assignments\" \
+         ON \"assignments\".\"id\" = \"submissions\".\"assignment_id\" WHERE (submissions.workflow_state <> 'deleted') \
+         AND \"submissions\".{} AND \"submissions\".{} AND \"submissions\".\"workflow_state\" IN \
+         ('graded', 'pending_review', 'submitted', 'ungraded', 'unsubmitted') LIMIT {limit} OFFSET 0",
+        ar_in("user_id", user_ids),
+        ar_in("assignment_id", &aids)
+    );
+    sqlx::query(&sql).fetch_all(pool).await?.iter().map(|r| r.try_get("id")).collect()
+}

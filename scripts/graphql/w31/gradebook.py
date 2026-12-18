@@ -1,6 +1,8 @@
 """Gradebook: GradebookQuery and the four Gradebook__Get* documents."""
 import base64
 CASES = []
+# Rails reads enrollments and submissions unordered: give write cases one heap layout
+CLUSTER = ["enrollments", "submissions"]
 C = str(S["course"])
 rel = lambda t, i: base64.b64encode(f"{t}-{i}".encode()).decode()
 who = [("teacher", S["teacher_pid"]), ("student", S["student_pid"]), ("observer", S["observer_pid"]),
