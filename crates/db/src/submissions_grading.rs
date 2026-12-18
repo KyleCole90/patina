@@ -3129,6 +3129,7 @@ async fn save_loaded_submission(
     let mut sub = before.clone();
     // `update_submissions` saves with nothing assigned
     let resave = matches!(change, LoadedChange::Resave | LoadedChange::JobResave);
+    let score_update = matches!(change, LoadedChange::Score(_));
     let leading = match change {
         LoadedChange::Score(score) => {
             sub.score = Some(score);
@@ -3191,7 +3192,80 @@ async fn save_loaded_submission(
         },
         now,
     )
-    .await
+    .await?;
+    if score_update {
+        broadcast_score_update(pool, &course, &asg, &gs, &before, &sub, post_manually, discussion_checkpoints_enabled, request_id, now)
+            .await?;
+    }
+    Ok(())
+}
+
+/// `submission.update(score:)`'s Submission Graded / Grade Changed broadcasts
+/// (`BroadcastPolicies::SubmissionPolicy`), planned and queued as
+/// `grade_student` does. The grader is whoever graded it before.
+#[allow(clippy::too_many_arguments)]
+async fn broadcast_score_update(
+    pool: &PgPool,
+    course: &GradingCourseRow,
+    asg: &GradingAssignmentRow,
+    gs: &GradingStandardData,
+    before: &SubmissionFullRow,
+    sub: &SubmissionFullRow,
+    post_manually: bool,
+    discussion_checkpoints_enabled: bool,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    let opts = GradeStudentOpts {
+        grader_id: sub.grader_id.unwrap_or_default(),
+        grade: None,
+        score: sub.score,
+        excuse: None,
+        prefer_points_over_scheme: false,
+        sub_assignment_tag: None,
+        submission_type: None,
+        url: None,
+        body: None,
+        post_manually,
+        discussion_checkpoints_enabled,
+        grader_is_account_admin: false,
+        request_id,
+    };
+    let existing = [(before.user_id, Some(before.clone()))];
+    let planned = plan_grade_notifications(
+        pool, course, asg, &opts, sub.grader_id, before.user_id, sub.score, sub.grade.as_deref(), false, &existing, now,
+    )
+    .await?;
+    let Some(items) = planned.get(&before.user_id) else { return Ok(()) };
+    let letter_grade = sub
+        .score
+        .map(|sc| score_to_grade(sc, sub.grade.as_deref(), asg.points_possible, "letter_grade", gs));
+    for item in items {
+        crate::module_events::push(crate::module_events::ModuleEvent::GradeNotification(Box::new(
+            crate::module_events::GradeNotificationEvent {
+                kind: item.kind,
+                notification: item.notification.clone(),
+                plan: item.plan.clone(),
+                submission_id: sub.id,
+                assignment_id: asg.id,
+                assignment_title: item.assignment_title.clone(),
+                course_id: course.id,
+                course_account_id: course.account_id,
+                course_name: item.course_name.clone(),
+                course_code: item.course_code.clone(),
+                root_account_id: course.root_account_id,
+                student_id: before.user_id,
+                student_name: item.student_name.clone(),
+                score: sub.score,
+                letter_grade: letter_grade.clone(),
+                points_possible: asg.points_possible,
+                excused: sub.excused_bool(),
+                pending_review: sub.workflow_state == "pending_review",
+                graded_at: Some(sub.graded_at.unwrap_or_else(|| now.into())),
+            },
+        )));
+    }
+    Ok(())
 }
 
 /// One submission of `AbstractAssignment#update_student_submissions`, after the

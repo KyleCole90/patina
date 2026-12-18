@@ -18,12 +18,13 @@ pub struct Notification {
 }
 
 /// `effective_policy_for` runs again in `build_delayed_message_for` when the
-/// new default policy is not immediate; the preloaded policies miss the new
-/// row, so its second `create!` hits the unique index and is rescued, using
-/// up one id.
-async fn burn_duplicate_policy_id<'e, E: sqlx::PgExecutor<'e>>(ex: E, n: &Notification, freq: &str) -> Result<(), sqlx::Error> {
+/// default policy `immediate_policy?` created is not immediate; the preloaded
+/// policies miss the new row, so its second `create!` hits the unique index
+/// and is rescued, using up one id. `immediate_policy?` creates none for a
+/// pre-registered user or an unconfirmed channel ([`Plan::policy_burns`]).
+async fn burn_duplicate_policy_id<'e, E: sqlx::PgExecutor<'e>>(ex: E, n: &Notification, burn: bool) -> Result<(), sqlx::Error> {
     let summarizable = !matches!(n.category.as_deref(), Some("Registration" | "Migration"));
-    if freq != "immediately" && summarizable {
+    if burn && summarizable {
         sqlx::query("SELECT nextval(pg_get_serial_sequence('notification_policies', 'id'))").execute(ex).await?;
     }
     Ok(())
@@ -50,6 +51,9 @@ pub struct Delivery {
 pub struct Plan {
     /// `(channel_id, frequency)` default policies to create, in order.
     pub policies: Vec<(i64, &'static str)>,
+    /// Per policy: `immediate_policy?` created it, so a delayed frequency
+    /// makes `build_delayed_message_for` try once more and burn an id.
+    pub policy_burns: Vec<bool>,
     pub deliveries: Vec<Delivery>,
     pub channel_roots: Vec<(i64, Option<Vec<i64>>)>,
     pub bouncing: std::collections::HashSet<i64>,
@@ -141,9 +145,13 @@ pub async fn heap_order(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, sqlx::Er
         return Ok(Vec::new());
     }
     let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
-    sqlx::query_scalar(&format!("SELECT \"users\".\"id\" FROM \"users\" WHERE \"users\".\"id\" IN ({list})"))
+    // `users.*`, as Rails selects: an id-only select can take an index-only
+    // scan and come back in id order instead
+    use sqlx::Row;
+    let rows = sqlx::query(&format!("SELECT \"users\".* FROM \"users\" WHERE \"users\".\"id\" IN ({list})"))
         .fetch_all(pool)
-        .await
+        .await?;
+    rows.iter().map(|r| r.try_get::<i64, _>("id")).collect()
 }
 
 /// The course and account come from the broadcast's data, not necessarily the asset.
@@ -300,6 +308,7 @@ pub async fn plan_for(
                     None if Some(c.id) == email_channel && !user_has_policy => {
                         let f = if defaults_disabled { "never" } else { default_frequency(category) };
                         out.policies.push((ret_cid, f));
+                        out.policy_burns.push(registered && f != "immediately");
                         (f, Some(PolicyRef::New(out.policies.len() - 1)))
                     }
                     None => continue,
@@ -505,7 +514,7 @@ pub async fn write_messages(
     // `effective_policy_for` creates the default policies, and in test
     // `build_summary_for` saves each delayed message as it goes
     let mut policy_ids = Vec::with_capacity(plan.policies.len());
-    for &(cc, freq) in &plan.policies {
+    for (i, &(cc, freq)) in plan.policies.iter().enumerate() {
         let mut scope = crate::shards::WriteScope::for_parent(pool, cc).await?;
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO notification_policies (notification_id, communication_channel_id, frequency, created_at, updated_at) \
@@ -517,7 +526,7 @@ pub async fn write_messages(
         .bind(now)
         .fetch_one(&mut *scope.tx)
         .await?;
-        burn_duplicate_policy_id(&mut *scope.tx, n, freq).await?;
+        burn_duplicate_policy_id(&mut *scope.tx, n, plan.policy_burns.get(i).copied().unwrap_or(false)).await?;
         let ret = scope.returned(id)?;
         scope.tx.commit().await?;
         policy_ids.push(ret);
@@ -691,7 +700,7 @@ pub async fn write_in_zone(
         .await?;
         scope.tx.commit().await?;
     }
-    for &(cc, freq) in &plan.policies {
+    for (i, &(cc, freq)) in plan.policies.iter().enumerate() {
         let mut scope = crate::shards::WriteScope::for_parent(pool, cc).await?;
         sqlx::query(
             "INSERT INTO notification_policies (notification_id, communication_channel_id, frequency, created_at, updated_at) \
@@ -703,7 +712,7 @@ pub async fn write_in_zone(
         .bind(now)
         .execute(&mut *scope.tx)
         .await?;
-        burn_duplicate_policy_id(&mut *scope.tx, n, freq).await?;
+        burn_duplicate_policy_id(&mut *scope.tx, n, plan.policy_burns.get(i).copied().unwrap_or(false)).await?;
         scope.tx.commit().await?;
     }
     let iso = now.date().iso_week();
@@ -814,7 +823,7 @@ async fn write_on_zoned(
     local_now: NaiveDateTime,
 ) -> Result<Vec<i64>, sqlx::Error> {
     update_channel_roots(conn, plan, now).await?;
-    for (cc, freq) in &plan.policies {
+    for (i, (cc, freq)) in plan.policies.iter().enumerate() {
         sqlx::query(
             "INSERT INTO notification_policies (notification_id, communication_channel_id, frequency, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, $4)",
@@ -825,7 +834,7 @@ async fn write_on_zoned(
         .bind(now)
         .execute(&mut *conn)
         .await?;
-        burn_duplicate_policy_id(&mut *conn, n, freq).await?;
+        burn_duplicate_policy_id(&mut *conn, n, plan.policy_burns.get(i).copied().unwrap_or(false)).await?;
     }
     let iso = now.date().iso_week();
     let table = format!("messages_{}_{:02}", iso.year(), iso.week());
