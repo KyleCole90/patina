@@ -110,6 +110,12 @@ pub(super) struct Stride {
     pub stride: u64,
 }
 
+pub(super) enum Pending {
+    Fetched(std::collections::VecDeque<RawMessage>),
+    Ids(std::collections::VecDeque<u64>),
+    Poll,
+}
+
 pub(super) enum Mailbox {
     Imap(ImapSession),
     Directory(DirectorySession),
@@ -127,12 +133,28 @@ impl Mailbox {
         }
     }
 
-    pub async fn fetch_messages(&mut self, stride: Option<Stride>) -> Result<Vec<RawMessage>, JobError> {
-        match self {
-            Self::Imap(s) => s.fetch_messages(stride).await,
-            Self::Directory(s) => s.fetch_messages(stride),
-            Self::Pop3(s) => s.fetch_messages(stride).await,
-            Self::Sqs(s) => s.fetch_messages().await,
+    /// Start `each_message`: IMAP selects and searches, directory and POP3
+    /// read every message up front, and SQS ignores the stride.
+    pub async fn begin(&mut self, stride: Option<Stride>) -> Result<Pending, JobError> {
+        Ok(match self {
+            Self::Imap(s) => Pending::Ids(s.search_ids(stride).await?.into()),
+            Self::Directory(s) => Pending::Fetched(s.fetch_messages(stride)?.into()),
+            Self::Pop3(s) => Pending::Fetched(s.fetch_messages(stride).await?.into()),
+            Self::Sqs(_) => Pending::Poll,
+        })
+    }
+
+    /// The next message `each_message` yields: IMAP fetches each one as it
+    /// is reached and SQS polls one at a time.
+    pub async fn next(&mut self, pending: &mut Pending) -> Result<Option<RawMessage>, JobError> {
+        match (self, pending) {
+            (_, Pending::Fetched(queue)) => Ok(queue.pop_front()),
+            (Self::Imap(s), Pending::Ids(ids)) => match ids.pop_front() {
+                Some(id) => s.fetch_one(id).await.map(Some),
+                None => Ok(None),
+            },
+            (Self::Sqs(s), Pending::Poll) => s.next_message().await,
+            _ => Ok(None),
         }
     }
 
@@ -384,7 +406,7 @@ impl ImapSession {
         Ok(ids)
     }
 
-    async fn fetch_messages(&mut self, stride: Option<Stride>) -> Result<Vec<RawMessage>, JobError> {
+    async fn search_ids(&mut self, stride: Option<Stride>) -> Result<Vec<u64>, JobError> {
         let folder = self.folder.clone();
         self.cmd(&format!("SELECT {}", imap_quote(&folder))).await?;
         let filter = self.filter.clone();
@@ -392,18 +414,18 @@ impl ImapSession {
         if let Some(st) = stride {
             ids.retain(|id| id % st.stride == st.offset);
         }
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            let id_str = id.to_string();
-            let raw = self.fetch_rfc822(&id_str).await?;
-            out.push(RawMessage {
-                id: id_str,
-                receipt_handle: None,
-                sqs_body: None,
-                raw,
-            });
-        }
-        Ok(out)
+        Ok(ids)
+    }
+
+    async fn fetch_one(&mut self, id: u64) -> Result<RawMessage, JobError> {
+        let id = id.to_string();
+        let raw = self.fetch_rfc822(&id).await?;
+        Ok(RawMessage {
+            id,
+            receipt_handle: None,
+            sqs_body: None,
+            raw,
+        })
     }
 
     async fn delete_message(&mut self, id: &str) -> Result<(), JobError> {
@@ -666,11 +688,14 @@ pub(super) struct SqsSession {
     creds: canvas_web_core::aws_sigv4::Creds,
     region: String,
     endpoint: String,
-    s3_endpoint: Option<String>,
     queue_url: String,
     bucket: String,
     wait_time_seconds: u64,
-    iteration_high_water: u64,
+    idle_timeout: f64,
+    visibility_timeout: Option<u64>,
+    iteration_high_water: f64,
+    started: std::time::Instant,
+    last_received: std::time::Instant,
 }
 
 impl SqsSession {
@@ -680,7 +705,6 @@ impl SqsSession {
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| format!("https://sqs.{region}.amazonaws.com"));
-        let s3_endpoint = cfg["s3_endpoint"].as_str().map(str::to_owned);
         let queue_name = cfg["incoming_mail_queue_name"]
             .as_str()
             .ok_or_else(|| JobError::new("missing incoming_mail_queue_name"))?;
@@ -688,33 +712,14 @@ impl SqsSession {
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let creds = match (cfg["access_key_id"].as_str(), cfg["secret_access_key"].as_str()) {
-            (Some(k), Some(s)) if !k.is_empty() && !s.is_empty() => {
-                canvas_web_core::aws_sigv4::Creds {
-                    access_key_id: k.to_owned(),
-                    secret_access_key: s.to_owned(),
-                    session_token: cfg["session_token"].as_str().map(str::to_owned),
-                }
-            }
-            _ => {
-                let path = cfg["vault_credential_path"].as_str().unwrap_or_default();
-                let (k, s, t) = canvas_web_core::vault::aws_credentials(
-                    path,
-                    super::super::super::app().test_mode,
-                )
-                .map_err(super::super::job_error)?;
-                match (k, s) {
-                    (Some(access_key_id), Some(secret_access_key)) => {
-                        canvas_web_core::aws_sigv4::Creds {
-                            access_key_id,
-                            secret_access_key,
-                            session_token: t,
-                        }
-                    }
-                    _ => return Err(JobError::new("missing SQS credentials")),
-                }
-            }
-        };
+        // config/initializers/incoming_mail.rb: the SQS mailbox signs with
+        // Canvas::AwsCredentialProvider("incoming_mail_creds", vault path).
+        let creds = canvas_web_core::vault::aws_provider_credentials(
+            "incoming_mail_creds",
+            cfg["vault_credential_path"].as_str(),
+            super::super::super::app().test_mode,
+        )
+        .map_err(|(_, message)| JobError::new(message))?;
         let now = chrono::Utc::now();
         let res = otp_mail::sqs_call(
             &creds,
@@ -730,54 +735,67 @@ impl SqsSession {
             .as_str()
             .ok_or_else(|| JobError::new("missing SQS QueueUrl"))?
             .to_owned();
+        let secs = |k: &str, default: f64| cfg[k].as_f64().unwrap_or(default);
+        let started = std::time::Instant::now();
         Ok(Self {
             creds,
             region,
             endpoint,
-            s3_endpoint,
             queue_url,
             bucket,
-            wait_time_seconds: cfg["wait_time_seconds"].as_u64().unwrap_or(0),
-            iteration_high_water: cfg["iteration_high_water"].as_u64().unwrap_or(300),
+            // Aws::SQS::QueuePoller's defaults; SqsMailbox defaults idle_timeout to 10.
+            wait_time_seconds: cfg["wait_time_seconds"].as_u64().unwrap_or(20),
+            idle_timeout: secs("idle_timeout", 10.0),
+            visibility_timeout: cfg["visibility_timeout"].as_u64(),
+            iteration_high_water: secs("iteration_high_water", 300.0),
+            started,
+            last_received: started,
         })
     }
 
-    async fn fetch_messages(&self) -> Result<Vec<RawMessage>, JobError> {
-        let start = std::time::Instant::now();
-        let mut out = Vec::new();
-        while start.elapsed().as_secs() <= self.iteration_high_water {
+    /// `QueuePoller#poll` one message at a time: stop past
+    /// `iteration_high_water`, or after `idle_timeout` with no message.
+    async fn next_message(&mut self) -> Result<Option<RawMessage>, JobError> {
+        loop {
+            if self.started.elapsed().as_secs_f64() > self.iteration_high_water {
+                return Ok(None);
+            }
+            let mut request = serde_json::json!({
+                "QueueUrl": self.queue_url,
+                "WaitTimeSeconds": self.wait_time_seconds,
+                "MaxNumberOfMessages": 1,
+                "AttributeNames": ["All"],
+                "MessageAttributeNames": ["All"],
+            });
+            if let Some(v) = self.visibility_timeout {
+                request["VisibilityTimeout"] = serde_json::json!(v);
+            }
             let res = otp_mail::sqs_call(
                 &self.creds,
                 &self.region,
                 &self.endpoint,
                 "ReceiveMessage",
-                &serde_json::json!({
-                    "QueueUrl": self.queue_url,
-                    "MaxNumberOfMessages": 10,
-                    "WaitTimeSeconds": self.wait_time_seconds,
-                }),
+                &request,
                 chrono::Utc::now(),
             )
             .await
             .map_err(super::super::job_error)?;
-            let msgs = res["Messages"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            if msgs.is_empty() {
-                break;
-            }
-            for msg in msgs {
-                let body = msg["Body"].as_str().unwrap_or_default().to_owned();
-                let receipt = msg["ReceiptHandle"].as_str().map(str::to_owned);
-                let id = msg["MessageId"].as_str().unwrap_or_default().to_owned();
-                let raw = self.fetch_s3_raw(&body).await?;
-                out.push(RawMessage {
-                    id,
-                    receipt_handle: receipt,
-                    sqs_body: Some(body),
-                    raw,
-                });
-            }
+            let Some(msg) = res["Messages"].as_array().and_then(|a| a.first()) else {
+                if self.last_received.elapsed().as_secs_f64() > self.idle_timeout {
+                    return Ok(None);
+                }
+                continue;
+            };
+            self.last_received = std::time::Instant::now();
+            let body = msg["Body"].as_str().unwrap_or_default().to_owned();
+            let raw = self.fetch_s3_raw(&body).await?;
+            return Ok(Some(RawMessage {
+                id: msg["MessageId"].as_str().unwrap_or_default().to_owned(),
+                receipt_handle: msg["ReceiptHandle"].as_str().map(str::to_owned),
+                sqs_body: Some(body),
+                raw,
+            }));
         }
-        Ok(out)
     }
 
     async fn fetch_s3_raw(&self, sqs_body: &str) -> Result<Vec<u8>, JobError> {
@@ -789,10 +807,7 @@ impl SqsSession {
         let key = inner["mail"]["messageId"]
             .as_str()
             .ok_or_else(|| JobError::new("missing SNS mail.messageId"))?;
-        let url = match &self.s3_endpoint {
-            Some(ep) => format!("{}/{}/{}", ep.trim_end_matches('/'), self.bucket, key),
-            None => format!("https://{}.s3.{}.amazonaws.com/{}", self.bucket, self.region, key),
-        };
+        let url = canvas_web_core::aws_sigv4::s3_object_url(&self.bucket, &self.region, key);
         let signed = canvas_web_core::aws_sigv4::sign_get(
             &self.creds,
             "s3",

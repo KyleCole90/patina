@@ -404,10 +404,20 @@ async fn attempt(
             .await
             .map_err(delivery_error)?;
         }
-    } else {
-        mail::deliver_rendered(to, &body)
-            .await
-            .map_err(delivery_error)?;
+    } else if let Err(e) = mail::deliver_rendered(to, &body).await {
+        // deliver_via_email: Canvas::Errors.capture(@exception, message:
+        // "Message delivery failed") unless it is a 450 or a timeout.
+        if let Some((class, message)) = after_write::raised_exception()
+            && !message.starts_with("450")
+            && !class.contains("Timeout")
+        {
+            let fields = vec![
+                (yaml::Value::Str("inst.team".into()), yaml::Value::Str("unknown".into())),
+                (yaml::Value::Str("to".into()), yaml::Value::Str(to.to_string())),
+            ];
+            let _ = super::super::grading::capture::capture(env, &class, "Message delivery failed", fields).await;
+        }
+        return Err(delivery_error(e));
     }
     Ok(Outcome::Sent)
 }

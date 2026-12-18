@@ -247,6 +247,36 @@ pub fn aws_credentials(path: &str, test_mode: bool) -> Result<(Option<String>, O
     Ok((s("access_key"), s("secret_key"), s("security_token")))
 }
 
+/// `Canvas::AwsCredentialProvider.new(name, vault_path).credentials`: Vault
+/// when a path is configured, else `Rails.application.credentials.<name>`
+/// (`aws_access_key_id`, `aws_secret_access_key`, `aws_security_token`).
+/// Errors are the Ruby exception's class and message.
+pub fn aws_provider_credentials(
+    name: &str,
+    vault_path: Option<&str>,
+    test_mode: bool,
+) -> Result<crate::aws_sigv4::Creds, (&'static str, String)> {
+    let (key, secret, token) = match vault_path {
+        Some(path) => aws_credentials(path, test_mode)
+            .map_err(|_| ("Canvas::Vault::VaultConfigError", format!("failed to read config for {path}")))?,
+        None => {
+            let creds = credential(name, test_mode)
+                .map_err(|_| ("ActiveSupport::MessageEncryptor::InvalidMessage", String::new()))?
+                .ok_or(("NoMethodError", "undefined method '[]' for nil".to_string()))?;
+            let s = |k: &str| creds[k].as_str().map(str::to_string);
+            (s("aws_access_key_id"), s("aws_secret_access_key"), s("aws_security_token"))
+        }
+    };
+    match (key.filter(|k| !k.is_empty()), secret.filter(|s| !s.is_empty())) {
+        (Some(access_key_id), Some(secret_access_key)) => Ok(crate::aws_sigv4::Creds {
+            access_key_id,
+            secret_access_key,
+            session_token: token,
+        }),
+        _ => Err(("Aws::Errors::MissingCredentialsError", "unable to sign request without credentials set".into())),
+    }
+}
+
 /// `[key].pack("H*")`.
 fn unhex(s: &str) -> Option<Vec<u8>> {
     (0..s.len() / 2).map(|i| u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()).collect()

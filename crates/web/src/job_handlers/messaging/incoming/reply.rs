@@ -8,6 +8,7 @@ use std::sync::{LazyLock, Mutex};
 
 use canvas_core::id::GlobalId;
 use canvas_db::{graphql_wave7 as entries, inbox_store, users_rows::incoming as db};
+use canvas_jobs::ruby::{self, RubyJob, RubyOptions};
 use canvas_jobs::worker::{Env, JobError};
 use canvas_policy::coursework_facts::{CourseworkScope, DiscussionEntry};
 use canvas_policy::files_facts::FilesScope;
@@ -833,8 +834,22 @@ async fn bounce_message(
             now,
         )
         .await?;
+        // stage -> MessageDispatcher.dispatch(self)
+        let opts = RubyOptions {
+            priority: 25,
+            max_attempts: 15,
+            shard_id: ruby::shard_id_from_default(canvas_db::default_shard_id(env.pool).await?),
+            ..Default::default()
+        };
+        ruby::enqueue(&mut tx, &RubyJob::MessageDeliverWorker { message_id }, &opts, now)
+            .await
+            .map_err(|e| JobError::new(format!("queue bounce delivery: {e:?}")))?;
         tx.commit().await?;
-        let _ = dispatch::deliver_stored(env, shard_id, message_id, now).await;
+        // `outgoing_message.deliver` raises out of the ReplyFrom rescue, so
+        // the processor reports it caused by the original error.
+        dispatch::deliver_stored(env, shard_id, message_id, now)
+            .await
+            .map_err(|e| JobError::new(format!("{} caused by IncomingMail::Errors::{error}", e.message)))?;
     } else {
         let mail = otp_mail::Mail {
             to: incoming_from.to_owned(),

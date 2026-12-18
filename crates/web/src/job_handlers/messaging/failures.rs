@@ -30,31 +30,32 @@ struct Queue {
 }
 
 impl Queue {
-    fn new(config: &Value, local: bool) -> Result<Self, JobError> {
+    fn new(config: &Value, local: bool, failures: bool) -> Result<Self, JobError> {
         let get = |k: &str| config[k].as_str().filter(|v| !v.is_empty());
         let region = get("region").unwrap_or("us-east-1").to_owned();
         let endpoint = get("endpoint")
             .map(str::to_owned)
             .unwrap_or_else(|| format!("https://sqs.{region}.amazonaws.com"));
-        let creds = if let (Some(k), Some(s)) = (get("access_key_id"), get("secret_access_key")) {
-            Some(Creds {
-                access_key_id: k.into(),
-                secret_access_key: s.into(),
-                session_token: get("session_token").map(str::to_owned),
-            })
-        } else if let Some(path) = get("vault_credential_path") {
-            let (k, s, session_token) =
-                canvas_web_core::vault::aws_credentials(path, local).map_err(job_error)?;
-            k.zip(s).map(|(access_key_id, secret_access_key)| Creds {
-                access_key_id,
-                secret_access_key,
-                session_token,
-            })
+        let creds = if failures {
+            // NotificationFailureProcessor always passes a
+            // Canvas::AwsCredentialProvider, so the yml keys are never used.
+            let vault = config["vault_credential_path"].as_str();
+            canvas_web_core::vault::aws_provider_credentials("notification_failures_creds", vault, local)
+                .map_err(|(_, message)| JobError::new(message))?
         } else {
-            Creds::from_env()
+            // BounceNotificationProcessor: config.slice(:access_key_id,
+            // :secret_access_key, :region, :endpoint), else the SDK's chain.
+            match (get("access_key_id"), get("secret_access_key")) {
+                (Some(k), Some(s)) => Creds {
+                    access_key_id: k.into(),
+                    secret_access_key: s.into(),
+                    session_token: None,
+                },
+                _ => Creds::from_env().ok_or_else(|| JobError::new("unable to sign request without credentials set"))?,
+            }
         };
         Ok(Self {
-            creds: creds.ok_or_else(|| JobError::new("missing SQS credentials"))?,
+            creds,
             region,
             endpoint,
         })
@@ -101,7 +102,7 @@ pub(super) async fn poll(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     if tag == "BounceNotificationProcessor.process" {
         spawn_processors(env, call, &config).await?;
     }
-    let queue = Queue::new(&config, env.local)?;
+    let queue = Queue::new(&config, env.local, failures)?;
     let name = config[key].as_str().unwrap_or(default);
     let response = queue
         .request(env, "GetQueueUrl", json!({"QueueName":name}))
@@ -118,7 +119,9 @@ pub(super) async fn poll(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
     });
     let start = Instant::now();
     let mut last = start;
-    let mut request = json!({"QueueUrl":url,"WaitTimeSeconds":wait,"MaxNumberOfMessages":1});
+    // Aws::SQS::QueuePoller asks for every attribute.
+    let mut request = json!({"QueueUrl":url,"WaitTimeSeconds":wait,"MaxNumberOfMessages":1,
+        "AttributeNames":["All"],"MessageAttributeNames":["All"]});
     if let Some(v) = config["visibility_timeout"].as_u64() {
         request["VisibilityTimeout"] = json!(v);
     }

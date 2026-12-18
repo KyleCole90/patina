@@ -21,6 +21,20 @@ impl Creds {
     }
 }
 
+/// The object URL aws-sdk-s3 builds for a bucket without an explicit
+/// `endpoint:` option: `AWS_ENDPOINT_URL_S3`, else `AWS_ENDPOINT_URL`
+/// (virtual-hosted), else the regional AWS host.
+pub fn s3_object_url(bucket: &str, region: &str, key: &str) -> String {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    match env("AWS_ENDPOINT_URL_S3").or_else(|| env("AWS_ENDPOINT_URL")) {
+        Some(endpoint) => {
+            let (scheme, host) = endpoint.split_once("://").unwrap_or(("https", endpoint.as_str()));
+            format!("{scheme}://{bucket}.{}/{key}", host.trim_end_matches('/'))
+        }
+        None => format!("https://{bucket}.s3.{region}.amazonaws.com/{key}"),
+    }
+}
+
 /// The headers that sign a POST of `body` to `url` (path `/`, no query):
 /// `headers` (lowercase names) plus host, x-amz-date,
 /// x-amz-content-sha256, the session token and `authorization`.

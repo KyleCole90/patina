@@ -5,6 +5,7 @@ mod mailbox;
 mod mime;
 mod reply;
 
+use canvas_core::yaml::{self, Value as Y};
 use canvas_jobs::worker::{Env, JobError};
 
 use super::{Call, R, field, text};
@@ -50,8 +51,9 @@ async fn process_account(
     stride: Option<mailbox::Stride>,
 ) -> Result<(), JobError> {
     let mut box_conn = mailbox::Mailbox::connect(account).await?;
-    let messages = box_conn.fetch_messages(stride).await?;
-    for msg in &messages {
+    let mut pending = box_conn.begin(stride).await?;
+    while let Some(msg) = box_conn.next(&mut pending).await? {
+        let msg = &msg;
         match mime::parse_mail(&msg.raw) {
             Ok(parsed) if parsed.errors.is_empty() => {
                 if let Some(tag) = mime::extract_address_tag(&parsed, &account.address) {
@@ -61,11 +63,25 @@ async fn process_account(
                             reply::handle(env, &account.address, &body, html_body, &parsed, &tag)
                                 .await
                         {
-                            tracing::error!(
-                                address = %account.address,
-                                error = %e.message,
-                                "incoming_message_processor message error"
-                            );
+                            // process_message: CanvasErrors.capture_exception(
+                            //   error_report_category, e, from:, to: message.to.to_s)
+                            let data = Y::Hash(vec![
+                                (
+                                    Y::Symbol("from".into()),
+                                    parsed.from.first().map_or(Y::Nil, |f| Y::Str(f.clone())),
+                                ),
+                                (Y::Symbol("to".into()), Y::Str(format!("{:?}", parsed.to))),
+                            ]);
+                            let _ = reply::log_error_report(
+                                env.pool,
+                                "incoming_message_processor",
+                                &e.message,
+                                "",
+                                None,
+                                &yaml::encode(&data),
+                                env.now(),
+                            )
+                            .await;
                         } else {
                             let escaped = account.escaped_address();
                             mailbox::emit_statsd(
