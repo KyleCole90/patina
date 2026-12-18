@@ -568,6 +568,24 @@ pub(crate) fn extract_includes(params: &Params) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// `params[:include] || params[:includes]` handed to `account_json` as is:
+/// a scalar value stays a String, so each `includes.include?(name)` there is
+/// a substring test (`include=course_count,sub_account_count` asks for both).
+pub(crate) fn account_json_includes(params: &Params) -> Vec<String> {
+    const CHECKED: &[&str] = &["course_count", "global_id", "horizon_account", "lti_guid",
+                               "registration_settings", "services", "site_admin", "sub_account_count"];
+    for name in ["include", "includes"] {
+        let list = params.list(name);
+        if !list.is_empty() {
+            return list.into_iter().map(str::to_string).collect();
+        }
+        if let Some(s) = params.get(name) {
+            return CHECKED.iter().filter(|k| s.contains(*k)).map(|k| k.to_string()).collect();
+        }
+    }
+    vec![]
+}
+
 /// Generates a 40-char alphanumeric Canvas UUID (`SecureRandom.base58(40)`-like).
 pub(crate) fn generate_uuid() -> String {
     const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";

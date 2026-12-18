@@ -1753,11 +1753,14 @@ pub async fn get_quota(
                 if let Some(q) = u.storage_quota {
                     q
                 } else {
+                    // `associated_root_accounts`: associations to the active root
+                    // accounts themselves (`Account.root_accounts.active`)
                     let root_ids: Vec<i64> = sqlx::query_scalar(
-                        "SELECT DISTINCT COALESCE(a.root_account_id, a.id)
+                        "SELECT a.id
                          FROM user_account_associations uaa
                          JOIN accounts a ON a.id = uaa.account_id
-                         WHERE uaa.user_id = $1 AND a.workflow_state <> 'deleted'",
+                         WHERE uaa.user_id = $1 AND a.workflow_state <> 'deleted'
+                           AND a.root_account_id = 0 AND a.id <> 0",
                     )
                     .bind(context_id)
                     .fetch_all(pool)

@@ -2709,13 +2709,22 @@ async fn mastery_distribution_action(call: Call, raw_course_id: String) -> Outco
             }
         }
 
+        // `rating[:points]` keeps its Ruby class: Integer in the default
+        // criterion and in YAML that stored one, Float otherwise
+        let points_json = |p: f64| -> Value {
+            if prof_ratings.is_none() && p.fract() == 0.0 && criterion_points_are_int(outcome.data.as_deref(), p) {
+                json!(p as i64)
+            } else {
+                json_number_f64(p)
+            }
+        };
         let r_json: Vec<Value> = ratings
             .iter()
             .zip(counts.into_iter())
             .map(|(r, (count, sids))| {
                 json!({
                     "description": r.description,
-                    "points": json_number_f64(r.points),
+                    "points": points_json(r.points),
                     "color": r.color.as_deref().unwrap_or("#666666"),
                     "count": count,
                     "student_ids": sids,
@@ -3294,4 +3303,18 @@ async fn outcome_order_action(call: Call, raw_course_id: String, body: &[u8]) ->
     )
     .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Whether `rubric_criterion[:ratings]` holds `points` as a Ruby Integer:
+/// the default criterion (no stored one) does, and stored YAML does where
+/// it wrote an integer.
+fn criterion_points_are_int(data: Option<&str>, points: f64) -> bool {
+    use canvas_core::yaml::Value as Yaml;
+    let doc = data.filter(|s| !s.trim().is_empty()).and_then(|s| canvas_core::yaml::decode(s).ok());
+    let Some(crit) = doc.as_ref().and_then(|d| d.get("rubric_criterion")) else {
+        return true;
+    };
+    crit.get("ratings").and_then(Yaml::as_array).is_some_and(|rs| {
+        rs.iter().any(|r| matches!(r.get("points"), Some(Yaml::Int(n)) if *n as f64 == points))
+    })
 }

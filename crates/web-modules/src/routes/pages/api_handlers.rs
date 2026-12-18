@@ -456,10 +456,7 @@ pub(crate) async fn show(
         } else {
             "page not found"
         };
-        return Ok(call.error(ApiError::Json(
-            StatusCode::NOT_FOUND,
-            json!({ "message": msg }),
-        )));
+        return Ok(page_not_found(&call, msg));
     };
 
     if let Some(res) = check_da_single(&call, &ctx, &page, &mut perm).await? {
@@ -1614,10 +1611,7 @@ pub(crate) async fn destroy(
         .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
         .await?;
     let Some(page) = find_wiki_page(pool, wiki.id, &url_or_id, permanent_links).await? else {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::NOT_FOUND,
-            json!({ "message": "page not found" }),
-        )));
+        return Ok(page_not_found(&call, "page not found"));
     };
     if let Some(res) = check_da_single(&call, &ctx, &page, &mut perm).await? {
         return Ok(res);
@@ -1680,10 +1674,7 @@ pub(crate) async fn duplicate(
         .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
         .await?;
     let Some(page) = find_wiki_page(pool, wiki.id, &url_or_id, permanent_links).await? else {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::NOT_FOUND,
-            json!({ "message": "page not found" }),
-        )));
+        return Ok(page_not_found(&call, "page not found"));
     };
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[page.id]).await?;
@@ -1729,10 +1720,7 @@ pub(crate) async fn revisions(
         .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
         .await?;
     let Some(page) = find_wiki_page(pool, wiki.id, &url_or_id, permanent_links).await? else {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::NOT_FOUND,
-            json!({ "message": "page not found" }),
-        )));
+        return Ok(page_not_found(&call, "page not found"));
     };
     if let Some(res) = check_da_single(&call, &ctx, &page, &mut perm).await? {
         return Ok(res);
@@ -1808,10 +1796,7 @@ pub(crate) async fn show_revision(
         .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
         .await?;
     let Some(page) = find_wiki_page(pool, wiki.id, &url_or_id, permanent_links).await? else {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::NOT_FOUND,
-            json!({ "message": "page not found" }),
-        )));
+        return Ok(page_not_found(&call, "page not found"));
     };
     if let Some(res) = check_da_single(&call, &ctx, &page, &mut perm).await? {
         return Ok(res);
@@ -1898,10 +1883,7 @@ pub(crate) async fn revert(
         .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
         .await?;
     let Some(page) = find_wiki_page(pool, wiki.id, &url_or_id, permanent_links).await? else {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::NOT_FOUND,
-            json!({ "message": "page not found" }),
-        )));
+        return Ok(page_not_found(&call, "page not found"));
     };
     if let Some(res) = check_da_single(&call, &ctx, &page, &mut perm).await? {
         return Ok(res);
@@ -2158,10 +2140,7 @@ pub(crate) async fn accessibility_scan(
         .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
         .await?;
     let Some(page) = find_wiki_page(pool, wiki.id, &url_or_id, permanent_links).await? else {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::NOT_FOUND,
-            json!({ "message": "page not found" }),
-        )));
+        return Ok(page_not_found(&call, "page not found"));
     };
 
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
@@ -2306,10 +2285,7 @@ pub(crate) async fn accessibility_queue_scan(
         .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
         .await?;
     let Some(page) = find_wiki_page(pool, wiki.id, &url_or_id, permanent_links).await? else {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::NOT_FOUND,
-            json!({ "message": "page not found" }),
-        )));
+        return Ok(page_not_found(&call, "page not found"));
     };
 
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
@@ -2839,4 +2815,12 @@ async fn plan_duration(
         });
     }
     Ok((!destroy).then_some(DurationChange::Replace(existing, seconds)))
+}
+
+/// `require_wiki_page`: a before_action's 404, so the chain halts (no
+/// `set_response_headers` CSP or context meta).
+fn page_not_found(call: &Call, msg: &str) -> axum::response::Response {
+    let mut res = call.error(ApiError::Json(StatusCode::NOT_FOUND, json!({ "message": msg })));
+    res.extensions_mut().insert(crate::session_sync::Filters::Halted);
+    res
 }

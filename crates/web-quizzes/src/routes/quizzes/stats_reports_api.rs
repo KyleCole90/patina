@@ -870,10 +870,11 @@ async fn outstanding_index_action(
     let base_url = format!("{}/api/v1/courses/{}/quizzes", call.origin, course.id);
     let link = page.link_header(&base_url, &call.params);
     Ok(api::with_link(
+        // `quiz_submissions_json` fills the hash in this order
         call.json(json!({
-            "meta": { "primaryCollection": "quiz_submissions" },
             "quiz_submissions": subs_out,
-            "users": users_out
+            "users": users_out,
+            "meta": { "primaryCollection": "quiz_submissions" }
         })),
         &link,
     ))

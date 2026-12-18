@@ -711,6 +711,8 @@ async fn render_events(
             pool, &aneed, call.ctx.domain_root_account.id, now, &existing_courses,
         ).await?;
         apply_test_mode_utc_default(&mut arows.base, call.ctx.app.test_mode);
+        // `assignment_json`'s `api_user_content(description, ...)`
+        crate::user_content::prerender_assignments(call, &mut arows, me).await;
 
         let existing_assignments: Vec<i64> = assignment_ids
             .iter()

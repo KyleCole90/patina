@@ -781,17 +781,19 @@ pub async fn submissions_for_students(
     workflow_state: Option<&str>,
     submitted_since: Option<NaiveDateTime>,
     graded_since: Option<NaiveDateTime>,
-    order_by_graded_at: bool,
-    descending: bool,
+    order: Option<(bool, bool)>,
 ) -> Result<Vec<FlatSubmissionRef>, sqlx::Error> {
     if assignment_ids.is_empty() || user_ids.is_empty() {
         return Ok(vec![]);
     }
-    let order = match (order_by_graded_at, descending) {
-        (true, true) => "ORDER BY graded_at DESC NULLS LAST, id ASC",
-        (true, false) => "ORDER BY graded_at ASC, id ASC",
-        (false, true) => "ORDER BY id DESC NULLS LAST",
-        (false, false) => "ORDER BY id ASC",
+    // `(order_by_graded_at, descending)`; None is the grouped scope's
+    // unordered `Submission.active.where(...)`: heap order
+    let order = match order {
+        Some((true, true)) => "ORDER BY graded_at DESC NULLS LAST, id ASC",
+        Some((true, false)) => "ORDER BY graded_at ASC, id ASC",
+        Some((false, true)) => "ORDER BY id DESC NULLS LAST",
+        Some((false, false)) => "ORDER BY id ASC",
+        None => "",
     };
     let sql = format!(
         "SELECT id, assignment_id, user_id, graded_at

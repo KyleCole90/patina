@@ -157,6 +157,13 @@ pub(super) async fn allocate(
     .await
 }
 
+/// `get_course_from_section` reads `params[:section_id]`: the section route's
+/// own, else a `section_id` query parameter on the course route, whose
+/// section then names the course (and a missing one is a 404).
+fn section_param<'a>(call: &'a Call, raw_section: Option<&'a str>) -> Option<&'a str> {
+    raw_section.or_else(|| call.params.get("section_id"))
+}
+
 // ---------------------------------------------------------------------------
 // 1. `peer_reviews_api#index`
 // ---------------------------------------------------------------------------
@@ -170,7 +177,7 @@ async fn index_action(
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    let ctx = match resolve_course_or_section(&call, raw_course.as_deref(), raw_section.as_deref())
+    let ctx = match resolve_course_or_section(&call, raw_course.as_deref(), section_param(&call, raw_section.as_deref()))
         .await?
     {
         Ok(c) => c,
@@ -245,7 +252,7 @@ async fn create_action(
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    let ctx = match resolve_course_or_section(&call, raw_course.as_deref(), raw_section.as_deref())
+    let ctx = match resolve_course_or_section(&call, raw_course.as_deref(), section_param(&call, raw_section.as_deref()))
         .await?
     {
         Ok(c) => c,
@@ -486,7 +493,7 @@ async fn destroy_action(
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    let ctx = match resolve_course_or_section(&call, raw_course.as_deref(), raw_section.as_deref())
+    let ctx = match resolve_course_or_section(&call, raw_course.as_deref(), section_param(&call, raw_section.as_deref()))
         .await?
     {
         Ok(c) => c,
@@ -594,7 +601,7 @@ async fn allocate_action(
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    let ctx = match resolve_course_or_section(&call, Some(&raw_course), None).await? {
+    let ctx = match resolve_course_or_section(&call, Some(&raw_course), section_param(&call, None)).await? {
         Ok(c) => c,
         Err(r) => return Ok(r),
     };

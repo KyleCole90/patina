@@ -712,21 +712,23 @@ pub async fn existing_course_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>,
         .await
 }
 
+/// `User.where(id: ids)` has no ORDER BY: rows come in heap order.
 pub async fn existing_user_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_scalar("SELECT id FROM users WHERE id = ANY($1) ORDER BY id")
+    sqlx::query_scalar("SELECT id FROM users WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await
 }
 
+/// `Account.where(id: ids)` has no ORDER BY: rows come in heap order.
 pub async fn existing_account_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_scalar("SELECT id FROM accounts WHERE id = ANY($1) ORDER BY id")
+    sqlx::query_scalar("SELECT id FROM accounts WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await

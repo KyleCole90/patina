@@ -22,7 +22,7 @@ use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 use crate::routes::accounts::{
     Outcome, Perm, accept_language, apply_test_mode_default_tz, build_account_json, english,
-    english_account, extract_includes, generate_uuid, ordinal_no_total_links,
+    english_account, account_json_includes, generate_uuid,
     paginate_bookmarked_accounts, param_to_bool, reject_student_view,
     require_user, resolve_account, ruby_array, status_json, strip_json, unauthorized,
     validate_time_zone, view,
@@ -470,7 +470,9 @@ pub(super) async fn render_accounts_list(
         &rows.policy_scope(me, call.ctx.domain_root_account.id),
     )
     .await?;
-    let global_base = crate::session_sync::global_base(pool).await?;
+    // `Shard.default` as the request finds it (the spec DB changes under
+    // a running server, so not the once-per-process `global_base`)
+    let global_base = canvas_db::default_shard_id(pool).await? * canvas_core::id::IDS_PER_SHARD;
     perm.ask(|p| {
         let v = view(call, p, &rows);
         ids.iter()
@@ -504,7 +506,7 @@ async fn index_action(call: Call, lang: Option<String>) -> Outcome {
     }
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().unwrap().user.id;
-    let includes = extract_includes(&call.params);
+    let includes = account_json_includes(&call.params);
 
     let all_ids = adb::user_adminable_account_ids(pool, me, true).await?;
     let Some(page) = Page::from_params(&call.params, all_ids.len()) else {
@@ -575,7 +577,7 @@ async fn horizon_accounts_action(call: Call, lang: Option<String>) -> Outcome {
         &format!("{}/api/v1/horizon_accounts", call.origin),
         &call.params,
     );
-    let includes = extract_includes(&call.params);
+    let includes = account_json_includes(&call.params);
     let body = render_accounts_list(&call, slice, &includes, false).await?;
     Ok(api::with_link(call.json(Value::Array(body)), &link))
 }
@@ -946,7 +948,7 @@ async fn sub_accounts_action(call: Call, raw_account: String, lang: Option<Strin
         if has_next {
             ids.truncate(page.per_page as usize);
         }
-        let link = ordinal_no_total_links(&call, &route_path, &page, has_next);
+        let link = built_collection_links(&call, &route_path, &page, has_next);
         (ids, link)
     } else {
         let order_by_name = call.params.get("order") == Some("name");
@@ -968,6 +970,31 @@ async fn sub_accounts_action(call: Call, raw_account: String, lang: Option<Strin
 
     let body = render_accounts_list(&call, &page_ids, &includes, false).await?;
     Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+/// `Api.paginate` links for the `PaginatedCollection.build` pager of a
+/// recursive listing: the pager knows its `current_page` (and so a `last`
+/// on the final page) only from a `page` param, never a `prev` or `first`,
+/// and a `next_page` when the query found one more row.
+fn built_collection_links(call: &Call, path: &str, page: &Page, has_next: bool) -> String {
+    let mut base = format!("{}{path}?", call.origin);
+    let query = call.params.to_query(&["page", "per_page", "access_token", "api_key"]);
+    if !query.is_empty() {
+        base.push_str(&query);
+        base.push('&');
+    }
+    let given = call.params.get("page").is_some_and(|p| !p.is_empty());
+    let link = |rel: &str, n: i128| format!("<{base}page={n}&per_page={}>; rel=\"{rel}\"", page.per_page);
+    let mut out = Vec::new();
+    if given {
+        out.push(link("current", page.current));
+    }
+    if has_next {
+        out.push(link("next", page.current + 1));
+    } else if given {
+        out.push(link("last", page.current));
+    }
+    out.join(",")
 }
 
 // ============================================================================

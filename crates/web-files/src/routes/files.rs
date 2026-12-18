@@ -3039,6 +3039,42 @@ async fn files_api_index(
         )
         .await?;
     }
+    // ... and for a group, whose `@context_membership` is the viewer's membership
+    if let (Some(g), Some(me)) = (rctx.as_ref().filter(|c| c.context_type == "Group"), viewer) {
+        let member = canvas_db::groups_collab_store::find_group_membership_by_user(pool, g.context_id, me).await?;
+        canvas_db::groups_collab_store::log_asset_access(
+            pool,
+            me,
+            "Group",
+            g.context_id,
+            g.root_account_id,
+            &format!("files:group_{}", g.context_id),
+            "files",
+            "unknown",
+            None,
+            member.is_some().then_some("GroupMembership"),
+            call.ctx.clock.now_naive(),
+        )
+        .await?;
+    }
+    // ... and for a user (a user asset's root account is 0; `get_context`
+    // leaves the user itself as `@context_membership`)
+    if let (Some(u), Some(me)) = (rctx.as_ref().filter(|c| c.context_type == "User"), viewer) {
+        canvas_db::groups_collab_store::log_asset_access(
+            pool,
+            me,
+            "User",
+            u.context_id,
+            0,
+            &format!("files:user_{}", u.context_id),
+            "files",
+            "unknown",
+            None,
+            Some("User"),
+            call.ctx.clock.now_naive(),
+        )
+        .await?;
+    }
     let link = page.link_header(&base_url, &call.params);
     Ok(api::with_link(call.json(json), &link))
 }
@@ -4487,6 +4523,19 @@ async fn files_create_success(
     Path(raw_id): Path<String>,
     req: Request,
 ) -> Response {
+    // `before_action :open_cors` runs ahead of the action's `head` answers,
+    // whose content type is the API route's json format
+    let origin = req.headers().get(axum::http::header::ORIGIN).cloned();
+    let mut res = files_create_success_inner(app, raw_id, req).await;
+    let h = res.headers_mut();
+    w16_routes::apply_open_cors(h, origin.as_ref());
+    if !h.contains_key(axum::http::header::CONTENT_TYPE) && res.status().is_client_error() {
+        res.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json"));
+    }
+    res
+}
+
+async fn files_create_success_inner(app: AppState, raw_id: String, req: Request) -> Response {
     api::serve(app, req, |call| async move {
         let id = match verify_api_id(&raw_id)? {
             Ok(id) => id,

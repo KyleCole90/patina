@@ -520,8 +520,7 @@ async fn for_students_action(
             workflow_state,
             submitted_since,
             graded_since,
-            false,
-            false,
+            None,
         )
         .await?;
         let sub_ids: Vec<i64> = subs.iter().map(|s| s.id).collect();
@@ -679,8 +678,7 @@ async fn for_students_action(
         workflow_state,
         submitted_since,
         graded_since,
-        order_by_graded_at,
-        descending,
+        Some((order_by_graded_at, descending)),
     )
     .await?;
 

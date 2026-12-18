@@ -620,24 +620,20 @@ fn feed_link_header(
     } else {
         ((page.total + page.per_page - 1) / page.per_page) as i128
     };
+    // `api_v1_gradebook_history_feed_url(@context, params.permit(...))`, then
+    // `Api.build_links_hash` appends the request's own query (repeating
+    // `assignment_id`) ahead of `page` and `per_page`
+    let path = format!(
+        "{base}?{}",
+        extras.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")
+    );
+    let query = params.to_query(&["page", "per_page", "access_token", "api_key"]);
     let url = |p: i128| {
-        let mut qs = String::new();
-        let mut parts: Vec<(String, String)> = extras
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), v.clone()))
-            .collect();
-        parts.push(("page".into(), p.to_string()));
-        parts.push(("per_page".into(), page.per_page.to_string()));
-        parts.sort_by(|a, b| a.0.cmp(&b.0));
-        for (i, (k, v)) in parts.iter().enumerate() {
-            if i > 0 {
-                qs.push('&');
-            }
-            qs.push_str(k);
-            qs.push('=');
-            qs.push_str(v);
+        if query.is_empty() {
+            format!("{path}&page={p}&per_page={}", page.per_page)
+        } else {
+            format!("{path}&{query}&page={p}&per_page={}", page.per_page)
         }
-        format!("{base}?{qs}")
     };
     let mut links = Vec::new();
     links.push(format!("<{}>; rel=\"current\"", url(page.current)));

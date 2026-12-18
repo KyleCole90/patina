@@ -4806,6 +4806,9 @@ async fn visible_contexts_action(call: Call, lang: Option<String>) -> Outcome {
 
     // Pertinent courses (favorites first, sorted by name)
     let courses = cdb::user_pertinent_courses(pool, user_id, None, None).await?;
+    // `get_all_pertinent_contexts` -> `Course.require_assignment_groups(@contexts)`
+    let pairs: Vec<(i64, i64)> = courses.iter().map(|c| (c.id, c.root_account_id)).collect();
+    super::require_assignment_groups(pool, &pairs, crate::api::locale::current(), call.ctx.clock.now_naive()).await?;
     let fav_ids: HashSet<i64> = cdb::user_favorite_course_ids(pool, user_id)
         .await?
         .into_iter()

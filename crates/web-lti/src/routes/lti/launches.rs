@@ -307,11 +307,19 @@ async fn generate_sessionless_launch_action(e: &Env<'_>, ctx: ContextKind) -> Ou
             None => true,
             Some(lt) => valid_pl.iter().any(|p| *p == lt),
         };
-        if placement_ok {
-            tools.iter().find(|t| t.id == tid).cloned()
-        } else {
-            None
+        let found = if placement_ok { tools.iter().find(|t| t.id == tid).cloned() } else { None };
+        if found.is_none() {
+            // `return unless find_tool(...)`: `find_tool` sets the flash and
+            // redirects to the context in the action, so the after_actions run
+            let path = match &ctx {
+                ContextKind::Course(c) => format!("courses/{}", c.id),
+                ContextKind::Account(a) => format!("accounts/{}", a.id),
+            };
+            let res = crate::routes::modules::redirect_302(&format!("{}/{path}", e.call.origin), false)?;
+            return Ok(crate::routes::auth::session_cookie::with_flash(
+                &e.call.ctx, res, "error", "Couldn't find valid settings for this tool"));
         }
+        found
     } else {
         None
     };
