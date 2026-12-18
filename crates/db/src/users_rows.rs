@@ -594,6 +594,7 @@ pub async fn batch_user_last_login(
 pub struct AccountUserListRow {
     pub id: i64,
     pub name: Option<String>,
+    pub short_name: Option<String>,
     pub sortable_name: Option<String>,
     pub email: Option<String>,
     pub last_login: Option<NaiveDateTime>,
@@ -619,13 +620,15 @@ fn login_priority(collation: &'static str) -> String {
     format!(r#"p.workflow_state, p.sis_user_id IS NULL, p.unique_id COLLATE public."{collation}", p.position"#)
 }
 
-/// `SisPseudonym.for` with no account context considers all live logins.
+/// `SisPseudonym.for` with no account context: the live logins on the
+/// default shard (`all_active_pseudonyms`).
 pub async fn profile_login_id(pool: &PgPool, user: i64, collation: &'static str) -> Result<Option<i64>, sqlx::Error> {
     let sql = format!(
-        "SELECT p.id FROM pseudonyms p WHERE p.user_id = $1 AND p.workflow_state <> 'deleted' ORDER BY {} LIMIT 1",
+        "SELECT p.id FROM pseudonyms p WHERE p.user_id = $1 AND p.workflow_state <> 'deleted'
+           AND p.id BETWEEN 0 AND $2 - 1 ORDER BY {} LIMIT 1",
         login_priority(collation),
     );
-    sqlx::query_scalar(&sql).bind(user).fetch_optional(pool).await
+    sqlx::query_scalar(&sql).bind(user).bind(canvas_core::id::IDS_PER_SHARD).fetch_optional(pool).await
 }
 
 /// SisPseudonym.for after merging two sets of logins.
@@ -661,16 +664,18 @@ pub async fn account_users_base(
     enrollment_types: Option<&[String]>,
     login_order: Option<&LoginOrder>,
 ) -> Result<Vec<AccountUserListRow>, sqlx::Error> {
+    // `UserSearch.account_scope` runs on Shard.current, the default shard,
+    // even for an account on another shard
     let mut sql = String::from(
         "WITH user_scope AS (WITH inner_user_scope AS MATERIALIZED (
-           SELECT user_id FROM user_account_associations WHERE account_id = $1",
+           SELECT user_id FROM user_account_associations WHERE account_id = $1 AND div(id, 10000000000000) = 0",
     );
     if include_deleted_users {
-        sql.push_str(" UNION SELECT user_id FROM pseudonyms WHERE account_id = $1");
+        sql.push_str(" UNION SELECT user_id FROM pseudonyms WHERE account_id = $1 AND div(id, 10000000000000) = 0");
     }
     sql.push_str(
         ") SELECT user_id FROM inner_user_scope)
-         SELECT u.id, u.name, u.sortable_name,
+         SELECT u.id, u.name, u.short_name, u.sortable_name,
                 (SELECT cc.path FROM communication_channels cc
                  WHERE cc.user_id = u.id AND cc.path_type = 'email' AND cc.workflow_state <> 'retired'
                  ORDER BY cc.position ASC, cc.id ASC LIMIT 1) AS email,
@@ -1006,7 +1011,7 @@ pub async fn find_custom_data(
 ) -> Result<Option<CustomDataRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, data_json::text AS data_json FROM custom_data
-         WHERE user_id = $1 AND namespace = $2 LIMIT 1",
+         WHERE user_id = $1 AND namespace = $2 AND div(id, 10000000000000) = 0 LIMIT 1",
     )
     .bind(user_id)
     .bind(namespace)
@@ -1014,30 +1019,28 @@ pub async fn find_custom_data(
     .await
 }
 
+/// `CustomData.where(user_id: @context.id, ...).first_or_create!` runs on
+/// Shard.current, the default shard, whatever the user's home shard.
 pub async fn find_or_create_custom_data(
     pool: &PgPool,
     user_id: i64,
     namespace: &str,
     now: NaiveDateTime,
 ) -> Result<CustomDataRow, sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
-    let mut __res: CustomDataRow = {
-    sqlx::query_as(
+    let mut tx = crate::shards::begin_write(pool).await?;
+    let row = sqlx::query_as(
         "INSERT INTO custom_data (user_id, namespace, data_json, created_at, updated_at)
          VALUES ($1, $2, '{}'::jsonb, $3, $3)
          ON CONFLICT (user_id, namespace) DO UPDATE SET user_id = EXCLUDED.user_id
          RETURNING id, data_json::text AS data_json",
     )
-    .bind(scope.stored(user_id)?)
+    .bind(user_id)
     .bind(namespace)
     .bind(now)
-    .fetch_one(&mut *scope.tx)
-    .await
-
-    }?;
-    __res.id = scope.returned(__res.id)?;
-    scope.tx.commit().await?;
-    Ok(__res)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row)
 }
 
 pub async fn update_custom_data(
@@ -1239,6 +1242,8 @@ pub async fn developer_key_names(
 // Observees, Observer Alerts, Thresholds, Pairing Codes
 // ============================================================================
 
+/// `common_root_accounts_for`: run over the users' shared
+/// `associated_shards`, which in OSS Switchman is only the default shard.
 pub async fn common_root_account_ids(
     pool: &PgPool,
     user_ids: &[i64],
@@ -1252,7 +1257,8 @@ pub async fn common_root_account_ids(
                  WHERE a.id = $3 AND a.parent_account_id IS NULL
                    AND (SELECT COUNT(DISTINCT uaa.user_id)
                         FROM user_account_associations uaa
-                        WHERE uaa.account_id = a.id AND uaa.user_id = ANY($1)) = $2",
+                        WHERE uaa.account_id = a.id AND uaa.user_id = ANY($1)
+                          AND div(uaa.id, 10000000000000) = 0) = $2",
             )
             .bind(user_ids)
             .bind(expected)
@@ -1266,6 +1272,7 @@ pub async fn common_root_account_ids(
                  FROM user_account_associations uaa
                  INNER JOIN accounts a ON a.id = uaa.account_id
                  WHERE a.parent_account_id IS NULL AND uaa.user_id = ANY($1)
+                   AND div(uaa.id, 10000000000000) = 0
                  GROUP BY uaa.account_id
                  HAVING COUNT(DISTINCT uaa.user_id) = $2
                  ORDER BY uaa.account_id ASC",
@@ -2832,17 +2839,22 @@ pub async fn account_users_search(
         .then(|| search_term.trim().parse::<i64>().ok())
         .flatten();
 
+    // `UserSearch.for_user_in_context` activates the account's shard: its
+    // associations, logins and channels are the ones stored there
+    let shard = canvas_core::id::GlobalId(account_id).shard();
     let mut qb = sqlx::QueryBuilder::new(
         "WITH user_scope AS (WITH inner_user_scope AS MATERIALIZED (
            SELECT user_id FROM user_account_associations WHERE account_id = ",
     );
     qb.push_bind(account_id);
+    qb.push(" AND div(id, 10000000000000) = ").push_bind(shard);
     if include_deleted_users {
         qb.push(" UNION SELECT user_id FROM pseudonyms WHERE account_id = ").push_bind(account_id);
+        qb.push(" AND div(id, 10000000000000) = ").push_bind(shard);
     }
     qb.push(
         ") SELECT user_id FROM inner_user_scope)
-         SELECT u.id, u.name, u.sortable_name,
+         SELECT u.id, u.name, u.short_name, u.sortable_name,
                 (SELECT cc.path FROM communication_channels cc
                  WHERE cc.user_id = u.id AND cc.path_type = 'email' AND cc.workflow_state <> 'retired'
                  ORDER BY cc.position ASC, cc.id ASC LIMIT 1) AS email,
@@ -2913,8 +2925,10 @@ pub async fn account_users_search(
             " OR EXISTS (SELECT 1 FROM communication_channels cc
                 WHERE cc.user_id = u.id AND cc.path_type = 'email'
                   AND cc.workflow_state IN ('active', 'unconfirmed')
-                  AND LOWER(cc.path) LIKE ",
+                  AND div(cc.id, 10000000000000) = ",
         )
+        .push_bind(shard)
+        .push(" AND LOWER(cc.path) LIKE ")
         .push_bind(pattern)
         .push(" ESCAPE '\\')");
     }
@@ -2922,7 +2936,14 @@ pub async fn account_users_search(
     if let Some(order) = login_order {
         qb.push(order.sql());
     }
-    qb.build_query_as().fetch_all(pool).await
+    if shard == 0 {
+        return qb.build_query_as().fetch_all(pool).await;
+    }
+    // ...and reads its own `users` rows: a foreign user is its shadow row
+    let mut tx = crate::shards::begin_translated(pool, account_id).await?;
+    let rows: Vec<AccountUserListRow> = qb.build_query_as().fetch_all(&mut *tx).await?;
+    tx.rollback().await?;
+    Ok(rows)
 }
 
 // ============================================================================
@@ -4423,6 +4444,9 @@ pub struct CreatedUser {
 pub async fn create_registered_user(pool: &PgPool, u: &NewUser<'_>) -> Result<CreatedUser, sqlx::Error> {
     let _ = u.self_enrollment_code;
     let mut scope = crate::shards::WriteScope::for_parent(pool, u.root_id).await?;
+    // `@user.root_account_ids = [@domain_root_account.id]`: the domain root's
+    // own (local) id, stored raw on whichever shard the user is saved on
+    let raw_domain_id = u.domain_id.rem_euclid(canvas_core::id::IDS_PER_SHARD);
     let (user_id, pseudonym_id) = if let Some((user, login)) = u.existing {
         // Recheck both rows under lock. An already completed registration
         // must never be reopened by a concurrent request.
@@ -4447,7 +4471,7 @@ pub async fn create_registered_user(pool: &PgPool, u: &NewUser<'_>) -> Result<Cr
              avatar_image_url = CASE WHEN $13 THEN NULL ELSE avatar_image_url END WHERE id = $1",
         )
         .bind(user).bind(u.name).bind(u.short_name).bind(u.sortable_name).bind(u.workflow_state)
-        .bind(u.initial_enrollment_type).bind(u.preferences).bind(u.stuck_sis_fields).bind(scope.stored(u.domain_id)?)
+        .bind(u.initial_enrollment_type).bind(u.preferences).bind(u.stuck_sis_fields).bind(raw_domain_id)
         .bind(u.now).bind(u.show_user_services).bind(u.subscribe_to_emails).bind(u.clear_avatar).bind(u.reactivated)
         .execute(&mut *scope.tx).await?;
         if let Some(ip) = u.login {
@@ -4475,7 +4499,7 @@ pub async fn create_registered_user(pool: &PgPool, u: &NewUser<'_>) -> Result<Cr
         .bind(u.stuck_sis_fields)
         .bind(u.uuid)
         .bind(u.lti_id)
-        .bind(scope.stored(u.domain_id)?)
+        .bind(raw_domain_id)
         .bind(u.now)
         .bind(u.show_user_services)
         .bind(u.subscribe_to_emails)

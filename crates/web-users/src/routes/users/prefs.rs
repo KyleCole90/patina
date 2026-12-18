@@ -227,6 +227,25 @@ async fn load_user_colors(
         None => Map::new(),
         Some(v) => yaml_hash_to_json(&v)?,
     };
+    // `User#custom_colors` outside the user's shard: keys are stored relative
+    // to the user's shard and read relative to the current (login) shard;
+    // a key already global for the user's own shard is old data and dropped
+    let user_shard = canvas_core::id::GlobalId(user_id).shard();
+    if user_shard != 0 && !colors.is_empty() {
+        let login = canvas_db::default_shard_id(pool).await?;
+        colors = colors
+            .into_iter()
+            .filter_map(|(key, value)| {
+                let (prefix, raw) = key.rsplit_once('_').unwrap_or(("", key.as_str()));
+                let id = api::paginate::ruby_to_i(raw);
+                if id > canvas_core::id::IDS_PER_SHARD && canvas_core::id::GlobalId(id).shard() == user_shard {
+                    return None;
+                }
+                let id = canvas_db::shards::relative_to(id, user_shard, login).ok()?;
+                Some((format!("{prefix}_{id}"), value))
+            })
+            .collect();
+    }
     if !colors.is_empty() && perm.user_feature_enabled(user_id, "high_contrast").await? {
         apply_contrast_colors(&mut colors);
     }
@@ -345,7 +364,14 @@ async fn set_custom_color_action(call: Call, id_raw: String, asset_string: Strin
     if !db::context_exists_by_asset_string(pool, prefix, ctx_id).await? {
         return Ok(call.error(ApiError::NotFound));
     }
-    let canonical_asset = format!("{prefix}_{ctx_id}");
+    // `user.shard.activate`: the key is relative to the user's shard
+    let user_shard = canvas_core::id::GlobalId(target_id).shard();
+    let canonical_asset = if user_shard == 0 {
+        format!("{prefix}_{ctx_id}")
+    } else {
+        let login = canvas_db::default_shard_id(pool).await?;
+        format!("{prefix}_{}", canvas_db::shards::relative_to(ctx_id, login, user_shard).map_err(crate::api::raised::db_err)?)
+    };
 
     // Regexp#=~ accepts nil, but raises on a non-string JSON value.
     let hex_raw = match call.params.value("hexcode") {
@@ -370,7 +396,14 @@ async fn set_custom_color_action(call: Call, id_raw: String, asset_string: Strin
     let normalized = normalize_hexcode(hex_str);
 
     let mut prefs = decode_prefs_hash(user.preferences.as_deref())?;
-    let mut colors = load_user_colors(&call, &perm, target_id, &prefs).await?;
+    // inside `user.shard.activate`, `custom_colors` keeps the stored keys
+    let mut colors = match get_user_pref(pool, target_id, &prefs, "custom_colors").await? {
+        None => Map::new(),
+        Some(v) => yaml_hash_to_json(&v)?,
+    };
+    if !colors.is_empty() && perm.user_feature_enabled(target_id, "high_contrast").await? {
+        apply_contrast_colors(&mut colors);
+    }
     colors.insert(canonical_asset.clone(), Value::String(normalized.clone()));
 
     let yaml_entries: Vec<(Yaml, Yaml)> = colors

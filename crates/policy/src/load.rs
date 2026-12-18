@@ -12,6 +12,9 @@ use crate::facts::*;
 use crate::ids::{AccountId, CourseId, RoleId, UserId};
 use crate::registry::BaseRole;
 
+/// Switchman ids per shard (`canvas_core::id::IDS_PER_SHARD`).
+pub(crate) const IDS_PER_SHARD: i64 = 10_000_000_000_000;
+
 /// What a request checks: the acting user plus any target users, accounts
 /// and courses. Pseudonym checks need only their owner in `users`.
 #[derive(Clone, Debug, Default)]
@@ -194,15 +197,25 @@ pub async fn load(pool: &PgPool, scope: &Scope) -> Result<Facts, sqlx::Error> {
         })
         .collect();
 
-    let assoc: Vec<(i64, i64, i32)> = sqlx::query_as(
-        "SELECT user_id, account_id, depth FROM user_account_associations WHERE user_id = ANY($1) ORDER BY user_id, depth, id",
+    // Switchman: the association reads the user's home shard; `.shard(user)`
+    // reads `associated_shards`, which is only the default shard in OSS.
+    let assoc: Vec<(i64, i64, i32, bool, bool)> = sqlx::query_as(
+        "SELECT user_id, account_id, depth, div(id, $2) = div(user_id, $2), id < $2
+           FROM user_account_associations WHERE user_id = ANY($1) ORDER BY user_id, depth, id",
     )
     .bind(&users)
+    .bind(IDS_PER_SHARD)
     .fetch_all(pool)
     .await?;
+    f.default_shard_user_accounts = assoc
+        .iter()
+        .filter(|r| r.4)
+        .map(|&(u, a, ..)| (UserId(u), AccountId(a)))
+        .collect();
     f.user_accounts = assoc
         .into_iter()
-        .map(|(u, a, d)| (UserId(u), AccountId(a), d))
+        .filter(|r| r.3)
+        .map(|(u, a, d, ..)| (UserId(u), AccountId(a), d))
         .collect();
 
     let links: Vec<(i64, i64)> = sqlx::query_as(

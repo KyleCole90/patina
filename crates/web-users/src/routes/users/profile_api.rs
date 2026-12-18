@@ -1136,11 +1136,13 @@ async fn account_users_index_action(
         collation: api::locale::collation(&viewer_locale),
         desc,
     });
+    // `conditions_statement`'s `account: context.root_account`
+    let search_root = acc.root_account_id.filter(|&id| id > 0).unwrap_or(account_id);
     let mut list = if let Some(st) = search_term {
         db::account_users_search(
             pool,
             account_id,
-            root_id,
+            search_root,
             st,
             include_login,
             include_sis,
@@ -1278,6 +1280,14 @@ async fn account_users_index_action(
     };
     let slice = if bookmarked { &list[..] } else { page.slice(&list) };
     let page_user_ids: Vec<i64> = slice.iter().map(|u| u.id).collect();
+    // On another shard the search returned that shard's rows, and Rails
+    // renders a foreign user's names from that (shadow) record
+    let shard_names: HashMap<i64, [Option<String>; 3]> = if canvas_core::id::GlobalId(account_id).shard() != 0 {
+        // `User#short_name` falls back to the name
+        slice.iter().map(|u| (u.id, [u.name.clone(), u.short_name.clone().or_else(|| u.name.clone()), u.sortable_name.clone()])).collect()
+    } else {
+        HashMap::new()
+    };
 
     let need = Need {
         users: page_user_ids.clone(),
@@ -1357,6 +1367,14 @@ async fn account_users_index_action(
                 build_user_json_full(&view, uid, account_id, &includes, &extra)
             })
             .await?;
+        let mut obj = obj;
+        if let Some(names) = shard_names.get(&uid) {
+            for (key, v) in ["name", "short_name", "sortable_name"].into_iter().zip(names) {
+                if obj.contains_key(key) {
+                    obj.insert(key.into(), v.clone().map_or(Value::Null, Value::String));
+                }
+            }
+        }
         out.push(Value::Object(obj));
     }
 

@@ -136,38 +136,8 @@ pub fn user_check_accounts_right(
     actor_id: i64,
     right: &str,
 ) -> bool {
-    let target_uid = UserId(target_user_id);
-    let Some(target) = p.facts.users.get(&target_uid) else {
+    let Some(target) = p.facts.users.get(&UserId(target_user_id)) else {
         return false;
     };
-    if p.fake_student(target_uid) {
-        let home = p
-            .pseudonyms_of(target_uid)
-            .find(|ps| ps.active)
-            .map_or(p.facts.default_account, |ps| ps.account);
-        return p.grants(p.account(home), Some(UserId(actor_id)), right);
-    }
-    let mut search: Vec<AccountId> = p
-        .facts
-        .user_accounts
-        .iter()
-        .filter(|(u, _, _)| *u == target_uid)
-        .map(|&(_, a, _)| a)
-        .collect();
-    if search.is_empty() {
-        search = p.pseudonyms_of(target_uid).map(|ps| ps.account).collect();
-    }
-    if search.is_empty() {
-        if target.deleted {
-            return false;
-        }
-        return p.grants(
-            p.account(p.facts.default_account),
-            Some(UserId(actor_id)),
-            right,
-        );
-    }
-    search
-        .into_iter()
-        .any(|a| p.grants(p.account(a), Some(UserId(actor_id)), right))
+    p.check_accounts(target, |a| p.grants(p.account(a), Some(UserId(actor_id)), right))
 }

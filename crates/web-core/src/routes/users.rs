@@ -68,7 +68,12 @@ pub async fn sync_new_roots_at(pool: &canvas_db::PgPool, now: chrono::NaiveDateT
     if gained == 0 {
         return Ok(());
     }
-    let shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
+    // `update_root_account_ids_later` runs on the user's shard, which the
+    // handler's id is relative to
+    let (shard, uid) = match canvas_core::id::GlobalId(uid).shard() {
+        0 => (canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?, uid),
+        shard => (shard, uid.rem_euclid(canvas_core::id::IDS_PER_SHARD)),
+    };
     sync_new_roots_on(pool, now, uid, gained, shard).await
 }
 

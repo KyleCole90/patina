@@ -696,10 +696,10 @@ fn validate_and_normalize_federated_attributes(
         match v {
             Param::Str(s) => {
                 entry.insert("attribute".into(), Value::String(s.clone()));
+                // Rails sets `autoconfirm` on the plain hash after storing it
+                // into the params' HashWithIndifferentAccess, which copied it,
+                // so a string definition is saved without `autoconfirm`
                 entry.insert("provisioning_only".into(), Value::Bool(false));
-                if k == "email" {
-                    entry.insert("autoconfirm".into(), Value::Bool(false));
-                }
             }
             Param::Hash(h) => {
                 let mut bad_sub = Vec::new();

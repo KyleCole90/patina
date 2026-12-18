@@ -801,6 +801,23 @@ pub async fn list_pseudonyms_for_account(
     .await
 }
 
+/// `user.pseudonyms.shard(user).active`: only the default (login) shard,
+/// the one `associated_shards` returns in OSS, even for a remote user.
+pub async fn list_default_shard_pseudonyms_for_user(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<AuthPseudonymRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "{PSEUDONYM_SELECT}
+         WHERE p.user_id = $1 AND p.workflow_state <> 'deleted' AND p.id BETWEEN 0 AND $2 - 1
+         ORDER BY p.id ASC"
+    ))
+    .bind(user_id)
+    .bind(canvas_core::id::IDS_PER_SHARD)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn list_pseudonyms_for_user(
     pool: &PgPool,
     user_id: i64,
@@ -858,15 +875,18 @@ pub async fn find_pseudonyms_in_accounts_by_unique_id(
     .await
 }
 
+/// `user.all_active_pseudonyms.length`: `pseudonyms.shard(user)` reads
+/// `associated_shards`, which is only the default (login) shard in OSS.
 pub async fn count_active_pseudonyms_for_user(
     pool: &PgPool,
     user_id: i64,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM pseudonyms
-         WHERE user_id = $1 AND workflow_state <> 'deleted'",
+         WHERE user_id = $1 AND workflow_state <> 'deleted' AND id BETWEEN 0 AND $2 - 1",
     )
     .bind(user_id)
+    .bind(canvas_core::id::IDS_PER_SHARD)
     .fetch_one(pool)
     .await
 }
@@ -990,6 +1010,54 @@ pub async fn insert_pseudonym(
     find_pseudonym_by_id(pool, id)
         .await?
         .ok_or(sqlx::Error::RowNotFound)
+}
+
+/// `@account.pseudonyms.build(user:).save`: saved on the account's shard,
+/// with `update_account_associations_if_account_changed` (`associate`) in the
+/// same transaction there. The bool is whether an association was created.
+pub async fn insert_pseudonym_for_account(
+    pool: &PgPool,
+    new: &NewPseudonym<'_>,
+    associate: bool,
+) -> Result<(AuthPseudonymRow, bool), sqlx::Error> {
+    let mut tx = crate::shards::begin_translated(pool, new.account_id).await?;
+    let id = insert_pseudonym_on(&mut tx, new).await?;
+    let created = if associate {
+        let depth: Option<i32> = sqlx::query_scalar(
+            "SELECT depth FROM user_account_associations WHERE user_id = $1 AND account_id = $2",
+        )
+        .bind(new.user_id)
+        .bind(new.account_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match depth {
+            None => {
+                sqlx::query(
+                    "INSERT INTO user_account_associations (user_id, account_id, root_account_id, depth, created_at, updated_at)
+                     VALUES ($1, $2, $2, 0, $3, $3)",
+                )
+                .bind(new.user_id)
+                .bind(new.account_id)
+                .bind(new.now)
+                .execute(&mut *tx)
+                .await?;
+            }
+            Some(d) if d > 0 => {
+                sqlx::query("UPDATE user_account_associations SET depth = 0 WHERE user_id = $1 AND account_id = $2")
+                    .bind(new.user_id)
+                    .bind(new.account_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            Some(_) => {}
+        }
+        depth.is_none()
+    } else {
+        false
+    };
+    tx.commit().await?;
+    let row = find_pseudonym_by_id(pool, id).await?.ok_or(sqlx::Error::RowNotFound)?;
+    Ok((row, created))
 }
 
 /// The same insert in a model callback's enclosing transaction.
@@ -1270,11 +1338,13 @@ pub async fn insert_pseudonym_audit(
     request_id: Option<&str>,
     created_at: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut conn = pool.acquire().await?;
+    // `Auditors::Pseudonym` writes on the pseudonym's shard
+    let mut tx = crate::shards::begin_translated(pool, pseudonym_id).await?;
     insert_pseudonym_audit_on(
-        &mut conn, pseudonym_id, root_account_id, performing_user_id, action,
+        &mut tx, pseudonym_id, root_account_id, performing_user_id, action,
         hostname, pid, uuid, request_id, created_at,
-    ).await
+    ).await?;
+    tx.commit().await
 }
 
 /// Keep a console state transition and its audit in the same transaction.
@@ -1824,7 +1894,8 @@ pub async fn soft_delete_auth_provider(
     now: NaiveDateTime,
 ) -> Result<AuthProviderRow, sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
-    // Decrement positions above the removed item
+    // `remove_from_list_for_destroy`: the rows below move up; the deleted
+    // row keeps its position
     let old_pos: Option<i32> = sqlx::query_scalar(
         "SELECT position FROM authentication_providers WHERE id = $1",
     )
@@ -1835,7 +1906,7 @@ pub async fn soft_delete_auth_provider(
 
     let row: AuthProviderRow = sqlx::query_as(&format!(
         "UPDATE authentication_providers
-         SET workflow_state = 'deleted', position = NULL, updated_at = $2
+         SET workflow_state = 'deleted', updated_at = $2
          WHERE id = $1
          RETURNING {AP_COLS}"
     ))
@@ -1900,19 +1971,22 @@ pub async fn move_auth_provider_to_position(
         .ok_or(sqlx::Error::RowNotFound)
 }
 
+/// Saves run `validate_federated_attributes`, whose reader stores
+/// `federated_attributes: {}` when unset; both writers below do the same.
 pub async fn insert_auth_provider(
     pool: &PgPool,
     p: &AuthProviderRow,
     now: NaiveDateTime,
 ) -> Result<AuthProviderRow, sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, p.id).await?;
-    let mut __res: AuthProviderRow = {
+    // a new provider is saved on its account's shard
+    let mut tx = crate::shards::begin_translated(pool, p.account_id).await?;
+    let res: AuthProviderRow = {
     let next_pos: i32 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(position), 0) + 1 FROM authentication_providers
          WHERE account_id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(p.account_id)
-    .fetch_one(&mut *scope.tx)
+    .fetch_one(&mut *tx)
     .await?;
 
     sqlx::query_as(&format!(
@@ -1923,7 +1997,7 @@ pub async fn insert_auth_provider(
             requested_authn_context, login_attribute, idp_entity_id, parent_registration,
             jit_provisioning, metadata_uri, settings, internal_ca, verify_tls_cert_opt_in,
             created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24::jsonb,$25,$26,$27,$27)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,'{{\"federated_attributes\": {{}}}}'::jsonb || $24::jsonb,$25,$26,$27,$27)
          RETURNING {AP_COLS}"
     ))
     .bind(p.account_id)
@@ -1953,13 +2027,12 @@ pub async fn insert_auth_provider(
     .bind(&p.internal_ca)
     .bind(p.verify_tls_cert_opt_in)
     .bind(now)
-    .fetch_one(&mut *scope.tx)
+    .fetch_one(&mut *tx)
     .await
 
     }?;
-    __res.id = scope.returned(__res.id)?;
-    scope.tx.commit().await?;
-    Ok(__res)
+    tx.commit().await?;
+    Ok(res)
 }
 
 pub async fn update_auth_provider(
@@ -1977,7 +2050,7 @@ pub async fn update_auth_provider(
              certificate_fingerprint = $12, entity_id = $13, auth_filter = $14,
              requested_authn_context = $15, login_attribute = $16, idp_entity_id = $17,
              parent_registration = $18, jit_provisioning = $19, metadata_uri = $20,
-             settings = $21::jsonb, internal_ca = $22, verify_tls_cert_opt_in = $23,
+             settings = '{{\"federated_attributes\": {{}}}}'::jsonb || $21::jsonb, internal_ca = $22, verify_tls_cert_opt_in = $23,
              updated_at = $24
          WHERE id = $1
          RETURNING {AP_COLS}"

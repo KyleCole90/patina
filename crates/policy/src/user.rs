@@ -158,7 +158,7 @@ static RULES: &[Rule<User>] = &[
         ],
     },
     Rule::Given {
-        when: |p, t, u| p.pseudonyms_of(t.id).any(|ps| p.grants(ps, u, "update")),
+        when: |p, t, u| p.default_shard_pseudonyms_of(t.id).any(|ps| p.grants(ps, u, "update")),
         can: &["merge"],
     },
     Rule::Given {
@@ -166,7 +166,7 @@ static RULES: &[Rule<User>] = &[
             (u == Some(t.id) && p.user_mfa(t.id) != Mfa::Required)
                 || p.grants(p.account(p.site_admin()), u, "reset_any_mfa")
                 || (u != Some(t.id)
-                    && p.pseudonyms_of(t.id).all(|ps| {
+                    && p.default_shard_pseudonyms_of(t.id).all(|ps| {
                         p.grants(ps, u, "update")
                             || p.mfa_settings(ps.account) == Mfa::Disabled
                             || p.grants(p.account(ps.account), u, "reset_any_mfa")
@@ -260,36 +260,53 @@ impl<'a> Policy<'a> {
 
     /// `User#check_accounts`: try `test` on the user's associated accounts,
     /// else the active user they were merged into, else their login
-    /// accounts, else `User#account`.
-    fn check_accounts(&self, target: &User, test: impl Fn(AccountId) -> bool) -> bool {
+    /// accounts, else `User#account`. Whether the user has associations is
+    /// read on their home shard; the search itself runs `.shard(shard)` over
+    /// `associated_shards`, which is only the default shard in OSS.
+    pub fn check_accounts(&self, target: &User, test: impl Fn(AccountId) -> bool) -> bool {
         if self.fake_student(target.id) {
             return test(self.home_account(target.id));
         }
-        let mut search: Vec<AccountId> = self
-            .facts
-            .user_accounts
-            .iter()
-            .filter(|(u, _, _)| *u == target.id)
-            .map(|&(_, a, _)| a)
-            .collect();
-        if search.is_empty()
+        let associated = self.facts.user_accounts.iter().any(|(u, _, _)| *u == target.id);
+        if !associated
             && let Some(merged) = target.active_merged_into.and_then(|m| self.facts.users.get(&m))
             && merged.id != target.id
         {
             return self.check_accounts(merged, test);
         }
-        if search.is_empty() {
-            search = self.pseudonyms_of(target.id).map(|p| p.account).collect();
-        }
+        let search: Vec<AccountId> = if associated {
+            self.facts
+                .default_shard_user_accounts
+                .iter()
+                .filter(|(u, _)| *u == target.id)
+                .map(|&(_, a)| a)
+                .collect()
+        } else {
+            self.default_shard_pseudonyms_of(target.id).map(|p| p.account).collect()
+        };
         if search.is_empty() {
             return !target.deleted && test(self.home_account(target.id));
         }
         search.into_iter().any(test)
     }
 
-    /// The user's logins, deleted ones included, in position order.
+    /// `user.pseudonyms`: the logins on the user's home shard, deleted ones
+    /// included, in position order.
     pub fn pseudonyms_of(&self, user: UserId) -> impl Iterator<Item = &'a Pseudonym> {
-        self.facts.pseudonyms.iter().filter(move |p| p.user == user)
+        let shard = user.0.div_euclid(crate::load::IDS_PER_SHARD);
+        self.facts
+            .pseudonyms
+            .iter()
+            .filter(move |p| p.user == user && p.id.div_euclid(crate::load::IDS_PER_SHARD) == shard)
+    }
+
+    /// `user.pseudonyms.shard(user)`: the logins on the default shard, the
+    /// only one of `associated_shards` in OSS.
+    pub fn default_shard_pseudonyms_of(&self, user: UserId) -> impl Iterator<Item = &'a Pseudonym> {
+        self.facts
+            .pseudonyms
+            .iter()
+            .filter(move |p| p.user == user && (0..crate::load::IDS_PER_SHARD).contains(&p.id))
     }
 
     /// `User#account`: the first active login's account, else Account.default.

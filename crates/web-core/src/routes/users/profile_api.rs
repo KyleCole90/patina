@@ -396,8 +396,10 @@ pub async fn user_json_value_by_id(
 // GET /api/v1/users/:user_id/profile (`profile#settings` JSON)
 // ============================================================================
 
-/// Profile contexts have no preferred root. Resolve ties across the
-/// viewer's loaded pseudonyms only when there is more than one live login.
+/// Profile contexts have no preferred root, so `SisPseudonym.for` picks from
+/// `user.all_active_pseudonyms`: `pseudonyms.shard(user)`, which reads only
+/// the default (login) shard in OSS. Resolve ties only when there is more
+/// than one live login there.
 pub async fn profile_login<'a>(
     pool: &canvas_db::PgPool,
     rows: &'a Rows,
@@ -405,7 +407,9 @@ pub async fn profile_login<'a>(
     locale: &str,
 ) -> Result<Option<&'a canvas_db::serializer_rows::Pseudonym>, Fallback> {
     let Some(list) = rows.pseudonyms.get(&user) else { return Ok(None) };
-    let mut live = list.iter().filter(|ps| ps.workflow_state != "deleted");
+    let mut live = list
+        .iter()
+        .filter(|ps| ps.workflow_state != "deleted" && (0..canvas_core::id::IDS_PER_SHARD).contains(&ps.id));
     let first = live.next();
     if live.next().is_none() {
         return Ok(first);

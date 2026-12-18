@@ -25,8 +25,12 @@ pub struct Facts {
     pub users: HashMap<UserId, User>,
     /// Every login, deleted ones included, in `position` order.
     pub pseudonyms: Vec<Pseudonym>,
-    /// `user_account_associations`, ordered by depth per user.
+    /// `User#associated_accounts`: `user_account_associations` on the
+    /// user's home shard, ordered by depth per user.
     pub user_accounts: Vec<(UserId, AccountId, i32)>,
+    /// `associated_accounts.shard(user.associated_shards)`: the rows on the
+    /// login (default) shard, the only associated shard in OSS.
+    pub default_shard_user_accounts: Vec<(UserId, AccountId)>,
     /// `course_account_associations` without crosslisted sections.
     pub course_accounts: Vec<(CourseId, AccountId)>,
     /// Active `user_observation_links` as `(observer, student)`.

@@ -191,7 +191,8 @@ async fn index_action(
     } else {
         // `ShardedBookmarkedCollection.build` over one shard is the plain
         // relation, so `Api.paginate` numbers the pages
-        let rows = db::list_pseudonyms_for_user(pool, target_user_id)
+        // `user_scope`: `@user.pseudonyms.shard(@user)`
+        let rows = db::list_default_shard_pseudonyms_for_user(pool, target_user_id)
             .await
             .map_err(crate::api::raised::db_err)?;
         let Some(page) = Page::from_params(&call.params, rows.len()) else {
@@ -556,7 +557,12 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
     let perishable = friendly_token(20);
     let now = call.ctx.clock.now_naive();
 
-    let created = db::insert_pseudonym(
+    // `update_account_associations_if_account_changed` skips these users
+    let associate = db::find_user(pool, target_user_id)
+        .await
+        .map_err(crate::api::raised::db_err)?
+        .is_some_and(|u| u.workflow_state != "creation_pending" && u.workflow_state != "deleted");
+    let (created, associated) = db::insert_pseudonym_for_account(
         pool,
         &NewPseudonym {
             user_id: target_user_id,
@@ -576,41 +582,13 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
             declared_user_type: declared_user_type.as_deref(),
             now,
         },
+        associate,
     )
     .await
     .map_err(crate::api::Fallback::after_write)?;
 
-    // `after_save :update_account_associations_if_account_changed`
-    if let Some(u) = db::find_user(pool, target_user_id)
-        .await
-        .map_err(crate::api::Fallback::after_write)?
-        && u.workflow_state != "creation_pending"
-        && u.workflow_state != "deleted"
-    {
-        let created = db::ensure_user_account_association(pool, account.id, target_user_id, now)
-            .await
-            .map_err(Fallback::after_write)?;
-        // the root account association's `user.update_root_account_ids_later`
-        if created
-            && canvas_db::settings::get(pool, "sync_root_account_ids_on_user_records")
-                .await
-                .map_err(Fallback::after_write)?
-                .is_none_or(|v| v == "true")
-        {
-            let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
-                canvas_jobs::ruby::PerformableMethod::on_record("User", target_user_id, "update_root_account_ids")
-                    .sender(canvas_jobs::ruby::Sender::SelfObject),
-            );
-            let default_shard_id = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
-            let opts = canvas_jobs::ruby::RubyOptions {
-                max_attempts: 5,
-                shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
-                ..canvas_jobs::ruby::RubyOptions::default()
-            };
-            let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
-            canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
-        }
-    }
+    // the root account association's `user.update_root_account_ids_later`
+    crate::routes::users::sync_new_roots(call, target_user_id, usize::from(associated)).await?;
 
     let sis_allowed = can_read_or_manage_sis(&call.ctx, created.account_id, actor_id).await.map_err(Fallback::after_write)?;
     Ok(call.json(pseudonym_json(&created, sis_allowed)))
@@ -958,7 +936,7 @@ async fn update_login(call: &Call, _raw_account_id: Option<String>, web_user_id:
                     &hostname,
                     &pid,
                     &uuid,
-                    None,
+                    Some(&call.ctx.request_id()),
                     now,
                 )
                 .await;
@@ -1071,7 +1049,7 @@ async fn destroy_login(call: &Call, raw_user_id: String, raw_id: String, is_api:
             &hostname,
             &pid,
             &uuid,
-            None,
+            Some(&call.ctx.request_id()),
             now,
         )
         .await;
