@@ -1518,6 +1518,7 @@ pub struct GradebookEnrollmentRow {
     pub workflow_state: String,
 }
 
+/// In heap order: Rails reads `course.all_enrollments` unordered (a seq scan).
 pub async fn gradebook_enrollments(
     pool: &PgPool,
     course_id: i64,
@@ -1531,7 +1532,7 @@ pub async fn gradebook_enrollments(
          WHERE e.course_id = $1
            AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
            AND e.workflow_state IN ('active', 'invited', 'completed')
-         ORDER BY e.id ASC"
+         ORDER BY e.ctid"
     } else {
         "SELECT e.id, u.id AS user_id, u.name AS user_name, u.sortable_name,
                 e.course_section_id, e.workflow_state
@@ -1540,7 +1541,7 @@ pub async fn gradebook_enrollments(
          WHERE e.course_id = $1
            AND e.type = 'StudentEnrollment'
            AND e.workflow_state IN ('active', 'invited', 'completed')
-         ORDER BY e.id ASC"
+         ORDER BY e.ctid"
     };
     sqlx::query_as(sql).bind(course_id).fetch_all(pool).await
 }

@@ -17,6 +17,7 @@ use canvas_policy::ids::AccountId;
 use chrono::NaiveDateTime;
 use crate::api::{Call, Fallback, Params};
 use crate::policy_flags::PolicyFlags;
+use serde_json::{Map, Value};
 
 pub type Outcome = Result<Response, Fallback>;
 
@@ -317,4 +318,76 @@ pub fn role_label(role_name: Option<&str>) -> &str {
         Some(other) => other,
         None => "",
     }
+}
+
+/// Convert a YAML hash (e.g. `dashboard_positions` or `custom_colors`) to a JSON object.
+pub fn yaml_hash_to_json(val: &Yaml) -> Result<Map<String, Value>, Fallback> {
+    let Some(entries) = val.as_hash() else {
+        return Ok(Map::new());
+    };
+    let mut map = Map::new();
+    for (k, v) in entries {
+        let ks = crate::api::raised::yaml_key(k)?;
+        let jv = crate::api::raised::yaml_as_json(v)?;
+        map.insert(ks, jv);
+    }
+    Ok(map)
+}
+
+/// Read an external-or-inline user preference map (`dashboard_positions`, `custom_colors`, etc.).
+pub async fn read_pref_map(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+    prefs: &[(Yaml, Yaml)],
+    key: &str,
+) -> Result<Map<String, Value>, Fallback> {
+    match pref_hash_get(prefs, key) {
+        None | Some(Yaml::Nil) => Ok(Map::new()),
+        Some(Yaml::Symbol(s)) if s == "external" => {
+            let Some(row) = db::get_pref_value(pool, user_id, key, None).await? else {
+                return Ok(Map::new());
+            };
+            let Some(raw) = row.value.filter(|v| !v.trim().is_empty()) else {
+                return Ok(Map::new());
+            };
+            let parsed = crate::api::raised::yaml(&raw)?;
+            if parsed == Yaml::Nil {
+                return Ok(Map::new());
+            }
+            yaml_hash_to_json(&parsed)
+        }
+        Some(other) => yaml_hash_to_json(other),
+    }
+}
+
+/// Built-in role label (`Role#label`).
+/// `Role#label` for a course role in `l`: `EnrollmentTypes` labels
+/// (`roles.*`), `roles.account_admin`, else the role's own name.
+pub fn role_label_in(l: &str, role_name: Option<&str>) -> String {
+    let key = match role_name {
+        Some("StudentEnrollment" | "StudentViewEnrollment") => "roles.student",
+        Some("TeacherEnrollment") => "roles.teacher",
+        Some("TaEnrollment") => "roles.ta",
+        Some("DesignerEnrollment") => "roles.designer",
+        Some("ObserverEnrollment") => "roles.observer",
+        Some("AccountAdmin") => "roles.account_admin",
+        other => return other.unwrap_or("").to_string(),
+    };
+    crate::i18n::t(l, key, role_label(role_name), &[])
+}
+
+/// `Course#friendly_name` if `enable_as_k5_account` is on.
+pub fn course_friendly_name(
+    p: &Policy,
+    account_id: i64,
+    course_settings: &canvas_policy::facts::Settings,
+) -> Option<String> {
+    if !p.inherited_setting(AccountId(account_id), "enable_as_k5_account", false).0 {
+        return None;
+    }
+    course_settings
+        .get("alt_name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }

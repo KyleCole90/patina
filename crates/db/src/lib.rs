@@ -80,6 +80,7 @@ pub mod graphql_wave7;
 pub mod graphql_w17_discussions;
 pub mod graphql_wave10;
 pub mod graphql_w30;
+pub mod graphql_w31_gradebook;
 pub mod graphql_people;
 pub mod groups_collab_store;
 pub mod groups_slm;

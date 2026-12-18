@@ -449,7 +449,7 @@ async fn get_course_student(req: &GqlRequest) -> Outcome {
 // 15. GradebookSectionsQuery
 // ============================================================================
 
-async fn gradebook_sections(req: &GqlRequest) -> Outcome {
+pub(super) async fn gradebook_sections(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return super::variables::required_variable(req, "courseId");
     };
@@ -529,7 +529,7 @@ fn parse_ag_rules(raw: Option<&str>) -> Result<(Option<i64>, Option<i64>), Fallb
     Ok((drop_highest, drop_lowest))
 }
 
-async fn gradebook_assignment_groups(req: &GqlRequest) -> Outcome {
+pub(super) async fn gradebook_assignment_groups(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return super::variables::required_variable(req, "courseId");
     };

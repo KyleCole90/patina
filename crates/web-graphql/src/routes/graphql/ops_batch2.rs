@@ -1315,7 +1315,7 @@ fn build_student_module_item_content(
 // 23. GradebookEnrollmentsQuery
 // ============================================================================
 
-async fn gradebook_enrollments(req: &GqlRequest) -> Outcome {
+pub(super) async fn gradebook_enrollments(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return super::variables::required_variable(req, "courseId");
     };

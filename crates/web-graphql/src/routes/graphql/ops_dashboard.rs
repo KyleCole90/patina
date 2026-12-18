@@ -685,7 +685,7 @@ pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
 
 /// `GraphQLNodeLoader.load("User")` of another user's id: the row exists
 /// and the viewer may see it.
-async fn other_user_loads(req: &GqlRequest, user_id: i64) -> Result<bool, Fallback> {
+pub(super) async fn other_user_loads(req: &GqlRequest, user_id: i64) -> Result<bool, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     Ok(canvas_db::graphql_grading::user_exists(pool, user_id).await.map_err(db_err)?
         && super::helpers::user_node_visible(req, user_id).await?)

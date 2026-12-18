@@ -260,7 +260,7 @@ const SUBMISSION_TYPES: &[&str] = &[
     "wiki_page",
 ];
 
-const ALLOWED_GRADING_TYPES: &[&str] = &[
+pub(super) const ALLOWED_GRADING_TYPES: &[&str] = &[
     "points",
     "percent",
     "letter_grade",
@@ -2715,7 +2715,7 @@ fn grants_any(
     rights.iter().any(|r| policy.grants(course, user, r))
 }
 
-async fn course_feature_enabled(env: &Env<'_>, course_id: i64, flag: &str) -> Result<bool, Fallback> {
+pub(super) async fn course_feature_enabled(env: &Env<'_>, course_id: i64, flag: &str) -> Result<bool, Fallback> {
     let Some(target) = Target::load(env, ContextRef::Course(course_id))
         .await
         .map_err(super::raised::db_err)?
@@ -2725,14 +2725,14 @@ async fn course_feature_enabled(env: &Env<'_>, course_id: i64, flag: &str) -> Re
     Ok(env.feature_enabled(&target, flag).await.unwrap_or(false))
 }
 
-fn json_f64(v: Option<f64>) -> Value {
+pub(super) fn json_f64(v: Option<f64>) -> Value {
     match v {
         Some(n) => json!(n),
         None => Value::Null,
     }
 }
 
-fn filter_submission_types(raw: Option<&str>) -> Vec<Value> {
+pub(super) fn filter_submission_types(raw: Option<&str>) -> Vec<Value> {
     let Some(s) = raw.filter(|s| !s.is_empty()) else {
         return Vec::new();
     };
@@ -3328,7 +3328,7 @@ async fn lti_asset_reports_for_student(req: &GqlRequest, with_typename: bool) ->
 // 3. GradebookOutcomesQuery
 // ============================================================================
 
-async fn gradebook_outcomes(req: &GqlRequest) -> Outcome {
+pub(super) async fn gradebook_outcomes(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return super::variables::required_variable(req, "courseId");
     };
@@ -3476,7 +3476,7 @@ async fn gradebook_outcomes(req: &GqlRequest) -> Outcome {
 // 4. GradebookSubmissionsQuery
 // ============================================================================
 
-async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
+pub(super) async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return super::variables::required_variable(req, "courseId");
     };
@@ -6084,7 +6084,7 @@ pub(super) async fn course_has_restrict_quantitative_data(
     Ok(false)
 }
 
-const DEFAULT_GRADING_SCHEME: &[(&str, f64)] = &[
+pub(super) const DEFAULT_GRADING_SCHEME: &[(&str, f64)] = &[
     ("A", 0.94),
     ("A-", 0.9),
     ("B+", 0.87),
@@ -6099,7 +6099,7 @@ const DEFAULT_GRADING_SCHEME: &[(&str, f64)] = &[
     ("F", 0.0),
 ];
 
-fn parse_standard_data_local(raw: Option<&str>, version: Option<i32>) -> Option<Vec<(String, f64)>> {
+pub(super) fn parse_standard_data_local(raw: Option<&str>, version: Option<i32>) -> Option<Vec<(String, f64)>> {
     let ver = version.unwrap_or(1);
     if ver != 1 && ver != 2 {
         return None;
