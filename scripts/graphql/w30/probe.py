@@ -86,6 +86,28 @@ def mask(row):
                   else m.group(0), UUID.sub("<uuid>", row))
 
 
+def first_diff(a, b, path="$"):
+    """The first JSON path where two response bodies differ, with both values."""
+    if type(a) is not type(b):
+        return f"{path}: {json.dumps(a)[:200]} vs {json.dumps(b)[:200]}"
+    if isinstance(a, dict):
+        if list(a) != list(b):
+            return f"{path} keys: {list(a)} vs {list(b)}"
+        return next((r for k in a if (r := first_diff(a[k], b[k], f"{path}.{k}"))), None)
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return f"{path} len {len(a)} vs {len(b)}: {json.dumps(a)[:200]} vs {json.dumps(b)[:200]}"
+        return next((r for i, (x, y) in enumerate(zip(a, b)) if (r := first_diff(x, y, f"{path}[{i}]"))), None)
+    return None if a == b else f"{path}: {json.dumps(a)[:200]} vs {json.dumps(b)[:200]}"
+
+
+def body_diff(a, b):
+    try:
+        return first_diff(json.loads(norm(a)), json.loads(norm(b)))
+    except Exception:
+        return None
+
+
 def db_diff(a, b):
     a = {t: (c, sorted(map(mask, r))) for t, (c, r) in a.items()}
     b = {t: (c, sorted(map(mask, r))) for t, (c, r) in b.items()}
@@ -104,7 +126,7 @@ def run_write(base, pid, d, v, pre):
     return r, gate_db.tables(gate_db.snapshot(DB))
 
 
-ns = {"S": S, "UI": UI, "json": json}
+ns = {"S": S, "UI": UI, "json": json, "__file__": os.path.abspath(sys.argv[1])}
 exec(open(sys.argv[1]).read(), ns)
 flt = sys.argv[2] if len(sys.argv) > 2 else ""
 W = int(os.environ.get("W", "500"))
@@ -137,7 +159,7 @@ for c in ns["CASES"]:
     who = "rust" if by else "rails"
     if rs != us or norm(rb) != norm(ub) or dd:
         bad += 1
-        print(f"DIFF {label} ({who}): {rs} vs {us}\n  rails {norm(rb)[:W]}\n  rust  {norm(ub)[:W]}")
+        print(f"DIFF {label} ({who}): {rs} vs {us}\n  first {body_diff(rb, ub)}\n  rails {norm(rb)[:W]}\n  rust  {norm(ub)[:W]}")
         print("\n".join(dd))
     else:
         ok += 1
