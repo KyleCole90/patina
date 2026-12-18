@@ -64,7 +64,9 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DbTime {
 
 async fn run() -> Result<(), String> {
     let app = canvas_server::boot().await?;
-    if !app.test_mode {
+    // CANVAS_JOB_WORKER=0 serves web only, with jobs left to canvas-jobs
+    let worker = env::var("CANVAS_JOB_WORKER").as_deref() != Ok("0");
+    if !app.test_mode && worker {
         // a job worker beside the server; test mode drains on `run_jobs`
         let app = app.clone();
         tokio::spawn(async move {

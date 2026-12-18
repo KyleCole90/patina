@@ -47,6 +47,7 @@ export function request(ep, user, sessions, r, n) {
     start_date: FIXTURES.calendar.start_date,
     end_date: FIXTURES.calendar.end_date,
     grade: Math.floor(r() * 11),
+    self: user.id,
     n,
   }
   // The INVALID control: a course id that does not exist, so this endpoint 404s.

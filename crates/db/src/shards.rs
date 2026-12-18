@@ -26,8 +26,10 @@ struct Selection {
 
 impl Shards {
     pub async fn connect(cfg: &DbConfig) -> Result<Shards, sqlx::Error> {
+        // CANVAS_DB_POOL sizes the default pool (the bench tunes it)
+        let size = std::env::var("CANVAS_DB_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
         let pool = PgPoolOptions::new()
-            .max_connections(10)
+            .max_connections(size)
             .connect(&cfg.url)
             .await?;
         Ok(Self::from_default_pool(pool))

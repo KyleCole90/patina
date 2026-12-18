@@ -73,6 +73,13 @@ bench_psql -c "DROP DATABASE IF EXISTS $BENCH_DB WITH (FORCE)" -c "CREATE DATABA
 docker exec "$BENCH_PG" pg_restore -U postgres -j 8 -d "$BENCH_DB" "/bench-state/${BENCH_DUMP#"$BENCH_STATE"/}" ||
   { log "pg_restore failed"; exit 1; }
 bench_psql -c "ALTER DATABASE $BENCH_DB SET synchronous_commit = on"
+# The dump's precreated weekly and monthly partitions run out as it ages
+# (writes then fail on a missing messages_<year>_<week>). Production's
+# periodic jobs create them daily and the bench runs no worker, so run
+# Canvas's own partitioners here, the same for every target.
+"$BENCH_DIR/rails.sh" exec bundle exec rails runner \
+  'Messages::Partitioner.process; Auditors::ActiveRecord::Partitioner.process; Quizzes::QuizSubmissionEventPartitioner.process' \
+  >>"$out/run.log" 2>&1 || { log "partition maintenance failed"; exit 1; }
 bench_psql -d "$BENCH_DB" -c "ANALYZE"
 docker restart "$BENCH_PG" "$BENCH_REDIS" >/dev/null
 "$BENCH_DIR/infra.sh"
