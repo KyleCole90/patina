@@ -164,7 +164,7 @@ mod tests {
         );
         assert_eq!(
             format_message("π 😊\n> ok"),
-            "π 😊<br/>\r\n<div class='quoted_text_holder'><a href='#' class='show_quoted_text_link'>{}</a><div class='quoted_text' style='display: none;'>&gt; ok</div></div>"
+            "π 😊<br/>\r\n<div class='quoted_text_holder'><a href='#' class='show_quoted_text_link'>show quoted text</a><div class='quoted_text' style='display: none;'>&gt; ok</div></div>"
         );
     }
 }
