@@ -1742,7 +1742,9 @@ async fn update_entry_participant(req: &GqlRequest, apollo: bool) -> Outcome {
             let default_shard = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
             let job = RubyJob::PerformableMethod(
                 PerformableMethod::on_record("DiscussionEntry", entry.id, "broadcast_report_notification")
-                    .arg(RubyValue::Str(rt.clone())),
+                    .arg(RubyValue::Str(rt.clone()))
+                    // the entry's own `delay` in test mode
+                    .sender(canvas_jobs::ruby::Sender::SelfObject),
             );
             let opts = RubyOptions {
                 shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard),

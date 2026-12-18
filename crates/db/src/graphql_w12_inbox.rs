@@ -16,14 +16,19 @@ pub struct ParticipantRow {
 
 const CP_COLS: &str = "id, conversation_id, user_id, label, workflow_state";
 
-/// `conversation.conversation_participants` (no ORDER BY in Rails; the
-/// association loads through the `conversation_id` index, which is id order
-/// for rows inserted together).
+/// `load_association(:conversation_participants)`, in Rails' own SQL and with
+/// no ORDER BY: the order is whatever plan Postgres picks for it (heap order
+/// from a seq scan, user order from the `(conversation_id, user_id)` index),
+/// so the query must stay the same shape, planned for its actual value.
 pub async fn conversation_participants(pool: &PgPool, conversation_id: i64) -> Result<Vec<ParticipantRow>, Error> {
-    let sql = format!(
-        "SELECT {CP_COLS} FROM conversation_participants WHERE conversation_id = $1 ORDER BY id"
-    );
-    sqlx::query_as(&sql).bind(conversation_id).fetch_all(pool).await
+    sqlx::query_as(
+        "SELECT \"conversation_participants\".* FROM \"conversation_participants\" \
+         WHERE \"conversation_participants\".\"conversation_id\" = $1",
+    )
+    .bind(conversation_id)
+    .persistent(false)
+    .fetch_all(pool)
+    .await
 }
 
 /// The current user's participants for `conversation_ids`, ordered like

@@ -301,7 +301,8 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
         return Ok(render_error(&call, "recipients", "invalid", StatusCode::BAD_REQUEST));
     }
     let body = params.get("body").unwrap_or("");
-    if body.trim().is_empty() {
+    // The GraphQL mutation (Mutations::CreateConversation) never checks a blank body.
+    if !graphql && body.trim().is_empty() {
         return Ok(render_error(&call, "body", "blank", StatusCode::BAD_REQUEST));
     }
 

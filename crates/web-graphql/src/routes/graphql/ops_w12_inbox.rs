@@ -667,7 +667,6 @@ async fn participant_with_conversation(
 ) -> Result<Value, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let mut parts = idb::conversation_participants(pool, conv.id).await.map_err(db_err)?;
-    parts.sort_by_key(|p| p.user_id);
     if fresh_single {
         for p in &mut parts {
             p.workflow_state = "read".into();
@@ -1355,6 +1354,11 @@ async fn add_message(req: &GqlRequest) -> Outcome {
             if status == StatusCode::NOT_FOUND {
                 return super::helpers::root_field_error(req, "addConversationMessage", "not found")
                     .map_err(Fallback::after_write);
+            }
+            // `inbox::render_error` bodies (`[{attribute, message}]`) are ConversationsHelper
+            // errors, which the mutation reports as `validation_error(e.message)`.
+            if let Some(msg) = body.get(0).and_then(|e| e.get("message")).and_then(Value::as_str) {
+                return add_validation_error(req, "message", msg);
             }
             let (attr, msg) = extract_rest_error(&body);
             return add_validation_error(req, &attr, &msg);

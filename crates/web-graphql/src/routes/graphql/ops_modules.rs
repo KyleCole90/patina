@@ -2469,9 +2469,13 @@ async fn reorder_module_items(req: &GqlRequest) -> Outcome {
                 }
             }
         }
-        gdb::update_tag_module_and_position(&mut tx, item.id, target_mod.id, position, now)
-            .await
-            .map_err(crate::api::Fallback::after_write)?;
+        // `item.update!` writes only the attributes that differ from the
+        // row as loaded, before any bump above
+        if item.context_module_id != Some(target_mod.id) || item.position != Some(position) {
+            gdb::update_tag_module_and_position(&mut tx, item.id, target_mod.id, position, now)
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
+        }
         if old_mid != target_mod.id && !touched_ids.contains(&old_mid) {
             touched_ids.push(old_mid);
         }

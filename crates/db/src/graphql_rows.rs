@@ -647,8 +647,8 @@ pub async fn course_discussions(
     include_unpublished: bool,
     search_like: Option<&str>,
 ) -> Result<Vec<DiscussionRow>, sqlx::Error> {
-    // Matches `course.discussion_topics.active`: non-deleted, non-announcement topics
-    // (`type IS NULL OR type = 'DiscussionTopic'`).
+    // Matches `course.discussion_topics.active`: every non-deleted topic,
+    // announcements included (`discussions_scope` without `isAnnouncement`).
     let mut sql = String::from(
         "SELECT id, title, workflow_state, type AS topic_type,
                 COALESCE(only_visible_to_overrides, false) AS only_visible_to_overrides,
@@ -656,8 +656,7 @@ pub async fn course_discussions(
                 COALESCE(is_section_specific, false) AS is_section_specific
          FROM discussion_topics
          WHERE context_type = 'Course' AND context_id = $1
-           AND workflow_state <> 'deleted'
-           AND (type IS NULL OR type = 'DiscussionTopic')",
+           AND workflow_state <> 'deleted'",
     );
     if !include_unpublished {
         sql.push_str(" AND workflow_state <> 'unpublished'");
@@ -1307,7 +1306,7 @@ pub async fn course_active_students_ordered(
              AND e.type = 'StudentEnrollment'
              AND e.workflow_state = 'active'
          )
-         ORDER BY LOWER(COALESCE(u.sortable_name, u.name, '')) ASC, u.id ASC",
+         ORDER BY u.sortable_name COLLATE \"public\".\"und-u-kn-true\" ASC, u.id ASC",
     )
     .bind(course_id)
     .fetch_all(pool)
@@ -1315,7 +1314,7 @@ pub async fn course_active_students_ordered(
 }
 
 /// A user's enrollment in `all_current_enrollments` (not rejected, completed
-/// or deleted), in [`course_current_users_ordered`]'s user order.
+/// or deleted), by sortable name in the ICU collation, then user and enrollment id.
 #[derive(Clone, Debug, FromRow)]
 pub struct CourseUserEnrollmentRow {
     pub id: i64,
@@ -1336,27 +1335,7 @@ pub async fn course_current_user_enrollments(
          JOIN users u ON u.id = e.user_id
          WHERE e.course_id = $1
            AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted')
-         ORDER BY LOWER(COALESCE(u.sortable_name, u.name, '')) ASC, u.id ASC, e.id ASC",
-    )
-    .bind(course_id)
-    .fetch_all(pool)
-    .await
-}
-
-pub async fn course_current_users_ordered(
-    pool: &PgPool,
-    course_id: i64,
-) -> Result<Vec<SimpleUserRow>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT u.id, u.name
-         FROM users u
-         WHERE u.id IN (
-           SELECT DISTINCT e.user_id
-           FROM enrollments e
-           WHERE e.course_id = $1
-             AND e.workflow_state IN ('active', 'invited', 'creation_pending', 'inactive')
-         )
-         ORDER BY LOWER(COALESCE(u.sortable_name, u.name, '')) ASC, u.id ASC",
+         ORDER BY u.sortable_name COLLATE \"public\".\"und-u-kn-true\" ASC, u.id ASC, e.id ASC",
     )
     .bind(course_id)
     .fetch_all(pool)

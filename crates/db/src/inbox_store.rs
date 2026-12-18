@@ -23,7 +23,7 @@ pub struct ConversationRow {
     pub updated_at: Option<NaiveDateTime>,
 }
 
-#[derive(Clone, Debug, FromRow)]
+#[derive(Clone, Debug, PartialEq, FromRow)]
 pub struct ConversationParticipantRow {
     pub id: i64,
     pub conversation_id: i64,

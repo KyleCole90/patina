@@ -3593,15 +3593,21 @@ async fn update_conversation_participants(req: &GqlRequest, apollo: bool) -> Out
     let now = req.call.ctx.clock.now_naive();
     let mut changes = Vec::with_capacity(cps.len());
     for mut cp in cps {
-        let old_ws = cp.workflow_state.clone();
+        let before = cp.clone();
         let private = conv_is_private.get(&cp.conversation_id).copied().unwrap_or(false);
         crate::routes::inbox::conversations::apply_participant_update(
             pool, &mut cp, private, subscribed, workflow_state, starred,
         ).await?;
-        changes.push((cp, old_ws));
+        changes.push((cp, before));
     }
     let mut updated_cps = Vec::with_capacity(changes.len());
-    for (cp, old_ws) in changes {
+    for (cp, before) in changes {
+        // `cp.update` saves nothing (no updated_at) when no attribute changed
+        if cp == before {
+            updated_cps.push(cp);
+            continue;
+        }
+        let old_ws = before.workflow_state;
         let saved = inbox_store::save_participant(pool, &cp, now)
             .await
             .map_err(crate::api::Fallback::after_write)?;

@@ -22,7 +22,13 @@ pub async fn enqueue_materialized_view_update(
         (gid.local(), gid.shard())
     };
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(job_shard);
-    let global_topic_id = canvas_db::shards::global_id(default_shard_id, topic_id);
+    // `Shard.birth.activate { discussion_topic_id }`: local on the default
+    // (birth) shard, global from any other
+    let singleton_topic_id = if job_shard == default_shard_id {
+        local_topic_id
+    } else {
+        canvas_db::shards::global_id(job_shard, local_topic_id)
+    };
     let xlog = canvas_db::discussions_store::current_xlog_location(pool).await?;
     let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
         canvas_jobs::ruby::PerformableMethod::on_record(
@@ -37,7 +43,7 @@ pub async fn enqueue_materialized_view_update(
         .sender(sender),
     );
     let opts = canvas_jobs::ruby::RubyOptions {
-        singleton: Some(format!("materialized_discussion:{global_topic_id}")),
+        singleton: Some(format!("materialized_discussion:{singleton_topic_id}")),
         shard_id: shard_opt,
         ..canvas_jobs::ruby::RubyOptions::default()
     };

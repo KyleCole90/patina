@@ -1629,10 +1629,13 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
                     crate::routes::assignments::checkpoints::check_checkpoint_overrides(pool, context_id, list).await?;
                 }
             }
-            let prepared = match super::ops_w12_writes::prepare_assignment(req, input, "createDiscussionTopic") {
+            let mut prepared = match super::ops_w12_writes::prepare_assignment(req, input, "createDiscussionTopic") {
                 Ok(prepared) => prepared,
                 Err(outcome) => return outcome,
             };
+            // `submittable.assignment = @working_assignment`: the topic's sync
+            // names the assignment after the topic before its first save
+            prepared.insert("name".into(), Value::String(stored_title.to_string()));
             let params = super::ops_w12_writes::plan_graded_create(&prepared, effective_published, for_checkpoints, detached)?;
             let acct = Target::account(&env, course_meta.as_ref().map_or(0, |c| c.account_id))
                 .await
@@ -1763,7 +1766,12 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     }
 
     if !detached && should_send_to_stream && !stream_recips.is_empty() {
-        if let Some(fresh_topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? {
+        if let Some(mut fresh_topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? {
+            // The in-memory `fancy_midnight` lock is `end_of_day`, nanoseconds
+            // and all; only the column keeps microseconds.
+            if fresh_topic.lock_at == lock_at && let Some(t) = lock_at && t.nanosecond() == 999_999_000 {
+                fresh_topic.lock_at = Some(t + chrono::Duration::nanoseconds(999));
+            }
             if let Some(extra) = gw7::stream_topic_extra(pool, topic_id).await.map_err(db_err)? {
                 let course_short = match &course_meta {
                     Some(c) => gw12::course_short_name(pool, c.id).await.map_err(db_err)?,
@@ -2537,6 +2545,28 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
             .map_err(db_err)?;
         enqueue_mv_update(pool, topic.id, now).await?;
     }
+    // `after_save :context_module_action_later` (inline in test mode):
+    // `DiscussionTopic#context_module_action(entry.user, :contributed)` on the
+    // root topic's tags and its assignment's. A deleted entry's `:deleted`
+    // skips the tags.
+    if let (Some(course), Some(author)) = (ctx.course.as_ref(), entry.user_id)
+        && !entry.deleted()
+    {
+        let module_topic_id = topic.root_topic_id.unwrap_or(topic.id);
+        let mut contents: Vec<(&str, i64)> = vec![("DiscussionTopic", module_topic_id)];
+        contents.extend(topic.assignment_id.map(|a| ("Assignment", a)));
+        for content in &contents {
+            crate::routes::discussions::module_action::context_module_action(
+                &req.call.ctx,
+                course.id,
+                author,
+                &[*content],
+                crate::routes::discussions::module_action::ModuleAction::Contributed,
+            )
+            .await
+            .map_err(Fallback::after_write)?;
+        }
+    }
 
     let Some(fresh) = gdisc::find_entry(pool, entry.id).await.map_err(db_err)? else {
         return Err(crate::api::Fallback::AFTER_WRITE);
@@ -3001,7 +3031,7 @@ async fn restore_deleted_discussion_entry_op(req: &GqlRequest, apollo: bool) -> 
 /// The first topic save touches the date columns. A graded discussion
 /// also syncs the fields assigned by DiscussionBase#process_common_inputs
 /// into the assignment before generating its stream item.
-fn update_stream_attributes(vars: &Map<String, Value>, graded: bool) -> Vec<&'static str> {
+fn update_stream_attributes(vars: &Map<String, Value>, graded: bool, removing: bool) -> Vec<&'static str> {
     let mut leading = vec!["unlock_at", "lock_at"];
     if !graded {
         return leading;
@@ -3032,18 +3062,33 @@ fn update_stream_attributes(vars: &Map<String, Value>, graded: bool) -> Vec<&'st
             leading.push("assignment_id");
         }
     }
-    leading.extend(["delayed_post_at", "workflow_state"]);
+    // an assignment input (without a group category) writes the assignment
+    // link and editor before `workflow_state`
+    let assignment_first = vars.get("assignment").is_some_and(Value::is_object) && !vars.contains_key("groupCategoryId");
+    leading.push("delayed_post_at");
+    if !assignment_first {
+        leading.push("workflow_state");
+    }
     if vars.contains_key("locked") {
         leading.push("locked");
     }
     if !vars.contains_key("groupCategoryId") {
-        if vars.get("assignment").is_some_and(Value::is_object) {
+        if removing {
+            leading.push("assignment_id");
+        } else if assignment_first {
             leading.extend(["group_category_id", "assignment_id"]);
         }
         leading.push("editor_id");
     }
+    if assignment_first {
+        leading.push("workflow_state");
+    }
     leading.extend(["reply_to_entry_required_count", "context_type", "message", "context_code", "discussion_type",
-        "assignment_id", "old_assignment_id", "edited_at"]);
+        "assignment_id"]);
+    if !removing {
+        leading.push("old_assignment_id");
+    }
+    leading.push("edited_at");
     leading
 }
 
@@ -4135,6 +4180,12 @@ pub(super) async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                 // With a `groupCategoryId` key the mutation saves once before
                 // setting `editor`; that first save regenerates the stream item.
                 let mut streamed = fresh.clone();
+                // `set_discussion_assignment_association` unlinked the assignment
+                // before the save that regenerates the stream item
+                if removing {
+                    extra.old_assignment_id = streamed.assignment_id.or(extra.old_assignment_id);
+                    streamed.assignment_id = None;
+                }
                 let early_save = vars.contains_key("groupCategoryId");
                 if early_save || creating_assignment {
                     streamed.editor_id = topic.editor_id;
@@ -4162,7 +4213,7 @@ pub(super) async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                     .clone()
                     .unwrap_or_else(|| {
                         if !topic.is_announcement() {
-                            return update_stream_attributes(vars, topic.assignment_id.is_some());
+                            return update_stream_attributes(vars, topic.assignment_id.is_some(), removing);
                         }
                         let mut attrs = announcement_stream_attributes(vars, lock_rules && !topic.locked, scanned);
                         // default_values normalizes a legacy locked state before
@@ -4262,8 +4313,18 @@ pub(super) async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     };
     dt.insert("attachment".into(), attachment_json);
     if let Some(plan) = &graded_remove {
-        super::ops_w12_writes::finish_graded_remove(&req.call, plan, topic.id, topic.root_account_id, &title, message.as_deref(), true, now)
-            .await?;
+        // `set_discussion_assignment_association` unlinks the assignment before
+        // the topic saves, so `sync_assignment` finds none: the destroyed
+        // assignment keeps its own title and description
+        let kept = |k: &str| match plan.pre.get(k) {
+            Some(canvas_core::yaml::Value::Str(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let (kept_title, kept_description) = (kept("title").unwrap_or_default(), kept("description"));
+        super::ops_w12_writes::finish_graded_remove(
+            &req.call, plan, topic.id, topic.root_account_id, &kept_title, kept_description.as_deref(), true, now,
+        )
+        .await?;
         if plan.checkpointed {
             dt.insert("replyToEntryRequiredCount".into(), json!(0));
         }

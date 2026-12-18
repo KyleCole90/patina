@@ -38,6 +38,8 @@ pub(super) mod what_if;
 const DOC_GET_ASSIGNMENTS: &str = include_str!("ops_reads/get_assignments.graphql");
 const DOC_GET_PROGRESS_OVERVIEW: &str = include_str!("ops_reads/get_progress_overview.graphql");
 const DOC_GET_EDUCATOR_CONTENT_QUALITY: &str = include_str!("ops_reads/get_educator_content_quality.graphql");
+// `ui/features/discussion_topic_edit_v2`: `createGroupCategory` is not in this schema
+const DOC_CREATE_GROUP_CATEGORY: &str = include_str!("ops_reads/create_group_category.graphql");
 const DOC_STUDENT_CONTEXT_CARD: &str = include_str!("ops_reads/student_context_card.graphql");
 const DOC_GET_STUDENT_ASSIGNMENT: &str = include_str!("ops_reads/get_student_assignment.graphql");
 const DOC_INBOX_SUBMISSION_COMMENTS: &str = include_str!("ops_reads/inbox_submission_comments.graphql");
@@ -53,6 +55,7 @@ struct Hashes {
     get_assignments: String,
     get_progress_overview: String,
     get_educator_content_quality: String,
+    create_group_category: String,
     student_context_card: String,
     get_student_assignment: String,
     get_student_assignment_reviewer: String,
@@ -75,6 +78,7 @@ fn hashes() -> &'static Hashes {
         get_assignments: doc_hash(DOC_GET_ASSIGNMENTS),
         get_progress_overview: doc_hash(DOC_GET_PROGRESS_OVERVIEW),
         get_educator_content_quality: doc_hash(DOC_GET_EDUCATOR_CONTENT_QUALITY),
+        create_group_category: doc_hash(DOC_CREATE_GROUP_CATEGORY),
         student_context_card: doc_hash(DOC_STUDENT_CONTEXT_CARD),
         get_student_assignment: doc_hash(DOC_GET_STUDENT_ASSIGNMENT),
         get_student_assignment_reviewer: doc_hash(DOC_GET_STUDENT_ASSIGNMENT_REVIEWER),
@@ -97,7 +101,12 @@ pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
         return Some(resolver!(get_progress_overview));
     }
     if req.doc_hash == h.get_educator_content_quality && op == "GetEducatorContentQuality" {
-        return Some(Box::new(|req| Box::pin(std::future::ready(undefined_query_field(req, "educatorContentQuality")))));
+        return Some(Box::new(|req| Box::pin(std::future::ready(undefined_root_field(req, "educatorContentQuality", None)))));
+    }
+    if req.doc_hash == h.create_group_category && op == "CreateGroupCategory" {
+        return Some(Box::new(|req| {
+            Box::pin(std::future::ready(undefined_root_field(req, "createGroupCategory", Some("createGroupSet"))))
+        }));
     }
     if req.doc_hash == h.student_context_card && (op.is_empty() || op == "StudentContextCard") {
         return Some(resolver!(handle_student_context_card, true));
@@ -1308,21 +1317,53 @@ async fn progress_course(
     Ok(Value::Object(c))
 }
 
-/// Static validation error for a root `Query` field this schema doesn't define
-/// (`GetEducatorContentQuality` asks for `educatorContentQuality`, which only
-/// exists in newer Canvas). The location is the field's line and column in the
-/// raw document, as graphql-ruby reports it.
-fn undefined_query_field(req: &GqlRequest, field: &str) -> Outcome {
+/// Static validation errors for a document whose only root field this schema
+/// doesn't define (`GetEducatorContentQuality` asks for `educatorContentQuality`,
+/// which only exists in newer Canvas). graphql-ruby skips the field's selections,
+/// so every declared variable and fragment is also reported unused. `suggestion`
+/// is Ruby DidYouMean's pick among the root type's fields. Locations are line and
+/// column in the raw document, as graphql-ruby reports them.
+fn undefined_root_field(req: &GqlRequest, field: &str, suggestion: Option<&str>) -> Outcome {
+    use async_graphql_parser::types::{DocumentOperations, OperationType};
+    let doc = async_graphql_parser::parse_query(&req.raw_query).map_err(|_| Fallback::NOT_FOUND)?;
+    let op = match &doc.operations {
+        DocumentOperations::Single(op) => op,
+        DocumentOperations::Multiple(ops) => ops.values().next().ok_or(Fallback::NOT_FOUND)?,
+    };
+    let (kind, type_name) = match op.node.ty {
+        OperationType::Mutation => ("mutation", "Mutation"),
+        OperationType::Subscription => ("subscription", "Subscription"),
+        OperationType::Query => ("query", "Query"),
+    };
+    let op_path = format!("{kind} {}", req.op_name);
     let (line, col) = super::helpers::field_path_pos(&req.raw_query, &[field]).unwrap_or((1, 1));
-    let body = json!({
-        "errors": [{
-            "message": format!("Field '{field}' doesn't exist on type 'Query'"),
-            "locations": [{"line": line, "column": col}],
-            "path": [format!("query {}", req.op_name), field],
-            "extensions": {"code": "undefinedField", "typeName": "Query", "fieldName": field},
-        }]
-    });
-    Ok(req.call.json(body))
+    let hint = suggestion.map(|s| format!(" (Did you mean `{s}`?)")).unwrap_or_default();
+    let mut errors = vec![json!({
+        "message": format!("Field '{field}' doesn't exist on type '{type_name}'{hint}"),
+        "locations": [{"line": line, "column": col}],
+        "path": [op_path, field],
+        "extensions": {"code": "undefinedField", "typeName": type_name, "fieldName": field},
+    })];
+    for var in &op.node.variable_definitions {
+        let name = var.node.name.node.as_str();
+        errors.push(json!({
+            "message": format!("Variable ${name} is declared by {} but not used", req.op_name),
+            "locations": [{"line": op.pos.line, "column": op.pos.column}],
+            "path": [op_path],
+            "extensions": {"code": "variableNotUsed", "variableName": name},
+        }));
+    }
+    let mut frags: Vec<_> = doc.fragments.iter().collect();
+    frags.sort_by_key(|(_, f)| (f.pos.line, f.pos.column));
+    for (name, frag) in frags {
+        errors.push(json!({
+            "message": format!("Fragment {name} was defined, but not used"),
+            "locations": [{"line": frag.pos.line, "column": frag.pos.column}],
+            "path": [format!("fragment {name}")],
+            "extensions": {"code": "useAndDefineFragment", "fragmentName": name.as_str()},
+        }));
+    }
+    Ok(req.call.json(json!({ "errors": errors })))
 }
 
 // ============================================================================

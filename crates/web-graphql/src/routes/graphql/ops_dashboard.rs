@@ -2502,10 +2502,12 @@ async fn handle_get_course_instructors(req: &GqlRequest, include_typename: bool)
                 .map(Value::String)
                 .unwrap_or(Value::Null),
         );
+        // `User#short_name`: `super || name`
         user_obj.insert(
             "shortName".into(),
             u.short_name
                 .clone()
+                .or_else(|| u.user_name.clone())
                 .map(Value::String)
                 .unwrap_or(Value::Null),
         );
