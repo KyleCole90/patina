@@ -1130,8 +1130,8 @@ pub async fn list_sis_batches(
             qb.push(" AND workflow_state = ANY(").push_bind(s.to_vec()).push(")");
         }
     }
-    // `order(created_at: :desc)` leaves ties in physical order; Rails
-    // returned batches created in the same second newest first
+    // `order(created_at: :desc)` leaves ties in physical order, which
+    // varied between Rails runs; newest first is a fixed choice
     qb.push(" ORDER BY created_at DESC, id DESC LIMIT ").push_bind(limit).push(" OFFSET ").push_bind(offset);
     qb.build_query_as().fetch_all(pool).await
 }
