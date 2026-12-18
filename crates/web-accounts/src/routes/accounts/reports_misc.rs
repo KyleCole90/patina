@@ -1290,7 +1290,9 @@ async fn apply_removal(
         }
     }
     for au in &rs.account_user_ids {
-        canvas_db::accounts_roles_rows::soft_delete_account_user(pool, *au, target_uid, root, me, false, &crate::page::uuid_v4(), now)
+        canvas_db::accounts_roles_rows::soft_delete_account_user(
+            pool, *au, target_uid, root, me, false, &crate::page::uuid_v4(), &crate::api::error_report::hostname(), request_id, now,
+        )
             .await.map_err(Fallback::after_write)?;
     }
 

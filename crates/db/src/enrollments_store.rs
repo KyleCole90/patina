@@ -965,10 +965,16 @@ pub async fn insert_term(
     end_at: Option<crate::civil_date::WideTime>,
     now: NaiveDateTime,
 ) -> Result<TermRow, sqlx::Error> {
+    // `StickySisFields` (`are_sis_sticky :name, :start_at, :end_at`): a
+    // sticky column set on create is stuck, in sorted order
     sqlx::query_as(&format!(
         "INSERT INTO enrollment_terms
-           (root_account_id, name, sis_source_id, start_at, end_at, workflow_state, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, 'active', $6, $6)
+           (root_account_id, name, sis_source_id, start_at, end_at, workflow_state, created_at, updated_at,
+            stuck_sis_fields)
+         VALUES ($1, $2, $3, $4, $5, 'active', $6, $6,
+                 NULLIF(concat_ws(',', CASE WHEN $5::timestamp IS NOT NULL THEN 'end_at' END,
+                                       CASE WHEN $2::text IS NOT NULL THEN 'name' END,
+                                       CASE WHEN $4::timestamp IS NOT NULL THEN 'start_at' END), ''))
          RETURNING {TERM_COLS}"
     ))
     .bind(root_account_id)

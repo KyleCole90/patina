@@ -346,7 +346,7 @@ async fn index_action(call: Call, raw_account: String, lang: Option<String>) -> 
     let slice = page.slice(&all_admins);
     let includes = ruby_array(&call.params, "include").unwrap_or_default();
     let body = render_admins_json(&call, account.id, slice, &includes).await?;
-    let base = format!("{}/api/v1/accounts/{}/admins", call.origin, account.id);
+    let base = format!("{}/api/v1/accounts/{}/admins", call.origin, crate::shard::to_param(account.id));
     let link = page.link_header(&base, &call.params);
     Ok(api::with_link(call.json(Value::Array(body)), &link))
 }
@@ -387,7 +387,7 @@ async fn self_roles_action(call: Call, raw_account: String, lang: Option<String>
     };
     let slice = page.slice(&mine);
     let body = render_admins_json(&call, account.id, slice, &[]).await?;
-    let base = format!("{}/api/v1/accounts/{}/admins/self", call.origin, account.id);
+    let base = format!("{}/api/v1/accounts/{}/admins/self", call.origin, crate::shard::to_param(account.id));
     let link = page.link_header(&base, &call.params);
     Ok(api::with_link(call.json(Value::Array(body)), &link))
 }
@@ -655,6 +655,8 @@ async fn destroy_action(
         me,
         was_deleted,
         &audit_uuid,
+        &crate::api::error_report::hostname(),
+        Some(&call.ctx.request_id()),
         now,
     )
     .await?;
@@ -745,6 +747,8 @@ async fn remove_account_user_action(
         me,
         admin.workflow_state == "deleted",
         &generate_uuid(),
+        &crate::api::error_report::hostname(),
+        Some(&call.ctx.request_id()),
         now,
     )
     .await?;

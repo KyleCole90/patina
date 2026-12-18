@@ -202,6 +202,10 @@ pub async fn create_or_reactivate_account_user(
         .collect::<Result<_, _>>()?;
     let mut root_changed = false;
     let mut touched = false;
+    // `update_account_associations` runs over `associated_shards`, which is
+    // only the default shard here: an account user on another shard adds no
+    // associations.
+    let associate = canvas_core::id::GlobalId(account_id).shard() == 0;
     let existing: Option<(i64, String)> = sqlx::query_as(
         "SELECT id, workflow_state FROM account_users
          WHERE account_id = $1 AND user_id = $2 AND role_id = $3
@@ -224,7 +228,9 @@ pub async fn create_or_reactivate_account_user(
             .await?;
             // `update_account_associations_later` (inline outside production):
             // the account chain joins the user's associations
-            root_changed = insert_chain_associations(&mut scope.tx, local_user, local_root, &local_chain, user_workflow_state, now).await?;
+            if associate {
+                root_changed = insert_chain_associations(&mut scope.tx, local_user, local_root, &local_chain, user_workflow_state, now).await?;
+            }
             if canvas_core::id::GlobalId(local_user).shard() == 0 {
                 sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
                     .bind(local_user)
@@ -253,7 +259,9 @@ pub async fn create_or_reactivate_account_user(
         .fetch_one(&mut *scope.tx)
         .await?;
 
-        root_changed = insert_chain_associations(&mut scope.tx, local_user, local_root, &local_chain, user_workflow_state, now).await?;
+        if associate {
+            root_changed = insert_chain_associations(&mut scope.tx, local_user, local_root, &local_chain, user_workflow_state, now).await?;
+        }
         if canvas_core::id::GlobalId(local_user).shard() == 0 {
             sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
                 .bind(local_user)
@@ -322,6 +330,9 @@ async fn insert_chain_associations(
     Ok(root_changed)
 }
 
+/// `AccountUser#destroy` plus its `Auditors::AccountUser` record, both on
+/// the account user's shard.
+#[allow(clippy::too_many_arguments)]
 pub async fn soft_delete_account_user(
     pool: &PgPool,
     id: i64,
@@ -330,43 +341,53 @@ pub async fn soft_delete_account_user(
     performing_user_id: i64,
     was_deleted: bool,
     audit_uuid: &str,
+    hostname: &str,
+    request_id: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
-    let local_id = scope.stored(id)?;
-    let local_user = scope.stored(user_id)?;
-    let local_root = scope.stored(root_account_id)?;
-    let local_perf = scope.stored(performing_user_id)?;
-    sqlx::query(
-        "UPDATE account_users SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
-    )
-    .bind(local_id)
-    .bind(now)
-    .execute(&mut *scope.tx)
-    .await?;
-    let foreign_user = canvas_core::id::GlobalId(local_user).shard() != 0;
+    use canvas_core::id::GlobalId;
+    let mut tx = crate::shards::begin_translated(pool, id).await?;
+    sqlx::query("UPDATE account_users SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    let foreign_user = GlobalId(user_id).shard() != GlobalId(id).shard();
     if !foreign_user {
         sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
-            .bind(local_user)
+            .bind(user_id)
             .bind(now)
-            .execute(&mut *scope.tx)
+            .execute(&mut *tx)
             .await?;
     }
     if !was_deleted {
-        sqlx::query(
-            "INSERT INTO auditor_account_user_records
-                 (performing_user_id, root_account_id, account_user_id, action, hostname, uuid, event_type, created_at)
-             VALUES ($1, $2, $3, 'deleted', 'canvas-rust', $4, 'account_user', $5)",
-        )
-        .bind(local_perf)
-        .bind(local_root)
-        .bind(local_id)
+        let table = crate::auditors::partition("auditor_account_user_records", now);
+        let target = if sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL")
+            .bind(&table)
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            table
+        } else {
+            "auditor_account_user_records".to_string()
+        };
+        sqlx::query(&format!(
+            "INSERT INTO {target}
+                 (performing_user_id, root_account_id, account_user_id, action, hostname, uuid, event_type,
+                  request_id, created_at)
+             VALUES ($1, $2, $3, 'deleted', $4, $5, 'account_user', $6, $7)"
+        ))
+        .bind(performing_user_id)
+        .bind(root_account_id)
+        .bind(id)
+        .bind(hostname)
         .bind(audit_uuid)
+        .bind(request_id)
         .bind(now)
-        .execute(&mut *scope.tx)
+        .execute(&mut *tx)
         .await?;
     }
-    scope.tx.commit().await?;
+    tx.commit().await?;
     if foreign_user {
         crate::enrollments_store::touch_home_user(pool, user_id, now).await?;
     }

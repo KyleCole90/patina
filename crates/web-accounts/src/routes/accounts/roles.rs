@@ -378,7 +378,12 @@ async fn api_index_action(call: Call, raw_account: String, lang: Option<String>)
     } else {
         vec![account.id]
     };
-    let custom = rdb::custom_roles_in_accounts(pool, &account_ids, &state_refs).await?;
+    let mut custom = rdb::custom_roles_in_accounts(pool, &account_ids, &state_refs).await?;
+    if show_inherited {
+        // `available_custom_roles`: `Role.where(account_id: account_chain_ids)`
+        // on Shard.current, the default shard
+        custom.retain(|r| canvas_core::id::GlobalId(r.id).shard() == 0);
+    }
     roles.extend(custom);
 
     let Some(page) = Page::from_params(&call.params, roles.len()) else {
