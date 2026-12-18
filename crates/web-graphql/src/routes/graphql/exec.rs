@@ -955,6 +955,47 @@ fn error_targets(
     Ok(())
 }
 
+/// What `doc` selects below the fields at `path` (response keys from the
+/// root), cut from `value`: an answer keyed by response key or field name
+/// that holds every selected field and every `__typename`. Keys, order and fragments follow
+/// `doc`. For a resolver that answers a superset of a registered document.
+pub(super) fn select(doc: &str, vars: &Map<String, Value>, path: &[&str], value: &Value) -> Result<Value, String> {
+    let parsed = parsed(doc).ok_or("select: parse")?;
+    let op = flatten_op(&parsed, None, vars).ok_or("select: flatten")?;
+    let mut sels = &op.root;
+    for key in path {
+        sels = &sels.iter().find(|s| s.key == *key).ok_or("select: path")?.children;
+    }
+    select_value(sels, value)
+}
+
+fn select_value(sels: &[Sel], v: &Value) -> Result<Value, String> {
+    match v {
+        Value::Null => Ok(Value::Null),
+        Value::Array(a) => a.iter().map(|x| select_value(sels, x)).collect::<Result<_, _>>().map(Value::Array),
+        Value::Object(o) => {
+            let typename = o.get("__typename").and_then(Value::as_str);
+            let mut out = Map::new();
+            for s in sels {
+                let applies = s.conds.iter().all(|c| {
+                    typename.is_none_or(|t| schema().get(c).is_some_and(|ti| ti.possible.contains(t)))
+                });
+                if !applies {
+                    continue;
+                }
+                // builders key their answers like the document they were written for,
+                // which uses the same aliases as the UI fragments
+                let field = o.get(&s.key).or_else(|| o.get(&s.name))
+                    .ok_or_else(|| format!("select: no {}.{}", s.scope, s.name))?;
+                let field = if s.sub { select_value(&s.children, field)? } else { field.clone() };
+                out.insert(s.key.clone(), field);
+            }
+            Ok(Value::Object(out))
+        }
+        _ => Err("select: leaf where an object was selected".into()),
+    }
+}
+
 fn null_at(mut value: &mut Value, path: &[Value]) {
     for segment in path {
         let next = if let Some(index) = segment.as_u64() {

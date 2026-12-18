@@ -1861,6 +1861,26 @@ pub(super) fn allowed_extensions(raw: Option<&str>) -> Result<Value, Fallback> {
     Ok(Value::Array(out))
 }
 
+/// `submissionTypes`, `expectsSubmission` and `nonDigitalSubmission` from
+/// `assignments.submission_types`.
+pub(super) fn submission_type_fields(sub_types: &str) -> (Vec<Value>, bool, bool) {
+    let types = sub_types
+        .split(',')
+        .filter(|t| SUBMISSION_TYPES.contains(t))
+        .map(|t| Value::String(t.to_string()))
+        .collect();
+    let expects = !sub_types.is_empty()
+        && !["on_paper", "external_tool"].contains(&sub_types)
+        && !["none", "not_graded", "wiki_page"].contains(&sub_types);
+    let non_digital = ["on_paper", "none", "not_graded", ""].contains(&sub_types.trim());
+    (types, expects, non_digital)
+}
+
+/// `AssignmentType#grading_type`: the enum value, or null for one it lacks.
+pub(super) fn grading_type_value(grading_type: Option<&str>) -> Value {
+    grading_type.filter(|g| ALLOWED_GRADING_TYPES.contains(g)).map(|g| Value::String(g.into())).unwrap_or(Value::Null)
+}
+
 const ALLOWED_GRADING_TYPES: &[&str] =
     &["pass_fail", "percent", "letter_grade", "gpa_scale", "points", "not_graded"];
 const LATE_POLICY_STATUSES: &[&str] = &["late", "missing", "extended", "none"];
@@ -1983,16 +2003,8 @@ async fn resolve_student_assignment_node(
         })
         .collect();
 
-    let sub_types = a.submission_types.clone().unwrap_or_default();
-    let submission_types: Vec<Value> = sub_types
-        .split(',')
-        .filter(|t| SUBMISSION_TYPES.contains(t))
-        .map(|t| Value::String(t.to_string()))
-        .collect();
-    let expects_submission = !sub_types.is_empty()
-        && !["on_paper", "external_tool"].contains(&sub_types.as_str())
-        && !["none", "not_graded", "wiki_page"].contains(&sub_types.as_str());
-    let non_digital = ["on_paper", "none", "not_graded", ""].contains(&sub_types.trim());
+    let (submission_types, expects_submission, non_digital) =
+        submission_type_fields(a.submission_types.as_deref().unwrap_or_default());
     let originality = rdb::closest_turnitin_originality(pool, course.account_id)
         .await
         .map_err(db_err)?
@@ -2180,6 +2192,40 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
     root.insert("errors".into(), Value::Array(errors));
     root.insert("data".into(), Value::Object(data));
     Ok(req.call.json(Value::Object(root)))
+}
+
+/// `GetStudentAssignment`'s `assignment` root alone, as
+/// `GetStudentAssignmentLoggedOut` asks for it.
+pub(super) async fn student_assignment_only(req: &GqlRequest) -> Outcome {
+    let pool = req.call.ctx.app.db.default_pool();
+    let now = req.call.ctx.clock.now_naive();
+    let Some(raw_aid) = var_id_str(req, "assignmentLid")? else {
+        return required_variable(req, "assignmentLid");
+    };
+    let (aid, error) = match node_id_arg(req, &req.raw_query, &raw_aid, "Assignment", "assignment").await? {
+        Ok(aid) => (aid, None),
+        Err(e) => (None, Some(e)),
+    };
+    let asg_row = match aid {
+        Some(aid) => rdb::student_assignment(pool, aid).await.map_err(db_err)?,
+        None => None,
+    };
+    let mut pending_unlock_touch = None;
+    let assignment = match &asg_row {
+        Some(a) => match assignment_can_read(req, a).await? {
+            (true, read_as_admin) => resolve_student_assignment_node(req, a, read_as_admin, &mut pending_unlock_touch).await?,
+            _ => Value::Null,
+        },
+        None => Value::Null,
+    };
+    if let Some((touch_aid, unlock_at)) = pending_unlock_touch {
+        touch_on_unlock(pool, touch_aid, unlock_at, now).await?;
+    }
+    let mut body = serde_json::json!({"data": {"assignment": assignment}});
+    if let Some(e) = error {
+        body["errors"] = Value::Array(vec![e]);
+    }
+    Ok(req.call.json(body))
 }
 
 /// `AbstractAssignment#touch_on_unlock_if_necessary`, for an unlock_at

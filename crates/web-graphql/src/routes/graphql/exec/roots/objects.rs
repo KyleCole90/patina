@@ -18,6 +18,17 @@ pub(super) fn supported(kind: &str, field: &Sel) -> bool {
             ("ModuleItem", "module") => {
                 field.children.iter().all(|c| super::supported("Module", c))
             }
+            ("ModuleItem", "next" | "previous") => {
+                field.children.iter().all(|c| super::supported("ModuleItem", c))
+            }
+            ("Assignment", "rubricAssessment") => field
+                .children
+                .iter()
+                .all(|c| !c.sub && matches!(c.name.as_str(), "assessmentsCount" | "__typename")),
+            ("Assignment", "course") => field
+                .children
+                .iter()
+                .all(|c| !c.sub && matches!(c.name.as_str(), "_id" | "id" | "__typename" | "name")),
             ("PeerReviewSubAssignment", "parentAssignment") => field
                 .children
                 .iter()
@@ -72,7 +83,8 @@ pub(super) fn supported(kind: &str, field: &Sel) -> bool {
                 | "assignmentGroupId"
                 | "parentAssignmentId"
                 | "htmlUrl"
-        ),
+        ) || (kind == "Assignment"
+            && matches!(name, "hasSubmittedSubmissions" | "canUpdateRubricSelfAssessment" | "rubricSelfAssessmentEnabled")),
         "Term" => matches!(name, "name" | "startAt" | "endAt" | "sisId" | "sisTermId"),
         "AssignmentGroup" => matches!(
             name,
@@ -151,6 +163,24 @@ pub(super) async fn attributes(
             {
                 attrs["module"] = module_attributes(req, mid).await?;
             }
+            if selected("next") || selected("previous") {
+                let (previous, next) = neighbours(req, tag.context_type.as_str(), tag.context_id, id).await?;
+                for (name, neighbour) in [("previous", previous), ("next", next)] {
+                    let Some(child) = field.children.iter().find(|c| c.name == name && super::applies(c, kind)) else {
+                        continue;
+                    };
+                    attrs[name] = match neighbour {
+                        Some(n) => {
+                            let mut item = Box::pin(attributes(req, "ModuleItem", n, child)).await?;
+                            item["__typename"] = json!("ModuleItem");
+                            item["id"] = json!(helpers::encode_relay_id("ModuleItem", n));
+                            item["_id"] = json!(n.to_string());
+                            item
+                        }
+                        None => Value::Null,
+                    };
+                }
+            }
             Ok(attrs)
         }
         "Module" => module_attributes(req, id).await,
@@ -164,6 +194,33 @@ pub(super) async fn attributes(
                 return Ok(Value::Null);
             };
             let mut attrs = assignment_attributes(req, kind, &row);
+            if selected("hasSubmittedSubmissions") {
+                // `AssignmentHasSubmissionsLoader`
+                attrs["hasSubmittedSubmissions"] = json!(canvas_db::graphql_reads::assignment_submission_meta(pool, &[id])
+                    .await
+                    .map_err(db_err)?
+                    .first()
+                    .is_some_and(|(_, _, has)| *has));
+            }
+            if selected("rubricSelfAssessmentEnabled") {
+                attrs["rubricSelfAssessmentEnabled"] =
+                    json!(canvas_db::graphql_w30::rubric_self_assessment_enabled(pool, id).await.map_err(db_err)?);
+            }
+            if selected("canUpdateRubricSelfAssessment") {
+                attrs["canUpdateRubricSelfAssessment"] = json!(can_update_rubric_self_assessment(req, &row).await?);
+            }
+            if selected("rubricAssessment") {
+                attrs["rubricAssessment"] = json!({"__typename": "AssignmentRubricAssessment",
+                    "assessmentsCount": canvas_db::graphql_w30::rubric_assessments_count(pool, id).await.map_err(db_err)?});
+            }
+            if selected("course") {
+                // `load_association(:context)`
+                attrs["course"] = match graphql_rows::find_course(pool, row.context_id).await.map_err(db_err)? {
+                    Some(c) => json!({"__typename": "Course", "_id": c.id.to_string(),
+                        "id": helpers::encode_relay_id("Course", c.id), "name": c.name}),
+                    None => Value::Null,
+                };
+            }
             if selected("parentAssignment")
                 && let Some(parent) = row.parent_assignment_id
                 && let Some(parent) = serializer_assignment_rows::assignments(pool, &[parent])
@@ -377,5 +434,71 @@ pub(super) fn assignment_attributes(
         "assignmentGroupId":a.assignment_group_id.map(|id|id.to_string()),
         "parentAssignmentId":a.parent_assignment_id.map(|id|id.to_string()),
         "htmlUrl":format!("{}/courses/{}/assignments/{target}",req.call.origin,a.context_id)
+    })
+}
+
+/// `ModuleItem.previous` / `next`: the items either side of `id` in
+/// `ModuleProgressionVisibleLoader`'s order, the course's
+/// `sequential_module_item_ids` that are `module_items_visible_to` the viewer.
+async fn neighbours(
+    req: &GqlRequest,
+    context_type: &str,
+    course_id: i64,
+    id: i64,
+) -> Result<(Option<i64>, Option<i64>), Fallback> {
+    use canvas_db::modules_rows as mdb;
+    use canvas_policy::ids::CourseId;
+    use crate::routes::modules::{ModPerm, module_items_visible_to};
+    let pool = req.call.ctx.app.db.default_pool();
+    if context_type != "Course" {
+        return Ok((None, None));
+    }
+    let Some(course) = mdb::find_course(pool, course_id).await.map_err(db_err)? else {
+        return Ok((None, None));
+    };
+    let me = req.viewer_id();
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&req.call, scope, None, &[], &[]).await?;
+    let visible: std::collections::HashSet<i64> = module_items_visible_to(pool, &mut perm, &course, me)
+        .await?
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    let ids: Vec<i64> = mdb::sequential_module_item_ids(pool, course.id)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .filter(|t| visible.contains(t))
+        .collect();
+    let Some(ix) = ids.iter().position(|t| *t == id) else {
+        return Ok((None, None));
+    };
+    Ok((ix.checked_sub(1).map(|i| ids[i]), ids.get(ix + 1).copied()))
+}
+
+/// `AbstractAssignment#can_update_rubric_self_assessment?`.
+async fn can_update_rubric_self_assessment(
+    req: &GqlRequest,
+    a: &canvas_db::serializer_assignment_rows::Assignment,
+) -> Result<bool, Fallback> {
+    use canvas_db::assignments_store as store;
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some((_, assoc, true)) = canvas_db::graphql_w30::grading_rubric_associations(pool, &[a.id])
+        .await
+        .map_err(db_err)?
+        .pop()
+    else {
+        return Ok(false);
+    };
+    if store::rubric_association_has_self_assessment(pool, assoc).await.map_err(db_err)? || a.group_category_id.is_some() {
+        return Ok(false);
+    }
+    Ok(match store::assignment_earliest_submission_due_date(pool, a.id).await.map_err(db_err)? {
+        None => true,
+        Some(due) => req.call.ctx.clock.now_naive() < due,
     })
 }

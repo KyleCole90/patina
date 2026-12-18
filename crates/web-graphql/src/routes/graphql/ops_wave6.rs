@@ -651,6 +651,26 @@ const DOC_SET_ASSIGNMENT_POST_POLICY_APOLLO: &str = r#"
   }
 "#;
 
+/// Every `SetAssignmentPostPolicyPayload` field the resolver answers, so a
+/// client may select any of them (`postPolicy._id` included).
+const DOC_SET_ASSIGNMENT_POST_POLICY_FULL: &str = r#"
+  mutation SetAssignmentPostPolicy($assignmentId: ID!, $postManually: Boolean!, $postCommentsAt: String, $postGradesAt: String) {
+    setAssignmentPostPolicy(input: {assignmentId: $assignmentId, postManually: $postManually, postCommentsAt: $postCommentsAt, postGradesAt: $postGradesAt}) {
+      postPolicy {
+        _id
+        postManually
+        __typename
+      }
+      errors {
+        attribute
+        message
+        __typename
+      }
+      __typename
+    }
+  }
+"#;
+
 const DOC_UPDATE_RUBRIC_ARCHIVED_STATE_PLAIN: &str = r#"
   mutation UpdateRubricArchivedState($id: ID!, $archived: Boolean!) {
     updateRubricArchivedState(input: {id: $id, archived: $archived}) {
@@ -1188,6 +1208,7 @@ struct Wave6Hashes {
     delete_comment_bank_apollo: String,
     set_assignment_post_policy_plain: String,
     set_assignment_post_policy_apollo: String,
+    set_assignment_post_policy_full: String,
     update_rubric_archived_plain: String,
     update_rubric_archived_apollo: String,
     update_learner_tab_plain: String,
@@ -1241,6 +1262,7 @@ fn hashes() -> &'static Wave6Hashes {
         delete_comment_bank_apollo: doc_hash(DOC_DELETE_COMMENT_BANK_ITEM_APOLLO),
         set_assignment_post_policy_plain: doc_hash(DOC_SET_ASSIGNMENT_POST_POLICY_PLAIN),
         set_assignment_post_policy_apollo: doc_hash(DOC_SET_ASSIGNMENT_POST_POLICY_APOLLO),
+        set_assignment_post_policy_full: doc_hash(DOC_SET_ASSIGNMENT_POST_POLICY_FULL),
         update_rubric_archived_plain: doc_hash(DOC_UPDATE_RUBRIC_ARCHIVED_STATE_PLAIN),
         update_rubric_archived_apollo: doc_hash(DOC_UPDATE_RUBRIC_ARCHIVED_STATE_APOLLO),
         update_learner_tab_plain: doc_hash(DOC_UPDATE_LEARNER_DASHBOARD_TAB_PLAIN),
@@ -1372,9 +1394,11 @@ pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
         }
         "SetAssignmentPostPolicy" => {
             if dh == h.set_assignment_post_policy_plain {
-                Some(resolver!(handle_set_assignment_post_policy, false))
+                Some(resolver!(handle_set_assignment_post_policy, false, false))
             } else if dh == h.set_assignment_post_policy_apollo {
-                Some(resolver!(handle_set_assignment_post_policy, true))
+                Some(resolver!(handle_set_assignment_post_policy, true, false))
+            } else if dh == h.set_assignment_post_policy_full {
+                Some(resolver!(handle_set_assignment_post_policy, true, true))
             } else {
                 None
             }
@@ -3268,7 +3292,7 @@ async fn handle_delete_comment_bank_item(req: &GqlRequest, include_typename: boo
 // 12. SetAssignmentPostPolicy
 // ============================================================================
 
-async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: bool) -> Outcome {
+async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: bool, with_id: bool) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
         return required_variable(req, "assignmentId");
     };
@@ -3473,6 +3497,9 @@ async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: b
     }
 
     let mut pp_obj = Map::new();
+    if with_id {
+        pp_obj.insert("_id".into(), Value::String(pp_id.to_string()));
+    }
     pp_obj.insert("postManually".into(), Value::Bool(saved_pm));
     add_typename(&mut pp_obj, include_typename, "PostPolicy");
 
@@ -3923,7 +3950,7 @@ async fn handle_update_widget_dashboard_layout(
 // 16. UpdateAnnouncementReadState
 // ============================================================================
 
-async fn handle_update_announcement_read_state(
+pub(super) async fn handle_update_announcement_read_state(
     req: &GqlRequest,
     include_typename: bool,
 ) -> Outcome {
@@ -3999,22 +4026,8 @@ async fn handle_update_announcement_read_state(
         return root_field_error(req, "updateDiscussionReadState", "not found");
     }
 
-    // `DiscussionTopic#change_read_state` runs `context_module_action(:read)` on course topics.
-    if read && topic.context_type == "Course" {
-        let mut contents = vec![("DiscussionTopic", topic.id)];
-        if let Some(aid) = topic.assignment_id {
-            contents.push(("Assignment", aid));
-        }
-        crate::routes::discussions::module_action::context_module_action(
-            &req.call.ctx,
-            topic.context_id,
-            req.user_id,
-            &contents,
-            crate::routes::discussions::module_action::ModuleAction::Read,
-        )
-        .await?;
-    }
-
+    // `change_all_read_state` gets `:read`, a Symbol, so `update_stream_item_state`'s
+    // `new_state == "read"` is false and no module action runs.
     let new_state = if read { "read" } else { "unread" };
     let root_account_id = topic
         .root_account_id

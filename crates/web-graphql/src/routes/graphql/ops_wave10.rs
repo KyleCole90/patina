@@ -3098,7 +3098,7 @@ fn announcement_stream_attributes(vars: &Map<String, Value>, rule_locks: bool, s
     leading
 }
 
-async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
+pub(super) async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     let vars = &req.variables;
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();

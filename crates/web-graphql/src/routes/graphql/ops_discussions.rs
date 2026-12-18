@@ -5305,21 +5305,32 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
 // ============================================================================
 
 async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -> Outcome {
-    let Some(raw_id) = var_id(&req.variables, "discussionID") else {
-        return required_variable(req, "discussionID");
-    };
     let Some(per_page) = var_i64(&req.variables, "perPage") else {
         return required_variable(req, "perPage");
     };
     let Some(page_amount) = var_i64(&req.variables, "discussionPageAmount") else {
         return required_variable(req, "discussionPageAmount");
     };
+    student_entries(req, with_typename, Some(per_page), page_amount, var_str(&req.variables, "cursor")).await
+}
+
+/// `legacyNode(type: Discussion) { discussionEntriesConnection(userSearchId:,
+/// first:, after:) { nodes { _id rootEntryId rootEntryPageNumber(perPage:) } pageInfo } }`.
+/// `first: None` is the schema's default page size.
+pub(super) async fn student_entries(
+    req: &GqlRequest,
+    with_typename: bool,
+    per_page: Option<i64>,
+    page_amount: i64,
+    cursor: Option<&str>,
+) -> Outcome {
+    let Some(raw_id) = var_id(&req.variables, "discussionID") else {
+        return required_variable(req, "discussionID");
+    };
     let user_search_id = match var_str(&req.variables, "userSearchId") {
         Some(s) if !s.is_empty() => Some(crate::api::find::where_id(s).unwrap_or(0)),
         _ => None,
     };
-    let cursor = var_str(&req.variables, "cursor");
-
     let topic_id = super::helpers::node_row_id(req, &raw_id, "Discussion", super::helpers::missing_discussion).await?;
     let pool = req.call.ctx.app.db.default_pool();
     let Some(topic) = ddb::find_topic(pool, topic_id)
@@ -5472,7 +5483,7 @@ async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -
 
     let page = paginate_connection(
         &filtered,
-        Some(per_page),
+        per_page,
         cursor,
         None,
         None,

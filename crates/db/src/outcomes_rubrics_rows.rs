@@ -23,7 +23,7 @@ pub struct AccountRow {
     pub latest_outcome_import_id: Option<i64>,
 }
 
-#[derive(Clone, Debug, FromRow)]
+#[derive(Clone, Debug, Default, FromRow)]
 pub struct CourseRow {
     pub id: i64,
     pub name: Option<String>,

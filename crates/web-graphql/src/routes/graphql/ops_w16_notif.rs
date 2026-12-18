@@ -992,6 +992,319 @@ async fn update(req: &GqlRequest) -> Outcome {
     Ok(req.call.json(body))
 }
 
+/// `Notification::COURSE_TYPES`: what `notificationPolicies(contextType: Course)` keeps.
+const COURSE_TYPES: &[&str] = &[
+    "Due Date", "Grading Policies", "Course Content", "Files", "Announcement",
+    "Announcement Created By You", "Grading", "Invitation", "All Submissions", "Late Grading",
+    "Submission Comment", "Blueprint", "Discussion", "DiscussionEntry", "DiscussionMention",
+    "ReportedReply", "Student Appointment Signups", "Appointment Signups", "Appointment Cancelations",
+    "Appointment Availability", "Calendar", "Recording Ready",
+];
+
+/// `User#send_scores_in_emails?(course)`.
+async fn send_scores_for_course(req: &GqlRequest, user_id: i64, prefs: &Prefs, course_id: i64, root_id: i64) -> Result<bool, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let (settings, _) = db::account_settings_and_locale(pool, root_id).await.map_err(db_err)?.ok_or(Fallback::NOT_FOUND)?;
+    let parsed = match settings.as_deref().filter(|s| !s.trim().is_empty()) {
+        None => YVal::Nil,
+        Some(s) => crate::api::raised::yaml(s)?,
+    };
+    if matches!(parsed.get("allow_sending_scores_in_emails"), Some(YVal::Bool(false))) {
+        return Ok(false);
+    }
+    // `get_preference(:send_scores_in_emails_override, "course_#{course.global_id}")`
+    let key = format!("course_{}", crate::routes::speedgrader::common::global_id(pool, course_id).await?);
+    // `serialize :sub_key, coder: JSON`
+    let sub_key = json!(key).to_string();
+    let pref = match prefs.get("send_scores_in_emails_override") {
+        Some(YVal::Symbol(s)) if s == "external" => {
+            match canvas_db::graphql_w30::preference_value(pool, user_id, "send_scores_in_emails_override", &sub_key)
+                .await.map_err(db_err)?
+            {
+                Some(raw) => crate::api::raised::yaml(&raw)?,
+                None => YVal::Nil,
+            }
+        }
+        Some(YVal::Hash(h)) => h.iter().find(|(k, _)| matches!(k, YVal::Str(x) if *x == key)).map_or(YVal::Nil, |(_, v)| v.clone()),
+        _ => YVal::Nil,
+    };
+    let pref = if matches!(pref, YVal::Nil) { prefs.get("send_scores_in_emails").cloned().unwrap_or(YVal::Nil) } else { pref };
+    Ok(!matches!(pref, YVal::Nil | YVal::Bool(false)))
+}
+
+/// `Course.find(prepared courseId)`: the course id and its root account.
+async fn find_course(req: &GqlRequest, raw: &str) -> Result<Option<(i64, i64)>, Fallback> {
+    let Prepared::Id(text) = prepare_relay_or_legacy_id(raw, "Course") else { return Ok(None) };
+    let Some(id) = crate::api::find::where_id(&text) else { return Ok(None) };
+    let pool = req.call.ctx.app.db.default_pool();
+    Ok(canvas_db::graphql_w30::course_name_root(pool, id).await.map_err(db_err)?.map(|(_, root)| (id, root)))
+}
+
+/// One channel's `notificationPolicyOverrides(contextType: Course, courseId:)`.
+#[allow(clippy::too_many_arguments)]
+async fn course_overrides_json(
+    req: &GqlRequest,
+    locale: &str,
+    shared: &Shared,
+    cc_id: i64,
+    course: Option<(i64, i64)>,
+    description: bool,
+    prefix: &[Value],
+    errors: &mut Vec<Value>,
+) -> Result<Value, Fallback> {
+    let Some((course_id, _)) = course else { return Ok(Value::Null) };
+    let pool = req.call.ctx.app.db.default_pool();
+    let rows = canvas_db::graphql_w30::course_overrides(pool, cc_id, course_id).await.map_err(db_err)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (i, p) in rows.iter().enumerate() {
+        let mut path = prefix.to_vec();
+        path.push(json!(i));
+        out.push(policy_json(req, locale, p, &shared.by_id, description, &path, errors));
+    }
+    Ok(Value::Array(out))
+}
+
+/// `GetNotificationPreferences` (course notification settings page).
+pub(super) async fn get_course(req: &GqlRequest) -> Outcome {
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(raw_uid) = var_id(&req.variables, "userId") else {
+        return required_variable(req, "userId");
+    };
+    let Some(raw_cid) = var_id(&req.variables, "courseId") else {
+        return required_variable(req, "courseId");
+    };
+    let mut data = Map::new();
+    // `courseLegacyNode: legacyNode(_id: $courseId, type: Course) { ... on Course { name } }`
+    let course_node = match super::helpers::loader_id(req, &raw_cid, "Course").await? {
+        Some(id) => match canvas_db::graphql_w30::course_name_root(pool, id).await.map_err(db_err)? {
+            Some((name, _)) if super::ops_reads::course_rights_pair(req, id, "read", "read").await?.0 => {
+                json!({"name": name, "__typename": "Course"})
+            }
+            _ => Value::Null,
+        },
+        None => Value::Null,
+    };
+    data.insert("courseLegacyNode".into(), course_node);
+
+    let user_id = match super::helpers::loader_id(req, &raw_uid, "User").await? {
+        Some(id) if db::user_facts(pool, id).await.map_err(db_err)?.is_some() && user_node_visible(req, id).await? => id,
+        _ => {
+            data.insert("userLegacyNode".into(), Value::Null);
+            return Ok(req.call.json(data_response(data)));
+        }
+    };
+    let course = find_course(req, &raw_cid).await?;
+    let mut errors: Vec<Value> = Vec::new();
+    // `notificationPreferencesEnabled(contextType: Course, courseId:)`: null
+    // (not found) on a non-null field nulls the user.
+    let Some((course_id, root_id)) = course else {
+        let doc = req.incoming_query.as_deref().unwrap_or(&req.raw_query);
+        let (line, column) = field_path_pos(doc, &["userLegacyNode", "notificationPreferencesEnabled"]).unwrap_or((10, 9));
+        errors.push(json!({
+            "message": "Cannot return null for non-nullable field User.notificationPreferencesEnabled",
+            "locations": [{"line": line, "column": column}],
+            "path": ["userLegacyNode", "notificationPreferencesEnabled"],
+        }));
+        data.insert("userLegacyNode".into(), Value::Null);
+        return Ok(req.call.json(json!({"errors": errors, "data": data})));
+    };
+    let enabled = canvas_db::graphql_w30::course_notifications_enabled(pool, user_id, course_id).await.map_err(db_err)?;
+    let mut user = Map::new();
+    user.insert("_id".into(), json!(user_id.to_string()));
+    user.insert("notificationPreferencesEnabled".into(), json!(enabled));
+    if !can_read_user_notif_prefs(req, user_id).await? {
+        user.insert("notificationPreferences".into(), Value::Null);
+        user.insert("__typename".into(), json!("User"));
+        data.insert("userLegacyNode".into(), Value::Object(user));
+        return Ok(req.call.json(data_response(data)));
+    }
+    let locale = crate::api::locale::infer(&req.call.ctx, crate::api::locale::Context::None).await?;
+    let (prefs, shared) = load_for_user(req, user_id).await?;
+    let mut np = Map::new();
+    np.insert("sendScoresInEmails".into(), json!(send_scores_for_course(req, user_id, &prefs, course_id, root_id).await?));
+    let push = push_enabled(req).await?;
+    let all_channels: Vec<_> = db::channels(pool, user_id)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .filter(|cc| push || cc.path_type != "push")
+        .collect();
+    // a dangling `notification_id` raises `RecordNotFound` before any lazy insert commits
+    for cc in &all_channels {
+        let mut rows = db::policies(pool, cc.id).await.map_err(db_err)?;
+        rows.extend(canvas_db::graphql_w30::course_overrides(pool, cc.id, course_id).await.map_err(db_err)?);
+        if rows.iter().any(|p| p.notification_id.is_some_and(|nid| !shared.by_id.contains_key(&nid))) {
+            return Ok(req.call.error(ApiError::NotFound));
+        }
+    }
+    let mut channels = Vec::new();
+    for (ci, cc) in all_channels.into_iter().enumerate() {
+        let mut c = Map::new();
+        c.insert("_id".into(), json!(cc.id.to_string()));
+        c.insert("path".into(), json!(cc.path));
+        c.insert("pathType".into(), json!(cc.path_type));
+        let policies = find_all_for(req, &shared, cc.id).await?;
+        let mut list = Vec::new();
+        for p in &policies {
+            let category = p.notification_id.and_then(|id| shared.by_id.get(&id)).and_then(|n| n.category.as_deref());
+            if !category.is_some_and(|c| COURSE_TYPES.contains(&c)) {
+                continue;
+            }
+            let prefix = [json!("userLegacyNode"), json!("notificationPreferences"), json!("channels"), json!(ci),
+                json!("notificationPolicies"), json!(list.len())];
+            list.push(policy_json(req, &locale, p, &shared.by_id, true, &prefix, &mut errors));
+        }
+        c.insert("notificationPolicies".into(), Value::Array(list));
+        let prefix = [json!("userLegacyNode"), json!("notificationPreferences"), json!("channels"), json!(ci),
+            json!("notificationPolicyOverrides")];
+        let overrides = course_overrides_json(req, &locale, &shared, cc.id, course, true, &prefix, &mut errors).await?;
+        c.insert("notificationPolicyOverrides".into(), overrides);
+        c.insert("__typename".into(), json!("CommunicationChannel"));
+        channels.push(Value::Object(c));
+    }
+    np.insert("channels".into(), Value::Array(channels));
+    np.insert("__typename".into(), json!("NotificationPreferences"));
+    user.insert("notificationPreferences".into(), Value::Object(np));
+    user.insert("__typename".into(), json!("User"));
+    data.insert("userLegacyNode".into(), Value::Object(user));
+    let body = if errors.is_empty() { data_response(data) } else { json!({"errors": errors, "data": data}) };
+    Ok(req.call.json(body))
+}
+
+/// `Mutations::UpdateNotificationPreferences` with `contextType: Course`
+/// and `isPolicyOverride: true` (`UpdateCourseNotificationPreferences`).
+pub(super) async fn update_course(req: &GqlRequest) -> Outcome {
+    let pool = req.call.ctx.app.db.default_pool();
+    let vars = &req.variables;
+    let locale = crate::api::locale::infer(&req.call.ctx, crate::api::locale::Context::None).await?;
+    let enabled = vars.get("enabled").and_then(Value::as_bool);
+    let send_scores = vars.get("sendScoresInEmails").and_then(Value::as_bool);
+    let prepared = |k: &str, ty: &str| match var_id(vars, k) {
+        None => Ok(None),
+        Some(raw) => prepared_find_id(req, &raw, ty, "updateNotificationPreferences").map(Some),
+    };
+    let channel_id = match prepared("channelId", "CommunicationChannel") {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
+    let category = match vars.get("category") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(c)) if CONFIGURABLE.contains(&c.as_str()) => Some(c.replace('_', " ")),
+        _ => return invalid(req),
+    };
+    let frequency = var_str(vars, "frequency").map(str::to_string);
+    let course_id = match prepared("courseId", "Course") {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
+    let Some(course_id) = course_id else {
+        let msg = crate::i18n::t_inferred(&locale, "Course level notification preferences require a course_id to update", &[]);
+        return validation_error(req, &msg);
+    };
+    let trio = [channel_id.is_some(), category.is_some(), frequency.is_some()];
+    if trio.iter().any(|b| *b) && !trio.iter().all(|b| *b) {
+        let msg = crate::i18n::t_inferred(
+            &locale,
+            "Notification policies requires the communication channel id, the notification category, and the frequency to update",
+            &[],
+        );
+        return validation_error(req, &msg);
+    }
+    // `get_context`: `Course.find`
+    let Some((_, root_id)) = canvas_db::graphql_w30::course_name_root(pool, course_id).await.map_err(db_err)? else {
+        return not_found(req);
+    };
+    let (mut prefs, shared) = load_for_user(req, req.user_id).await?;
+    let now = req.call.ctx.clock.now_naive();
+    if let Some(enable) = enabled {
+        canvas_db::graphql_w30::enable_course_notifications(pool, req.user_id, course_id, enable, now)
+            .await
+            .map_err(db_err)?;
+    }
+    if let Some(v) = send_scores {
+        let (settings, _) = db::account_settings_and_locale(pool, root_id)
+            .await
+            .map_err(Fallback::after_write)?
+            .ok_or_else(|| Fallback::after_write("root account"))?;
+        let parsed = match settings.as_deref().filter(|s| !s.trim().is_empty()) {
+            None => YVal::Nil,
+            Some(s) => crate::api::raised::yaml(s)?,
+        };
+        if !matches!(parsed.get("allow_sending_scores_in_emails"), Some(YVal::Bool(false))) {
+            // `set_preference(:send_scores_in_emails_override, "course_#{global_id}", v)`
+            // `serialize :sub_key, coder: JSON`
+            let sub_key = json!(format!("course_{}", crate::routes::speedgrader::common::global_id(pool, course_id).await?)).to_string();
+            canvas_db::dashboard_rows::upsert_pref_value(
+                pool, req.user_id, "send_scores_in_emails_override", Some(&sub_key), &yaml::encode(&YVal::Bool(v)),
+            )
+            .await
+            .map_err(Fallback::after_write)?;
+            if prefs.set("send_scores_in_emails_override", YVal::Symbol("external".into())) {
+                let dumped = yaml::encode(&YVal::Hash(prefs.0.clone()));
+                db::update_user_preferences(pool, req.user_id, &dumped, now).await.map_err(Fallback::after_write)?;
+            }
+        }
+    }
+    if let (Some(cc_id), Some(cat), Some(freq)) = (channel_id, category.as_deref(), frequency.as_deref()) {
+        if db::channel_owner(pool, cc_id).await.map_err(Fallback::after_write)? != Some(req.user_id) {
+            return not_found(req);
+        }
+        // `Notification.all_cached.select { |n| n.category == category }`
+        for n in shared.notifs.iter().filter(|n| n.category.as_deref() == Some(cat)) {
+            canvas_db::graphql_w30::set_course_override(pool, cc_id, n.id, course_id, freq, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
+    }
+
+    // the payload: `user { ... }` read after the writes
+    let course = Some((course_id, root_id));
+    let enabled_now = canvas_db::graphql_w30::course_notifications_enabled(pool, req.user_id, course_id)
+        .await
+        .map_err(Fallback::after_write)?;
+    let mut np = Map::new();
+    np.insert("sendScoresInEmails".into(), json!(send_scores_for_course(req, req.user_id, &prefs, course_id, root_id).await?));
+    // `channels(channelId:)`: `cc.id == channel_id.to_i`, push kept
+    let channel_filter = var_id(vars, "channelId").map(|raw| crate::api::paginate::ruby_to_i(&raw));
+    let push = push_enabled(req).await?;
+    let all_channels: Vec<_> = db::channels(pool, req.user_id)
+        .await
+        .map_err(Fallback::after_write)?
+        .into_iter()
+        .filter(|cc| match channel_filter {
+            Some(id) => cc.id == id,
+            None => push || cc.path_type != "push",
+        })
+        .collect();
+    let mut errors: Vec<Value> = Vec::new();
+    let mut channels = Vec::new();
+    for (ci, cc) in all_channels.into_iter().enumerate() {
+        let mut c = Map::new();
+        c.insert("_id".into(), json!(cc.id.to_string()));
+        c.insert("path".into(), json!(cc.path));
+        c.insert("pathType".into(), json!(cc.path_type));
+        let prefix = [json!("updateNotificationPreferences"), json!("user"), json!("notificationPreferences"),
+            json!("channels"), json!(ci), json!("notificationPolicyOverrides")];
+        let overrides = course_overrides_json(req, &locale, &shared, cc.id, course, false, &prefix, &mut errors).await?;
+        c.insert("notificationPolicyOverrides".into(), overrides);
+        c.insert("__typename".into(), json!("CommunicationChannel"));
+        channels.push(Value::Object(c));
+    }
+    np.insert("channels".into(), Value::Array(channels));
+    np.insert("__typename".into(), json!("NotificationPreferences"));
+    let user = json!({
+        "_id": req.user_id.to_string(),
+        "notificationPreferencesEnabled": enabled_now,
+        "notificationPreferences": np,
+        "__typename": "User",
+    });
+    let payload = json!({"user": user, "errors": null, "__typename": "UpdateNotificationPreferencesPayload"});
+    let mut data = Map::new();
+    data.insert("updateNotificationPreferences".into(), payload);
+    let body = if errors.is_empty() { data_response(data) } else { json!({"errors": errors, "data": data}) };
+    Ok(req.call.json(body))
+}
+
 /// `validation_error(message)`: the payload's `errors`, no user.
 fn validation_error(req: &GqlRequest, message: &str) -> Outcome {
     let err = json!({"message": message, "__typename": "ValidationError"});

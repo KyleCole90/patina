@@ -168,7 +168,7 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<
                 "course" => "Course",
                 "assignmentGroup" => "AssignmentGroup",
                 "term" => "Term",
-                "assignment" if k == "sisId" => "Assignment",
+                "assignment" => "Assignment",
                 "node" if k == "id" => "Node",
                 "user" if k == "id" => "User",
                 "folder" if k == "id" => "Folder",
@@ -300,6 +300,9 @@ async fn resolve(
         _ if kind.ends_with("BySis") || kind == "InternalSettingByName" => id,
         _ => match helpers::prepare_relay_or_legacy_id(&id, &kind) {
             helpers::Prepared::Id(s) => s,
+            // `GraphQLNodeLoader` loads the module item's module through
+            // `AssociationLoader` before it checks for a missing tag.
+            helpers::Prepared::WrongType if kind == "ModuleItem" => return Err(helpers::missing_module()),
             helpers::Prepared::WrongType => return Ok(Value::Null),
             helpers::Prepared::InvalidInput => {
                 errors.push(helpers::invalid_input_error(
@@ -365,6 +368,17 @@ async fn resolve(
             json!({"name":row.name, "courseCode":code, "state":row.workflow_state, "assetString":format!("course_{id}")})
         }
         _ => {
+            // `assignment(id:)` loads an `AbstractAssignment` of `include_types`
+            // (default `["Assignment"]`), not any assignment node.
+            if field.name == "assignment"
+                && field.args.first().is_some_and(|(k, _)| k == "id")
+                && canvas_db::graphql_reads::student_assignment(pool, id)
+                    .await
+                    .map_err(db_err)?
+                    .is_none_or(|a| a.kind.as_deref() != Some("Assignment"))
+            {
+                return Ok(Value::Null);
+            }
             let node = helpers::other_node(req, kind, id, false).await?;
             if node.is_null() {
                 return Ok(Value::Null);

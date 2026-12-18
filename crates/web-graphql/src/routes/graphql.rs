@@ -44,6 +44,7 @@ mod ops_w12_inbox;
 mod ops_w13;
 mod ops_w16_notif;
 mod ops_w16_mentions;
+mod ops_w30;
 
 use axum::Router;
 use axum::extract::{Request, State};
@@ -564,6 +565,11 @@ async fn run_projection(mut gql: GqlRequest) -> Outcome {
         {
             return outcome;
         }
+        // Rails coerces variables before it resolves any field: a missing or
+        // invalid variable is a 200 with errors whatever the selection.
+        if let Some(res) = variable_errors(&gql.call, &gql.raw_query, &gql.variables).await? {
+            return Ok(res);
+        }
         // No Rust resolver covers this document. Rails would answer it, but
         // Rails no longer runs: answer 500 with an ErrorReport naming the
         // unported field, so the gap is visible to operators.
@@ -669,6 +675,7 @@ fn warm() {
         ops_wave7::warm();
         ops_wave10::warm();
         ops_people::warm();
+        ops_w30::warm();
     });
 }
 
@@ -712,6 +719,7 @@ fn lookup(op_name: &str, doc_hash: &str, authenticated: bool) -> Option<Resolver
         .or_else(|| ops_wave7::lookup(key))
         .or_else(|| ops_wave10::lookup(key))
         .or_else(|| ops_people::lookup(key))
+        .or_else(|| ops_w30::lookup(key))
 }
 
 struct Projection {

@@ -840,7 +840,7 @@ pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
 // Policy / course helpers
 // ============================================================================
 
-async fn load_readable_course(
+pub(super) async fn load_readable_course(
     req: &GqlRequest,
     course_id: i64,
 ) -> Result<Option<(gdb::CourseRow, canvas_policy::facts::Facts)>, Fallback> {
@@ -915,7 +915,7 @@ pub(super) async fn da_filter_user_ids(
     Ok(Some(std::iter::once(uid).chain(observed).collect()))
 }
 
-async fn course_has_any_right(
+pub(super) async fn course_has_any_right(
     req: &GqlRequest,
     facts: &canvas_policy::facts::Facts,
     course_id: i64,

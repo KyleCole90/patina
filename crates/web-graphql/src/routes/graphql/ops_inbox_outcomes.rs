@@ -2280,9 +2280,9 @@ pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
         }
         "RubricQuery" => {
             if req.doc_hash == h.rubric_preview_plain {
-                Some(resolver!(rubric_preview, false))
+                Some(resolver!(rubric_preview, false, false))
             } else if req.doc_hash == h.rubric_preview_apollo {
-                Some(resolver!(rubric_preview, true))
+                Some(resolver!(rubric_preview, true, false))
             } else {
                 None
             }
@@ -4784,15 +4784,15 @@ async fn search_group_outcomes(req: &GqlRequest, apollo: bool, is_detail_query: 
 
 /// Rubric.criteria is non-null, but individual connection nodes are
 /// nullable. Null just the affected rubric and retain siblings and cursors.
-fn null_criteria_error(req: &GqlRequest, index: Option<usize>) -> Value {
-    let (path, fields): (_, &[&str]) = match index {
-        Some(i) => (
-            json!(["course", "rubricsConnection", "nodes", i, "criteria"]),
-            &["course", "rubricsConnection", "nodes", "criteria"],
+fn null_criteria_error(req: &GqlRequest, index: Option<(&str, usize)>) -> Value {
+    let (path, fields) = match index {
+        Some((root, i)) => (
+            json!([root, "rubricsConnection", "nodes", i, "criteria"]),
+            vec![root, "rubricsConnection", "nodes", "criteria"],
         ),
-        None => (json!(["rubric", "criteria"]), &["rubric", "criteria"]),
+        None => (json!(["rubric", "criteria"]), vec!["rubric", "criteria"]),
     };
-    let (line, column) = super::helpers::field_path_pos(&req.raw_query, fields)
+    let (line, column) = super::helpers::field_path_pos(&req.raw_query, &fields)
         .expect("known rubric document contains criteria");
     json!({
         "message": "Cannot return null for non-nullable field Rubric.criteria",
@@ -4906,6 +4906,72 @@ fn rubric_criterion_json(
 
 /// `course(id:)`'s course when the user may read it. The id comes from
 /// [`super::helpers::root_id_arg`], which answers an id naming nothing.
+/// The context whose bookmarked rubrics a rubrics query lists.
+#[derive(Clone, Copy)]
+pub(super) enum RubricOwner {
+    Course,
+    Account,
+}
+
+impl RubricOwner {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Course => "Course",
+            Self::Account => "Account",
+        }
+    }
+    fn root(self) -> &'static str {
+        match self {
+            Self::Course => "course",
+            Self::Account => "account",
+        }
+    }
+    fn var(self) -> &'static str {
+        match self {
+            Self::Course => "courseId",
+            Self::Account => "accountId",
+        }
+    }
+    fn is_course(self) -> bool {
+        matches!(self, Self::Course)
+    }
+}
+
+/// The owner as a course row (an account fills only the ids), when the
+/// viewer can `read` it (`GraphQLNodeLoader`'s `check_read_permission`).
+async fn load_owner_if_readable(req: &GqlRequest, owner: RubricOwner, id: i64) -> Result<Option<or_db::CourseRow>, Fallback> {
+    if owner.is_course() {
+        return load_course_if_readable(req, id).await;
+    }
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(account) = canvas_db::accounts_rows::find_account(pool, id)
+        .await
+        .map_err(super::raised::db_err)?
+    else {
+        return Ok(None);
+    };
+    let me = UserId(req.user_id);
+    let mut perm = GqlPerm::load(
+        &req.call,
+        GroupScope {
+            users: vec![me],
+            accounts: vec![AccountId(account.id), AccountId(account.root_account_id)],
+            ..Default::default()
+        },
+        &OutcomesRubricsScope::default(),
+    )
+    .await?;
+    if !perm.account_grants(account.id, me, "read").await? {
+        return Ok(None);
+    }
+    Ok(Some(or_db::CourseRow {
+        id: account.id,
+        account_id: account.id,
+        root_account_id: if account.root_account_id == 0 { account.id } else { account.root_account_id },
+        ..Default::default()
+    }))
+}
+
 async fn load_course_if_readable(req: &GqlRequest, cid: i64) -> Result<Option<or_db::CourseRow>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = or_db::find_course(pool, cid)
@@ -4936,20 +5002,26 @@ async fn load_course_if_readable(req: &GqlRequest, cid: i64) -> Result<Option<or
 }
 
 async fn course_rubrics(req: &GqlRequest, apollo: bool) -> Outcome {
-    let Some(raw_cid) = var_id(&req.variables, "courseId") else {
-        return required_variable(req, "courseId");
+    rubrics_connection(req, apollo, RubricOwner::Course).await
+}
+
+/// `CourseRubricsQuery` and `AccountRubricsQuery`: the owner's bookmarked
+/// rubrics (`CourseType` and `AccountType#rubrics_connection` are the same).
+pub(super) async fn rubrics_connection(req: &GqlRequest, apollo: bool, owner: RubricOwner) -> Outcome {
+    let Some(raw_cid) = var_id(&req.variables, owner.var()) else {
+        return required_variable(req, owner.var());
     };
-    let cid = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course").await {
+    let cid = match super::helpers::root_id_arg(req, &raw_cid, owner.kind(), owner.root()).await {
         Ok(id) => id,
         Err(out) => return out,
     };
-    let Some(course) = load_course_if_readable(req, cid).await? else {
-        return null_field(req, "course");
+    let Some(course) = load_owner_if_readable(req, owner, cid).await? else {
+        return null_field(req, owner.root());
     };
     let after = var_str(&req.variables, "after");
     let pool = req.call.ctx.app.db.default_pool();
 
-    let rubrics = gio::bookmarked_rubrics_for_context(pool, "Course", course.id, None)
+    let rubrics = gio::bookmarked_rubrics_for_context(pool, owner.kind(), course.id, None)
         .await
         .map_err(super::raised::db_err)?;
     let page = paginate_connection(&rubrics, Some(100), after, None, None, DEFAULT_MAX_PAGE_SIZE);
@@ -4961,9 +5033,9 @@ async fn course_rubrics(req: &GqlRequest, apollo: bool) -> Outcome {
     let mut errors = Vec::new();
     let mut nodes: Vec<Value> = Vec::with_capacity(page.edges.len());
     for (_, r) in &page.edges {
-        let path = format!("course.rubricsConnection.nodes.{}.criteria", nodes.len());
+        let path = format!("{}.rubricsConnection.nodes.{}.criteria", owner.root(), nodes.len());
         let Some(criteria) = rubric_criteria(r.data.as_deref(), &path, true)? else {
-            errors.push(null_criteria_error(req, Some(nodes.len())));
+            errors.push(null_criteria_error(req, Some((owner.root(), nodes.len()))));
             nodes.push(Value::Null);
             continue;
         };
@@ -5011,10 +5083,10 @@ async fn course_rubrics(req: &GqlRequest, apollo: bool) -> Outcome {
 
     let mut cm = Map::new();
     cm.insert("rubricsConnection".into(), Value::Object(conn));
-    add_typename(&mut cm, apollo, "Course");
+    add_typename(&mut cm, apollo, owner.kind());
 
     let mut data = Map::new();
-    data.insert("course".into(), Value::Object(cm));
+    data.insert(owner.root().into(), Value::Object(cm));
     if errors.is_empty() {
         Ok(req.call.json(data_response(data)))
     } else {
@@ -5078,29 +5150,34 @@ async fn check_rubric_update_right(
 }
 
 async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
-    let (Some(raw_cid), Some(raw_rid)) = (var_id(&req.variables, "courseId"), var_id(&req.variables, "rubricId")) else {
-        let missing = if var_id(&req.variables, "courseId").is_none() { "courseId" } else { "rubricId" };
+    shared_rubric(req, apollo, RubricOwner::Course).await
+}
+
+/// `SharedCourseRubricQuery` and `SharedAccountRubricQuery`.
+pub(super) async fn shared_rubric(req: &GqlRequest, apollo: bool, owner: RubricOwner) -> Outcome {
+    let (Some(raw_cid), Some(raw_rid)) = (var_id(&req.variables, owner.var()), var_id(&req.variables, "rubricId")) else {
+        let missing = if var_id(&req.variables, owner.var()).is_none() { owner.var() } else { "rubricId" };
         return required_variable(req, missing);
     };
-    let cid = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course").await {
+    let cid = match super::helpers::root_id_arg(req, &raw_cid, owner.kind(), owner.root()).await {
         Ok(id) => id,
         Err(out) => return out,
     };
-    let Some(course) = load_course_if_readable(req, cid).await? else {
-        return null_field(req, "course");
+    let Some(course) = load_owner_if_readable(req, owner, cid).await? else {
+        return null_field(req, owner.root());
     };
     let Ok(rid) = parse_relay_or_legacy_id(&raw_rid, "Rubric") else {
         let mut course_obj = Map::new();
         course_obj.insert("rubricsConnection".into(), Value::Null);
         if apollo {
-            course_obj.insert("__typename".into(), Value::String("Course".into()));
+            course_obj.insert("__typename".into(), Value::String(owner.kind().into()));
         }
         let mut data = Map::new();
-        data.insert("course".into(), Value::Object(course_obj));
+        data.insert(owner.root().into(), Value::Object(course_obj));
         let mut body = Map::new();
         let err = super::helpers::invalid_input_error(
             &req.raw_query,
-            &["course", "rubricsConnection"],
+            &[owner.root(), "rubricsConnection"],
             &raw_rid,
         );
         body.insert("errors".into(), Value::Array(vec![err]));
@@ -5109,14 +5186,14 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
     };
     let pool = req.call.ctx.app.db.default_pool();
 
-    let rubrics = gio::bookmarked_rubrics_for_context(pool, "Course", course.id, Some(rid))
+    let rubrics = gio::bookmarked_rubrics_for_context(pool, owner.kind(), course.id, Some(rid))
         .await
         .map_err(super::raised::db_err)?;
 
     let me = UserId(req.user_id);
     // Load every rubric's owning course/account so `canUpdateRubric` works for
     // rubrics bookmarked from an account or another course.
-    let mut courses = vec![CourseId(course.id)];
+    let mut courses: Vec<CourseId> = owner.is_course().then_some(CourseId(course.id)).into_iter().collect();
     let mut accounts = vec![AccountId(course.account_id), AccountId(course.root_account_id)];
     for r in &rubrics {
         match r.context_type.as_str() {
@@ -5152,6 +5229,7 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
                 // restricts quantitative data for this user
                 let rqd = ra.association_type == "Assignment"
                     && r.context_type == "Course"
+                    && owner.is_course()
                     && crate::routes::gradebook::restrict_quantitative_data(
                         pool,
                         &perm.env,
@@ -5193,9 +5271,9 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
                 .map_err(super::raised::db_err)?
         };
         let can_update = check_rubric_update_right(req, r, &mut perm).await?;
-        let path = format!("course.rubricsConnection.nodes.{}.criteria", nodes.len());
+        let path = format!("{}.rubricsConnection.nodes.{}.criteria", owner.root(), nodes.len());
         let Some(criteria) = rubric_criteria(r.data.as_deref(), &path, false)? else {
-            errors.push(null_criteria_error(req, Some(nodes.len())));
+            errors.push(null_criteria_error(req, Some((owner.root(), nodes.len()))));
             nodes.push(Value::Null);
             continue;
         };
@@ -5237,10 +5315,10 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
 
     let mut cm = Map::new();
     cm.insert("rubricsConnection".into(), Value::Object(conn));
-    add_typename(&mut cm, apollo, "Course");
+    add_typename(&mut cm, apollo, owner.kind());
 
     let mut data = Map::new();
-    data.insert("course".into(), Value::Object(cm));
+    data.insert(owner.root().into(), Value::Object(cm));
     if errors.is_empty() {
         Ok(req.call.json(data_response(data)))
     } else {
@@ -5248,7 +5326,8 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
     }
 }
 
-async fn rubric_preview(req: &GqlRequest, apollo: bool) -> Outcome {
+/// `RubricQuery`; `features` adds `FeaturesRubricQuery`'s fields.
+pub(super) async fn rubric_preview(req: &GqlRequest, apollo: bool, features: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "id") else {
         return required_variable(req, "id");
     };
@@ -5355,6 +5434,19 @@ async fn rubric_preview(req: &GqlRequest, apollo: bool) -> Outcome {
         "freeFormCriterionComments".into(),
         Value::Bool(r.free_form_criterion_comments.unwrap_or(false)),
     );
+    if features {
+        let has_assoc = gio::rubric_ids_with_assignment_associations(pool, &[r.id])
+            .await
+            .map_err(super::raised::db_err)?
+            .contains(&r.id);
+        let unassessed = r.workflow_state == "draft"
+            || gio::rubric_is_unassessed(pool, r.id).await.map_err(super::raised::db_err)?;
+        rm.insert("id".into(), Value::String(r.id.to_string()));
+        rm.insert("hasRubricAssociations".into(), Value::Bool(has_assoc));
+        rm.insert("workflowState".into(), Value::String(r.workflow_state.clone()));
+        rm.insert("pointsPossible".into(), r.points_possible.map(|p| json!(p)).unwrap_or(Value::Null));
+        rm.insert("unassessed".into(), Value::Bool(unassessed));
+    }
     add_typename(&mut rm, apollo, "Rubric");
 
     let mut data = Map::new();

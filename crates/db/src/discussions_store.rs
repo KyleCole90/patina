@@ -1997,6 +1997,11 @@ pub async fn upsert_entry_read_state(
     Ok(res.rows_affected() > 0)
 }
 
+/// `DiscussionTopic#update_participants_read_state` for the entries:
+/// `update_all` for a plain "unread", else
+/// `DiscussionEntryParticipant.upsert_for_topic`, whose insert leaves the
+/// timestamps to the column defaults and whose update sets only the given
+/// columns, where they change.
 pub async fn bulk_mark_topic_entries_read_state(
     pool: &PgPool,
     topic_id: i64,
@@ -2013,12 +2018,11 @@ pub async fn bulk_mark_topic_entries_read_state(
     if new_state == "unread" && forced.is_none() {
         sqlx::query(
             "UPDATE discussion_entry_participants \
-             SET workflow_state = 'unread', updated_at = $1 \
-             WHERE user_id = $2 \
-               AND discussion_entry_id IN (SELECT id FROM discussion_entries WHERE discussion_topic_id = $3) \
+             SET workflow_state = 'unread' \
+             WHERE user_id = $1 \
+               AND discussion_entry_id IN (SELECT id FROM discussion_entries WHERE discussion_topic_id = $2) \
                AND workflow_state <> 'unread'",
         )
-        .bind(now)
         .bind(stored_user)
         .bind(stored_topic)
         .execute(&mut *scope.tx)
@@ -2030,17 +2034,16 @@ pub async fn bulk_mark_topic_entries_read_state(
     if let Some(f) = forced {
         sqlx::query(
             "INSERT INTO discussion_entry_participants \
-             (discussion_entry_id, user_id, root_account_id, workflow_state, read_at, forced_read_state, created_at, updated_at) \
-             SELECT id, $2, $3, $4, $5, $6, $7, $7 \
+             (discussion_entry_id, user_id, root_account_id, workflow_state, read_at, forced_read_state) \
+             SELECT id, $2, $3, $4, $5, $6 \
              FROM discussion_entries \
              WHERE discussion_topic_id = $1 AND workflow_state <> 'deleted' \
+             ORDER BY id \
              ON CONFLICT (discussion_entry_id, user_id) \
-             DO UPDATE SET workflow_state = EXCLUDED.workflow_state, \
-                           read_at = EXCLUDED.read_at, \
-                           forced_read_state = EXCLUDED.forced_read_state, \
-                           updated_at = EXCLUDED.updated_at \
-             WHERE (discussion_entry_participants.workflow_state, discussion_entry_participants.forced_read_state) \
-                   IS DISTINCT FROM (EXCLUDED.workflow_state, EXCLUDED.forced_read_state)",
+             DO UPDATE SET forced_read_state = $6, workflow_state = $4, read_at = $5 \
+             WHERE (discussion_entry_participants.forced_read_state, discussion_entry_participants.workflow_state, \
+                    discussion_entry_participants.read_at) \
+                   IS DISTINCT FROM ($6, $4::varchar, $5::timestamp)",
         )
         .bind(stored_topic)
         .bind(stored_user)
@@ -2048,28 +2051,26 @@ pub async fn bulk_mark_topic_entries_read_state(
         .bind(new_state)
         .bind(read_at)
         .bind(f)
-        .bind(now)
         .execute(&mut *scope.tx)
         .await?;
     } else {
         sqlx::query(
             "INSERT INTO discussion_entry_participants \
-             (discussion_entry_id, user_id, root_account_id, workflow_state, read_at, created_at, updated_at) \
-             SELECT id, $2, $3, $4, $5, $6, $6 \
+             (discussion_entry_id, user_id, root_account_id, workflow_state, read_at) \
+             SELECT id, $2, $3, $4, $5 \
              FROM discussion_entries \
              WHERE discussion_topic_id = $1 AND workflow_state <> 'deleted' \
+             ORDER BY id \
              ON CONFLICT (discussion_entry_id, user_id) \
-             DO UPDATE SET workflow_state = EXCLUDED.workflow_state, \
-                           read_at = EXCLUDED.read_at, \
-                           updated_at = EXCLUDED.updated_at \
-             WHERE discussion_entry_participants.workflow_state IS DISTINCT FROM EXCLUDED.workflow_state",
+             DO UPDATE SET workflow_state = $4, read_at = $5 \
+             WHERE (discussion_entry_participants.workflow_state, discussion_entry_participants.read_at) \
+                   IS DISTINCT FROM ($4::varchar, $5::timestamp)",
         )
         .bind(stored_topic)
         .bind(stored_user)
         .bind(stored_ra)
         .bind(new_state)
         .bind(read_at)
-        .bind(now)
         .execute(&mut *scope.tx)
         .await?;
     }
