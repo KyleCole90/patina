@@ -125,7 +125,7 @@ pub async fn recipients_action(call: Call, lang: Option<String>, _xhr: bool) -> 
             None => None,
         };
         let entries = if let Some(ref ctx_str) = valid_context_str {
-            let admin_ctx = is_admin_in_context(&call, pool, me, &loaded_context, site_admin).await?;
+            let admin_ctx = is_admin_in_context(&call, pool, &ab, me, &loaded_context, site_admin).await?;
             ab.users_in_context(pool, ctx_str, admin_ctx, true, true, false)
                 .await?
                 .into_iter()
@@ -245,7 +245,7 @@ pub async fn recipients_action(call: Call, lang: Option<String>, _xhr: bool) -> 
     // Build matching users
     let user_items: Vec<MessageableUserEntry> = if want_user && !skip_users {
         if let Some(ref ctx_str) = valid_context_str {
-            let admin_ctx = is_admin_in_context(&call, pool, me, &loaded_context, site_admin).await?;
+            let admin_ctx = is_admin_in_context(&call, pool, &ab, me, &loaded_context, site_admin).await?;
             let all_in_ctx = ab
                 .users_in_context(
                     pool,

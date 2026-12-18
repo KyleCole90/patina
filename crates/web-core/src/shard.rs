@@ -172,6 +172,8 @@ fn collect_param(name: &str, value: &Param, ids: &mut Vec<i64>, is_graphql: bool
                 name,
                 "id" | "ids"
                     | "recipients"
+                    | "context"
+                    | "exclude"
                     | "context_code"
                     | "context_codes"
                     | "contextCode"
@@ -217,6 +219,13 @@ pub(crate) async fn for_principals(
             }
         }
     }
+    // `user.all_conversations` reaches conversations on other shards by
+    // global id: inbox lists read them through those shards' views.
+    if let Some(login) = login
+        && matches!(uri.path(), "/api/v1/conversations" | "/conversations")
+    {
+        ids.extend(canvas_db::inbox_store::conversation_shards(app.db.default_pool(), login.user.id).await?);
+    }
     for segment in uri.path().split('/') {
         if segment.contains('%') {
             if let Some(decoded) = canvas_core::cookie::rack_unescape(segment) {
@@ -251,13 +260,13 @@ mod tests {
     #[test]
     fn nested_ids_select_shards_but_free_text_does_not() {
         let params = Params::from_query(
-            "filter[account_ids][]=126%7E4&filter[account_ids][]=1270000000000012&context_codes[]=course_1290000000000001&recipients[]=course_130~5_students&body=1280000000000012",
+            "filter[account_ids][]=126%7E4&filter[account_ids][]=1270000000000012&context_codes[]=course_1290000000000001&recipients[]=course_130~5_students&context=group_1310000000000001&body=1280000000000012",
         );
         let mut ids = Vec::new();
         for (key, value) in params.entries() {
             collect_param(key, value, &mut ids, false);
         }
-        assert_eq!(ids, [126, 127, 129, 130]);
+        assert_eq!(ids, [126, 127, 129, 130, 131]);
     }
 
     #[test]

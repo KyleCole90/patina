@@ -628,7 +628,7 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
                 .await.map_err(Fallback::after_write)?,
             );
         }
-        return Ok(call.enc.render(StatusCode::CREATED, Value::Array(out)));
+        return render_created(&call, pool, context_id, out).await;
     }
 
     // Single conversation (private or group)
@@ -671,8 +671,12 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
     let conv = inbox_store::find_conversation(pool, conv.id)
         .await?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-    let cp = inbox_store::find_participant(pool, me, conv.id, true)
+    // `initiate_conversation`: `conversation_participants.where(user_id: self).first`,
+    // the row on the conversation's shard
+    let cp = inbox_store::participants_for_conversation(pool, conv.id)
         .await?
+        .into_iter()
+        .find(|cp| cp.user_id == me)
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let parts = inbox_store::preload_participants(pool, &[conv.id]).await?;
     let latest_vec = if cp.last_message_at.is_some() {
@@ -717,7 +721,74 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
         &opts,
     )
     .await.map_err(Fallback::after_write)?;
-    Ok(call.enc.render(StatusCode::CREATED, Value::Array(vec![val])))
+    render_created(&call, pool, context_id, vec![val]).await
+}
+
+/// `shard.activate do ... render json:` in `ConversationsController#create`:
+/// with a context on another shard, Switchman prints ids relative to it.
+async fn render_created(call: &Call, pool: &PgPool, context_id: Option<i64>, mut out: Vec<Value>) -> Outcome {
+    if let Some(shard) = context_id.map(|c| canvas_core::id::GlobalId(c).shard()).filter(|&s| s != 0) {
+        let login = canvas_db::shards::default_shard_id(pool).await.map_err(Fallback::after_write)?;
+        let rel = |id: i64| canvas_db::shards::relative_to(id, login, shard).unwrap_or(id);
+        for v in &mut out {
+            relativize_conversation_json(v, &rel);
+        }
+    }
+    Ok(call.enc.render(StatusCode::CREATED, Value::Array(out)))
+}
+
+fn relativize_conversation_json(v: &mut Value, rel: &impl Fn(i64) -> i64) {
+    fn id(v: &mut Value, rel: &impl Fn(i64) -> i64) {
+        if let Some(n) = v.as_i64() {
+            *v = rel(n).into();
+        }
+    }
+    fn ids(v: Option<&mut Value>, rel: &impl Fn(i64) -> i64) {
+        if let Some(Value::Array(a)) = v {
+            a.iter_mut().for_each(|x| id(x, rel));
+        }
+    }
+    fn keys(v: Option<&mut Value>, rel: &impl Fn(i64) -> i64) {
+        if let Some(Value::Object(m)) = v {
+            let old = std::mem::take(m);
+            for (k, val) in old {
+                let k = k.parse::<i64>().map_or(k, |n| rel(n).to_string());
+                m.insert(k, val);
+            }
+        }
+    }
+    fn message(m: &mut Value, rel: &impl Fn(i64) -> i64) {
+        let Value::Object(o) = m else { return };
+        o.get_mut("id").map(|x| id(x, rel));
+        o.get_mut("author_id").map(|x| id(x, rel));
+        ids(o.get_mut("participating_user_ids"), rel);
+        if let Some(Value::Array(f)) = o.get_mut("forwarded_messages") {
+            f.iter_mut().for_each(|x| message(x, rel));
+        }
+    }
+    let Value::Object(o) = v else { return };
+    o.get_mut("id").map(|x| id(x, rel));
+    ids(o.get_mut("audience"), rel);
+    if let Some(Value::Object(ac)) = o.get_mut("audience_contexts") {
+        keys(ac.get_mut("courses"), rel);
+        keys(ac.get_mut("groups"), rel);
+    }
+    if let Some(Value::Array(ps)) = o.get_mut("participants") {
+        for p in ps.iter_mut().filter_map(Value::as_object_mut) {
+            p.get_mut("id").map(|x| id(x, rel));
+            keys(p.get_mut("common_courses"), rel);
+            keys(p.get_mut("common_groups"), rel);
+        }
+    }
+    if let Some(Value::Array(ms)) = o.get_mut("messages") {
+        ms.iter_mut().for_each(|m| message(m, rel));
+    }
+    if let Some(Value::String(code)) = o.get_mut("context_code")
+        && let Some((kind, n)) = code.rsplit_once('_')
+        && let Ok(n) = n.parse::<i64>()
+    {
+        *code = format!("{kind}_{}", rel(n));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1418,15 +1489,7 @@ pub async fn normalize_inner(
     if !user_ids.is_empty() {
         let uid_set: HashSet<i64> = user_ids.iter().copied().collect();
         if let Some(ref cc) = ctx_str_for_ab {
-            let is_admin = match admin_ctx.as_ref() {
-                Some((k, id)) if k == "course" => {
-                    course_grants_right(call, pool, me, *id, "read_roster", site_admin).await?
-                }
-                Some((k, id)) if k == "group" => {
-                    group_grants_right(call, pool, me, *id, "read_roster", site_admin).await?
-                }
-                _ => false,
-            };
+            let is_admin = super::address_book::is_admin_in_context(call, pool, ab, me, &admin_ctx, site_admin).await?;
             let entries = ab
                 .users_in_context(pool, cc, is_admin, false, true, false)
                 .await?;
@@ -1466,6 +1529,8 @@ pub async fn normalize_inner(
                 known.push(e.user);
             }
         }
+        // `AddressBook::Caching#known_users` answers in the requested order.
+        known.sort_by_key(|u| user_ids.iter().position(|&id| id == u.id).unwrap_or(usize::MAX));
 
         // Include users already participating in `conversation_id`
         if let Some(cid) = conv_id {
@@ -2117,8 +2182,12 @@ pub async fn add_message_to_conversation(
     now: NaiveDateTime,
 ) -> Result<ConversationMessageRow, Fallback> {
     let snapshot = message_snapshot(call, author_id, root_account_id).await?;
-    let cps = inbox_store::participants_for_conversation(pool, conv.id).await?;
+    // `add_message_to_participants` and `update_participants` work on
+    // `conversation_participants.shard(self)`: the login shard's rows only
+    let cps = inbox_store::participants_on_default_shard(pool, conv.id).await?;
     let all_uids: Vec<i64> = cps.iter().map(|cp| cp.user_id).collect();
+    // ...whose `if shard == Shard.current` is false for a conversation on another shard
+    let on_default_shard = canvas_core::id::GlobalId(conv.id).shard() == 0;
     let is_private = conv.private_hash.is_some();
 
     let all_codes = user_conversation_context_codes(pool, &all_uids, true).await?;
@@ -2241,8 +2310,8 @@ pub async fn add_message_to_conversation(
         inbox_store::increment_participant_message_counts(pool, &cp_ids, &root_ids_csv).await?;
     }
     // `cps.each` runs with no ORDER BY, after those `update_all`s
-    let heap = inbox_store::participant_ids_unordered(pool, conv.id).await?;
-    let mut target_cps = target_cps;
+    let heap = inbox_store::participant_ids_on_default_shard_unordered(pool, conv.id).await?;
+    let mut target_cps = if on_default_shard { target_cps } else { Vec::new() };
     target_cps.sort_by_key(|cp| heap.iter().position(|id| *id == cp.id).unwrap_or(usize::MAX));
 
     // Build message_participant inserts & update CP tags
@@ -2343,7 +2412,8 @@ pub async fn share_existing_message(
             .await?
             .into_iter()
             .collect();
-    let cps = inbox_store::participants_for_conversation(pool, conv.id).await?;
+    // `add_message_to_participants`: the login shard's rows (see add_message_to_conversation)
+    let cps = inbox_store::participants_on_default_shard(pool, conv.id).await?;
     let target_cps: Vec<&ConversationParticipantRow> = cps
         .iter()
         .filter(|cp| {
@@ -2360,6 +2430,9 @@ pub async fn share_existing_message(
     let root_ids = conv.root_account_ids.as_deref().unwrap_or("");
     let cp_ids: Vec<i64> = target_cps.iter().map(|cp| cp.id).collect();
     inbox_store::increment_participant_message_counts(pool, &cp_ids, root_ids).await?;
+    if canvas_core::id::GlobalId(conv.id).shard() != 0 {
+        return Ok(());
+    }
     let inserts: Vec<MessageParticipantInsert> = target_cps
         .iter()
         .map(|cp| MessageParticipantInsert {

@@ -5929,11 +5929,12 @@ pub async fn context_row_exists(pool: &PgPool, table: &str, id: i64) -> Result<b
     let (schema, id) = if gid.shard() == 0 {
         ("public".to_owned(), id)
     } else {
-        let schema: Option<String> = sqlx::query_scalar(
+        let schema: Option<String> = sqlx::query_scalar(&format!(
             r#"SELECT CASE WHEN sh."default" THEN 'public' ELSE quote_ident(n.nspname) END
-               FROM public.switchman_shards sh LEFT JOIN pg_namespace n ON n.nspname = sh.name
+               FROM public.switchman_shards sh LEFT JOIN pg_namespace n ON n.nspname = {}
                WHERE sh.id = $1"#,
-        ).bind(gid.shard()).fetch_optional(pool).await?.flatten();
+            crate::shards::shard_schema_name_sql("sh", "$2"),
+        )).bind(gid.shard()).bind(crate::shards::local_server()).fetch_optional(pool).await?.flatten();
         let Some(schema) = schema else { return Ok(false) };
         (schema, gid.local())
     };

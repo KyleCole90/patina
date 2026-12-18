@@ -170,9 +170,16 @@ impl AddressBook {
             .await?;
         let exclude_pending_temporary = fenv.feature_enabled(&root_target, "temporary_enrollments").await?;
 
-        let my_enrollments = inbox_store::user_enrollments_with_course_state(pool, &[me]).await?;
-        let my_groups = inbox_store::user_group_memberships(pool, &[me]).await?;
-        let assoc_accounts = inbox_store::user_associated_account_ids(pool, me).await?;
+        // MessageableUser::Calculator works in `Shard.with_each_shard(@user.associated_shards)`
+        // over `all_courses_by_shard[Shard.current]`; OSS `associated_shards` is
+        // `[Shard.default]`, so only the login shard's courses, groups and accounts count.
+        let login_shard = |id: i64| id < canvas_core::id::IDS_PER_SHARD;
+        let mut my_enrollments = inbox_store::user_enrollments_with_course_state(pool, &[me]).await?;
+        my_enrollments.retain(|e| login_shard(e.course_id));
+        let mut my_groups = inbox_store::user_group_memberships(pool, &[me]).await?;
+        my_groups.retain(|g| login_shard(g.group_id));
+        let mut assoc_accounts = inbox_store::user_associated_account_ids(pool, me).await?;
+        assoc_accounts.retain(|&a| login_shard(a));
         let linked_obs: HashSet<i64> = inbox_store::linked_observer_ids(pool, me)
             .await?
             .into_iter()
@@ -1242,9 +1249,12 @@ pub struct LoadedContexts {
     pub diff_tags: HashMap<i64, ContextEntry>,
 }
 
+/// `AddressBook#admin_context?`: `read_as_admin` on the context, unless the
+/// context is (or belongs to) a course the sender participates in.
 pub async fn is_admin_in_context(
     call: &Call,
     pool: &canvas_db::PgPool,
+    ab: &AddressBook,
     me: i64,
     loaded_context: &Option<(String, i64)>,
     site_admin: i64,
@@ -1268,6 +1278,15 @@ pub async fn is_admin_in_context(
         },
         _ => return Ok(false),
     };
+    let group_course = match group_id {
+        Some(gid) => inbox_store::find_group(pool, gid).await?
+            .filter(|g| g.context_type == "Course")
+            .map(|g| g.context_id),
+        None => None,
+    };
+    if kind != "discussion_topic" && course_id.or(group_course).is_some_and(|c| ab.participates_in_course(c)) {
+        return Ok(false);
+    }
     let scope = GroupScope {
         users: vec![UserId(me)],
         accounts: vec![AccountId(site_admin), AccountId(call.ctx.domain_root_account.id)],
@@ -1303,13 +1322,13 @@ pub async fn is_admin_in_context(
                 facts
                     .courses
                     .get(&CourseId(cid))
-                    .is_some_and(|c| p.grants(c, Some(UserId(me)), "read_roster"))
+                    .is_some_and(|c| p.grants(c, Some(UserId(me)), "read_as_admin"))
             } else if let Some(gid) = group_id {
                 facts
                     .group_facts
                     .groups
                     .get(&gid)
-                    .is_some_and(|g| p.grants(g, Some(UserId(me)), "read_roster"))
+                    .is_some_and(|g| p.grants(g, Some(UserId(me)), "read_as_admin"))
             } else {
                 false
             }
@@ -2047,6 +2066,13 @@ pub fn is_current_enrollment(e: &UserEnrollmentContextRow) -> bool {
                 )))
 }
 
+impl AddressBook {
+    /// `@sender.current_and_concluded_courses.where(id: course_id).exists?`
+    pub fn participates_in_course(&self, course_id: i64) -> bool {
+        self.my_enrollments.iter().any(|e| e.course_id == course_id && is_participating_current_or_concluded(e))
+    }
+}
+
 pub fn is_participating_current_or_concluded(e: &UserEnrollmentContextRow) -> bool {
     let current_or_concluded = is_current_enrollment(e) || e.workflow_state == "completed";
     if !current_or_concluded {
@@ -2301,7 +2327,7 @@ pub async fn search_for_graphql(
 
     let users = if !skip_users {
         if let Some(ref ctx_str) = valid_context_str {
-            let admin_ctx = is_admin_in_context(call, pool, me, &loaded_context, site_admin).await?;
+            let admin_ctx = is_admin_in_context(call, pool, &ab, me, &loaded_context, site_admin).await?;
             let all_in_ctx = ab
                 .users_in_context(pool, ctx_str, admin_ctx, false, true, restrict_to_teachers)
                 .await?;

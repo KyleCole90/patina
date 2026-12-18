@@ -116,7 +116,8 @@ pub async fn regenerate(pool: &PgPool, conversation_id: i64, zone: &Zone, now: N
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
     let participants = store::preload_participants(pool, &[conv.id]).await?;
-    regenerate_loaded(pool, &conv, &participants, participants.len(), zone, now).await
+    let count = store::participants_for_conversation(pool, conv.id).await?.len();
+    regenerate_loaded(pool, &conv, &participants, count, zone, now).await
 }
 
 pub(crate) async fn regenerate_loaded(
@@ -170,7 +171,8 @@ pub async fn data_yaml(
     zone: &Zone,
     now: NaiveDateTime,
 ) -> Result<String, Fallback> {
-    data_yaml_with_count(pool, conv, context, users, users.len(), zone, now).await
+    let count = store::participants_for_conversation(pool, conv.id).await?.len();
+    data_yaml_with_count(pool, conv, context, users, count, zone, now).await
 }
 
 async fn data_yaml_with_count(
@@ -186,16 +188,26 @@ async fn data_yaml_with_count(
         (s("participant_count"), R::Int(count as i64)),
     ];
     if count <= 8 {
+        // `prepare_user` slices raw attributes: each user's local id on any
+        // shard. The store localizes ids to the item's shard, so name the id
+        // whose stored form is that local id.
+        let conv_shard = canvas_core::id::GlobalId(conv.id).shard();
+        let login = if conv_shard == 0 { 0 } else { canvas_db::shards::default_shard_id(pool).await? };
+        let raw_id = |id: i64| match conv_shard {
+            0 => Ok(id),
+            s if s == login => Ok(id),
+            s => canvas_db::shards::relative_to(canvas_core::id::GlobalId(id).local(), s, login),
+        };
         let list = users
             .iter()
             .map(|u| {
-                R::Hash(vec![
-                    (s("id"), R::Int(u.id)),
+                Ok(R::Hash(vec![
+                    (s("id"), R::Int(raw_id(u.id)?)),
                     (s("name"), opt_str(u.name.clone())),
                     (s("short_name"), opt_str(u.short_name.clone().or_else(|| u.name.clone()))),
-                ])
+                ]))
             })
-            .collect();
+            .collect::<Result<_, canvas_db::Error>>()?;
         h.push((s("participants"), R::Array(list)));
     }
     let mut msgs = store::latest_human_messages(pool, conv.id, LATEST_ENTRY_LIMIT).await?;

@@ -201,6 +201,19 @@ pub fn local_server() -> String {
         .or_else(|_| std::env::var("RAILS_ENV")).unwrap_or_else(|_| "test".into())
 }
 
+/// SQL for the namespace that the `switchman_shards` row `sh` reads from on
+/// the login server: its own schema, or `canvas_fdw_<id>` (postgres_fdw) when
+/// it lives on another database server, as `Shards::including` resolves it.
+/// `server` is the placeholder bound to `local_server()`.
+pub fn shard_schema_name_sql(sh: &str, server: &str) -> String {
+    format!(
+        r#"CASE WHEN {sh}.database_server_id IS DISTINCT FROM
+                      (SELECT d.database_server_id FROM public.switchman_shards d WHERE d."default")
+                   AND {sh}.database_server_id <> {server}
+              THEN 'canvas_fdw_' || {sh}.id ELSE {sh}.name END"#
+    )
+}
+
 /// Remote `database_server_id`s configured via `CANVAS_DATABASE_URL_<server>`.
 pub fn configured_remote_servers() -> Vec<String> {
     std::env::vars()

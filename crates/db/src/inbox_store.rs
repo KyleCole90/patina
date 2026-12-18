@@ -352,7 +352,11 @@ pub async fn bump_unread_count(
     delta: i32,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
-    bump_unread_count_on(pool, user_id, delta, now).await
+    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let stored = scope.stored(user_id)?;
+    bump_unread_count_on(&mut *scope.tx, stored, delta, now).await?;
+    scope.tx.commit().await?;
+    Ok(())
 }
 
 pub(crate) async fn bump_unread_count_on<'a>(
@@ -448,24 +452,59 @@ pub async fn user_is_site_admin(pool: &PgPool, user_id: i64, site_admin_id: i64)
     .await
 }
 
+/// `conversations.tags` holds asset strings (`course_1,group_2`) written
+/// under the conversation's shard, so ids are relative to that shard.
+fn map_tag_ids(tags: &str, mut f: impl FnMut(i64) -> Result<i64, Error>) -> Result<String, Error> {
+    let mut out = Vec::new();
+    for tag in tags.split(',') {
+        match tag.rsplit_once('_') {
+            Some((kind, id)) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => {
+                out.push(format!("{kind}_{}", f(id.parse().map_err(|_| Error::Protocol("tag id".into()))?)?));
+            }
+            _ => out.push(tag.to_string()),
+        }
+    }
+    Ok(out.join(","))
+}
+
+/// Read side of [`map_tag_ids`]: tags of conversations on another shard,
+/// relative to the login shard like every other id a request sees.
+async fn login_relative_tags(pool: &PgPool, rows: &mut [ConversationRow]) -> Result<(), Error> {
+    if rows.iter().all(|r| canvas_core::id::GlobalId(r.id).shard() == 0) {
+        return Ok(());
+    }
+    let login = crate::shards::default_shard_id(pool).await?;
+    for row in rows {
+        let shard = canvas_core::id::GlobalId(row.id).shard();
+        if let (Some(tags), true) = (row.tags.as_deref(), shard != 0 && shard != login) {
+            row.tags = Some(map_tag_ids(tags, |id| crate::shards::relative_to(id, shard, login))?);
+        }
+    }
+    Ok(())
+}
+
 /// `Conversation.find_by(id:)`.
 pub async fn find_conversation(pool: &PgPool, id: i64) -> Result<Option<ConversationRow>, Error> {
-    sqlx::query_as(&format!("SELECT {CONV_COLS} FROM conversations WHERE id = $1"))
+    let mut row: Option<ConversationRow> = sqlx::query_as(&format!("SELECT {CONV_COLS} FROM conversations WHERE id = $1"))
         .bind(id)
         .fetch_optional(pool)
-        .await
+        .await?;
+    login_relative_tags(pool, row.as_mut_slice()).await?;
+    Ok(row)
 }
 
 pub async fn find_conversations(pool: &PgPool, ids: &[i64]) -> Result<Vec<ConversationRow>, Error> {
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as(&format!(
+    let mut rows: Vec<ConversationRow> = sqlx::query_as(&format!(
         "SELECT {CONV_COLS} FROM conversations WHERE id = ANY($1)"
     ))
     .bind(ids)
     .fetch_all(pool)
-    .await
+    .await?;
+    login_relative_tags(pool, &mut rows).await?;
+    Ok(rows)
 }
 
 /// Find a user's `ConversationParticipant` for `conversation_id`.
@@ -544,6 +583,16 @@ pub enum ConversationScope {
 pub enum FilterMode {
     Or,
     And,
+}
+
+/// The other shards holding conversations `user_id` participates in: the
+/// user's participant rows point at them by global id.
+pub async fn conversation_shards(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, Error> {
+    use canvas_core::id::IDS_PER_SHARD;
+    sqlx::query_scalar(
+        "SELECT DISTINCT conversation_id / $2 FROM conversation_participants
+          WHERE user_id = $1 AND conversation_id >= $2",
+    ).bind(user_id).bind(IDS_PER_SHARD).fetch_all(pool).await
 }
 
 /// List `ConversationParticipantRow` for `user_id` under `scope`, `filters`, and `filter_mode`.
@@ -678,6 +727,7 @@ pub async fn list_conversation_participants(
 }
 
 /// `Conversation.preload_participants`: users in each conversation ordered by
+/// (on `associated_shards`, `[Shard.default]` in OSS: login-shard rows only)
 /// `last_authored_at DESC NULLS LAST, COALESCE(short_name, name) COLLATE "und-u-kn-true"`.
 pub async fn preload_participants(
     pool: &PgPool,
@@ -693,7 +743,7 @@ pub async fn preload_participants(
          FROM users u \
          JOIN conversation_participants cp ON cp.user_id = u.id \
          WHERE cp.conversation_id = ANY($1) \
-           AND cp.id / 10000000000000 = cp.conversation_id / 10000000000000 \
+           AND cp.id < 10000000000000 \
          ORDER BY cp.last_authored_at DESC NULLS LAST, \
                   (COALESCE(u.short_name, u.name) COLLATE public.\"und-u-kn-true\"), u.id",
     )
@@ -1437,7 +1487,7 @@ pub async fn find_private_conversation_by_hash(
     user_id: i64,
     private_hash: &str,
 ) -> Result<Option<ConversationRow>, Error> {
-    sqlx::query_as(&format!(
+    let mut row: Option<ConversationRow> = sqlx::query_as(&format!(
         "SELECT c.id, c.private_hash, c.has_attachments, c.has_media_objects, c.tags, \
                 c.root_account_ids, c.subject, c.context_type, c.context_id, c.updated_at \
          FROM conversation_participants cp \
@@ -1448,7 +1498,9 @@ pub async fn find_private_conversation_by_hash(
     .bind(user_id)
     .bind(private_hash)
     .fetch_optional(pool)
-    .await
+    .await?;
+    login_relative_tags(pool, row.as_mut_slice()).await?;
+    Ok(row)
 }
 
 /// Find existing private conversation by legacy contextless `private_hash` matching `(context_type, context_id)`.
@@ -1459,7 +1511,7 @@ pub async fn find_legacy_private_conversation(
     context_type: &str,
     context_id: i64,
 ) -> Result<Option<ConversationRow>, Error> {
-    sqlx::query_as(
+    let mut row: Option<ConversationRow> = sqlx::query_as(
         "SELECT c.id, c.private_hash, c.has_attachments, c.has_media_objects, c.tags, \
                 c.root_account_ids, c.subject, c.context_type, c.context_id, c.updated_at \
          FROM conversation_participants cp \
@@ -1473,7 +1525,9 @@ pub async fn find_legacy_private_conversation(
     .bind(context_type)
     .bind(context_id)
     .fetch_optional(pool)
-    .await
+    .await?;
+    login_relative_tags(pool, row.as_mut_slice()).await?;
+    Ok(row)
 }
 
 /// Create a new `conversations` row and its `conversation_participants` rows.
@@ -1490,14 +1544,15 @@ pub async fn create_conversation_with_participants(
     now: NaiveDateTime,
 ) -> Result<ConversationRow, Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, context_id.unwrap_or(0)).await?;
-    let conv: ConversationRow = sqlx::query_as(&format!(
+    let stored_tags = map_tag_ids(tags, |id| scope.stored(id))?;
+    let mut conv: ConversationRow = sqlx::query_as(&format!(
         "INSERT INTO conversations \
          (private_hash, has_attachments, has_media_objects, tags, root_account_ids, \
           subject, context_type, context_id, updated_at) \
          VALUES ($1, false, false, $2, $3, $4, $5, $6, $7) RETURNING {CONV_COLS}"
     ))
     .bind(private_hash)
-    .bind(tags)
+    .bind(&stored_tags)
     .bind(root_account_ids)
     .bind(subject)
     .bind(context_type)
@@ -1511,17 +1566,17 @@ pub async fn create_conversation_with_participants(
             "INSERT INTO conversation_participants \
              (conversation_id, user_id, workflow_state, subscribed, has_attachments, \
               has_media_objects, message_count, tags, root_account_ids, private_hash, updated_at) \
-             VALUES ($1, $2, 'read', true, false, false, 0, '', $3, $4, $5)",
+             VALUES ($1, $2, 'read', true, false, false, 0, '', $3, $4, NULL)",
         )
         .bind(conv.id)
         .bind(scope.stored(uid)?)
         .bind(root_account_ids)
         .bind(private_hash)
-        .bind(now)
         .execute(&mut *scope.tx)
         .await?;
     }
 
+    conv.tags = Some(tags.to_string());
     let mut __res = conv;
     __res.id = scope.returned(__res.id)?;
     __res.context_id = scope.returned_opt(__res.context_id)?;
@@ -1564,6 +1619,7 @@ pub async fn update_conversation_meta(
     now: NaiveDateTime,
 ) -> Result<(), Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    let stored_tags = map_tag_ids(tags, |t| scope.stored(t))?;
     sqlx::query(
         "UPDATE conversations \
          SET tags = $2, root_account_ids = $3, has_attachments = $4, \
@@ -1571,7 +1627,7 @@ pub async fn update_conversation_meta(
          WHERE id = $1",
     )
     .bind(scope.stored(id)?)
-    .bind(tags)
+    .bind(&stored_tags)
     .bind(root_account_ids)
     .bind(has_attachments)
     .bind(has_media_objects)
@@ -1685,6 +1741,33 @@ pub async fn participants_for_conversation(
         "SELECT {CP_COLS} FROM conversation_participants \
          WHERE conversation_id = $1 AND id / 10000000000000 = conversation_id / 10000000000000 ORDER BY id"
     ))
+    .bind(conversation_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `conversation_participants.shard(self)`: Switchman expands the
+/// conversation to `Conversation#associated_shards`, `[Shard.default]` in
+/// OSS, so only the login shard's participant rows (the users' own copies).
+pub async fn participants_on_default_shard(
+    pool: &PgPool,
+    conversation_id: i64,
+) -> Result<Vec<ConversationParticipantRow>, Error> {
+    sqlx::query_as(&format!(
+        "SELECT {CP_COLS} FROM conversation_participants \
+         WHERE conversation_id = $1 AND id < 10000000000000 ORDER BY id"
+    ))
+    .bind(conversation_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// [`participants_on_default_shard`] ids with no ORDER BY, as `cps.each` reads them.
+pub async fn participant_ids_on_default_shard_unordered(pool: &PgPool, conversation_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM conversation_participants \
+         WHERE conversation_id = $1 AND id < 10000000000000",
+    )
     .bind(conversation_id)
     .fetch_all(pool)
     .await
@@ -1832,7 +1915,9 @@ pub async fn update_participants_after_message(
     has_attachments: bool,
     has_media_objects: bool,
 ) -> Result<(), Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, conversation_id).await?;
+    // `conversation_participants.shard(self)`: the login shard's rows (see
+    // `participants_on_default_shard`)
+    let mut scope = crate::shards::WriteScope::for_shard(pool, crate::default_shard_id(pool).await?).await?;
     let stored_only = only_user_ids.map(|s| scope.stored_slice(s)).transpose()?;
     // 1. Non-skipped participants who have NULL last_message_at or subscribed = true
     match &stored_only {
