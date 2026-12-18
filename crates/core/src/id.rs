@@ -34,6 +34,13 @@ impl GlobalId {
         if shard != 0 && self.shard() == shard { self.local() } else { self.0 }
     }
 
+    /// Inverse of `stored_on`: an id read from data on `self`'s shard, made
+    /// global when it is shard-local there.
+    pub fn with_local(self, id: i64) -> i64 {
+        let shard = self.shard();
+        if shard != 0 && id > 0 && id < IDS_PER_SHARD { shard * IDS_PER_SHARD + id } else { id }
+    }
+
     /// `"123"` or the short form `"S~L"` (`lib/api.rb` `ID`), as `api_find` takes them.
     pub fn parse(s: &str) -> Option<GlobalId> {
         let num = |p: &str| {

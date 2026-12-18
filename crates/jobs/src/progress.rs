@@ -46,7 +46,7 @@ impl Progress {
         h.insert("created_at".into(), json!(iso8601(self.created_at)));
         h.insert("updated_at".into(), json!(iso8601(self.updated_at)));
         h.insert("message".into(), json!(self.message));
-        h.insert("url".into(), json!(format!("{origin}/api/v1/progress/{}", self.id)));
+        h.insert("url".into(), json!(format!("{origin}/api/v1/progress/{}", canvas_core::id::GlobalId(self.id).to_param())));
         if let (false, Some(r)) = (self.pending(), results) {
             h.insert("results".into(), r);
         }

@@ -186,7 +186,7 @@ async fn overrides_action(
 
         let base_url = format!(
             "{}/api/v1/courses/{}/quizzes/assignment_overrides",
-            call.origin, course.id
+            call.origin, crate::shard::to_param(course.id)
         );
         let link = page.link_header(&base_url, &call.params);
         let body = json!({ "quiz_assignment_overrides": out });
@@ -291,7 +291,7 @@ async fn overrides_action(
 
         let base_url = format!(
             "{}/api/v1/courses/{}/new_quizzes/assignment_overrides",
-            call.origin, course.id
+            call.origin, crate::shard::to_param(course.id)
         );
         let link = page.link_header(&base_url, &call.params);
         let body = json!({ "quiz_assignment_overrides": out });
@@ -484,7 +484,7 @@ async fn all_quizzes_action(call: Call, raw_course_id: String, lang: Option<Stri
         }
     }
 
-    let base_url = format!("{}/api/v1/courses/{}/all_quizzes", call.origin, course.id);
+    let base_url = format!("{}/api/v1/courses/{}/all_quizzes", call.origin, crate::shard::to_param(course.id));
     let link = page.link_header(&base_url, &call.params);
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }

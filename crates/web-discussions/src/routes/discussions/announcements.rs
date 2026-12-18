@@ -218,6 +218,7 @@ pub(crate) async fn index(call: Call, lang: Option<String>) -> Outcome {
         let drows = DiscussionRows::load(
             pool,
             &DiscussionNeed {
+                preload_subentry_counts: true,
                 topics: topic_ids.clone(),
                 viewer: Some(me),
                 include_assignment: false,

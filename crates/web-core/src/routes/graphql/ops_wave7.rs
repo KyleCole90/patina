@@ -66,6 +66,9 @@ pub enum StreamTimes<'a> {
     Assignment { edited: bool },
     Accessibility(&'a crate::routes::calendar::tz::CalTz),
     Fresh(&'a crate::routes::calendar::tz::CalTz),
+    /// `StreamItem#regenerate!`: like `Fresh`, but the topic is reloaded, so
+    /// `created_at` and `updated_at` are never one shared Time.
+    Regenerated(&'a crate::routes::calendar::tz::CalTz),
 }
 
 pub struct TimeWriter<'a> {
@@ -84,7 +87,7 @@ impl TimeWriter<'_> {
             let _ = writeln!(out, "{indent}{key}: ");
             return;
         };
-        if let StreamTimes::Fresh(zone) | StreamTimes::Accessibility(zone) = self.style {
+        if let StreamTimes::Fresh(zone) | StreamTimes::Accessibility(zone) | StreamTimes::Regenerated(zone) = self.style {
             let utc = dt.format("%Y-%m-%d %H:%M:%S%.9f Z");
             let _ = writeln!(out, "{indent}{key}: !ruby/object:ActiveSupport::TimeWithZone");
             match (indent, key, self.shared_stamp) {
@@ -277,7 +280,8 @@ pub fn topic_stream_yaml_ordered(
     times: StreamTimes<'_>,
     leading: &[&str],
 ) -> String {
-    let shared_stamp = Some(topic.created_at).filter(|c| *c == topic.updated_at && leading.is_empty());
+    let shared_stamp = Some(topic.created_at)
+        .filter(|c| *c == topic.updated_at && leading.is_empty() && !matches!(times, StreamTimes::Regenerated(_)));
     let mut tw = TimeWriter { style: times, zone_written: false, shared_stamp, anchors: 0, zone_anchor: 0, stamp_anchor: 0 };
     let mut out = String::with_capacity(2048);
     out.push_str("---\n");

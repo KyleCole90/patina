@@ -757,13 +757,15 @@ pub async fn update_topic_stream_item_data(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, topic_id).await?;
+    // Rails serializes the topic as its shard holds it.
+    let data = scope.localize_yaml_ids(data);
     let __res = {
     sqlx::query(
         "UPDATE stream_items SET data = $2, updated_at = $3 \
          WHERE asset_type = 'DiscussionTopic' AND asset_id = $1",
     )
     .bind(scope.stored(topic_id)?)
-    .bind(data)
+    .bind(&data)
     .bind(now)
     .execute(&mut *scope.tx)
     .await

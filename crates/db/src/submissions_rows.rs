@@ -750,7 +750,7 @@ pub async fn assignment_submissions_ordered_by_user(
     if user_ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as(
+    let mut rows: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT id, user_id FROM submissions
          WHERE assignment_id = $1
            AND user_id = ANY($2)
@@ -760,7 +760,19 @@ pub async fn assignment_submissions_ordered_by_user(
     .bind(assignment_id)
     .bind(user_ids)
     .fetch_all(pool)
-    .await
+    .await?;
+    // `order(:user_id)` runs on the assignment's shard: by the stored user id
+    let active = canvas_core::id::GlobalId(assignment_id).shard();
+    if active != 0 {
+        let login = crate::shards::default_shard_id(pool).await?;
+        let mut keyed: Vec<(i64, (i64, i64))> = rows
+            .into_iter()
+            .map(|r| Ok((crate::shards::relative_to(r.1, login, active)?, r)))
+            .collect::<Result<_, sqlx::Error>>()?;
+        keyed.sort_by_key(|(stored, r)| (*stored, r.0));
+        rows = keyed.into_iter().map(|(_, r)| r).collect();
+    }
+    Ok(rows)
 }
 
 #[derive(Clone, Debug, FromRow)]

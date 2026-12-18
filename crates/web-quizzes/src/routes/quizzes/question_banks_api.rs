@@ -236,7 +236,7 @@ async fn questions_action(call: Call, raw_id: String, lang: Option<String>) -> O
         }
         out.push(v);
     }
-    let path = format!("/api/v1/question_banks/{}/questions", bank.id);
+    let path = format!("/api/v1/question_banks/{}/questions", crate::shard::to_param(bank.id));
     let link = page.link_header(&path, &call.params);
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }

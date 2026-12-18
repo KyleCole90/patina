@@ -84,6 +84,37 @@ pub fn quiz_group_data_value(
     Ok(m)
 }
 
+/// Ruby writes `record.id` into serialized quiz hashes, and Switchman's
+/// `id` is local to the record's shard: record ids of `shard` inside `v`
+/// become shard-local. Answer ids and ids of other shards stay.
+pub fn localize_record_ids(v: &mut [Value], shard: i64) {
+    fn walk(v: &mut Value, shard: i64) {
+        match v {
+            Value::Object(m) => {
+                for (k, x) in m.iter_mut() {
+                    let key = matches!(
+                        k.as_str(),
+                        "id" | "quiz_id" | "assessment_question_id" | "quiz_group_id" | "assessment_question_bank_id"
+                    );
+                    match x {
+                        Value::Number(n) if key => {
+                            if let Some(id) = n.as_i64().filter(|&id| canvas_core::id::GlobalId(id).shard() == shard) {
+                                *x = Value::Number(canvas_core::id::GlobalId(id).local().into());
+                            }
+                        }
+                        _ => walk(x, shard),
+                    }
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| walk(x, shard)),
+            _ => {}
+        }
+    }
+    if shard != 0 {
+        v.iter_mut().for_each(|x| walk(x, shard));
+    }
+}
+
 /// Build `quiz_data` YAML, `points_possible`, and `question_count` from active questions & groups.
 pub async fn build_quiz_data_for_publish(
     pool: &canvas_db::PgPool,
@@ -152,6 +183,8 @@ pub async fn build_quiz_data_for_publish_in(
             }
         }
     }
+
+    localize_record_ids(&mut entries, canvas_core::id::GlobalId(quiz.id).shard());
 
     let pts = if quiz.is_survey() {
         quiz.points_possible

@@ -323,7 +323,13 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
             only_announcements,
             order_by,
             pinned,
-            filter_unread_for,
+            // `unread_for` splices the viewer's shard-local id into raw SQL
+            // that runs on the context's shard.
+            filter_unread_for: filter_unread_for.map(|me| {
+                let shard = canvas_core::id::GlobalId(ctx.id()).shard();
+                let raw = canvas_core::id::GlobalId(me).local();
+                if shard == 0 { raw } else { shard * canvas_core::id::IDS_PER_SHARD + raw }
+            }),
             restrict_announcement_dates_now,
             restrict_to_ids: restrict_to_ids.as_deref(),
             restrict_sections_for_user,
@@ -357,6 +363,7 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
                     ContextKind::Group(id) => Some(id),
                     _ => None,
                 },
+                preload_subentry_counts: true,
                 topics: topic_ids.clone(),
                 viewer: Some(me),
                 include_assignment: true,
@@ -596,6 +603,7 @@ pub(crate) async fn show(
                 ContextKind::Group(id) => Some(id),
                 _ => None,
             },
+            preload_subentry_counts: true,
             topics: vec![topic.id],
             viewer: Some(me),
             include_assignment: true,
@@ -1292,6 +1300,18 @@ pub(crate) async fn create(
         } else {
             crate::routes::graphql::StreamTimes::Fresh(&zone)
         };
+        // `active_participants_with_visibility`: a graded topic streams to
+        // the assignment's visible students and the course admins only.
+        let graded_recips = if new_assignment.is_some() && matches!(ctx, ResolvedContext::Course(_)) {
+            let topic = canvas_db::graphql_discussions::find_topic(pool, new_id).await?.ok_or(Fallback::AFTER_WRITE)?;
+            let visible = super::topic_stream::participants_with_visibility(pool, &ctx, &topic, now)
+                .await
+                .map_err(Fallback::after_write)?;
+            Some(recips.iter().copied().filter(|u| visible.contains(u)).collect::<Vec<_>>())
+        } else {
+            None
+        };
+        let recips = graded_recips.as_deref().unwrap_or(recips);
         super::topic_stream::upsert_topic_stream_item_as(pool, &ctx, new_id, recips, now, times, None)
             .await
             .map_err(crate::api::Fallback::after_write)?;
@@ -2164,7 +2184,7 @@ pub(crate) async fn update(
         if want_pin != topic.pinned {
             new_pinned = want_pin;
             new_position = if want_pin {
-                Some(ddb::max_pinned_topic_position(pool, ctx.context_type(), ctx.id()).await? + 1)
+                Some(ddb::max_pinned_position_for_pin(pool, ctx.context_type(), ctx.id()).await? + 1)
             } else {
                 None
             };
@@ -2912,6 +2932,18 @@ pub(crate) async fn duplicate(
     if let Some(recips) = &stream_recips {
         let zone = crate::time_parse::request_zone(&call.ctx).await.map_err(Fallback::after_write)?;
         let times = crate::routes::graphql::StreamTimes::Fresh(&zone);
+        // `active_participants_with_visibility`: a graded topic streams to
+        // the assignment's visible students and the course admins only.
+        let graded_recips = if new_assignment.is_some() && matches!(ctx, ResolvedContext::Course(_)) {
+            let topic = canvas_db::graphql_discussions::find_topic(pool, new_id).await?.ok_or(Fallback::AFTER_WRITE)?;
+            let visible = super::topic_stream::participants_with_visibility(pool, &ctx, &topic, now)
+                .await
+                .map_err(Fallback::after_write)?;
+            Some(recips.iter().copied().filter(|u| visible.contains(u)).collect::<Vec<_>>())
+        } else {
+            None
+        };
+        let recips = graded_recips.as_deref().unwrap_or(recips);
         super::topic_stream::upsert_topic_stream_item_as(pool, &ctx, new_id, recips, now, times, None)
             .await
             .map_err(crate::api::Fallback::after_write)?;

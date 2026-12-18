@@ -373,7 +373,7 @@ async fn generate_sessionless_launch_action(e: &Env<'_>, ctx: ContextKind) -> Ou
             format!("external_tools/{}", tool.id)
         };
         let qs = query.into_iter().map(|(k, v)| format!("{k}={}", cgi_escape(v))).collect::<Vec<_>>().join("&");
-        let url = format!("{}/{}/{}/{path}?{qs}", e.call.origin, ctx.url_segment(), ctx.id());
+        let url = format!("{}/{}/{}/{path}?{qs}", e.call.origin, ctx.url_segment(), canvas_core::id::GlobalId(ctx.id()).to_param());
         return Ok(e.call.json(json!({"id": tool.id, "name": tool.name, "url": url})));
     }
     let tz_iana = preflight_custom_fields_ctx(&e.call.ctx, &settings, launch_type, false).await?;
@@ -479,7 +479,7 @@ async fn generate_sessionless_launch_action(e: &Env<'_>, ctx: ContextKind) -> Ou
         "{}/{}/{}/external_tools/sessionless_launch?{qs}",
         e.call.origin,
         ctx.url_segment(),
-        ctx.id()
+        canvas_core::id::GlobalId(ctx.id()).to_param()
     );
 
     Ok(e.call.json(json!({
@@ -2956,7 +2956,9 @@ async fn build_lti1_launch_params(
     if let Some(ref login) = e.call.ctx.login {
         let user = &login.user;
         let uname = user.name.as_deref().unwrap_or("");
-        let user_opaque = hmac_sha1_hex(&format!("user_{}", e.shard * IDS_PER_SHARD + user.id), key);
+        let computed = hmac_sha1_hex(&format!("user_{}", canvas_db::shards::global_id(e.shard, user.id)), key);
+        let now = e.call.ctx.clock.now_naive();
+        let user_opaque = user_opaque_identifier(e.pool, user.id, ctx.db_type(), ctx.id(), computed, now).await?;
         if privacy != "anonymous" || !effective_url.contains("edu-apps.org") {
             out.insert("user_id".into(), user_opaque);
         }

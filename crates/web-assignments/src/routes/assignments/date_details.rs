@@ -977,7 +977,7 @@ async fn show_discussion_action(
 
     let route = format!(
         "{}/api/v1/courses/{}/discussion_topics/{}/date_details",
-        call.origin, course.id, topic.id
+        call.origin, crate::shard::to_param(course.id), crate::shard::to_param(topic.id)
     );
     if let Some(asg_id) = topic.assignment_id {
         return build_assignment_date_details_response(
@@ -1120,7 +1120,7 @@ async fn show_quiz_action(
         return Ok(unauthorized(&call));
     }
 
-    let route = format!("{}/api/v1/courses/{}/quizzes/{}/date_details", call.origin, course.id, quiz.id);
+    let route = format!("{}/api/v1/courses/{}/quizzes/{}/date_details", call.origin, crate::shard::to_param(course.id), crate::shard::to_param(quiz.id));
     let module_ids = store::context_module_ids_for_content(pool, "Quizzes::Quiz", quiz.id).await?;
     let all_ovs =
         store::active_overrides_for_object_with_modules(pool, "quiz_id", quiz.id, &module_ids).await?;

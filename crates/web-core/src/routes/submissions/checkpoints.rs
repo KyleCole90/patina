@@ -76,6 +76,13 @@ pub async fn preload(
                 cp.entries.insert(sub.submission_id, json.clone());
             }
             cp.entries.insert(sub_id, json);
+            // a version-loaded attempt's yaml `user_id` is local to the assignment's
+            // shard; Rails reads it relative to the login shard
+            let (asg, user) = (canvas_core::id::GlobalId(asg_id), canvas_core::id::GlobalId(user_id));
+            if asg.shard() != 0 && user.shard() == asg.shard() && group_category.is_none() {
+                let eids = cdb::active_entry_ids_for_user(pool, tid, user.local()).await?;
+                cp.history_entries.insert(sub_id, serialize_entries(call, course_id, &eids).await?);
+            }
         }
         cp.sub_submissions.insert(sub_id, (has_active, list));
     }

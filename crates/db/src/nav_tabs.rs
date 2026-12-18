@@ -87,7 +87,7 @@ pub async fn active_tools(pool: &PgPool) -> Result<Vec<NavTool>, sqlx::Error> {
          FROM context_external_tools t
          LEFT JOIN context_external_tool_placements p ON p.context_external_tool_id = t.id
          WHERE t.workflow_state NOT IN ('deleted', 'disabled')
-         GROUP BY t.id ORDER BY t.id",
+         GROUP BY t.id, t.context_type, t.context_id, t.name, t.settings, t.lti_version, t.developer_key_id, t.tool_id, t.domain ORDER BY t.id",
     )
     .fetch_all(pool)
     .await

@@ -339,7 +339,7 @@ async fn serialize_quiz_report(
 
     let url = format!(
         "{}/api/v1/courses/{}/quizzes/{}/reports/{}",
-        call.origin, course_id, quiz.id, stat.id
+        call.origin, crate::shard::to_param(course_id), crate::shard::to_param(quiz.id), crate::shard::to_param(stat.id)
     );
 
     let mut m = Map::new();
@@ -365,7 +365,7 @@ async fn serialize_quiz_report(
         if let Some(ref p) = prog {
             m.insert(
                 "progress_url".into(),
-                json!(format!("{}/api/v1/progress/{}", call.origin, p.id)),
+                json!(format!("{}/api/v1/progress/{}", call.origin, crate::shard::to_param(p.id))),
             );
         }
     }
@@ -383,7 +383,7 @@ async fn serialize_quiz_report(
         m.insert(
             "links".into(),
             json!({
-                "quiz": format!("{}/api/v1/courses/{}/quizzes/{}", call.origin, course_id, quiz.id)
+                "quiz": format!("{}/api/v1/courses/{}/quizzes/{}", call.origin, crate::shard::to_param(course_id), crate::shard::to_param(quiz.id))
             }),
         );
     } else {
@@ -542,9 +542,10 @@ async fn reports_create_action(
     if !has_att && existing_prog.as_ref().is_none_or(|p| p.workflow_state == "failed") {
         // Replicate `Quizzes::QuizStatistics#generate_csv_in_background`:
         // create progress (completion = 0, workflow_state = queued) + enqueue Progress::Work.
-        let mut pconn = pool.acquire().await?;
+        // `progresses.create`: on the statistics' shard
+        let mut ptx = canvas_db::shards::begin_translated(pool, stat.id).await?;
         let mut prog = progress::create(
-            &mut pconn,
+            &mut ptx,
             "Quizzes::QuizStatistics",
             "Quizzes::QuizStatistics",
             stat.id,
@@ -552,14 +553,16 @@ async fn reports_create_action(
             now,
         )
         .await?;
-        drop(pconn);
+        ptx.commit().await?;
         qdb::set_progress_completion_zero(pool, prog.id).await?;
         prog.completion = Some(0.0);
         let default_shard = canvas_db::default_shard_id(pool).await?;
         let mut opts = ruby::progress_job_options(ruby::shard_id_from_default(default_shard));
         opts.strand = Strand::One(format!("quiz_statistics_{}_{}", quiz.id, stat.id));
-        let mut tx = pool.begin().await?;
-        ruby::progress_process_job(
+        // The job row is on the login shard; the progress may not be: its
+        // `delayed_job_id` is stamped on its own shard below.
+        let mut tx = canvas_db::shards::begin_write(pool).await?;
+        let enqueued = ruby::progress_process_job(
             &mut tx,
             &prog,
             Target::ActiveRecord {
@@ -576,6 +579,15 @@ async fn reports_create_action(
         .await
         .map_err(Fallback::after_write)?;
         tx.commit().await?;
+        if canvas_core::id::GlobalId(prog.id).shard() != 0 {
+            let mut ptx = canvas_db::shards::begin_translated(pool, prog.id).await.map_err(Fallback::after_write)?;
+            if let Some(job_id) = enqueued.id() {
+                canvas_db::gradebook_rows::set_progress_delayed_job_id(&mut *ptx, prog.id, &job_id.to_string(), now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+            }
+            ptx.commit().await.map_err(Fallback::after_write)?;
+        }
     }
 
     let inc_list = backward_compatible_includes(&call, jsonapi);
@@ -867,7 +879,7 @@ async fn outstanding_index_action(
             .map_err(Fallback::from)?
     };
 
-    let base_url = format!("{}/api/v1/courses/{}/quizzes", call.origin, course.id);
+    let base_url = format!("{}/api/v1/courses/{}/quizzes", call.origin, crate::shard::to_param(course.id));
     let link = page.link_header(&base_url, &call.params);
     Ok(api::with_link(
         // `quiz_submissions_json` fills the hash in this order
@@ -1185,7 +1197,7 @@ async fn submission_users_index_action(
 
     let base_url = format!(
         "{}/api/v1/courses/{}/quizzes/{}/submission_users",
-        call.origin, course.id, quiz.id
+        call.origin, crate::shard::to_param(course.id), crate::shard::to_param(quiz.id)
     );
     let build_page_url = |page_str: &str| -> String {
         let mut qs_parts: Vec<String> = Vec::new();

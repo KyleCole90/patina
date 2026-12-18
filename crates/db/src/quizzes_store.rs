@@ -882,13 +882,16 @@ pub async fn update_quiz_submission_data(
     submission_data_yaml: &str,
 ) -> Result<(), sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
+    // `update_all(user_id:)` binds the reader's value, relative to the
+    // request (login) shard, untranslated: a login user's local id lands
+    // as is on a remote shard.
     sqlx::query(
         "UPDATE quiz_submissions \
          SET user_id = $2, submission_data = $3 \
          WHERE id = $1 AND workflow_state NOT IN ('complete', 'pending_review')",
     )
     .bind(scope.stored(id)?)
-    .bind(scope.stored_opt(user_id)?)
+    .bind(user_id)
     .bind(submission_data_yaml)
     .execute(&mut *scope.tx)
     .await?;
@@ -908,8 +911,11 @@ pub async fn upsert_quiz_extension_submission(
     extra_time: Option<i32>,
     manually_unlocked: Option<bool>,
     end_at: Option<WideTime>,
+    submission_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<QuizSubmissionRow, sqlx::Error> {
+    // `update_assignment_submission` links the assignment submission on save
+
     let mut scope = crate::shards::WriteScope::for_parent(pool, quiz_id).await?;
     let local_quiz_id = scope.stored(quiz_id)?;
     let local_user_id = scope.stored(user_id)?;
@@ -926,7 +932,8 @@ pub async fn upsert_quiz_extension_submission(
         let sql = format!(
             "UPDATE quiz_submissions \
              SET extra_attempts = $2, extra_time = $3, manually_unlocked = $4, \
-                 end_at = $5, quiz_points_possible = $6, updated_at = $7 \
+                 end_at = $5, quiz_points_possible = $6, updated_at = $7, \
+                 submission_id = COALESCE(submission_id, $8) \
              WHERE id = $1 \
              RETURNING {QS_COLS}"
         );
@@ -938,6 +945,7 @@ pub async fn upsert_quiz_extension_submission(
             .bind(end_at)
             .bind(quiz_points_possible)
             .bind(now)
+            .bind(scope.stored_opt(submission_id)?)
             .fetch_one(&mut *scope.tx)
             .await?;
         let row = map_row(row, &scope)?;
@@ -948,8 +956,8 @@ pub async fn upsert_quiz_extension_submission(
     let sql = format!(
         "INSERT INTO quiz_submissions \
          (quiz_id, user_id, workflow_state, extra_attempts, extra_time, manually_unlocked, \
-          end_at, quiz_points_possible, validation_token, root_account_id, created_at, updated_at) \
-         VALUES ($1, $2, 'settings_only', $3, $4, $5, $6, $7, $8, $9, $10, $10) \
+          end_at, quiz_points_possible, validation_token, root_account_id, created_at, updated_at, submission_id) \
+         VALUES ($1, $2, 'settings_only', $3, $4, $5, $6, $7, $8, $9, $10, $10, $11) \
          RETURNING {QS_COLS}"
     );
     let row: QuizSubmissionRow = sqlx::query_as(&sql)
@@ -963,6 +971,7 @@ pub async fn upsert_quiz_extension_submission(
         .bind(validation_token)
         .bind(local_root_account_id)
         .bind(now)
+        .bind(scope.stored_opt(submission_id)?)
         .fetch_one(&mut *scope.tx)
         .await?;
     let row = map_row(row, &scope)?;
@@ -2668,7 +2677,7 @@ pub async fn insert_quiz_submission_snapshot(
     data_yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, quiz_submission_id).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, 0).await?;
     sqlx::query(
         "INSERT INTO quiz_submission_snapshots \
            (quiz_submission_id, attempt, data, created_at, updated_at) \
@@ -3663,6 +3672,15 @@ pub async fn did_edit_without_version(pool: &PgPool, id: i64, now: NaiveDateTime
 }
 
 /// `built`: the assignment and group `build_assignment` gave this save.
+/// `assignment.points_possible`, for `Quiz#current_points_possible`.
+pub async fn assignment_points_possible(pool: &PgPool, assignment_id: i64) -> Result<Option<f64>, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<f64>>("SELECT points_possible FROM assignments WHERE id = $1")
+        .bind(assignment_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
 pub async fn mark_quiz_did_edit(
     pool: &PgPool,
     before: &crate::assignment_versions::RowAttrs,
@@ -3716,7 +3734,25 @@ pub async fn mark_quiz_did_edit(
     if let Some(aid) = last_assignment_id {
         saved.set("last_assignment_id", Y::Int(aid));
     }
-    insert_quiz_version(pool, quiz_id, &saved.version_yaml(&[]), now).await?;
+    // `did_edit`'s save callbacks read these attributes before SimplyVersioned
+    // enumerates the rest in schema order (Rails' lazy attribute set).
+    let leading: &[&str] = if built.is_some() {
+        &[
+            "context_id", "workflow_state", "context_type", "title", "points_possible", "description",
+            "assignment_id", "cant_go_back", "show_correct_answers_last_attempt",
+            "require_lockdown_browser_for_results", "assignment_group_id", "question_count", "quiz_type",
+            "due_at", "lock_at", "unlock_at",
+        ]
+    } else if last_assignment_id.is_some() {
+        &[
+            "context_id", "workflow_state", "context_type", "title", "points_possible", "description",
+            "cant_go_back", "assignment_id", "last_assignment_id", "require_lockdown_browser_for_results",
+            "question_count", "quiz_type", "due_at", "lock_at", "unlock_at",
+        ]
+    } else {
+        &[]
+    };
+    insert_quiz_version(pool, quiz_id, &saved.version_yaml(leading), now).await?;
     Ok(())
 }
 
@@ -4129,7 +4165,7 @@ pub async fn bookmark_bank_for_user(
     {
         return Ok(existing);
     }
-    { let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?; let mut __r: AssessmentQuestionBankUserRow = sqlx::query_as(
+    { let mut scope = crate::shards::WriteScope::for_parent(pool, bank_id).await?; let mut __r: AssessmentQuestionBankUserRow = sqlx::query_as(
         "INSERT INTO assessment_question_bank_users \
            (assessment_question_bank_id, user_id, created_at, updated_at) \
          VALUES ($1, $2, $3, $3) \
@@ -4930,7 +4966,7 @@ pub async fn quiz_alignments(pool: &PgPool, ids: &[i64]) -> Result<Vec<QuizAlign
            JOIN learning_outcomes lo ON lo.id = ct.learning_outcome_id
           WHERE aq.id = ANY($1) AND ct.content_type = 'AssessmentQuestionBank'
             AND ct.tag_type = 'learning_outcome' AND ct.workflow_state <> 'deleted'
-          GROUP BY ct.id, lo.id ORDER BY ct.id",
+          GROUP BY ct.id, ct.learning_outcome_id, ct.mastery_score, lo.id, lo.data ORDER BY ct.id",
     ).bind(ids).fetch_all(pool).await
 }
 
@@ -5237,12 +5273,31 @@ pub async fn insert_quiz_submission_version(
     )
     .bind(scope.stored(qs_id)?)
     .bind(next_num)
-    .bind(yaml)
+    .bind(local_top_level_ids(qs_id, yaml))
     .bind(now)
     .execute(&mut *scope.tx)
     .await?;
     scope.tx.commit().await?;
     Ok(())
+}
+
+/// SimplyVersioned writes `attributes.to_yaml`, whose ids are local to the
+/// record's shard (`quiz_data` is stored local already).
+fn local_top_level_ids(record_id: i64, yaml: &str) -> String {
+    let shard = canvas_core::id::GlobalId(record_id).shard();
+    if shard == 0 {
+        return yaml.to_owned();
+    }
+    let mut out = String::with_capacity(yaml.len());
+    for line in yaml.split_inclusive('\n') {
+        let local = line.split_once(": ").and_then(|(key, val)| {
+            let top_id = !key.starts_with([' ', '-']) && (key == "id" || key.ends_with("_id"));
+            let id = canvas_core::id::GlobalId(val.trim_end().parse().ok().filter(|_| top_id)?);
+            (id.shard() == shard).then(|| format!("{key}: {}{}", id.local(), if line.ends_with('\n') { "\n" } else { "" }))
+        });
+        out.push_str(local.as_deref().unwrap_or(line));
+    }
+    out
 }
 
 /// Whether `Time.zone` for a request is UTC: the user's `time_zone`, else the
@@ -6040,10 +6095,12 @@ pub async fn update_assessment_question_data(
 /// `clone_quiz_attachment_associations` (the active questions of `quiz_data`
 /// and the quiz itself, by id; none when no question is active).
 pub async fn clear_quiz_submission_associations(pool: &PgPool, quiz_submission_id: i64) -> Result<(), sqlx::Error> {
+    let mut tx = crate::shards::begin_translated(pool, quiz_submission_id).await?;
     sqlx::query("DELETE FROM attachment_associations WHERE context_type = 'Quizzes::QuizSubmission' AND context_id = $1")
         .bind(quiz_submission_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -6054,16 +6111,19 @@ pub async fn clone_quiz_submission_attachment_associations(
     quiz_data_ids: &[i64],
     root_account_id: Option<i64>,
 ) -> Result<(), sqlx::Error> {
+    // a remote quiz's data holds shard-local ids; the callback runs on its shard
+    let quiz_data_ids: Vec<i64> = quiz_data_ids.iter().map(|&id| canvas_core::id::GlobalId(quiz_id).with_local(id)).collect();
     let question_ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM quiz_questions WHERE quiz_id = $1 AND id = ANY($2) AND workflow_state = 'active'",
     )
     .bind(quiz_id)
-    .bind(quiz_data_ids)
+    .bind(&quiz_data_ids)
     .fetch_all(pool)
     .await?;
     if question_ids.is_empty() {
         return Ok(());
     }
+    let mut tx = crate::shards::begin_translated(pool, quiz_submission_id).await?;
     // `insert_all` stamps the database clock
     sqlx::query(
         "INSERT INTO attachment_associations (context_type, context_id, attachment_id, user_id, context_concern, root_account_id, created_at, updated_at) \
@@ -6075,8 +6135,9 @@ pub async fn clone_quiz_submission_attachment_associations(
     .bind(&question_ids)
     .bind(quiz_id)
     .bind(root_account_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 

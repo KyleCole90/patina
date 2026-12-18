@@ -939,7 +939,7 @@ async fn index_action(
         "{}{}/assignments/{}/submissions",
         call.origin,
         ctx.context_prefix(),
-        asg.id
+        canvas_core::id::GlobalId(asg.id).to_param()
     );
     let link = page.link_header(&base_url, &call.params);
     Ok(api::with_link(call.json(Value::Array(out)), &link))

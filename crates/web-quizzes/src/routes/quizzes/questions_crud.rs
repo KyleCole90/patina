@@ -43,12 +43,12 @@ const MAX_TEXT_BYTES: usize = 16 * 1024;
 /// `did_edit`'s save of a `created` quiz. A graded quiz with no assignment yet
 /// (an API create without a `quiz_type` leaves one) gets `build_assignment`
 /// on that save; [`FirstEdit::plan`] runs before any write.
-struct FirstEdit {
+pub(super) struct FirstEdit {
     build: Option<crate::routes::assignments::NewAssignmentSave>,
 }
 
 impl FirstEdit {
-    async fn plan(call: &Call, course_id: i64, quiz: &qdb::QuizRow) -> Result<Self, Fallback> {
+    pub(super) async fn plan(call: &Call, course_id: i64, quiz: &qdb::QuizRow) -> Result<Self, Fallback> {
         if quiz.workflow_state != "created" || quiz.assignment_id.is_some() || !quiz.is_graded() {
             return Ok(Self { build: None });
         }
@@ -61,8 +61,17 @@ impl FirstEdit {
         Ok(Self { build: Some(slm) })
     }
 
+    /// `set_defaults`' `current_points_possible` when the quiz has no root
+    /// entries yet: the assignment's points (nil for one `did_edit` builds).
+    pub(super) async fn points_without_entries(&self, pool: &canvas_db::PgPool, quiz: &qdb::QuizRow) -> Result<Option<f64>, Fallback> {
+        match (self.build.is_some(), quiz.assignment_id) {
+            (true, _) | (false, None) => Ok(None),
+            (false, Some(aid)) => Ok(qdb::assignment_points_possible(pool, aid).await?),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    async fn did_edit(
+    pub(super) async fn did_edit(
         &self,
         call: &Call,
         course_id: i64,
@@ -1716,10 +1725,11 @@ async fn questions_update_action(
     // an existing assessment question isn't saved here, so `translate_links`
     // (which clones linked files) doesn't run: file links can stay
     process_incoming_question_html(&call, &mut incoming).await?;
+    // (Switchman's `id` is shard-local)
     let qdata = build_question_data(
         &incoming,
         prev_qdata_map,
-        existing_aq.as_ref().map(|a| a.id),
+        existing_aq.as_ref().map(|a| canvas_core::id::GlobalId(a.id).local()),
     )?;
     let assoc = {
         let html = question_html_for_associations(&qdata);
@@ -1746,7 +1756,7 @@ async fn questions_update_action(
     let is_text_only = qdata.get("question_type").and_then(Value::as_str)
         == Some("text_only_question");
 
-    let qq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata.clone())));
+    let mut qq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata.clone())));
     let mut mc_changed: Vec<&'static str> = Vec::new();
     if existing.question_data.as_deref() != Some(qq_yaml.as_str()) {
         mc_changed.push("question_data");
@@ -1790,9 +1800,12 @@ async fn questions_update_action(
             // `create_assessment_question`: `aq.question_data = question_data`, but
             // only a new record is saved; the reply shows the unsaved data
             // (the shared hash gains the question's id once `QuizQuestion#data` runs)
+            // (Switchman's `id` is shard-local; the question's own data is
+            // that same hash, so it is saved with the id too)
             let mut shown = qdata.clone();
-            shown.insert("id".into(), Value::Number(existing.id.into()));
+            shown.insert("id".into(), Value::Number(canvas_core::id::GlobalId(existing.id).local().into()));
             let aq_yaml = yaml::encode(&json_to_yaml(&Value::Object(shown)));
+            qq_yaml = aq_yaml.clone();
             Some(AssessmentQuestionRow { question_data: Some(aq_yaml), ..aq })
         } else {
             Some(aq)

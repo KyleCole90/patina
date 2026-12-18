@@ -6014,11 +6014,12 @@ pub(crate) async fn recompute_slm(
     if values.is_empty() {
         return Ok(());
     }
-    values.sort_by_key(|v| v.0);
-
     // SubmissionLifecycleManager's batch SQL stamps both statements with
     // PostgreSQL transaction time, independent of the request's Time.zone.now.
     let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    // Rails reads the students on the course's shard, so they come in
+    // stored-id order there (a remote shard's own users first).
+    values.sort_by_key(|v| (v.0, scope.stored(v.1).unwrap_or(v.1)));
     let local_course = scope.stored(course_id)?;
     let local_root = scope.stored(root_account_id)?;
     for (aid, student_id, due_at, grading_period_id, anon, is_qlti) in &values {

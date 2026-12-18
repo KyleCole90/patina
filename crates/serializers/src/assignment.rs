@@ -1551,6 +1551,9 @@ impl AssignmentView<'_> {
                 tool.insert("resource_link_title".into(), opt(rl.and_then(|x| x.title.clone())));
                 if let Some(cid) = tag.content_id {
                     tool.insert("content_type".into(), opt(tag.content_type.clone()));
+                    // the stored value: shard-local for a tool on the tag's shard
+                    let same = canvas_core::id::GlobalId(cid).shard() == canvas_core::id::GlobalId(tag.id).shard();
+                    let cid = if same { canvas_core::id::GlobalId(cid).local() } else { cid };
                     tool.insert("content_id".into(), cid.into());
                 }
                 let custom = rl
@@ -2033,7 +2036,8 @@ impl AssignmentView<'_> {
 
     fn lti_resource_link_id(&self, assignment_id: i64) -> Option<String> {
         let tag = self.rows.external_tool_tags.get(&assignment_id)?;
-        let asset_string = format!("content_tag_{}", tag.id);
+        // `asset_string` under `shard.activate`: Switchman's `id` is shard-local
+        let asset_string = format!("content_tag_{}", canvas_core::id::GlobalId(tag.id).local());
         Some(hmac_sha1_hex(self.encryption_key.as_bytes(), asset_string.as_bytes()))
     }
 
@@ -3583,7 +3587,8 @@ impl AssignmentView<'_> {
 /// Assignment JSON builds the assessment launch in the controller's
 /// context, which can differ from the assignment course during a retry.
 pub fn assessment_launch_url(origin: &str, course_id: i64, assignment_id: i64) -> String {
-    format!("{origin}/api/v1/courses/{course_id}/external_tools/sessionless_launch?assignment_id={assignment_id}&launch_type=assessment")
+    let course = canvas_core::id::GlobalId(course_id).to_param();
+    format!("{origin}/api/v1/courses/{course}/external_tools/sessionless_launch?assignment_id={assignment_id}&launch_type=assessment")
 }
 
 /// `Api::V1::AvailabilityStatus#calculate_availability_status(unlock_at, lock_at)`.

@@ -358,6 +358,15 @@ pub async fn child_topics_for_roots(
     .await
 }
 
+/// `User.where(id: ids)` with no order: the ids in table order, each
+/// shard's rows after the login shard's.
+pub async fn user_ids_in_table_order(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar("SELECT id FROM users WHERE id = ANY($1)").bind(ids).fetch_all(pool).await
+}
+
 pub async fn subentry_counts_by_topic(
     pool: &PgPool,
     topic_ids: &[i64],
@@ -1655,9 +1664,10 @@ pub async fn all_topic_entries_ordered(
     sort_by_rating: bool,
 ) -> Result<Vec<EntryRow>, sqlx::Error> {
     let order = if sort_by_rating {
-        "COALESCE(parent_id, 0) ASC, COALESCE(rating_sum, 0) DESC, created_at ASC, id ASC"
+        "COALESCE(parent_id, 0) ASC, COALESCE(rating_sum, 0) DESC, created_at ASC"
     } else {
-        "created_at ASC, id ASC"
+        // `has_many :discussion_entries, -> { order(:created_at) }`: ties keep heap order
+        "created_at ASC"
     };
     let sql = format!(
         "SELECT {ENTRY_COLS} FROM discussion_entries \
@@ -1751,21 +1761,28 @@ pub async fn update_stream_item_read_state(
     user_id: i64,
     new_state: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE stream_item_instances sii \
-         SET workflow_state = $1 \
-         FROM stream_items si \
-         WHERE sii.stream_item_id = si.id \
-           AND si.asset_type = $2 AND si.asset_id = $3 \
-           AND sii.user_id = $4",
+    // `StreamItem.update_read_state_for_asset`: the asset's stream item,
+    // then its instance on the user's shard.
+    let item: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM stream_items WHERE asset_type = $1 AND asset_id = $2 ORDER BY id LIMIT 1",
     )
-    .bind(new_state)
     .bind(asset_type)
     .bind(asset_id)
-    .bind(user_id)
-    .execute(pool)
+    .fetch_optional(pool)
     .await?;
-    Ok(())
+    let Some(item) = item else { return Ok(()) };
+    let mut tx = crate::shards::begin_translated(pool, user_id).await?;
+    sqlx::query(
+        "UPDATE stream_item_instances SET workflow_state = $1 \
+         WHERE id = (SELECT id FROM stream_item_instances \
+                     WHERE user_id = $2 AND stream_item_id = $3 ORDER BY id LIMIT 1)",
+    )
+    .bind(new_state)
+    .bind(user_id)
+    .bind(item)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 pub async fn has_context_module_tag(
@@ -1805,7 +1822,7 @@ pub async fn upsert_topic_participant(
     pool: &PgPool,
     u: &TopicParticipantUpsert<'_>,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::shards::begin_translated(pool, u.topic_id).await?;
     save_topic_participant(&mut tx, u, false).await?;
     tx.commit().await
 }
@@ -2086,9 +2103,9 @@ pub async fn change_entry_rating(
     user_id: i64,
     root_account_id: i64,
     new_rating: i32,
-    now: NaiveDateTime,
+    _now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::shards::begin_translated(pool, entry_id).await?;
     // Lock entry row like `lock!` in Ruby
     let _locked: Option<(i64,)> =
         sqlx::query_as("SELECT id FROM discussion_entries WHERE id = $1 FOR UPDATE")
@@ -2111,20 +2128,36 @@ pub async fn change_entry_rating(
         return Ok(false);
     }
 
-    sqlx::query(
-        "INSERT INTO discussion_entry_participants \
-         (discussion_entry_id, user_id, root_account_id, workflow_state, rating, created_at, updated_at) \
-         VALUES ($1, $2, $3, 'unread', $4, $5, $5) \
-         ON CONFLICT (discussion_entry_id, user_id) \
-         DO UPDATE SET rating = EXCLUDED.rating, updated_at = EXCLUDED.updated_at",
+    // (no ON CONFLICT: a translated tx writes through views; the entry row
+    // lock above serializes raters)
+    // `upsert_for_entries`: raw SQL, so the timestamps are the database
+    // clock and an update leaves `updated_at` alone
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM discussion_entry_participants WHERE discussion_entry_id = $1 AND user_id = $2",
     )
     .bind(entry_id)
     .bind(user_id)
-    .bind(root_account_id)
-    .bind(new_rating)
-    .bind(now)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    if let Some(id) = existing {
+        sqlx::query("UPDATE discussion_entry_participants SET rating = $2 WHERE id = $1 AND rating IS DISTINCT FROM $2")
+            .bind(id)
+            .bind(new_rating)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO discussion_entry_participants \
+             (discussion_entry_id, user_id, root_account_id, workflow_state, rating, created_at, updated_at) \
+             VALUES ($1, $2, $3, 'unread', $4, now(), now())",
+        )
+        .bind(entry_id)
+        .bind(user_id)
+        .bind(root_account_id)
+        .bind(new_rating)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     let count_delta: i32 = 1 - if old_rating.is_some() { 1 } else { 0 };
     let sum_delta: i32 = new_rating - old_rating.unwrap_or(0);
@@ -2393,7 +2426,7 @@ pub async fn update_entry_message(
     remove_attachment: bool,
     now: NaiveDateTime,
 ) -> Result<EntryRow, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::shards::begin_translated(pool, entry_id).await?;
     // `message` is only assigned when the param came in
     let message_changed = new_message.is_some_and(|m| old_message != Some(m));
 
@@ -2477,7 +2510,7 @@ pub async fn soft_delete_entry(
     editor_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::shards::begin_translated(pool, entry_id).await?;
     sqlx::query(
         "UPDATE discussion_entries \
          SET workflow_state = 'deleted', deleted_at = $1, editor_id = $2, updated_at = $1 \
@@ -2528,6 +2561,7 @@ pub async fn unsubscribe_author_without_posts(
     course_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let mut tx = crate::shards::begin_translated(pool, topic_id).await?;
     sqlx::query(
         "UPDATE discussion_topic_participants SET subscribed = FALSE, updated_at = $4 \
          WHERE discussion_topic_id = $1 AND user_id = $2 AND subscribed \
@@ -2541,8 +2575,9 @@ pub async fn unsubscribe_author_without_posts(
     .bind(user_id)
     .bind(course_id)
     .bind(now)
-    .execute(pool)
-    .await
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
     .map(drop)
 }
 
@@ -2580,11 +2615,12 @@ pub async fn course_announcement_lock_facts(
 
 /// `respect_context_lock_rules` on an announcement's save: `locked = true`.
 pub async fn lock_topic(pool: &PgPool, topic_id: i64) -> Result<(), sqlx::Error> {
+    let mut tx = crate::shards::begin_translated(pool, topic_id).await?;
     sqlx::query("UPDATE discussion_topics SET locked = TRUE WHERE id = $1")
         .bind(topic_id)
-        .execute(pool)
-        .await
-        .map(drop)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
 }
 
 /// `default_values` on a topic's save: a group-set topic's
@@ -2594,16 +2630,18 @@ pub async fn default_subtopics_refreshed_at(
     topic_id: i64,
     at: NaiveDateTime,
 ) -> Result<Option<NaiveDateTime>, sqlx::Error> {
-    sqlx::query_scalar(
+    let mut tx = crate::shards::begin_translated(pool, topic_id).await?;
+    let at: Option<Option<NaiveDateTime>> = sqlx::query_scalar(
         "UPDATE discussion_topics SET subtopics_refreshed_at = CASE WHEN group_category_id IS NULL \
            THEN subtopics_refreshed_at ELSE COALESCE(subtopics_refreshed_at, $2) END \
          WHERE id = $1 RETURNING subtopics_refreshed_at",
     )
     .bind(topic_id)
     .bind(at)
-    .fetch_optional(pool)
-    .await
-    .map(Option::flatten)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(at.flatten())
 }
 
 /// Soft-deletes a non-graded, non-child-having, non-tagged topic (`DiscussionTopic#destroy`).
@@ -2643,7 +2681,7 @@ pub async fn soft_delete_topic_after_stream_update(
     regenerated: &[i64],
     now: NaiveDateTime,
 ) -> Result<TopicRow, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::shards::begin_translated(pool, topic_id).await?;
 
     sqlx::query(
         "UPDATE discussion_topic_section_visibilities \
@@ -2685,17 +2723,35 @@ pub async fn soft_delete_topic_after_stream_update(
         .await?;
 
     if delete_stream_items_inline {
-        sqlx::query(
-            "DELETE FROM stream_item_instances \
-             WHERE NOT (user_id = ANY($2)) AND stream_item_id IN ( \
-                 SELECT id FROM stream_items \
-                 WHERE asset_type = 'DiscussionTopic' AND asset_id = $1 \
-             )",
-        )
-        .bind(topic_id)
-        .bind(regenerated)
-        .execute(&mut *tx)
-        .await?;
+        // `destroy_stream_item_instances` deletes on the request (login)
+        // shard: a remote topic's instances on its own shard stay behind.
+        if canvas_core::id::GlobalId(topic_id).shard() == 0 {
+            sqlx::query(
+                "DELETE FROM stream_item_instances \
+                 WHERE NOT (user_id = ANY($2)) AND stream_item_id IN ( \
+                     SELECT id FROM stream_items \
+                     WHERE asset_type = 'DiscussionTopic' AND asset_id = $1 \
+                 )",
+            )
+            .bind(topic_id)
+            .bind(regenerated)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            let item_ids: Vec<i64> = sqlx::query_scalar(
+                "SELECT id FROM stream_items WHERE asset_type = 'DiscussionTopic' AND asset_id = $1",
+            )
+            .bind(topic_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut login = crate::shards::begin_write(pool).await?;
+            sqlx::query("DELETE FROM stream_item_instances WHERE NOT (user_id = ANY($2)) AND stream_item_id = ANY($1)")
+                .bind(&item_ids)
+                .bind(regenerated)
+                .execute(&mut *login)
+                .await?;
+            login.commit().await?;
+        }
 
         sqlx::query(
             "DELETE FROM stream_items \
@@ -2733,7 +2789,7 @@ pub async fn reorder_pinned_topics(
     context_type: &str,
     context_id: i64,
     order_ids: &[i64],
-    now: NaiveDateTime,
+    _now: NaiveDateTime,
 ) -> Result<Option<Vec<i64>>, sqlx::Error> {
     let existing: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM discussion_topics \
@@ -2751,11 +2807,43 @@ pub async fn reorder_pinned_topics(
         return Ok(None);
     }
 
-    let mut tx = pool.begin().await?;
-    for (idx, id) in order_ids.iter().enumerate() {
-        sqlx::query("UPDATE discussion_topics SET position = $1, updated_at = $2 WHERE id = $3")
-            .bind((idx + 1) as i32)
-            .bind(now)
+    // acts_as_list `update_order`: one UPDATE over the list scope (context +
+    // pinned, any type or state) whose CASE matches the raw request ids
+    // against the ids stored on the context's shard, then shifts every row at
+    // or above each moved row's old position. On a remote shard the global
+    // request ids never match, so only the shifts apply, as in Rails.
+    let mut done: Vec<i64> = Vec::new();
+    for id in order_ids {
+        if *id > 0 && !done.contains(id) {
+            done.push(*id);
+        }
+    }
+    let list: Vec<(i64, Option<i32>)> = sqlx::query_as(
+        "SELECT id, position FROM discussion_topics \
+         WHERE context_type = $1 AND context_id = $2 AND pinned = TRUE",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_all(pool)
+    .await?;
+    let shard = canvas_core::id::GlobalId(context_id).shard();
+    let stored_id = |id: i64| {
+        if canvas_core::id::GlobalId(id).shard() == shard { canvas_core::id::GlobalId(id).local() } else { id }
+    };
+    let moving: Vec<i32> = list
+        .iter()
+        .filter(|(id, _)| done.contains(id))
+        .filter_map(|(_, p)| *p)
+        .collect();
+    let mut tx = crate::shards::begin_translated(pool, context_id).await?;
+    for (id, position) in &list {
+        let by_id = done.iter().position(|r| *r == stored_id(*id)).map(|i| (i + 1) as i32);
+        let by_shift = position.and_then(|p| {
+            moving.iter().enumerate().find(|(_, m)| p <= **m).map(|(k, _)| p + (moving.len() - k) as i32)
+        });
+        let Some(new_pos) = by_id.or(by_shift) else { continue };
+        sqlx::query("UPDATE discussion_topics SET position = $1 WHERE id = $2")
+            .bind(new_pos)
             .bind(*id)
             .execute(&mut *tx)
             .await?;
@@ -3450,8 +3538,8 @@ pub async fn topic_assignment_meta(
 /// Announcement#bulk_insert_participants. Existing read and subscription
 /// states are preserved if the user still has visibility.
 async fn add_announcement_participants(
-    conn: &mut sqlx::PgConnection,
-    id: i64,
+    scope: &mut crate::shards::WriteScope,
+    stored_topic_id: i64,
     root_account_id: i64,
     others: &[i64],
     now: NaiveDateTime,
@@ -3466,11 +3554,11 @@ async fn add_announcement_participants(
              FROM UNNEST($4::bigint[]) AS u(uid) \
              ON CONFLICT (discussion_topic_id, user_id) DO NOTHING",
         )
-        .bind(id)
-        .bind(root_account_id)
+        .bind(stored_topic_id)
+        .bind(scope.stored(root_account_id)?)
         .bind(now)
-        .bind(others)
-        .execute(&mut *conn)
+        .bind(scope.stored_slice(others)?)
+        .execute(&mut *scope.tx)
         .await?;
     }
 
@@ -3502,8 +3590,10 @@ pub async fn sync_announcement_participants(
     .bind(scope.stored(topic_id)?)
     .fetch_all(&mut *scope.tx)
     .await?;
+    let current = current.into_iter().map(|u| scope.returned(u)).collect::<Result<Vec<_>, _>>()?;
     let new: Vec<_> = users.iter().copied().filter(|u| !current.contains(u)).collect();
-    add_announcement_participants(&mut scope.tx, topic_id, root_account_id, &new, now).await?;
+    let stored_topic = scope.stored(topic_id)?;
+    add_announcement_participants(&mut scope, stored_topic, root_account_id, &new, now).await?;
     scope.tx.commit().await
 }
 
@@ -4021,6 +4111,28 @@ pub async fn max_pinned_topic_position(
     Ok(max_pos.unwrap_or(0))
 }
 
+/// `process_pin_parameters`' `add_to_list_bottom`: the list scope's
+/// maximum runs outside the save transaction, so on `Shard.current` (the login
+/// shard) with the context id as Rails holds it. A remote-shard course finds
+/// no rows there and pins at position 1.
+pub async fn max_pinned_position_for_pin(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+) -> Result<i32, sqlx::Error> {
+    let mut tx = crate::shards::begin_write(pool).await?;
+    let max_pos: Option<i32> = sqlx::query_scalar(
+        "SELECT MAX(position) FROM discussion_topics \
+         WHERE context_type = $1 AND context_id = $2 AND pinned = true",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.rollback().await?;
+    Ok(max_pos.unwrap_or(0))
+}
+
 pub struct CreateTopicInput<'a> {
     pub context_type: &'a str,
     pub context_id: i64,
@@ -4188,7 +4300,7 @@ pub async fn insert_discussion_topic(
     .execute(&mut *scope.tx)
     .await?;
     let others: Vec<i64> = inp.announcement_participant_ids.iter().copied().filter(|&u| u != inp.user_id).collect();
-    add_announcement_participants(&mut scope.tx, id, inp.root_account_id, &others, inp.now).await?;
+    add_announcement_participants(&mut scope, id, inp.root_account_id, &others, inp.now).await?;
 
     // after_create :create_materialized_view; the empty arrays read back as
     // the nil columns' `[]`, so the update leaves them NULL

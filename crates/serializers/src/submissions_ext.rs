@@ -64,6 +64,9 @@ pub struct SubmissionExtrasRows {
     pub rubric_associations_full: HashMap<i64, sdb::RubricAssociationFullRow>,
     /// `submission_id` -> `versions` rows in ascending `created_at, id` order.
     pub versions_by_submission: HashMap<i64, Vec<sdb::SubmissionVersionRow>>,
+    /// The login shard, when `versions_by_submission` is loaded: a version
+    /// model is a login-shard record, so its stored global ids read local there.
+    pub default_shard_id: i64,
     /// `quiz_submission_id` -> `versions` rebuilt as models (newest first), when
     /// `include_history`; a missing key means the quiz submission row is gone.
     pub quiz_history: HashMap<i64, Result<Vec<sdb::QuizSubVersionModel>, String>>,
@@ -176,6 +179,7 @@ impl SubmissionExtrasRows {
             out.quiz_history_loaded = true;
         }
         if need.include_history && !sub_ids.is_empty() {
+            out.default_shard_id = canvas_db::default_shard_id(pool).await?;
             for v in sdb::submission_versions_for_submissions(pool, &sub_ids).await? {
                 out.versions_by_submission
                     .entry(v.versionable_id)
@@ -1346,7 +1350,17 @@ pub fn full_submission_json(
                 quizzes_next_history(versions, !av.submission_user_can_read_grade(s, a))?
             } else {
                 let mut attempts = Vec::new();
-                for (ver, version) in submission_history(s, versions)? {
+                for (mut ver, version) in submission_history(s, versions)? {
+                    // `version.model` is built on the login shard: a stored global id
+                    // of that shard reads back local
+                    if version.is_some() && extras.default_shard_id != 0 {
+                        let login = |id: i64| {
+                            let g = canvas_core::id::GlobalId(id);
+                            if g.shard() == extras.default_shard_id { g.local() } else { id }
+                        };
+                        ver.user_id = login(ver.user_id);
+                        ver.grader_id = ver.grader_id.map(login);
+                    }
                     let hj = full_submission_attempt_json(av, extras, &ver, a, args, true, version.and_then(|v| v.number))?;
                     attempts.push(Value::Object(hj));
                 }

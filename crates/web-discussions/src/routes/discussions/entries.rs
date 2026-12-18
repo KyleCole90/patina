@@ -335,7 +335,7 @@ pub(crate) async fn entries(
         "{}{}/discussion_topics/{}/entries",
         call.origin,
         ctx.api_prefix(),
-        topic.id
+        crate::shard::to_param(topic.id)
     );
     let link = page.link_header(&url, &call.params);
     Ok(api::with_link(call.json(Value::Array(out)), &link))
@@ -388,8 +388,8 @@ pub(crate) async fn replies(
         "{}{}/discussion_topics/{}/entries/{}/replies",
         call.origin,
         ctx.api_prefix(),
-        topic.id,
-        parent.id
+        crate::shard::to_param(topic.id),
+        crate::shard::to_param(parent.id)
     );
     let link = page.link_header(&url, &call.params);
     Ok(api::with_link(call.json(Value::Array(out)), &link))
@@ -454,7 +454,7 @@ pub(crate) async fn entry_list(
         "{}{}/discussion_topics/{}/entries",
         call.origin,
         ctx.api_prefix(),
-        topic.id
+        crate::shard::to_param(topic.id)
     );
     let link = page.link_header(&url, &call.params);
     Ok(api::with_link(call.json(Value::Array(out)), &link))
@@ -664,9 +664,17 @@ pub(crate) async fn view_action(
     )
     .await?;
 
-    let mut sorted_pids = participant_ids.clone();
-    sorted_pids.sort_unstable();
-    sorted_pids.dedup();
+    // `Shard.partition_by_shard`: shards in first-appearance order, and
+    // `User.where(id:)` within each comes in table order
+    let mut sorted_pids = ddb::user_ids_in_table_order(pool, &participant_ids).await?;
+    let mut shards: Vec<i64> = Vec::new();
+    for &id in &participant_ids {
+        let shard = canvas_core::id::GlobalId(id).shard();
+        if !shards.contains(&shard) {
+            shards.push(shard);
+        }
+    }
+    sorted_pids.sort_by_key(|&id| shards.iter().position(|&s| s == canvas_core::id::GlobalId(id).shard()));
     let participants_json: Vec<Value> = p_perm
         .ask(|p| -> Result<Vec<Value>, Fallback> {
             let v = view(&call, p, &rows);
@@ -714,10 +722,15 @@ pub(crate) async fn view_action(
         })
         .await??;
 
-    let read_ids: HashSet<i64> = ddb::read_entry_ids(pool, &entry_ids, me)
-        .await?
-        .into_iter()
-        .collect();
+    // `DiscussionEntryParticipant.read_entry_ids`, `forced_read_state_entry_ids`
+    // and `entry_ratings` key on no primary key, so Rails runs them on the
+    // request (login) shard: a remote topic's participants are never found.
+    let on_request_shard = canvas_core::id::GlobalId(topic.id).shard() == 0;
+    let read_ids: HashSet<i64> = if on_request_shard {
+        ddb::read_entry_ids(pool, &entry_ids, me).await?.into_iter().collect()
+    } else {
+        HashSet::new()
+    };
     let unread_entries: Vec<Value> = entry_ids
         .iter()
         .copied()
@@ -731,7 +744,11 @@ pub(crate) async fn view_action(
         })
         .collect();
 
-    let forced_ids = ddb::forced_read_state_entry_ids(pool, &entry_ids, me).await?;
+    let forced_ids = if on_request_shard {
+        ddb::forced_read_state_entry_ids(pool, &entry_ids, me).await?
+    } else {
+        Vec::new()
+    };
     let forced_entries: Vec<Value> = forced_ids
         .into_iter()
         .map(|id| {
@@ -744,7 +761,7 @@ pub(crate) async fn view_action(
         .collect();
 
     let mut entry_ratings = Map::new();
-    if topic.allow_rating {
+    if topic.allow_rating && on_request_shard {
         let ratings: BTreeMap<i64, i32> = ddb::entry_ratings(pool, &entry_ids, me)
             .await?
             .into_iter()
@@ -1365,8 +1382,8 @@ pub(crate) async fn destroy_entry_saves(
         super::entry_create::sync_entry_attachments(pool, topic.id, author, sid, topic.root_account_id, now)
             .await.map_err(Fallback::after_write)?;
     }
-    // `clear_stream_items_on_destroy` regenerates the topic's item from the topic
-    // the save touched: its `created_at` and `updated_at` differ, as `Fresh` writes them
+    // `clear_stream_items_on_destroy` regenerates the topic's item from the
+    // reloaded topic
     let short_name = match ctx {
         ResolvedContext::Course(c) => ddb::course_code(pool, c.id).await.map_err(Fallback::after_write)?,
         ResolvedContext::Group(g) => g.name.clone(),
@@ -1375,7 +1392,7 @@ pub(crate) async fn destroy_entry_saves(
         pool,
         topic.id,
         short_name.as_deref().unwrap_or(""),
-        crate::routes::graphql::StreamTimes::Fresh(&zone),
+        crate::routes::graphql::StreamTimes::Regenerated(&zone),
         now,
     )
     .await

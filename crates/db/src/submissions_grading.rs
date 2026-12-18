@@ -4107,11 +4107,14 @@ pub async fn save_quiz_submission_grade(
     let regraded = f.pending_review && f.attempt != 1;
     sub.quiz_submission_id = Some(f.quiz_submission_id);
     sub.graded_at = Some(now.into());
+    // Switchman's `id`s in the body are shard-local
+    let local = |id: i64| canvas_core::id::GlobalId(id).local();
     sub.grader_id = Some(f.grader_id.unwrap_or(-f.quiz_id));
     let score_str = f.qs_score.map(ruby_float_to_s).unwrap_or_default();
     sub.body = Some(format!(
-        "user: {user_id}, quiz: {}, score: {score_str}, time: {} UTC",
-        f.quiz_id,
+        "user: {}, quiz: {}, score: {score_str}, time: {} UTC",
+        local(user_id),
+        local(f.quiz_id),
         now.format("%Y-%m-%d %H:%M:%S")
     ));
     sub.user_id = user_id;

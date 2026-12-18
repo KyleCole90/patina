@@ -477,7 +477,12 @@ async fn complete(
             // `complete!` with no data: `snapshot!({}, full_snapshot: true)` merges the
             // answers into a plain `{}` (a Hash, not indifferent access)
             let _ = sanitized;
-            let plain = Yaml::Hash(stored.iter().map(|(k, v)| (Yaml::Str(k.clone()), super::common::json_to_yaml(v))).collect());
+            // the stored entries keep their key types (`:validation_token`, `:cnt` are Symbols)
+            let raw = qs.submission_data.as_deref().filter(|s| !s.trim().is_empty()).map(crate::api::raised::yaml).transpose()?;
+            let plain = match raw {
+                Some(Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries)) => Yaml::Hash(entries),
+                _ => Yaml::Hash(stored.iter().map(|(k, v)| (Yaml::Str(k.clone()), super::common::json_to_yaml(v))).collect()),
+            };
             (Some(yaml::encode(&plain)), stored, None)
         }
         Completion::Web { .. } => {

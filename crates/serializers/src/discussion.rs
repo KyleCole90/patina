@@ -43,6 +43,10 @@ pub struct DiscussionNeed {
     /// `true` when called via `discussion_topics_api_json` (uses `DISTINCT user_id` for `user_count`
     /// and preloads `can_unpublish` across the batch); `false` for single `discussion_topic_api_json`.
     pub batch_mode: bool,
+    /// `DiscussionTopic.preload_subentry_counts` (index and show): Rails
+    /// plucks each topic's shard-local `id` and counts on the request
+    /// shard, so a remote topic reads the login shard's topic of that id.
+    pub preload_subentry_counts: bool,
     pub include_context_enrollment_feed_code: bool,
 }
 
@@ -63,6 +67,9 @@ pub struct DiscussionRows {
     pub child_topics: HashMap<i64, Vec<(i64, i64)>>,
     /// `topic_id` -> active entry count.
     pub subentry_counts: HashMap<i64, i64>,
+    /// `discussion_entries.active.count` where it differs from the
+    /// preloaded `subentry_counts` (a remote topic under the preload quirk).
+    pub active_entry_counts: HashMap<i64, i64>,
     /// `topic_id` -> active `course_section_id`s.
     pub topic_sections: HashMap<i64, Vec<i64>>,
     /// `course_section_id` -> active/pending non-fake enrollment count.
@@ -220,8 +227,28 @@ impl DiscussionRows {
         }
 
         // 5. Subentry counts, section visibilities, poster ids, admin ids, ungraded overrides, module tags.
-        for (tid, cnt) in ddb::subentry_counts_by_topic(pool, &topic_ids).await? {
-            r.subentry_counts.insert(tid, cnt);
+        if need.preload_subentry_counts {
+            let local = |id: i64| canvas_core::id::GlobalId(id).local();
+            let local_ids: Vec<i64> = topic_ids.iter().map(|&id| local(id)).collect();
+            let counts: HashMap<i64, i64> = ddb::subentry_counts_by_topic(pool, &local_ids).await?.into_iter().collect();
+            for &tid in &topic_ids {
+                if let Some(&cnt) = counts.get(&local(tid)) {
+                    r.subentry_counts.insert(tid, cnt);
+                }
+            }
+            let remote: Vec<i64> = topic_ids.iter().copied().filter(|&id| local(id) != id).collect();
+            if !remote.is_empty() {
+                for (tid, cnt) in ddb::subentry_counts_by_topic(pool, &remote).await? {
+                    r.active_entry_counts.insert(tid, cnt);
+                }
+                for tid in remote {
+                    r.active_entry_counts.entry(tid).or_insert(0);
+                }
+            }
+        } else {
+            for (tid, cnt) in ddb::subentry_counts_by_topic(pool, &topic_ids).await? {
+                r.subentry_counts.insert(tid, cnt);
+            }
         }
         let mut section_ids = Vec::new();
         for (tid, sid) in ddb::section_visibilities_for_topics(pool, &topic_ids).await? {
@@ -265,12 +292,17 @@ impl DiscussionRows {
                 .filter(|t| !t.is_announcement())
                 .filter_map(|t| t.assignment_id),
         );
-        r.assignment_ids_with_subs = ddb::assignment_ids_with_submissions(pool, &asg_ids)
+        // `preload_can_unpublish` queries the request (login) shard with the
+        // ids as Rails holds them, so it finds nothing for a remote topic.
+        let on_login = |id: &i64| !need.batch_mode || canvas_core::id::GlobalId(*id).shard() == 0;
+        let unpublish_asg_ids: Vec<i64> = asg_ids.iter().copied().filter(on_login).collect();
+        let unpublish_topic_ids: Vec<i64> = topic_ids.iter().copied().filter(on_login).collect();
+        r.assignment_ids_with_subs = ddb::assignment_ids_with_submissions(pool, &unpublish_asg_ids)
             .await?
             .into_iter()
             .collect();
         r.topic_ids_with_student_entries =
-            ddb::topic_ids_with_student_entries(pool, &topic_ids, !need.batch_mode)
+            ddb::topic_ids_with_student_entries(pool, &unpublish_topic_ids, !need.batch_mode)
                 .await?
                 .into_iter()
                 .collect();
@@ -319,8 +351,32 @@ impl DiscussionRows {
 
         // 7. Viewer-specific rows: topic_participants, entry_participants, groups, observers, enrollment uuid.
         if let Some(vid) = need.viewer {
-            for tp in ddb::topic_participants_for_user(pool, &all_topic_and_child_ids, vid).await? {
-                r.topic_participants.insert(tp.discussion_topic_id, tp);
+            if need.batch_mode {
+                // `discussion_topics_api_json` preloads the viewer's participants
+                // by each topic's shard-local `id` on the request (login) shard,
+                // so a remote topic takes the login topic of that id's row.
+                let local = |id: i64| canvas_core::id::GlobalId(id).local();
+                let mut ids: Vec<i64> = topic_ids.iter().map(|&id| local(id)).collect();
+                ids.extend(child_topic_ids.iter().copied());
+                let found: HashMap<i64, TopicParticipantRow> = ddb::topic_participants_for_user(pool, &uniq(ids), vid)
+                    .await?
+                    .into_iter()
+                    .map(|tp| (tp.discussion_topic_id, tp))
+                    .collect();
+                for &tid in &topic_ids {
+                    if let Some(tp) = found.get(&local(tid)) {
+                        r.topic_participants.insert(tid, tp.clone());
+                    }
+                }
+                for &cid in &child_topic_ids {
+                    if let Some(tp) = found.get(&cid) {
+                        r.topic_participants.entry(cid).or_insert_with(|| tp.clone());
+                    }
+                }
+            } else {
+                for tp in ddb::topic_participants_for_user(pool, &all_topic_and_child_ids, vid).await? {
+                    r.topic_participants.insert(tp.discussion_topic_id, tp);
+                }
             }
             for ep in ddb::entry_participants_for_user(pool, &all_entry_ids, vid).await? {
                 r.entry_participants.insert(ep.discussion_entry_id, ep);
@@ -1271,7 +1327,7 @@ impl<'a> DiscussionView<'a> {
                 .topic_participants
                 .get(&t.id)
                 .map(|tp| tp.unread_entry_count as i64)
-                .unwrap_or(subentry_count),
+                .unwrap_or_else(|| self.rows.active_entry_counts.get(&t.id).copied().unwrap_or(subentry_count)),
         };
 
         let can_unpub = if user_can_moderate {

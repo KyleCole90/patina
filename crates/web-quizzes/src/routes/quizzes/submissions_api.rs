@@ -442,6 +442,52 @@ pub async fn submissions_create(
     .await
 }
 
+/// `QuizSubmission#filter_attributes_for_user`: `score` and `kept_score` go
+/// when the linked submission's `user_can_read_grade?` is false.
+async fn hide_unreadable_scores(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    quiz: &QuizRow,
+    subs: &[QuizSubmissionRow],
+    serialized: &mut [Value],
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let sub_ids: Vec<i64> = subs.iter().filter_map(|qs| qs.submission_id).collect();
+    let Some(aid) = quiz.assignment_id.filter(|_| !sub_ids.is_empty()) else {
+        return Ok(());
+    };
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let need = canvas_serializers::assignment::AssignmentNeed {
+        course: Some(course_id),
+        assignments: vec![aid],
+        submissions: sub_ids,
+        viewer: me,
+        ..canvas_serializers::assignment::AssignmentNeed::default()
+    };
+    let arows = canvas_serializers::assignment::AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = arows.policy_scopes(me, call.ctx.domain_root_account.id);
+    let mut cw_perm = CwPerm::load(call, &gscope, &cw_scope).await?;
+    let hidden: Vec<bool> = cw_perm
+        .ask(|p| {
+            subs.iter()
+                .map(|qs| {
+                    qs.submission_id.and_then(|sid| p.facts.coursework.submissions.get(&sid)).is_some_and(|s| {
+                        !p.submission_user_can_read_grade(s, me.map(canvas_policy::ids::UserId), false)
+                    })
+                })
+                .collect()
+        })
+        .await?;
+    for (v, hide) in serialized.iter_mut().zip(hidden) {
+        if let (true, Some(m)) = (hide, v.as_object_mut()) {
+            m.remove("score");
+            m.remove("kept_score");
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn render_quiz_submissions_payload(
     call: &Call,
     pool: &canvas_db::PgPool,
@@ -490,6 +536,8 @@ pub(super) async fn render_quiz_submissions_payload(
             timer_autosubmit_disabled,
         ));
     }
+
+    hide_unreadable_scores(call, pool, course.id, quiz, subs, &mut serialized_subs, now).await?;
 
     let mut root = Map::new();
     root.insert("quiz_submissions".into(), Value::Array(serialized_subs));
@@ -737,15 +785,11 @@ async fn submissions_index_action(
         match qdb::find_quiz_submission_for_user(pool, quiz.id, uid, false).await? {
             Some(qs) if qs.is_untaken() => (vec![qs], None, None),
             Some(qs) => {
+                // `submission.submitted_attempts`: none for a settings-only row
                 let attempts = load_submitted_attempts(pool, &qs).await?;
-                if attempts.is_empty() {
-                    (vec![qs], None, None)
-                } else {
-                    let vers: Vec<i64> = attempts.iter().map(|(v, _)| *v).collect();
-                    let rows: Vec<QuizSubmissionRow> =
-                        attempts.into_iter().map(|(_, r)| r).collect();
-                    (rows, Some(vers), None)
-                }
+                let vers: Vec<i64> = attempts.iter().map(|(v, _)| *v).collect();
+                let rows: Vec<QuizSubmissionRow> = attempts.into_iter().map(|(_, r)| r).collect();
+                (rows, Some(vers), None)
             }
             None => (Vec::new(), None, None),
         }
@@ -1313,6 +1357,15 @@ async fn extensions_create_action(
                 }
             }
 
+            let link = match q.assignment_id.filter(|_| existing.as_ref().is_none_or(|s| s.submission_id.is_none())) {
+                Some(aid) => Some(
+                    canvas_db::submissions_rows::find_or_create_submission_minimal(
+                        pool, course.id, aid, uid, course.root_account_id, now,
+                    )
+                    .await?,
+                ),
+                None => None,
+            };
             let tok = random_hex_token();
             let saved = qdb::upsert_quiz_extension_submission(
                 pool,
@@ -1325,6 +1378,7 @@ async fn extensions_create_action(
                 extra_time,
                 manually_unlocked,
                 end_at,
+                link,
                 now,
             )
             .await?;
@@ -1512,6 +1566,8 @@ async fn submission_questions_index_action(
     let mut qids = Vec::new();
     for item in &qdata_arr {
         if let Some(id) = item.get("id").and_then(Value::as_i64) {
+            // a remote quiz's data holds shard-local ids (Switchman's `id`)
+            let id = canvas_core::id::GlobalId(qs.id).with_local(id);
             qids.push(id);
             qdata_by_id.insert(id, item.clone());
         }
@@ -2301,7 +2357,7 @@ async fn submission_questions_answer_action(
     let mut qdata_by_id: HashMap<i64, Value> = HashMap::new();
     for item in &qdata_arr {
         if let Some(id) = item.get("id").and_then(Value::as_i64) {
-            qdata_by_id.insert(id, item.clone());
+            qdata_by_id.insert(canvas_core::id::GlobalId(qs.id).with_local(id), item.clone());
         }
     }
 

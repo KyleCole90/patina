@@ -75,6 +75,9 @@ pub struct CheckpointRows {
     pub completion_times: HashMap<i64, Option<NaiveDateTime>>,
     /// Submission id -> `discussion_entry_api_json` of the user's entries.
     pub entries: HashMap<i64, Vec<Value>>,
+    /// Remote submission id -> the entries a version-loaded attempt finds: its
+    /// yaml `user_id` is shard-local, and Rails reads it relative to the login shard.
+    pub history_entries: HashMap<i64, Vec<Value>>,
     /// Parent submission id -> `SubAssignmentSubmissionSerializer.serialize` result.
     pub sub_submissions: HashMap<i64, (bool, Vec<SubSubmission>)>,
 }
@@ -442,7 +445,8 @@ impl AssignmentView<'_> {
                 "submission_type" => opt(s.submission_type.clone()),
                 "submitted_at" => time(s.submitted_at),
                 "body" => opt(s.body.clone()),
-                "assignment_id" => s.assignment_id.into(),
+                // `attempt.assignment = assignment`
+                "assignment_id" => a.id.into(),
                 "graded_at" => time(s.graded_at),
                 "grade_matches_current_submission" => opt(s.grade_matches_current_submission),
                 "grader_id" => opt(s.grader_id),
@@ -560,7 +564,11 @@ impl AssignmentView<'_> {
                 .rows
                 .checkpoints
                 .as_ref()
-                .and_then(|cp| cp.entries.get(&s.id))
+                .and_then(|cp| {
+                    // a version-loaded submission keeps its stored, shard-local id
+                    let global = canvas_core::id::GlobalId(a.id).with_local(s.id);
+                    if global == s.id { cp.entries.get(&s.id) } else { cp.history_entries.get(&global).or_else(|| cp.entries.get(&global)) }
+                })
                 .ok_or(ProjectionError::Missing("submission discussion_entries"))?;
             hash.insert("discussion_entries".into(), Value::Array(entries.clone()));
         }

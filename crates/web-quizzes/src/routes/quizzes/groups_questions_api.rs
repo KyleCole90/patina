@@ -378,6 +378,24 @@ async fn groups_create_action(
         return Ok(unauthorized(&call));
     }
 
+    // `@quiz.did_edit if @quiz.created?`, before the group is built
+    if quiz.workflow_state == "created" {
+        let now = call.ctx.clock.now_naive();
+        let first_edit = super::questions_crud::FirstEdit::plan(&call, course.id, &quiz).await?;
+        let quiz_before = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
+        let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await?;
+        let no_entries = qdb::list_active_quiz_questions(pool, quiz.id).await?.is_empty()
+            && qdb::list_quiz_groups(pool, quiz.id).await?.is_empty();
+        let points = if quiz.is_survey() {
+            quiz.points_possible
+        } else if no_entries {
+            first_edit.points_without_entries(pool, &quiz).await?
+        } else {
+            points
+        };
+        first_edit.did_edit(&call, course.id, course.root_account_id, &quiz, &quiz_before, points, count, me, now).await?;
+    }
+
     let fields = extract_group_params(&call)?;
     let bank_id = match fields.bank_id_raw.as_deref().filter(|s| !s.trim().is_empty()) {
         None => None,
@@ -529,6 +547,24 @@ async fn groups_update_action(
     let Some(existing) = qdb::find_quiz_group(pool, quiz.id, group_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
+
+    // `@quiz.did_edit if @quiz.created?`, before the group is built
+    if quiz.workflow_state == "created" {
+        let now = call.ctx.clock.now_naive();
+        let first_edit = super::questions_crud::FirstEdit::plan(&call, course.id, &quiz).await?;
+        let quiz_before = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
+        let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await?;
+        let no_entries = qdb::list_active_quiz_questions(pool, quiz.id).await?.is_empty()
+            && qdb::list_quiz_groups(pool, quiz.id).await?.is_empty();
+        let points = if quiz.is_survey() {
+            quiz.points_possible
+        } else if no_entries {
+            first_edit.points_without_entries(pool, &quiz).await?
+        } else {
+            points
+        };
+        first_edit.did_edit(&call, course.id, course.root_account_id, &quiz, &quiz_before, points, count, me, now).await?;
+    }
 
     let fields = extract_group_params(&call)?;
     let new_name = match fields.name {
@@ -890,6 +926,8 @@ async fn questions_index_action(
         let mut qids: Vec<i64> = Vec::new();
         for item in &qdata_arr {
             if let Some(id) = item.get("id").and_then(Value::as_i64) {
+                // a remote quiz's data holds shard-local ids (Switchman's `id`)
+                let id = canvas_core::id::GlobalId(qs.id).with_local(id);
                 qids.push(id);
                 qdata_by_id.insert(id, item.clone());
             }
@@ -943,7 +981,7 @@ async fn questions_index_action(
 
         let base_url = format!(
             "{}/api/v1/courses/{}/quizzes/{}/questions",
-            call.origin, course.id, quiz.id
+            call.origin, crate::shard::to_param(course.id), crate::shard::to_param(quiz.id)
         );
         let link = page.link_header(&base_url, &call.params);
         let res = call.json(Value::Array(out));
@@ -997,7 +1035,7 @@ async fn questions_index_action(
 
     let base_url = format!(
         "{}/api/v1/courses/{}/quizzes/{}/questions",
-        call.origin, course.id, quiz.id
+        call.origin, crate::shard::to_param(course.id), crate::shard::to_param(quiz.id)
     );
     let link = page.link_header(&base_url, &call.params);
     let res = call.json(Value::Array(out));

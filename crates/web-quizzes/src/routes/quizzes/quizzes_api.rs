@@ -1819,6 +1819,7 @@ async fn update_action(
             } else {
                 "unpublished"
             };
+            let prior_ws = canvas_db::checkpoint_writes::assignment_workflow_state(pool, aid).await?;
             qdb::sync_quiz_linked_assignment(
                 pool,
                 aid,
@@ -1835,6 +1836,10 @@ async fn update_action(
                 now,
             )
             .await?;
+            // `workflow_change_refresh_content_partication_counts`
+            if prior_ws.as_deref() != Some(asg_ws) {
+                crate::routes::assignments::refresh_participation_counts(pool, course.id, 1, now).await?;
+            }
         }
         assignment_change.refresh_students(&call, &course, now).await.map_err(Fallback::after_write)?;
         let changed_title = (orig_quiz.title != quiz.title).then_some(quiz.title.as_deref()).flatten();
@@ -2320,7 +2325,7 @@ async fn ip_filters_action(
     let slice = page.slice(&filters).to_vec();
     let base_url = format!(
         "{}/api/v1/courses/{}/quizzes/{}/ip_filters",
-        call.origin, course.id, quiz.id
+        call.origin, crate::shard::to_param(course.id), crate::shard::to_param(quiz.id)
     );
     let link = page.link_header(&base_url, &call.params);
     Ok(api::with_link(
