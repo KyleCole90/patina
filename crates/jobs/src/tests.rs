@@ -259,6 +259,11 @@ fn registry() -> canvas_flags::Registry {
     canvas_flags::Registry::load(&[], canvas_flags::Environment::Ci).unwrap()
 }
 
+/// `last_error`'s message line; the backtrace follows it.
+fn first_line(last_error: &Option<String>) -> Option<&str> {
+    last_error.as_deref().and_then(|e| e.lines().next())
+}
+
 #[tokio::test]
 async fn a_finished_job_is_deleted_and_a_failed_one_moves_to_failed_jobs() {
     let t = T::new("finish").await;
@@ -275,7 +280,7 @@ async fn a_finished_job_is_deleted_and_a_failed_one_moves_to_failed_jobs() {
             .fetch_one(&t.pool)
             .await
             .unwrap();
-    assert_eq!((attempts, last_error.as_deref(), locked_by.as_deref()), (1, Some("boom"), Some("spec run_jobs")));
+    assert_eq!((attempts, first_line(&last_error), locked_by.as_deref()), (1, Some("boom"), Some("spec run_jobs")));
     assert!(failed_at.is_some());
 }
 
@@ -291,7 +296,7 @@ async fn a_job_with_attempts_left_backs_off() {
     assert_eq!(worker::perform(&env, row).await.unwrap(), Outcome::Retrying);
     let row = t.row(id).await.unwrap();
     assert_eq!((row.attempts, row.locked_by.as_deref()), (1, None));
-    assert_eq!(row.last_error.as_deref(), Some("try again"));
+    assert_eq!(first_line(&row.last_error), Some("try again"));
     // attempts^4 + 5 seconds
     let wait = row.run_at.unwrap() - before;
     assert!(wait >= TimeDelta::seconds(6) && wait < TimeDelta::seconds(8), "{wait:?}");
@@ -345,7 +350,7 @@ async fn unknown_ruby_tags_stay_unclaimed() {
         .fetch_one(&t.pool)
         .await
         .unwrap();
-    assert_eq!(err.as_deref(), Some("Job failed to load: not a Rust handler"));
+    assert_eq!(first_line(&err), Some("Job failed to load: not a Rust handler"));
 }
 
 #[tokio::test]
@@ -441,7 +446,7 @@ async fn drain_all_claims_and_fails_kernel_raise_and_unknown_handlers() {
     .unwrap();
     assert_eq!(failed.0, "Kernel.raise");
     assert_eq!(failed.1, 1);
-    assert_eq!(failed.2.as_deref(), Some("uh oh"));
+    assert_eq!(first_line(&failed.2), Some("uh oh"));
     assert_eq!(failed.3, Some(at()));
     sqlx::query("DELETE FROM failed_jobs WHERE original_job_id = $1")
         .bind(k_id)
@@ -458,7 +463,7 @@ async fn drain_all_claims_and_fails_kernel_raise_and_unknown_handlers() {
     .await
     .unwrap();
     assert_eq!(retry.0, 1);
-    assert_eq!(retry.1.as_deref(), Some("Unregistered job: UnknownJobClass.boom"));
+    assert_eq!(first_line(&retry.1), Some("Unregistered job: UnknownJobClass.boom"));
     assert!(retry.2.unwrap() > at());
     assert!(retry.3.is_none());
 
@@ -475,7 +480,7 @@ async fn drain_all_claims_and_fails_kernel_raise_and_unknown_handlers() {
     .unwrap();
     assert_eq!(failed2.0, "UnknownJobClass.boom");
     assert_eq!(failed2.1, 2);
-    assert_eq!(failed2.2.as_deref(), Some("Unregistered job: UnknownJobClass.boom"));
+    assert_eq!(first_line(&failed2.2), Some("Unregistered job: UnknownJobClass.boom"));
     assert_eq!(failed2.3, Some(later()));
     sqlx::query("DELETE FROM failed_jobs WHERE original_job_id = $1")
         .bind(u_id)

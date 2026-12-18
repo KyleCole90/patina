@@ -75,15 +75,7 @@ macro_rules! registry {
                     return (area.perform)(env, self).await;
                 }
                 if self.tag == "Kernel.raise" {
-                    let msg = self
-                        .args
-                        .iter()
-                        .find_map(|a| match a {
-                            RubyValue::Str(s) => Some(s.as_str()),
-                            _ => None,
-                        })
-                        .unwrap_or("RuntimeError");
-                    return Err(JobError::new(msg));
+                    return Err(kernel_raise(&self.args));
                 }
                 Err(JobError::new(format!("Unregistered job: {}", self.tag)))
             }
@@ -99,6 +91,19 @@ macro_rules! registry {
             }
         }
     };
+}
+
+/// `Kernel.raise(*args)` as a job body: a String raises RuntimeError, an
+/// exception class raises itself with the next argument as the message, and
+/// anything else is Ruby's TypeError.
+fn kernel_raise(args: &[RubyValue]) -> JobError {
+    match args {
+        [] => JobError::new("unhandled exception"),
+        [RubyValue::Str(msg)] => JobError::new(msg.clone()),
+        [RubyValue::Class(class)] => JobError::raised(class.clone(), class.clone()),
+        [RubyValue::Class(class), RubyValue::Str(msg), ..] => JobError::raised(class.clone(), msg.clone()),
+        _ => JobError::raised("TypeError", "exception class/object expected"),
+    }
 }
 
 registry!(cleanup, courses, grading, maintenance, messaging, partitions, scheduled, sis_accounts);
@@ -155,4 +160,15 @@ mod tests {
             ]
         );
     }
+}
+
+#[test]
+fn kernel_raise_matches_ruby() {
+    let s = |v: &str| RubyValue::Str(v.into());
+    let e = kernel_raise(&[s("boom")]);
+    assert_eq!((e.class.as_ref(), e.message.as_str()), ("RuntimeError", "boom"));
+    let e = kernel_raise(&[RubyValue::Class("ArgumentError".into()), s("bad")]);
+    assert_eq!((e.class.as_ref(), e.message.as_str()), ("ArgumentError", "bad"));
+    let e = kernel_raise(&[RubyValue::ActiveRecord { class: "Progress".into(), id: 1 }, s("x")]);
+    assert_eq!((e.class.as_ref(), e.message.as_str()), ("TypeError", "exception class/object expected"));
 }

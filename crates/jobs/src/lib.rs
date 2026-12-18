@@ -13,6 +13,7 @@
 pub mod config;
 pub mod db_config;
 pub mod erb;
+pub mod error_report;
 pub mod health_check;
 pub mod job;
 pub mod kinds;

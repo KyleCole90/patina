@@ -414,7 +414,7 @@ async fn attempt(
 
 pub(super) fn delivery_error(error: api::Fallback) -> JobError {
     match after_write::raised_exception() {
-        Some((_, message)) => JobError::new(message),
+        Some((class, message)) => JobError::raised(class, message),
         None => job_error(error),
     }
 }

@@ -249,28 +249,98 @@ impl Env<'_> {
     }
 }
 
-/// Why a job raised.
+/// Why a job raised: the Ruby exception a Rails worker would have rescued.
 #[derive(Debug)]
 pub struct JobError {
     pub message: String,
+    /// The Ruby exception class: `ErrorReport#category` and inst-jobs' log line.
+    pub class: std::borrow::Cow<'static, str>,
+    /// Ruby-shaped backtrace lines (`file:line:in 'label'`) for `last_error`
+    /// and `ErrorReport#backtrace`, captured where the error was raised.
+    pub backtrace: String,
     /// `Delayed::Backend::RecordNotFound`: Canvas's `on_max_failures`
     /// deletes such a job instead of keeping it in `failed_jobs`.
     pub record_not_found: bool,
 }
 
 impl JobError {
+    /// A `RuntimeError`, as Ruby's `raise "message"`.
     pub fn new(message: impl Into<String>) -> JobError {
-        JobError { message: message.into(), record_not_found: false }
+        JobError::raised("RuntimeError", message)
+    }
+
+    /// `raise CLASS, message`.
+    pub fn raised(class: impl Into<std::borrow::Cow<'static, str>>, message: impl Into<String>) -> JobError {
+        JobError {
+            message: message.into(),
+            class: class.into(),
+            backtrace: ruby_backtrace(&std::backtrace::Backtrace::force_capture().to_string()),
+            record_not_found: false,
+        }
     }
 
     pub fn not_found(what: &str) -> JobError {
-        JobError { message: format!("{what} not found"), record_not_found: true }
+        JobError {
+            record_not_found: true,
+            ..JobError::raised("Delayed::Backend::RecordNotFound", format!("{what} not found"))
+        }
     }
+
+    /// `handle_failed_job`'s `last_error`: the message, then the backtrace.
+    pub fn last_error(&self) -> String {
+        format!("{}\n{}", self.message, self.backtrace)
+    }
+}
+
+/// A Rust backtrace as Ruby backtrace lines. The Canvas frames are kept
+/// (all frames when there are none), outermost last as in Ruby; a frame
+/// without debug info names its crate as the file.
+fn ruby_backtrace(rust: &str) -> String {
+    let mut frames: Vec<(String, Option<String>)> = vec![];
+    for line in rust.lines() {
+        let t = line.trim_start();
+        if let Some(at) = t.strip_prefix("at ") {
+            if let Some(last) = frames.last_mut() {
+                // `path:line:col` -> `path:line`
+                let loc = at.rsplit_once(':').map_or(at, |(head, _)| head);
+                last.1 = Some(loc.to_string());
+            }
+        } else if let Some((n, sym)) = t.split_once(": ")
+            && n.bytes().all(|b| b.is_ascii_digit())
+        {
+            let sym = sym.trim();
+            let sym = match sym.rsplit_once("::h") {
+                Some((head, hash)) if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => head,
+                _ => sym,
+            };
+            // drop `{{closure}}` / `{closure#0}` segments: the enclosing fn names the frame
+            let named: Vec<&str> = sym.split("::").filter(|seg| !seg.starts_with('{')).collect();
+            frames.push((named.join("::"), None));
+        }
+    }
+    let ours = |s: &str| s.starts_with("canvas_") && !s.starts_with("canvas_jobs::worker::JobError::") && !s.starts_with("canvas_jobs::worker::ruby_backtrace");
+    let keep: Vec<_> = if frames.iter().any(|(s, _)| ours(s)) {
+        frames.iter().filter(|(s, _)| ours(s)).collect()
+    } else {
+        frames.iter().collect()
+    };
+    let mut out: Vec<String> = vec![];
+    for (sym, loc) in keep {
+        let line = match loc {
+            Some(loc) => format!("{loc}:in '{sym}'"),
+            None => format!("{}:0:in '{sym}'", sym.split("::").next().unwrap_or("rust")),
+        };
+        // async state machines repeat a frame per poll
+        if out.last() != Some(&line) {
+            out.push(line);
+        }
+    }
+    out.join("\n")
 }
 
 impl From<sqlx::Error> for JobError {
     fn from(e: sqlx::Error) -> JobError {
-        JobError::new(format!("database: {e}"))
+        JobError::raised("ActiveRecord::StatementInvalid", format!("database: {e}"))
     }
 }
 
@@ -399,7 +469,13 @@ async fn perform_on_counted(
             .await
     } else {
         match (&job, &call, expired) {
-            (_, _, true) => Err(JobError::new(format!("job expired at {:?}", row.expires_at))),
+            (_, _, true) => Err(JobError::raised(
+                "Delayed::Backend::JobExpired",
+                format!(
+                    "job expired at {}",
+                    row.expires_at.map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string()).unwrap_or_default()
+                ),
+            )),
             (_, Some(Ok(call)), false) => call.perform_with_progress(env).await.map(|()| 1),
             (_, Some(Err(e)), false) => Err(JobError::new(e.message.clone())),
             (_, None, false) if batch => crate::registry::batch::perform(env, &row).await,
@@ -418,8 +494,20 @@ async fn perform_on_counted(
             return Ok((Outcome::Completed, c));
         }
         Err(error) => {
-            tracing::error!(job = row.id, tag = row.tag.as_deref().unwrap_or(""), "job failed: {}", error.message);
-            row.last_error = Some(error.message.clone());
+            tracing::error!(
+                job = row.id,
+                tag = row.tag.as_deref().unwrap_or(""),
+                "Failed with {} [{}] ({} attempts)",
+                error.class,
+                error.message,
+                row.attempts
+            );
+            {
+                // `before(:error)`: `(job.current_shard || Shard.default).activate { Canvas::Errors.capture }`
+                let report_pool = shard_override.as_ref().unwrap_or(env.pool);
+                crate::error_report::job_failed(report_pool, &row, &error, env.now()).await;
+            }
+            row.last_error = Some(error.last_error());
             row.attempts += 1;
             let now = env.now();
             let expired = row.expires_at.is_some_and(|t| now >= t);
@@ -442,14 +530,15 @@ async fn perform_on_counted(
                             if let Some(id) = call.progress_id() {
                                 let pid_shard = canvas_core::id::GlobalId(id).shard();
                                 let local_pid = if pid_shard == 0 { id } else { canvas_core::id::GlobalId(id).local() };
+                                let message = progress_failure_message(&shard_env, &row, &error).await;
                                 if pid_shard > 0 {
                                     let mut scope = canvas_db::shards::WriteScope::for_shard(&shard_env.login_pool(), pid_shard).await?;
-                                    crate::progress::set_message(&mut scope.tx, local_pid, "Unexpected error, ID: unknown", shard_env.now()).await?;
+                                    crate::progress::set_message(&mut scope.tx, local_pid, &message, shard_env.now()).await?;
                                     crate::progress::fire(&mut scope.tx, local_pid, crate::progress::Event::Fail, shard_env.now()).await?;
                                     scope.tx.commit().await?;
                                 } else {
                                     let mut conn = shard_env.pool.acquire().await?;
-                                    crate::progress::set_message(&mut conn, local_pid, "Unexpected error, ID: unknown", shard_env.now()).await?;
+                                    crate::progress::set_message(&mut conn, local_pid, &message, shard_env.now()).await?;
                                     crate::progress::fire(&mut conn, local_pid, crate::progress::Event::Fail, shard_env.now()).await?;
                                 }
                             }
@@ -462,8 +551,9 @@ async fn perform_on_counted(
                 job.on_permanent_failure(env, &error).await?;
             } else if let Some(Ok(call)) = &call {
                 if let Some(id) = call.progress_id() {
+                    let message = progress_failure_message(env, &row, &error).await;
                     let mut conn = env.pool.acquire().await?;
-                    crate::progress::set_message(&mut conn, id, "Unexpected error, ID: unknown", env.now()).await?;
+                    crate::progress::set_message(&mut conn, id, &message, env.now()).await?;
                     crate::progress::fire(&mut conn, id, crate::progress::Event::Fail, env.now()).await?;
                 }
                 call.on_permanent_failure(env, &error).await?;
@@ -477,6 +567,25 @@ async fn perform_on_counted(
     };
     #[allow(unreachable_code)]
     Ok((Outcome::Completed, count))
+}
+
+/// `Progress::Work#on_permanent_failure`: `Canvas::Errors.capture_exception(
+/// "Progress::Work", error)` with the running job's context, then the
+/// progress message names the report's global id.
+async fn progress_failure_message(env: &Env<'_>, row: &JobRow, error: &JobError) -> String {
+    let fields = crate::error_report::job_fields(row, Some("Progress::Work"), false);
+    let id = match crate::error_report::log_exception(env.pool, "Progress::Work", error, fields, env.now()).await {
+        Ok(Some(id)) => match env.current_shard_id().await {
+            Ok(shard) => Some(canvas_db::shards::global_id(shard, id)),
+            Err(_) => None,
+        },
+        Ok(None) => None,
+        Err(e) => {
+            tracing::error!(job = row.id, "Failed creating ErrorReport: {e}");
+            None
+        }
+    };
+    format!("Unexpected error, ID: {}", id.map_or_else(|| "unknown".to_string(), |id| id.to_string()))
 }
 
 /// `Delayed::Testing.drain` for Rust's queue: claim and run one job at a
@@ -692,5 +801,37 @@ pub async fn run(env: &Env<'_>, name: &str) {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod backtrace_tests {
+    use super::*;
+
+    #[test]
+    fn rust_frames_become_ruby_backtrace_lines() {
+        let rust = "   0: std::backtrace::Backtrace::force_capture
+   1: canvas_jobs::worker::JobError::raised::h0123456789abcdef
+   2: canvas_web::job_handlers::live::Kinesis::send::{{closure}}::{{closure}}
+             at ./crates/web/src/job_handlers/live.rs:216:14
+   3: canvas_web::job_handlers::live::Kinesis::send::{{closure}}
+             at ./crates/web/src/job_handlers/live.rs:216:14
+   4: canvas_jobs::worker::perform_on_counted::{{closure}}::h00112233aabbccdd
+   5: tokio::runtime::task::raw::poll";
+        assert_eq!(
+            ruby_backtrace(rust),
+            "./crates/web/src/job_handlers/live.rs:216:in 'canvas_web::job_handlers::live::Kinesis::send'\n\
+             canvas_jobs:0:in 'canvas_jobs::worker::perform_on_counted'"
+        );
+    }
+
+    #[test]
+    fn last_error_is_the_message_then_the_backtrace() {
+        let e = JobError::raised("ArgumentError", "bad arg");
+        assert_eq!(e.class, "ArgumentError");
+        let last = e.last_error();
+        assert_eq!(last.lines().next(), Some("bad arg"));
+        assert!(last.lines().skip(1).all(|l| l.contains(":in '")), "{last}");
+        assert_eq!(JobError::not_found("x").class, "Delayed::Backend::RecordNotFound");
     }
 }

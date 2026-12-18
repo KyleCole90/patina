@@ -26,6 +26,7 @@ pub fn try_app() -> Option<&'static crate::AppState> {
 
 pub fn register(state: crate::AppState) {
     APP.get_or_init(|| state);
+    canvas_jobs::error_report::register_unknown_email(canvas_web_core::api::error_report::unknown_email);
     macro_rules! area {
         ($area:ident) => {
             WebHandlers {
