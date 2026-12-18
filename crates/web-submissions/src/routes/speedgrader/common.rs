@@ -255,13 +255,13 @@ pub(crate) fn provisional_grade_json(
     let sg_url = if can_see_names {
         format!(
             "{origin}/courses/{}/gradebook/speed_grader?assignment_id={}&student_id={}",
-            a.context_id, a.id, sub.user_id
+            a.context_id, canvas_core::id::GlobalId(a.id).to_param(), sub.user_id
         )
     } else {
         let anon = sub.anonymous_id.as_deref().unwrap_or("");
         format!(
             "{origin}/courses/{}/gradebook/speed_grader?anonymous_id={anon}&assignment_id={}",
-            a.context_id, a.id
+            a.context_id, canvas_core::id::GlobalId(a.id).to_param()
         )
     };
     obj.insert("speedgrader_url".into(), json!(sg_url));

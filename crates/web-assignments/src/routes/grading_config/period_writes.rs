@@ -419,7 +419,7 @@ pub async fn sets_create(call: &Call, ctx: &Context) -> Outcome {
     let shard_id = ruby::shard_id_from_default(shard);
     let now = call.ctx.clock.now_naive();
     let mut rec = Recomputes::new(call).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_write(pool).await?;
     let g = rows::insert_group(&mut *tx, account.id, title.as_deref(), weighted, display_totals, now).await?;
     if !term_ids.is_empty() {
         rows::set_group_terms(&mut *tx, g.id, &[], &term_ids, now).await?;
@@ -473,7 +473,7 @@ pub async fn sets_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
             let group_strand_id = format!("GradingPeriodGroup:{}", global_id(shard, g.id));
             let now = call.ctx.clock.now_naive();
             let mut rec = Recomputes::new(call).await?;
-            let mut tx = pool.begin().await?;
+            let mut tx = canvas_db::shards::begin_write(pool).await?;
             rows::set_group_terms(&mut *tx, g.id, &removed, &added, now).await?;
             for &tid in &added {
                 let term_strand_id = format!("EnrollmentTerm:{}", global_id(shard, tid));
@@ -525,7 +525,7 @@ pub async fn sets_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
     let now = call.ctx.clock.now_naive();
     let mut rec = Recomputes::new(call).await?;
     // only the term changes run `SubmissionLifecycleManager`
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_write(pool).await?;
     rows::set_group_terms(&mut *tx, g.id, &removed, &added, now).await?;
     rows::update_group(&mut *tx, g.id, title.as_deref(), weighted, display_totals, now).await?;
     for &tid in &added {
@@ -578,7 +578,7 @@ pub async fn sets_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
         // `delay_if_production` runs the cleanup inline: the periods, the
         // terms' links, then each term's recompute
         rec.after_commit = true;
-        let mut tx = pool.begin().await?;
+        let mut tx = canvas_db::shards::begin_write(pool).await?;
         rows::soft_delete_group(&mut *tx, g.id, now).await?;
         let strand = format!("GradingPeriodGroup:{}", global_id(shard, g.id));
         for &tid in &term_ids {
@@ -589,7 +589,7 @@ pub async fn sets_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
         return Ok(no_content());
     }
     let needs_recompute = rows::group_has_scores(pool, g.id).await? || rows::terms_have_active_courses(pool, &term_ids).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_write(pool).await?;
     if needs_recompute {
         rows::soft_delete_group_only(&mut *tx, g.id, now).await?;
         let (job, opts) = ruby::grading_period_group_cleanup_and_recompute(
@@ -772,7 +772,7 @@ pub async fn period_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome 
         || end_date != p.end_date
         || Some(close_date) != p.close_date
         || weight != p.weight;
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_write(pool).await?;
     let updated = if changed {
         rows::update_period(&mut *tx, p.id, title.as_deref(), start_date, end_date, close_date, weight, now).await?
     } else {
@@ -813,7 +813,7 @@ pub async fn period_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome
     let executing_user_id = call.ctx.login.as_ref().map(|l| l.user.id);
     let now = call.ctx.clock.now_naive();
     let mut rec = Recomputes::new(call).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_write(pool).await?;
     rows::soft_delete_period(&mut *tx, p.id, now).await?;
     rows::soft_delete_period_scores(&mut *tx, p.id).await?;
     if let Some(cid) = g.course_id {
@@ -903,7 +903,7 @@ pub async fn course_batch_update(call: &Call, ctx: &Context) -> Outcome {
     let rec = Recomputes::new(call).await?;
     let now = call.ctx.clock.now_naive();
     let shard = canvas_db::default_shard_id(pool).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, course.id).await?;
     rows::insert_course_group(&mut *tx, course.id, now).await?;
     // `recache_grading_period`: the new group's course
     let executing_user_id = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -1138,7 +1138,7 @@ async fn save_batch(call: &Call, g: &Group, rights: &super::periods::GroupRights
     let group_strand_id = format!("GradingPeriodGroup:{}", global_id(shard, g.id));
     let executing_user_id = call.ctx.login.as_ref().map(|l| l.user.id);
     let mut rec = Recomputes::new(call).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_write(pool).await?;
     let mut saved = Vec::with_capacity(entries.len());
     for e in entries {
         // `period_errors` found every one of these present

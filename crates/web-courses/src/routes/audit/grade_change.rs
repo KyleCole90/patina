@@ -48,7 +48,7 @@ pub async fn for_course(call: Call, raw_course_id: String, lang: Option<String>)
         course_id: Some(course.id),
         ..Default::default()
     };
-    let path = format!("/api/v1/audit/grade_change/courses/{}", course.id);
+    let path = format!("/api/v1/audit/grade_change/courses/{}", canvas_core::id::GlobalId(course.id).to_param());
     render_events(&call, &filter, &path, Some(&course), false).await
 }
 
@@ -645,7 +645,7 @@ async fn render_events(
         }
     }
     let user_ids: Vec<i64> = user_id_set.into_iter().collect();
-    let existing_users = audit_rows::existing_user_ids(pool, &user_ids).await?;
+    let existing_users = audit_rows::heap_ordered_ids(pool, "users", &user_ids).await?;
 
     let req_ids: Vec<String> = paired
         .iter()
@@ -705,6 +705,8 @@ async fn render_events(
             assignments: assignment_ids.clone(),
             users: existing_users.clone(),
             viewer: me,
+            // `assignment_json` renders it for a grader
+            include_needs_grading: true,
             ..AssignmentNeed::default()
         };
         let mut arows = AssignmentRows::load_with_courses(
@@ -714,9 +716,9 @@ async fn render_events(
         // `assignment_json`'s `api_user_content(description, ...)`
         crate::user_content::prerender_assignments(call, &mut arows, me).await;
 
-        let existing_assignments: Vec<i64> = assignment_ids
-            .iter()
-            .copied()
+        let existing_assignments: Vec<i64> = audit_rows::heap_ordered_ids(pool, "assignments", &assignment_ids)
+            .await?
+            .into_iter()
             .filter(|id| arows.assignments.contains_key(id))
             .collect();
 

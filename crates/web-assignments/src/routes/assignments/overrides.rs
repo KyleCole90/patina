@@ -421,23 +421,28 @@ async fn index_action(call: Call, raw_course: String, raw_asg: String, lang: Opt
         })
         .await??;
 
-    // `AssignmentOverrideApplicator.preload_student_ids_for_adhoc_overrides` plucks
-    // `user_id` directly from the override's shard, returning IDs relative to `override.shard`.
     for item in &mut body {
-        if let Some(obj) = item.as_object_mut() {
-            if let (Some(ov_id), Some(Value::Array(sids))) =
-                (obj.get("id").and_then(Value::as_i64), obj.get_mut("student_ids"))
-            {
-                for sid in sids.iter_mut() {
-                    if let Some(uid) = sid.as_i64() {
-                        *sid = Value::from(canvas_db::shards::relative_id_for_parent(pool, uid, ov_id).await?);
-                    }
+        preloaded_ids_on_override_shard(pool, item).await?;
+    }
+
+    Ok(call.json(Value::Array(body)))
+}
+
+/// `AssignmentOverrideApplicator.preload_student_ids_for_adhoc_overrides` plucks
+/// `user_id` directly from the override's shard, returning IDs relative to `override.shard`.
+async fn preloaded_ids_on_override_shard(pool: &canvas_db::PgPool, item: &mut Value) -> Result<(), canvas_db::Error> {
+    if let Some(obj) = item.as_object_mut() {
+        if let (Some(ov_id), Some(Value::Array(sids))) =
+            (obj.get("id").and_then(Value::as_i64), obj.get_mut("student_ids"))
+        {
+            for sid in sids.iter_mut() {
+                if let Some(uid) = sid.as_i64() {
+                    *sid = Value::from(canvas_db::shards::relative_id_for_parent(pool, uid, ov_id).await?);
                 }
             }
         }
     }
-
-    Ok(call.json(Value::Array(body)))
+    Ok(())
 }
 
 async fn show_action(
@@ -510,7 +515,10 @@ async fn show_action(
         .await??;
 
     match found {
-        Some(v) => Ok(call.json(v)),
+        Some(mut v) => {
+            preloaded_ids_on_override_shard(pool, &mut v).await?;
+            Ok(call.json(v))
+        }
         None => Ok(call.error(ApiError::NotFound)),
     }
 }
@@ -604,7 +612,11 @@ async fn group_alias_action(
     let Some(oid) = ov_id else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let loc = format!("{}/api/v1/courses/{course_id}/assignments/{asg_id}/overrides/{oid}", call.origin);
+    let loc = format!(
+        "{}/api/v1/courses/{course_id}/assignments/{asg_id}/overrides/{}",
+        call.origin,
+        canvas_core::id::GlobalId(oid).to_param()
+    );
     Ok(crate::redirect::found(&loc))
 }
 
@@ -697,7 +709,11 @@ async fn section_alias_action(
     let Some(oid) = ov_id else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let loc = format!("{}/api/v1/courses/{course_id}/assignments/{asg_id}/overrides/{oid}", call.origin);
+    let loc = format!(
+        "{}/api/v1/courses/{course_id}/assignments/{asg_id}/overrides/{}",
+        call.origin,
+        canvas_core::id::GlobalId(oid).to_param()
+    );
     Ok(crate::redirect::found(&loc))
 }
 
@@ -819,6 +835,10 @@ async fn batch_retrieve_action(call: Call, raw_course: String, lang: Option<Stri
             Ok::<Vec<Value>, ProjectionError>(out)
         })
         .await??;
+    let mut body = body;
+    for item in &mut body {
+        preloaded_ids_on_override_shard(pool, item).await?;
+    }
 
     Ok(call.json(Value::Array(body)))
 }
@@ -1465,6 +1485,7 @@ async fn update_action(
             obj.insert("student_ids".into(), json!(pre));
         }
     }
+    preloaded_ids_on_override_shard(pool, &mut body).await.map_err(Fallback::after_write)?;
     Ok(call.json(body))
 }
 
@@ -1544,9 +1565,10 @@ async fn destroy_action(
     if !can_edit {
         return Ok(unauthorized(&call));
     }
-    let Some(body) = rendered_before else {
+    let Some(mut body) = rendered_before else {
         return Ok(call.error(ApiError::NotFound));
     };
+    preloaded_ids_on_override_shard(pool, &mut body).await?;
 
     let relock_mods = super::relock::plan(&call, asg_id).await?;
     let has_subs = store::assignment_has_any_submissions(pool, asg_id).await?;

@@ -195,7 +195,7 @@ pub async fn course_active_assignments(
     pool: &PgPool,
     course_id: i64,
 ) -> Result<Vec<CourseAssignmentRef>, sqlx::Error> {
-    sqlx::query_as(
+    let mut rows: Vec<CourseAssignmentRef> = sqlx::query_as(
         "SELECT a.id, a.assignment_group_id, g.position AS group_position, a.position,
                 a.due_at, a.title, a.workflow_state, a.submission_types, a.hide_in_gradebook,
                 a.post_to_sis, a.has_sub_assignments, a.settings::text AS settings
@@ -208,7 +208,29 @@ pub async fn course_active_assignments(
     )
     .bind(course_id)
     .fetch_all(pool)
-    .await
+    .await?;
+    let gid = canvas_core::id::GlobalId(course_id);
+    if gid.shard() != 0 && !rows.is_empty() {
+        // Rails joins the group on the course's shard by the stored id; a
+        // group id stored in login-relative form (from a cross-shard
+        // `move_assignments_to`) matches no group there.
+        let mut tx = crate::shards::read_on(pool, Some(gid.shard())).await?;
+        let raw: Vec<(i64, Option<i32>)> = sqlx::query_as(
+            "SELECT a.id, g.position FROM assignments a
+             LEFT JOIN assignment_groups g ON g.id = a.assignment_group_id
+             WHERE a.context_id = $1 AND a.context_type = 'Course'",
+        )
+        .bind(gid.local())
+        .fetch_all(&mut *tx)
+        .await?;
+        let raw: std::collections::HashMap<i64, Option<i32>> = raw.into_iter().collect();
+        for r in &mut rows {
+            if let Some(pos) = raw.get(&canvas_core::id::GlobalId(r.id).local()) {
+                r.group_position = *pos;
+            }
+        }
+    }
+    Ok(rows)
 }
 
 #[derive(Clone, Debug, FromRow)]

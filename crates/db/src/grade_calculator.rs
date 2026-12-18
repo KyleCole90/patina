@@ -1952,26 +1952,30 @@ async fn save_scores_in_tx(
                 .execute(&mut *tx)
                 .await?;
 
-            if ignore_muted {
-                for (eid, gid, details) in ag_meta {
-                    sqlx::query(
-                        "INSERT INTO score_metadata (score_id, calculation_details, created_at, updated_at)
-                         SELECT s.id, CAST($3 AS json), $4, $4
-                         FROM scores s
-                         WHERE s.enrollment_id = $1 AND s.assignment_group_id = $2
-                         ON CONFLICT (score_id) DO UPDATE SET
-                           calculation_details = excluded.calculation_details,
-                           updated_at = excluded.updated_at
-                         WHERE score_metadata.calculation_details #>> '{current,dropped}' IS DISTINCT FROM excluded.calculation_details #>> '{current,dropped}'
-                            OR score_metadata.calculation_details #>> '{final,dropped}' IS DISTINCT FROM excluded.calculation_details #>> '{final,dropped}'",
-                    )
-                    .bind(eid)
-                    .bind(gid)
-                    .bind(&details)
-                    .bind(shared.now)
-                    .execute(&mut *tx)
-                    .await?;
-                }
+            if ignore_muted && !ag_meta.is_empty() {
+                // one statement in score id order, as Rails writes them, so
+                // new rows take their ids in the same order
+                let (eids, rest): (Vec<i64>, Vec<(i64, String)>) =
+                    ag_meta.into_iter().map(|(e, g, d)| (e, (g, d))).unzip();
+                let (gids, details): (Vec<i64>, Vec<String>) = rest.into_iter().unzip();
+                sqlx::query(
+                    "INSERT INTO score_metadata (score_id, calculation_details, created_at, updated_at)
+                     SELECT s.id, CAST(v.details AS json), $4, $4
+                     FROM unnest($1::bigint[], $2::bigint[], $3::text[]) AS v(enrollment_id, assignment_group_id, details)
+                     JOIN scores s ON s.enrollment_id = v.enrollment_id AND s.assignment_group_id = v.assignment_group_id
+                     ORDER BY s.id
+                     ON CONFLICT (score_id) DO UPDATE SET
+                       calculation_details = excluded.calculation_details,
+                       updated_at = excluded.updated_at
+                     WHERE score_metadata.calculation_details #>> '{current,dropped}' IS DISTINCT FROM excluded.calculation_details #>> '{current,dropped}'
+                        OR score_metadata.calculation_details #>> '{final,dropped}' IS DISTINCT FROM excluded.calculation_details #>> '{final,dropped}'",
+                )
+                .bind(&eids)
+                .bind(&gids)
+                .bind(&details)
+                .bind(shared.now)
+                .execute(&mut *tx)
+                .await?;
             }
         }
     }

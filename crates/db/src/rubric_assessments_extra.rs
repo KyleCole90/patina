@@ -458,26 +458,30 @@ pub async fn upsert_assessment_request_stream_item(
         .fetch_one(&mut *scope.tx)
         .await?
     };
-    // StreamItem.generate replaces the recipient's instance on every send.
+    let item_id = scope.returned(item_id)?;
+    scope.tx.commit().await?;
+    // StreamItem.generate replaces the recipient's instance on every send,
+    // on the recipient's shard, then touches the recipient.
+    let mut user_scope = crate::shards::WriteScope::for_parent(pool, assessor_id).await?;
+    let local_item = user_scope.stored(item_id)?;
+    let local_user = user_scope.stored(assessor_id)?;
     sqlx::query("DELETE FROM stream_item_instances WHERE stream_item_id = $1 AND user_id = $2")
-        .bind(item_id)
-        .bind(scope.stored(assessor_id)?)
-        .execute(&mut *scope.tx)
+        .bind(local_item)
+        .bind(local_user)
+        .execute(&mut *user_scope.tx)
         .await?;
     sqlx::query(
         "INSERT INTO stream_item_instances (stream_item_id, user_id, hidden, workflow_state, context_type, context_id)
          VALUES ($1, $2, FALSE, NULL, $3, $4)",
     )
-    .bind(item_id)
-    .bind(scope.stored(assessor_id)?)
+    .bind(local_item)
+    .bind(local_user)
     .bind(ctx_type)
-    .bind(scope.stored_opt(course_id)?)
-    .execute(&mut *scope.tx)
+    .bind(user_scope.stored_opt(course_id)?)
+    .execute(&mut *user_scope.tx)
     .await?;
-    scope.tx.commit().await?;
-    let mut user_scope = crate::shards::WriteScope::for_parent(pool, assessor_id).await?;
     sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
-        .bind(user_scope.stored(assessor_id)?)
+        .bind(local_user)
         .bind(now)
         .execute(&mut *user_scope.tx)
         .await?;
@@ -498,6 +502,75 @@ pub struct RemindSubmissionInfo {
     pub course_short_name: Option<String>,
     pub course_workflow_state: String,
     pub course_root_account_id: i64,
+}
+
+/// What `Submission#assign_assessor` read or assigned on a request it found
+/// before `send_reminder!` saves it.
+pub const ASSIGN_EXISTING_LEAD: [&str; 4] = ["asset_id", "user_id", "updated_at", "workflow_state"];
+
+/// `AssessmentRequest`'s `on_create_send_to_streams` / `on_update_send_to_streams
+/// { assessor }`, inline outside production. `Submission#assign_assessor`
+/// creates the request and saves it again on the reviewer's association, so
+/// a new request sends to the stream twice.
+pub async fn send_assessment_request_to_stream(
+    pool: &PgPool,
+    ar: &crate::submissions_rows::AssessmentRequestRow,
+    info: &RemindSubmissionInfo,
+    created: bool,
+    leading: &[&str],
+    zone: &str,
+    to_local: impl Fn(NaiveDateTime) -> NaiveDateTime,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    use crate::assignment_versions as av;
+    use canvas_core::yaml::Value as Y;
+    let ystr = |s: Option<&str>| s.map_or(Y::Nil, |s| Y::Str(s.to_string()));
+    let users = crate::speedgrader_rows::users_by_ids(pool, &[ar.user_id]).await?;
+    let user = users.first();
+    let mut attrs: Vec<(String, Y)> = vec![
+        ("id".into(), Y::Int(ar.id)),
+        ("rubric_assessment_id".into(), ar.rubric_assessment_id.map_or(Y::Nil, Y::Int)),
+        ("user_id".into(), Y::Int(ar.user_id)),
+        ("asset_id".into(), Y::Int(ar.asset_id)),
+        ("asset_type".into(), Y::Str(ar.asset_type.clone())),
+        ("assessor_asset_id".into(), Y::Int(ar.assessor_asset_id)),
+        ("assessor_asset_type".into(), Y::Str(ar.assessor_asset_type.clone())),
+        ("workflow_state".into(), Y::Str(ar.workflow_state.clone())),
+        ("created_at".into(), ar.created_at.map_or(Y::Nil, av::yaml_time)),
+        ("updated_at".into(), ar.updated_at.map_or(Y::Nil, av::yaml_time)),
+        ("uuid".into(), ystr(ar.uuid.as_deref())),
+        ("rubric_association_id".into(), ar.rubric_association_id.map_or(Y::Nil, Y::Int)),
+        ("assessor_id".into(), Y::Int(ar.assessor_id)),
+        ("peer_review_sub_assignment_id".into(), ar.peer_review_sub_assignment_id.map_or(Y::Nil, Y::Int)),
+        ("context_short_name".into(), ystr(info.course_short_name.as_deref())),
+        ("type".into(), Y::Str("AssessmentRequest".into())),
+        ("user_short_name".into(), ystr(user.and_then(|u| u.short_name.as_deref().or(u.name.as_deref())))),
+    ];
+    // ActiveRecord dumps the attributes a caller already read or assigned first
+    for (i, name) in leading.iter().enumerate() {
+        if let Some(j) = attrs.iter().position(|(k, _)| k == name) {
+            let entry = attrs.remove(j);
+            attrs.insert(i, entry);
+        }
+    }
+    // the item's data holds ids as stored on the course's shard
+    let target = canvas_core::id::GlobalId(info.course_id).shard();
+    if target != 0 {
+        let login = crate::shards::default_shard_id(pool).await?;
+        for (k, v) in attrs.iter_mut() {
+            if let Y::Int(n) = v
+                && (k == "id" || k.ends_with("_id"))
+            {
+                *n = crate::shards::relative_to(*n, login, target)?;
+            }
+        }
+    }
+    let data = av::stream_item_yaml(attrs, zone, to_local);
+    // a new request generates twice: the create, then the reviewer's save
+    if created {
+        upsert_assessment_request_stream_item(pool, ar.id, Some(info.course_id), ar.assessor_id, &data, now).await?;
+    }
+    upsert_assessment_request_stream_item(pool, ar.id, Some(info.course_id), ar.assessor_id, &data, now).await
 }
 
 pub async fn remind_submission_info(

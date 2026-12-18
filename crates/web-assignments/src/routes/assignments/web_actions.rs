@@ -76,7 +76,8 @@ pub async fn delete_peer_review_method_override(
             ct.starts_with("application/x-www-form-urlencoded")
                 || ct.starts_with("multipart/form-data")
         });
-    api::serve_json(app, req, move |call| async move {
+    let xhr = crate::page::error_pages::is_xhr(req.headers());
+    let result = api::serve_json(app, req, move |call| async move {
         let method = if is_form {
             call.params
                 .get("_method")
@@ -87,10 +88,12 @@ pub async fn delete_peer_review_method_override(
         };
         match method.as_deref() {
             Some("delete") => delete_peer_review_action(call, course, asg, id, wants_json, lang).await,
+            None | Some("post") => remind_peer_review_action(call, course, asg, id, wants_json, lang).await,
             _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
-    .await
+    .await;
+    crate::routes::auth::login_redirect::cache_buster_after_action(xhr, result)
 }
 
 pub async fn assign_peer_reviews(
@@ -298,7 +301,7 @@ async fn mute(call: &Call, course_id: i64, asg_id: i64) -> Outcome {
     store::set_assignment_muted(pool, asg_id, true, now).await?;
     let post = av::load_attrs(pool, asg_id).await.map_err(crate::api::Fallback::after_write)?;
     if !post.same_except_updated_at(&pre) {
-        let mut tx = pool.begin().await?;
+        let mut tx = canvas_db::shards::begin_translated(pool, asg_id).await?;
         av::insert_version(&mut tx, asg_id, &post.version_yaml(&["context_id", "muted", "context_type", "title", "points_possible", "workflow_state"]), now).await?;
         tx.commit().await?;
     }
@@ -360,7 +363,7 @@ async fn unmute(call: &Call, course_id: i64, asg_id: i64, grades_published: bool
     store::set_assignment_muted(pool, asg_id, false, now).await?;
     let post = av::load_attrs(pool, asg_id).await.map_err(crate::api::Fallback::after_write)?;
     if !post.same_except_updated_at(&pre) {
-        let mut tx = pool.begin().await?;
+        let mut tx = canvas_db::shards::begin_translated(pool, asg_id).await?;
         av::insert_version(&mut tx, asg_id, &post.version_yaml(&["context_id", "muted", "context_type", "title", "points_possible", "workflow_state"]), now).await?;
         tx.commit().await?;
     }
@@ -495,6 +498,86 @@ async fn delete_peer_review_action(
             .await
             .map_err(Fallback::after_write)?;
     }
+    let mut row = ar_row_as_json(&raw).map_err(Fallback::after_write)?;
+    row.remove("uuid");
+    Ok(call.enc.render(StatusCode::OK, json!({ "assessment_request": row })))
+}
+
+/// `assignments#remind_peer_review`: `send_reminder!` saves the request,
+/// which re-sends it to the assessor's stream and broadcasts the reminder.
+async fn remind_peer_review_action(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    raw_id: String,
+    wants_json: bool,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if call.ctx.login.is_none() {
+        return Err(Fallback::LOGIN_REQUIRED);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(a) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
+    let need = AssignmentNeed {
+        course: Some(course.id),
+        assignments: vec![asg_id],
+        viewer: me,
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let can_grade = perm
+        .ask(|p| p.grants(&p.facts.coursework.assignments[&asg_id], me.map(UserId), "grade"))
+        .await?;
+    if !can_grade {
+        return Ok(unauthorized(&call));
+    }
+
+    let req_id = parse_id(strip_json(&raw_id), "assessment_request_id")?;
+    let peer_reviews = || format!("{}/courses/{}/assignments/{asg_id}/peer_reviews", call.origin, course.id);
+    let Some(ar) = store::find_assessment_request_for_assignment(pool, asg_id, req_id).await? else {
+        if !store::assessment_request_exists(pool, req_id).await? {
+            return Err(Fallback::nil_method("asset"));
+        }
+        if wants_json {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": { "base": "Reminder failed" } }),
+            )));
+        }
+        return Ok(crate::redirect::found(&peer_reviews()));
+    };
+    let raw = store::assessment_request_row_json(pool, ar.id)
+        .await?
+        .ok_or(Fallback::NOT_FOUND)?;
+    let raw: Value = serde_json::from_str(&raw).map_err(Fallback::after_write)?;
+    let field = |k: &str| raw.get(k).and_then(Value::as_i64).ok_or(Fallback::NOT_FOUND);
+    let (reviewee_sub, reviewee, reviewer_sub) = (field("asset_id")?, field("user_id")?, field("assessor_asset_id")?);
+
+    let review = super::peer_assign::Review::prepare(&call, &a, ar.assessor_id).await?.reminding();
+    let request_id = review
+        .save(&call, reviewer_sub, reviewee_sub, reviewee, now)
+        .await
+        .map_err(Fallback::after_write)?;
+    if !wants_json {
+        return Ok(crate::redirect::found(&peer_reviews()));
+    }
+    let raw = store::assessment_request_row_json(pool, request_id)
+        .await?
+        .ok_or(Fallback::AFTER_WRITE)?;
     let mut row = ar_row_as_json(&raw).map_err(Fallback::after_write)?;
     row.remove("uuid");
     Ok(call.enc.render(StatusCode::OK, json!({ "assessment_request": row })))

@@ -598,6 +598,17 @@ impl WriteScope {
         relative_to(id, self.login, self.active)
     }
 
+    /// An asset string (`course_<id>`) as Switchman stores it on this shard.
+    pub fn stored_code(&self, code: &str) -> String {
+        match code.rsplit_once('_') {
+            Some((kind, id)) => match id.parse::<i64>() {
+                Ok(id) => self.stored(id).map_or_else(|_| code.to_owned(), |id| format!("{kind}_{id}")),
+                Err(_) => code.to_owned(),
+            },
+            None => code.to_owned(),
+        }
+    }
+
     pub fn stored_opt(&self, id: Option<i64>) -> Result<Option<i64>, sqlx::Error> {
         id.map(|v| self.stored(v)).transpose()
     }
@@ -675,6 +686,65 @@ pub fn relative_to(id: i64, source: i64, target: i64) -> Result<i64, sqlx::Error
         .and_then(|base| base.checked_add(id.abs()))
         .map(|value| value * id.signum())
         .ok_or_else(|| sqlx::Error::Protocol("Switchman ID out of range".into()))
+}
+
+/// The value Switchman stores for login-relative `id` in a row on the shard
+/// that holds login-relative `home`. Rails sorts shard-local queries by it.
+pub fn stored_key(id: i64, login: i64, home: i64) -> i64 {
+    let shard = match GlobalId(home).shard() {
+        0 => login,
+        s => s,
+    };
+    relative_to(id, login, shard).unwrap_or(id)
+}
+
+/// Rewrite integer `id:` and `*_id:` values in Ruby YAML stored on the
+/// shard holding login-relative `home` to login-relative ids, as Switchman
+/// reads a version's attributes back under the login shard. Keys in
+/// `keep_raw` stay as stored.
+pub fn yaml_ids_from_home(yaml: &str, login: i64, home: i64, keep_raw: &[&str]) -> String {
+    let shard = GlobalId(home).shard();
+    if shard == 0 || shard == login {
+        return yaml.to_owned();
+    }
+    let mut out = String::with_capacity(yaml.len());
+    for line in yaml.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        if let Some((key_part, val_part)) = body.split_once(": ") {
+            let key = key_part.trim_start().trim_start_matches("- ");
+            if (key == "id" || key.ends_with("_id")) && !keep_raw.contains(&key) {
+                if let Ok(raw) = val_part.trim().parse::<i64>() {
+                    if let Ok(id) = relative_to(raw, shard, login) {
+                        out.push_str(key_part);
+                        out.push_str(": ");
+                        out.push_str(&id.to_string());
+                        out.push_str(&line[body.len()..]);
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// SQL for [`stored_key`] of login-relative column `col`, so `ORDER BY`
+/// on a row set from `home`'s shard matches Rails' shard-local order.
+pub fn stored_key_sql(col: &str, login: i64, home: i64) -> String {
+    let shard = match GlobalId(home).shard() {
+        0 => login,
+        s => s,
+    };
+    if shard == login {
+        return col.to_string();
+    }
+    let n = IDS_PER_SHARD;
+    format!(
+        "(CASE WHEN {col} / {n} = {shard} THEN {col} % {n} \
+         WHEN {col} / {n} = 0 THEN {base} + {col} ELSE {col} END)",
+        base = login * n
+    )
 }
 
 /// Convert an active-shard-relative ID to its global Switchman ID without

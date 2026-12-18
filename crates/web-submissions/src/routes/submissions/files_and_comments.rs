@@ -337,7 +337,8 @@ async fn bulk_update_action(
         if let Some(ref aid_raw) = raw_asg {
             let aid_clean = super::strip_json_suffix(aid_raw).to_string();
             let inner = param_to_ruby_indifferent(&Param::Hash(grade_data_param.clone()));
-            let wrapped = RubyValue::HashWithIndifferentAccess(vec![(
+            // `{ params[:assignment_id] => grade_data }`: a plain Hash
+            let wrapped = RubyValue::Hash(vec![(
                 RubyValue::Str(aid_clean.clone()),
                 inner,
             )]);
@@ -406,7 +407,7 @@ async fn bulk_update_action(
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = shard_id_from_default(default_shard);
 
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_write(pool).await?;
     let prog = progress::create(
         &mut tx,
         "submissions_update",
@@ -427,7 +428,8 @@ async fn bulk_update_action(
     let mut opts = progress_job_options(shard_id);
     opts.strand = Strand::N(
         "submissions_bulk_update".into(),
-        Some(ctx.course.id.to_string()),
+        // `context.global_id`
+        Some(canvas_db::shards::global_id(default_shard, ctx.course.id).to_string()),
     );
 
     progress_process_job(
@@ -516,10 +518,11 @@ async fn enqueue_delayed_notification(
         shard_id,
         ..RubyOptions::default()
     };
-    let mut conn = pool.acquire().await?;
+    let mut conn = canvas_db::shards::begin_write(pool).await?;
     ruby_jobs::enqueue(&mut conn, &job, &opts, now)
         .await
         .map_err(Fallback::after_write)?;
+    conn.commit().await?;
     Ok(())
 }
 
@@ -1528,6 +1531,7 @@ async fn comment_api_destroy_action(
         comment.submission_id,
         comment.hidden.unwrap_or(false),
         comment.provisional_grade_id,
+        call.ctx.clock.now_naive(),
     )
     .await?;
 

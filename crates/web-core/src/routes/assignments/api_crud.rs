@@ -3840,9 +3840,10 @@ pub async fn update_action_as(
         store::touch_assessment_requests_for_assignment(pool, asg_id, now).await?;
     }
 
+    let mut override_saves = vec![];
     if let Some(ref plan) = ov_plan {
         // `assignment_version` is set once the assignment's own version is known
-        super::overrides::apply_sync_assignment_overrides(
+        override_saves = super::overrides::apply_sync_assignment_overrides(
             pool,
             course.root_account_id,
             asg_id,
@@ -3886,6 +3887,7 @@ pub async fn update_action_as(
         asg_id,
         &pre_attrs,
         &pre_override_stamps,
+        &override_saves,
         (!zone.is_utc()).then_some(&zone),
         &precise,
         match (api_update, ap.contains_key("due_at"), ap.contains_key("assignment_overrides")) {
@@ -3908,6 +3910,8 @@ pub async fn update_action_as(
     )
     .await
     .map_err(crate::api::Fallback::after_write)?;
+    // the save's `touch_context`, even when only its overrides changed
+    store::touch_course(pool, course.id, now).await.map_err(Fallback::after_write)?;
 
     // `update_submissions_and_grades_if_details_changed`: graded submissions get
     // their grades recomputed (`delay_if_production.update_student_submissions`)
@@ -4448,7 +4452,8 @@ pub async fn write_update_versions_in(
     caller: UpdateCaller<'_>,
     asg_id: i64,
     pre: &av::AssignmentAttrs,
-    pre_overrides: &[(i64, Option<chrono::NaiveDateTime>)],
+    pre_overrides: &[(i64, av::OverrideStamp)],
+    override_saves: &[super::overrides::OverrideSave],
     zone: Option<&crate::routes::calendar::tz::CalTz>,
     precise: &[(&str, canvas_core::yaml::Value)],
     rest_lead: RestLead,
@@ -4588,6 +4593,9 @@ pub async fn write_update_versions_in(
         let mut attrs = av::load_override_attrs(pool, id)
             .await
             .map_err(crate::api::Fallback::after_write)?;
+        for (k, v) in override_saves.iter().filter(|s| s.id == id).flat_map(|s| &s.precise) {
+            attrs.set(k, v.clone());
+        }
         if let Some(z) = zone {
             attrs.in_zone(&z.iana, |t| z.utc_to_local(t));
         }

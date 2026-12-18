@@ -6,7 +6,7 @@
 //! - `moderation_set#{index,create}`
 //! - `rubric_assessments#create`
 
-use chrono::{Datelike, NaiveDateTime};
+use chrono::NaiveDateTime;
 use sqlx::{FromRow, PgPool};
 
 // ============================================================================
@@ -296,21 +296,6 @@ pub async fn assignment_by_id(
         .bind(assignment_id)
         .fetch_optional(pool)
         .await
-}
-
-pub async fn mark_assignment_grades_published(
-    pool: &PgPool,
-    assignment_id: i64,
-    now: NaiveDateTime,
-) -> Result<(), sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
-    sqlx::query("UPDATE assignments SET grades_published_at = $1, updated_at = $1 WHERE id = $2")
-        .bind(now)
-        .bind(scope.stored(assignment_id)?)
-        .execute(&mut *scope.tx)
-        .await?;
-    scope.tx.commit().await?;
-    Ok(())
 }
 
 // ============================================================================
@@ -761,6 +746,33 @@ pub async fn select_provisional_grade(
         &payload,
         now,
     )
+    .await?;
+    scope.tx.commit().await
+}
+
+/// `create_moderation_event` on the assignment's shard.
+pub async fn create_moderation_event_on(
+    pool: &PgPool,
+    assignment_id: i64,
+    submission_id: Option<i64>,
+    user_id: i64,
+    event_type: &str,
+    payload_json: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
+    sqlx::query(
+        "INSERT INTO anonymous_or_moderation_events
+            (assignment_id, submission_id, user_id, event_type, payload, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $6)",
+    )
+    .bind(scope.stored(assignment_id)?)
+    .bind(scope.stored_opt(submission_id)?)
+    .bind(scope.stored(user_id)?)
+    .bind(event_type)
+    .bind(payload_json)
+    .bind(now)
+    .execute(&mut *scope.tx)
     .await?;
     scope.tx.commit().await
 }
@@ -2826,44 +2838,6 @@ pub async fn has_complex_grade_side_effects(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn apply_provisional_grade_to_submission(
-    pool: &PgPool,
-    sub_id: i64,
-    grade: Option<&str>,
-    score: Option<f64>,
-    graded_anonymously: Option<bool>,
-    scorer_id: i64,
-    workflow_state: &str,
-    now: NaiveDateTime,
-) -> Result<(), sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, sub_id).await?;
-    sqlx::query(
-        "UPDATE submissions
-         SET grade = $2,
-             score = $3,
-             published_grade = $2,
-             published_score = $3,
-             graded_anonymously = $4,
-             grader_id = $5,
-             graded_at = $6,
-             grade_matches_current_submission = TRUE,
-             workflow_state = $7,
-             updated_at = $6
-         WHERE id = $1",
-    )
-    .bind(scope.stored(sub_id)?)
-    .bind(grade)
-    .bind(score)
-    .bind(graded_anonymously)
-    .bind(scope.stored(scorer_id)?)
-    .bind(now)
-    .bind(workflow_state)
-    .execute(&mut *scope.tx)
-    .await?;
-    scope.tx.commit().await?;
-    Ok(())
-}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_rubric_grade_to_submission(
@@ -2908,48 +2882,7 @@ pub async fn apply_rubric_grade_to_submission(
     Ok(())
 }
 
-pub async fn insert_submission_version(
-    pool: &PgPool,
-    sub_id: i64,
-    yaml_body: &str,
-    now: NaiveDateTime,
-) -> Result<i32, sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, sub_id).await?;
-    let __res = {
-    sqlx::query_scalar::<_, i32>(
-        &format!(
-        "INSERT INTO {table} (versionable_id, versionable_type, number, yaml, created_at)
-         VALUES ($1, 'Submission',
-                 COALESCE((SELECT MAX(number) FROM versions
-                           WHERE versionable_id = $1 AND versionable_type = 'Submission'), 0) + 1,
-                 $2, $3)
-         RETURNING number",
-        table = crate::assignment_versions::versions_table(sub_id),
-    ),
-    )
-    .bind(scope.stored(sub_id)?)
-    .bind(yaml_body)
-    .bind(now)
-    .fetch_one(&mut *scope.tx)
-    .await
 
-    }?;
-    scope.tx.commit().await?;
-    Ok(__res)
-}
-
-pub async fn max_submission_version_number(
-    pool: &PgPool,
-    sub_id: i64,
-) -> Result<i32, sqlx::Error> {
-    sqlx::query_scalar::<_, i32>(
-        "SELECT COALESCE(MAX(number), 0)::int FROM versions
-         WHERE versionable_id = $1 AND versionable_type = 'Submission'",
-    )
-    .bind(sub_id)
-    .fetch_one(pool)
-    .await
-}
 
 pub async fn publish_provisional_comments(
     pool: &PgPool,
@@ -3083,69 +3016,6 @@ pub struct PublishedRubricAssessment {
     pub hide_points: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn insert_grade_change_record(
-    pool: &PgPool,
-    uuid: &str,
-    account_id: i64,
-    root_account_id: i64,
-    assignment_id: i64,
-    course_id: i64,
-    student_id: i64,
-    submission_id: i64,
-    version_number: i32,
-    grader_id: Option<i64>,
-    graded_anonymously: bool,
-    grade_before: Option<&str>,
-    grade_after: Option<&str>,
-    score_before: Option<f64>,
-    score_after: Option<f64>,
-    excused_before: bool,
-    excused_after: bool,
-    points_possible: Option<f64>,
-    grading_period_id: Option<i64>,
-    now: NaiveDateTime,
-) -> Result<(), sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
-    sqlx::query(
-        "INSERT INTO auditor_grade_change_records (
-             uuid, account_id, root_account_id, assignment_id, context_id, context_type,
-             event_type, excused_after, excused_before, grade_after, grade_before,
-             graded_anonymously, grader_id, points_possible_after, points_possible_before,
-             request_id, score_after, score_before, student_id, submission_id,
-             submission_version_number, created_at, grading_period_id
-         ) VALUES (
-             $1, $2, $3, $4, $5, 'Course',
-             'grade_change', $6, $7, $8, $9,
-             $10, $11, $12, $12,
-             'MISSING', $13, $14, $15, $16,
-             $17, $18, $19
-         )",
-    )
-    .bind(uuid)
-    .bind(scope.stored(account_id)?)
-    .bind(scope.stored(root_account_id)?)
-    .bind(scope.stored(assignment_id)?)
-    .bind(scope.stored(course_id)?)
-    .bind(excused_after)
-    .bind(excused_before)
-    .bind(grade_after)
-    .bind(grade_before)
-    .bind(graded_anonymously)
-    .bind(scope.stored_opt(grader_id)?)
-    .bind(points_possible)
-    .bind(score_after)
-    .bind(score_before)
-    .bind(scope.stored(student_id)?)
-    .bind(scope.stored(submission_id)?)
-    .bind(version_number)
-    .bind(now)
-    .bind(scope.stored_opt(grading_period_id)?)
-    .execute(&mut *scope.tx)
-    .await?;
-    scope.tx.commit().await?;
-    Ok(())
-}
 
 // ============================================================================
 // Submissions#show & Submissions::Downloads#show helpers
@@ -3665,33 +3535,6 @@ pub async fn update_rubric_association_summary_data(
         .execute(&mut *scope.tx)
         .await?;
     scope.tx.commit().await?;
-    Ok(())
-}
-
-/// Ensure the monthly `auditor_grade_change_records_<year>_<month>` partition
-/// exists (`CanvasPartman::PartitionManager#create_partition`), matching Rails'
-/// `LIKE public.auditor_grade_change_records INCLUDING ALL` + `CHECK` + `INHERITS`.
-pub async fn ensure_grade_change_partition(
-    pool: &PgPool,
-    now: NaiveDateTime,
-) -> Result<(), sqlx::Error> {
-    let table = crate::auditors::partition("auditor_grade_change_records", now);
-    let mut tx = crate::shards::begin_write(pool).await?;
-    if crate::auditors::partition_exists(&mut tx, &table).await? {
-        return Ok(());
-    }
-    let y = now.year();
-    let m = now.month();
-    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-    let ddl = format!(
-        "CREATE TABLE IF NOT EXISTS {table} (
-            LIKE auditor_grade_change_records INCLUDING ALL,
-            CHECK (created_at >= TIMESTAMP '{y:04}-{m:02}-01 00:00:00'
-                   AND created_at < TIMESTAMP '{ny:04}-{nm:02}-01 00:00:00')
-        ) INHERITS (auditor_grade_change_records)"
-    );
-    sqlx::query(&ddl).execute(&mut *tx).await?;
-    tx.commit().await?;
     Ok(())
 }
 

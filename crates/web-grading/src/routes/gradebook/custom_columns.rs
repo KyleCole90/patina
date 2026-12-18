@@ -91,7 +91,7 @@ async fn handle_index(call: Call, raw_course_id: String) -> Outcome {
     let body = Value::Array(page.slice(&cols).iter().map(custom_column_json).collect());
     let base = format!(
         "{}/api/v1/courses/{}/custom_gradebook_columns",
-        call.origin, course.id
+        call.origin, canvas_core::id::GlobalId(course.id).to_param()
     );
     Ok(api::with_link(
         call.json(body),
@@ -434,7 +434,7 @@ async fn handle_data_index(call: Call, raw_course_id: String, raw_id: String) ->
     let body = Value::Array(page.slice(&data).iter().map(custom_datum_json).collect());
     let base = format!(
         "{}/api/v1/courses/{}/custom_gradebook_columns/{}/data",
-        call.origin, course.id, col.id
+        call.origin, canvas_core::id::GlobalId(course.id).to_param(), canvas_core::id::GlobalId(col.id).to_param()
     );
     Ok(api::with_link(
         call.json(body),
@@ -522,9 +522,12 @@ async fn handle_data_update(
         _ => None,
     };
 
+    // `find_or_initialize_by(user_id: user.id)` on another shard's column
+    // keeps the login-relative integer untranslated
+    let untranslated = canvas_core::id::GlobalId(course.id).shard() != 0;
     let content_non_empty = content.as_deref().filter(|c| !c.trim().is_empty());
     let Some(content_str) = content_non_empty else {
-        db::delete_custom_column_datum(pool, col.id, target_uid).await?;
+        db::delete_custom_column_datum(pool, col.id, target_uid, untranslated).await?;
         return Ok(call.json(json!({
             "user_id": target_uid,
             "content": content,
@@ -540,6 +543,7 @@ async fn handle_data_update(
         pool,
         col.id,
         target_uid,
+        untranslated,
         &content_str,
         course.root_account_id,
         call.ctx.clock.now_naive(),
@@ -678,7 +682,7 @@ async fn handle_data_bulk_update(call: Call, raw_course_id: String, raw: crate::
     let now = call.ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = ruby::shard_id_from_default(default_shard);
-    let mut conn = pool.acquire().await?;
+    let mut conn = canvas_db::shards::begin_write(pool).await?;
     let progress = db::create_progress(
         &mut conn,
         course.id,
@@ -693,7 +697,8 @@ async fn handle_data_bulk_update(call: Call, raw_course_id: String, raw: crate::
         parsed
             .into_iter()
             .map(|e| {
-                RubyValue::Hash(vec![
+                // `params.permit(...).to_h[:column_data]` entries are indifferent hashes
+                RubyValue::HashWithIndifferentAccess(vec![
                     (RubyValue::Str("user_id".into()), RubyValue::Str(e.user_id_raw)),
                     (RubyValue::Str("column_id".into()), RubyValue::Str(e.column_id_raw)),
                     (RubyValue::Str("content".into()), RubyValue::Str(e.content)),
@@ -721,9 +726,13 @@ async fn handle_data_bulk_update(call: Call, raw_course_id: String, raw: crate::
         method: pm,
     };
     let opts = ruby::progress_job_options(shard_id);
-    ruby::enqueue(&mut conn, &job, &opts, now)
+    let enqueued = ruby::enqueue(&mut conn, &job, &opts, now)
         .await
         .map_err(Fallback::after_write)?;
+    if let Some(job_id) = enqueued.id() {
+        db::set_progress_delayed_job_id(&mut conn, progress.id, &job_id.to_string(), now).await?;
+    }
 
+    conn.commit().await?;
     Ok(call.json(progress_json(&progress, &call.origin)?))
 }

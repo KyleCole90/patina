@@ -140,7 +140,7 @@ pub async fn update_overrides(app: &AppState, env: &Env<'_>, call: &Call) -> Res
                 if score.override_score != value {
                     scores::set_override_score(pool, score.id, value, now).await?;
                     if !seen.contains(&uid) {
-                        let mut tx = pool.begin().await?;
+                        let mut tx = canvas_db::shards::begin_translated(pool, score.id).await?;
                         let table =
                             canvas_db::auditors::ensure_grade_change_partition(&mut tx, now)
                                 .await?;

@@ -226,7 +226,7 @@ pub async fn submission_versions_for_submissions(
     if submission_ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as(
+    let mut rows: Vec<SubmissionVersionRow> = sqlx::query_as(
         "SELECT id, versionable_id, number, yaml, created_at
          FROM versions
          WHERE versionable_type = 'Submission'
@@ -235,7 +235,17 @@ pub async fn submission_versions_for_submissions(
     )
     .bind(submission_ids)
     .fetch_all(pool)
-    .await
+    .await?;
+    if rows.iter().any(|r| canvas_core::id::GlobalId(r.versionable_id).shard() != 0) {
+        let login = crate::default_shard_id(pool).await?;
+        for r in &mut rows {
+            if let Some(y) = r.yaml.as_mut() {
+                // the history json shows the model's own `id` and `user_id` raw
+                *y = crate::shards::yaml_ids_from_home(y, login, r.versionable_id, &["id", "user_id"]);
+            }
+        }
+    }
+    Ok(rows)
 }
 
 pub async fn quiz_submission_max_versions(
@@ -793,19 +803,20 @@ pub async fn submissions_for_students(
     workflow_state: Option<&str>,
     submitted_since: Option<NaiveDateTime>,
     graded_since: Option<NaiveDateTime>,
+    // `(by graded_at, descending)`; None: grouped mode's unordered scope (heap order)
     order: Option<(bool, bool)>,
 ) -> Result<Vec<FlatSubmissionRef>, sqlx::Error> {
     if assignment_ids.is_empty() || user_ids.is_empty() {
         return Ok(vec![]);
     }
-    // `(order_by_graded_at, descending)`; None is the grouped scope's
-    // unordered `Submission.active.where(...)`: heap order
+    let login = crate::default_shard_id(pool).await?;
+    let id = crate::shards::stored_key_sql("id", login, course_id);
     let order = match order {
-        Some((true, true)) => "ORDER BY graded_at DESC NULLS LAST, id ASC",
-        Some((true, false)) => "ORDER BY graded_at ASC, id ASC",
-        Some((false, true)) => "ORDER BY id DESC NULLS LAST",
-        Some((false, false)) => "ORDER BY id ASC",
-        None => "",
+        Some((true, true)) => format!("ORDER BY graded_at DESC NULLS LAST, {id} ASC"),
+        Some((true, false)) => format!("ORDER BY graded_at ASC, {id} ASC"),
+        Some((false, true)) => format!("ORDER BY {id} DESC NULLS LAST"),
+        Some((false, false)) => format!("ORDER BY {id} ASC"),
+        None => String::new(),
     };
     let sql = format!(
         "SELECT id, assignment_id, user_id, graded_at
@@ -842,6 +853,7 @@ pub async fn gradeable_student_submissions(
     if student_ids.is_empty() {
         return Ok(vec![]);
     }
+    let login = crate::default_shard_id(pool).await?;
     let sql = if sort_by_name && can_view_student_names {
         let dir = if descending { "DESC" } else { "ASC" };
         format!(
@@ -870,7 +882,7 @@ pub async fn gradeable_student_submissions(
            AND user_id = ANY($2)
            AND workflow_state <> 'deleted'
          ORDER BY user_id ASC, id ASC"
-            .to_string()
+            .replace("user_id ASC", &format!("{} ASC", crate::shards::stored_key_sql("user_id", login, assignment_id)))
     };
     sqlx::query_as(&sql)
         .bind(assignment_id)
@@ -1141,7 +1153,9 @@ pub async fn participate_submission(
     participate_submission_counted(
         pool, submission_id, course_id, user_id, root_account_id, content_item, workflow_state, content_posted, None, now,
     )
-    .await
+    .await?;
+    // `change_item_read_state`: the stream item follows the new read state
+    crate::submission_callbacks::sync_stream_read_state(pool, submission_id).await
 }
 
 /// [`participate_submission`] with the unread count a new count row starts
@@ -1199,7 +1213,7 @@ pub async fn participate_submission_counted(
             )
             .bind(workflow_state)
             .bind(now)
-            .bind(found.id)
+            .bind(scope.stored(found.id)?)
             .execute(&mut *scope.tx)
             .await?; scope.tx.commit().await?; __r };
             changed = true;
@@ -1265,7 +1279,7 @@ async fn update_participation_count(
             )
             .bind(next)
             .bind(now)
-            .bind(id)
+            .bind(scope.stored(id)?)
             .execute(&mut *scope.tx)
             .await?; scope.tx.commit().await?; __r };
         }
@@ -1453,6 +1467,7 @@ pub async fn delete_submission_comment(
     submission_id: Option<i64>,
     hidden: bool,
     provisional_grade_id: Option<i64>,
+    now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query("DELETE FROM viewed_submission_comments WHERE submission_comment_id = $1")
@@ -1463,25 +1478,29 @@ pub async fn delete_submission_comment(
         .bind(scope.stored(id)?)
         .execute(&mut *scope.tx)
         .await?;
-    if !hidden && provisional_grade_id.is_none() {
-        if let Some(sub_id) = submission_id {
-            sqlx::query(
-                "UPDATE submissions
-                 SET submission_comments_count = (
-                   SELECT COUNT(*)::int FROM submission_comments
-                   WHERE submission_id = $1
-                     AND draft = FALSE
-                     AND hidden = FALSE
-                     AND provisional_grade_id IS NULL
-                 )
-                 WHERE id = $1",
-            )
-            .bind(sub_id)
-            .execute(&mut *scope.tx)
-            .await?;
-        }
-    }
     scope.tx.commit().await?;
+    let Some(sub_id) = submission_id else { return Ok(()) };
+    // after_destroy `clear_stream_items` regenerates from the submission
+    // before after_commit `update_submission` recounts its comments
+    crate::submission_callbacks::regenerate_stream_item(pool, sub_id, now).await?;
+    if !hidden && provisional_grade_id.is_none() {
+        let mut scope = crate::shards::WriteScope::for_parent(pool, sub_id).await?;
+        sqlx::query(
+            "UPDATE submissions
+             SET submission_comments_count = (
+               SELECT COUNT(*)::int FROM submission_comments
+               WHERE submission_id = $1
+                 AND draft = FALSE
+                 AND hidden = FALSE
+                 AND provisional_grade_id IS NULL
+             )
+             WHERE id = $1",
+        )
+        .bind(scope.stored(sub_id)?)
+        .execute(&mut *scope.tx)
+        .await?;
+        scope.tx.commit().await?;
+    }
     Ok(())
 }
 
@@ -1522,6 +1541,18 @@ pub async fn delete_assessment_request(pool: &PgPool, id: i64) -> Result<(), sql
     .execute(&mut *scope.tx)
     .await?;
     sqlx::query("DELETE FROM assessment_requests WHERE id = $1")
+        .bind(scope.stored(id)?)
+        .execute(&mut *scope.tx)
+        .await?;
+    // `send_to_streams`' destroy: the item and its instances on its own shard
+    sqlx::query(
+        "DELETE FROM stream_item_instances WHERE stream_item_id IN ( \
+           SELECT id FROM stream_items WHERE asset_type = 'AssessmentRequest' AND asset_id = $1)",
+    )
+    .bind(scope.stored(id)?)
+    .execute(&mut *scope.tx)
+    .await?;
+    sqlx::query("DELETE FROM stream_items WHERE asset_type = 'AssessmentRequest' AND asset_id = $1")
         .bind(scope.stored(id)?)
         .execute(&mut *scope.tx)
         .await?;

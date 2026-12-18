@@ -179,7 +179,7 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     let vary = crate::page::should_apply_vary(&path, req.headers());
     let user_request_param = req.uri().query().is_some_and(|q| q.split('&').any(|p| p.split('=').next() == Some("user_request")));
 
-    let (mut res, accessed, aua_error) = canvas_db::asset_access::scope(next.run(req), |_| true).await;
+    let (mut res, accessed, aua_error) = canvas_db::asset_access::scope(canvas_db::submission_callbacks::scope_request(next.run(req)), |_| true).await;
     if let Some(e) = aua_error {
         tracing::error!(error = ?e, "asset user access");
     }

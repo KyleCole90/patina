@@ -390,6 +390,11 @@ async fn for_students_action(
 
     let mut assignment_ids =
         sdb::published_course_assignment_ids(pool, ctx.course.id, filter_asg, post_to_sis).await?;
+    // `AbstractAssignment.where(context: @context)` without ids runs on the
+    // request's shard: no assignments there for a course on another shard.
+    if filter_asg.is_none() && canvas_core::id::GlobalId(ctx.course.id).shard() != 0 {
+        assignment_ids.clear();
+    }
     // `GradingPeriod.active.find(grading_period_id).assignments(@context, assignment_scope)`
     if let Some(gp) = call.params.get("grading_period_id").filter(|g| !g.is_empty()) {
         let gp_id = parse_local_id(gp)?;
@@ -1611,13 +1616,13 @@ async fn gradeable_students_action(
                     let sg_url = if can_see_names {
                         format!(
                             "{origin}/courses/{}/gradebook/speed_grader?assignment_id={}&student_id={uid}",
-                            sga.context_id, sga.id
+                            sga.context_id, canvas_core::id::GlobalId(sga.id).to_param()
                         )
                     } else {
                         let a_str = anon.as_deref().unwrap_or("");
                         format!(
                             "{origin}/courses/{}/gradebook/speed_grader?anonymous_id={a_str}&assignment_id={}",
-                            sga.context_id, sga.id
+                            sga.context_id, canvas_core::id::GlobalId(sga.id).to_param()
                         )
                     };
 
@@ -1714,7 +1719,7 @@ async fn gradeable_students_action(
 
     let base_url = format!(
         "{}/api/v1/courses/{}/assignments/{}/gradeable_students",
-        call.origin, ctx.course.id, asg.id
+        call.origin, canvas_core::id::GlobalId(ctx.course.id).to_param(), canvas_core::id::GlobalId(asg.id).to_param()
     );
     let link = page.link_header(&base_url, &call.params);
     Ok(api::with_link(call.json(Value::Array(out)), &link))
@@ -1771,6 +1776,9 @@ async fn multiple_gradeable_students_action(
     } else {
         sdb::published_course_assignment_ids(pool, ctx.course.id, Some(&req_asg_ids), false).await?
     };
+    // `AssignmentVisibilityService.assignments_visible_to_students` queries the
+    // request's shard: nothing is visible there for a course on another shard.
+    let asg_ids = if canvas_core::id::GlobalId(ctx.course.id).shard() != 0 { vec![] } else { asg_ids };
 
     let all_enrolls = sdb::course_enrollments(pool, ctx.course.id).await?;
     let vis = visible_student_enrollments(
@@ -1848,7 +1856,7 @@ async fn multiple_gradeable_students_action(
 
     let base_url = format!(
         "{}/api/v1/courses/{}/assignments/gradeable_students",
-        call.origin, ctx.course.id
+        call.origin, canvas_core::id::GlobalId(ctx.course.id).to_param()
     );
     let link = page.link_header(&base_url, &call.params);
     Ok(api::with_link(call.json(Value::Array(out)), &link))

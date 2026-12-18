@@ -645,20 +645,28 @@ pub async fn max_version_number(pool: &PgPool, versionable_type: &str, id: i64) 
     .await
 }
 
-/// `(id, updated_at)` of an assignment's overrides, to tell which a save touched.
-pub async fn override_stamps(pool: &PgPool, assignment_id: i64) -> Result<Vec<(i64, Option<NaiveDateTime>)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, updated_at FROM assignment_overrides WHERE assignment_id = $1 ORDER BY id")
-        .bind(assignment_id)
-        .fetch_all(pool)
-        .await
+/// An override's `updated_at` and `workflow_state`: a destroy in the same
+/// clock tick as the create still changes the stamp.
+pub type OverrideStamp = (Option<NaiveDateTime>, String);
+
+/// `(id, stamp)` of an assignment's overrides, to tell which a save touched.
+pub async fn override_stamps(pool: &PgPool, assignment_id: i64) -> Result<Vec<(i64, OverrideStamp)>, sqlx::Error> {
+    stamps_where(pool, "assignment_id", assignment_id).await
 }
 
 /// [`override_stamps`] for a discussion topic's own (ungraded) overrides.
-pub async fn topic_override_stamps(pool: &PgPool, topic_id: i64) -> Result<Vec<(i64, Option<NaiveDateTime>)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, updated_at FROM assignment_overrides WHERE discussion_topic_id = $1 ORDER BY id")
-        .bind(topic_id)
-        .fetch_all(pool)
-        .await
+pub async fn topic_override_stamps(pool: &PgPool, topic_id: i64) -> Result<Vec<(i64, OverrideStamp)>, sqlx::Error> {
+    stamps_where(pool, "discussion_topic_id", topic_id).await
+}
+
+async fn stamps_where(pool: &PgPool, column: &str, id: i64) -> Result<Vec<(i64, OverrideStamp)>, sqlx::Error> {
+    let rows: Vec<(i64, Option<NaiveDateTime>, String)> = sqlx::query_as(&format!(
+        "SELECT id, updated_at, workflow_state FROM assignment_overrides WHERE {column} = $1 ORDER BY id"
+    ))
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(id, at, state)| (id, (at, state))).collect())
 }
 
 /// The changed setting comes first, then what Assignment's
@@ -725,6 +733,31 @@ async fn touch_setting_group(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// `@assignment.update_attribute(:grades_published_at, Time.now.utc)`:
+/// skips validations, so only `context_id`, read loading it, leads the version.
+pub async fn publish_grades(
+    pool: &PgPool,
+    assignment_id: i64,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;
+    let local = scope.stored(assignment_id)?;
+    sqlx::query("UPDATE assignments SET grades_published_at = $2, updated_at = $2 WHERE id = $1")
+        .bind(local)
+        .bind(now)
+        .execute(&mut *scope.tx)
+        .await?;
+    let attrs = load_row_attrs(&mut scope.tx, "assignments", local).await.map_err(|e| match e {
+        VersionError::Db(e) => e,
+        VersionError::Unsupported(r) => sqlx::Error::Protocol(r.into()),
+    })?;
+    insert_version(&mut scope.tx, local, &attrs.version_yaml(&["context_id"]), now).await?;
+    touch_setting_group(&mut scope.tx, local, now).await?;
+    scope.tx.commit().await?;
+    crate::assignments_store::touch_course(pool, course_id, now).await
 }
 
 pub async fn save_rubric_self_assessment(

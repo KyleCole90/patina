@@ -273,7 +273,7 @@ async fn update_columns(env: &Env<'_>, course: i64, data: &[R]) -> Result<(), Jo
             _ => return Err(JobError::new("Invalid custom column content")),
         };
         if content.trim().is_empty() {
-            canvas_db::gradebook_rows::delete_custom_column_datum(pool, column, user).await?;
+            canvas_db::gradebook_rows::delete_custom_column_datum(pool, column, user, false).await?;
             continue;
         }
         if content.chars().count() > 255 {
@@ -307,6 +307,7 @@ async fn update_columns(env: &Env<'_>, course: i64, data: &[R]) -> Result<(), Jo
                 pool,
                 column,
                 user,
+                false,
                 content,
                 root,
                 env.now(),

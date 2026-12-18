@@ -216,6 +216,32 @@ async fn generate(
     Ok(())
 }
 
+/// `StreamItem.delete_all_for(submission, comment)`: a destroyed comment
+/// regenerates its submission's item from a freshly loaded record.
+pub async fn regenerate_stream_item(pool: &PgPool, submission_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let existing: Option<(i64, Option<String>)> =
+        sqlx::query_as("SELECT id, data FROM stream_items WHERE asset_type = 'Submission' AND asset_id = $1")
+            .bind(submission_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some((item_id, old)) = existing else { return Ok(()) };
+    let Some(sub) = crate::submissions_grading::load_submission_by_id(pool, submission_id).await? else {
+        return Ok(());
+    };
+    let (data, _) = stream_data(pool, &sub, &[], sub.course_id).await?;
+    if old.as_deref() == Some(data.as_str()) {
+        return Ok(());
+    }
+    let mut scope = crate::shards::WriteScope::for_parent(pool, sub.course_id).await?;
+    sqlx::query("UPDATE stream_items SET data = $2, updated_at = $3 WHERE id = $1")
+        .bind(scope.stored(item_id)?)
+        .bind(&data)
+        .bind(now)
+        .execute(&mut *scope.tx)
+        .await?;
+    scope.tx.commit().await
+}
+
 /// `StreamItem#generate_data` for a `Submission`.
 pub async fn stream_data(pool: &PgPool, sub: &SubmissionFullRow, leading: &[&str], course_id: i64) -> Result<(String, bool), sqlx::Error> {
     #[derive(sqlx::FromRow)]
@@ -290,22 +316,42 @@ pub async fn stream_data(pool: &PgPool, sub: &SubmissionFullRow, leading: &[&str
 }
 
 /// `change_item_read_state`'s tail: `StreamItem.update_read_state_for_asset(self,
-/// read_state(user), user.id)` after `ContentParticipation.participate`.
+/// read_state(user), user.id)` after `ContentParticipation.participate`. The
+/// item lives on the submission's shard, its instance on the user's.
 pub(crate) async fn update_stream_read_state(pool: &PgPool, sub: &SubmissionFullRow) -> Result<(), sqlx::Error> {
     let state = read_state(pool, sub, sub.user_id).await?;
-    { let mut scope = crate::shards::WriteScope::for_parent(pool, sub.id).await?; let __r = sqlx::query(
+    let item = {
+        let mut scope = crate::shards::WriteScope::for_parent(pool, sub.id).await?;
+        let local: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM stream_items WHERE asset_type = 'Submission' AND asset_id = $1 LIMIT 1",
+        )
+        .bind(scope.stored(sub.id)?)
+        .fetch_optional(&mut *scope.tx)
+        .await?;
+        local.map(|id| scope.returned(id)).transpose()?
+    };
+    let Some(item) = item else { return Ok(()) };
+    let mut scope = crate::shards::WriteScope::for_parent(pool, sub.user_id).await?;
+    sqlx::query(
         "UPDATE stream_item_instances SET workflow_state = $3
-         WHERE id = (SELECT sii.id FROM stream_item_instances sii
-                     JOIN stream_items si ON si.id = sii.stream_item_id
-                     WHERE si.asset_type = 'Submission' AND si.asset_id = $1 AND sii.user_id = $2 LIMIT 1)
+         WHERE id = (SELECT id FROM stream_item_instances
+                     WHERE stream_item_id = $1 AND user_id = $2 ORDER BY id LIMIT 1)
            AND workflow_state IS DISTINCT FROM $3",
     )
-    .bind(scope.stored(sub.id)?)
+    .bind(scope.stored(item)?)
     .bind(scope.stored(sub.user_id)?)
     .bind(state)
     .execute(&mut *scope.tx)
-    .await?; scope.tx.commit().await?; __r };
-    Ok(())
+    .await?;
+    scope.tx.commit().await
+}
+
+/// [`update_stream_read_state`] for a submission the caller holds by id.
+pub async fn sync_stream_read_state(pool: &PgPool, submission_id: i64) -> Result<(), sqlx::Error> {
+    match crate::submissions_grading::load_submission_by_id(pool, submission_id).await? {
+        Some(sub) => update_stream_read_state(pool, &sub).await,
+        None => Ok(()),
+    }
 }
 
 /// `Submission#read_state(user)`.
@@ -570,7 +616,25 @@ async fn enqueue(pool: &PgPool, job: Job<'_>, default_shard: i64, now: NaiveDate
     let tag = format!("{}#{}", job.class, job.method);
     let (local_id, shard_id) = record_shard_target(job.id, default_shard);
     let h = handler(job.class, local_id, job.method, job.args, job.permanent_fail_cb);
-    insert_job(pool, &h, &tag, job.priority, job.run_at, job.strand, Some(&job.singleton), job.use_earliest, shard_id, now).await
+    insert_job(pool, &h, &tag, job.priority, job.run_at, job.strand, Some(&job.singleton), job.use_earliest, shard_id, now).await?;
+    let _ = ENQUEUED.try_with(|s| s.borrow_mut().insert(job.singleton));
+    Ok(())
+}
+
+tokio::task_local! {
+    /// Singletons the submission save callbacks enqueued for this request.
+    static ENQUEUED: std::cell::RefCell<std::collections::HashSet<String>>;
+}
+
+/// Serve one request with its own record of enqueued save callbacks.
+pub async fn scope_request<F: std::future::Future>(f: F) -> F::Output {
+    ENQUEUED.scope(Default::default(), f).await
+}
+
+/// Whether this request's `Submission` save already enqueued `singleton`:
+/// Rails saves once, so a handler's own after-save enqueue must not repeat it.
+pub fn enqueued_in_request(singleton: &str) -> bool {
+    ENQUEUED.try_with(|s| s.borrow().contains(singleton)).unwrap_or(false)
 }
 
 /// A `Delayed::PerformableMethod` on a record, as Psych dumps it.

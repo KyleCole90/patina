@@ -350,12 +350,12 @@ pub(super) async fn write_update_versions(
     caller: UpdateCaller<'_>,
     asg_id: i64,
     pre: &av::AssignmentAttrs,
-    pre_overrides: &[(i64, Option<chrono::NaiveDateTime>)],
+    pre_overrides: &[(i64, canvas_db::assignment_versions::OverrideStamp)],
     rest_lead: RestLead,
     virtuals: &[(&str, canvas_core::yaml::Value)],
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
-    write_update_versions_in(pool, caller, asg_id, pre, pre_overrides, None, &[], rest_lead, virtuals, now).await
+    write_update_versions_in(pool, caller, asg_id, pre, pre_overrides, &[], None, &[], rest_lead, virtuals, now).await
 }
 
 pub(super) async fn destroy_action_inner(

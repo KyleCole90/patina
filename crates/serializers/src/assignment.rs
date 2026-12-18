@@ -104,6 +104,9 @@ pub struct AssignmentRows {
     /// submission has `turnitin_data`.
     pub assignments_with_tool_lookups: HashSet<i64>,
     pub overrides: Vec<adb::AssignmentOverride>,
+    /// `include[]=overrides` reads the association; set when `overrides` was
+    /// emptied to model a preload that missed (see `assignments_api#index`).
+    pub association_overrides: Option<Vec<adb::AssignmentOverride>>,
     /// `override_id` -> active student user_ids.
     pub override_students: HashMap<i64, Vec<i64>>,
     pub rubric_associations: HashMap<i64, adb::RubricAssociation>,
@@ -1427,7 +1430,9 @@ impl AssignmentView<'_> {
         if args.include_overrides {
             let active_ovs: Vec<&adb::AssignmentOverride> = self
                 .rows
-                .overrides
+                .association_overrides
+                .as_ref()
+                .unwrap_or(&self.rows.overrides)
                 .iter()
                 .filter(|o| o.assignment_id == Some(a.id) && o.workflow_state == "active")
                 .collect();

@@ -546,7 +546,7 @@ async fn save_csv(
     let stored = store
         .write(id, &name, &bytes)
         .map_err(|e| JobError::new(e.to_string()))?;
-    let mut tx = env.pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_write(env.pool).await?;
     sqlx::query("UPDATE attachments SET workflow_state='processed',content_type='text/csv',filename=$2,
         size=$3,md5=$4,updated_at=$5 WHERE id=$1").bind(id).bind(name).bind(stored.size).bind(stored.md5).bind(now).execute(&mut *tx).await?;
     file_store::enqueue_infer_encoding(&mut tx, id, shard, now)

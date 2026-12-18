@@ -3,7 +3,7 @@
 
 use canvas_db::submissions_grading as sg;
 use canvas_db::submissions_grading::GradeError;
-use serde_json::json;
+use serde_json::{Value, json};
 use crate::api::Fallback;
 
 /// Mirror `Submission` `after_save` delayed jobs (`app/models/submission.rb`):
@@ -46,9 +46,12 @@ pub async fn enqueue_submission_save_jobs(
         shard_id,
         ..RubyOptions::default()
     };
-    enqueue(&mut tx, &clear_job, &clear_opts, now)
-        .await
-        .map_err(Fallback::after_write)?;
+    let clear_singleton = format!("course_clear_cache_{}_admins", to_gid(course_id));
+    if !canvas_db::submission_callbacks::enqueued_in_request(&clear_singleton) {
+        enqueue(&mut tx, &clear_job, &clear_opts, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
 
     let mut seen = std::collections::HashSet::with_capacity(sub_ids.len());
     for &sub_id in sub_ids {
@@ -61,8 +64,12 @@ pub async fn enqueue_submission_save_jobs(
             PerformableMethod::on_record("Submission", local_sub, "context_module_action")
                 .sender(Sender::SelfObject),
         );
+        let mod_singleton = format!("submission_context_module_action_{}", to_gid(sub_id));
+        if canvas_db::submission_callbacks::enqueued_in_request(&mod_singleton) {
+            continue;
+        }
         let mod_opts = RubyOptions {
-            singleton: Some(format!("submission_context_module_action_{}", to_gid(sub_id))),
+            singleton: Some(mod_singleton),
             on_conflict: Some(OnConflict::Patient),
             shard_id,
             ..RubyOptions::default()
@@ -137,6 +144,7 @@ pub async fn ensure_provisional_grade(
         }
     }
 
+    let mut before: Option<sgdb::ProvisionalGradeRow> = None;
     let (pg, created) = if let Some((grade_str, prefer_points_over_scheme)) = grade_input {
         let ga = sg::load_grading_assignment(pool, sga.id)
             .await?
@@ -154,6 +162,7 @@ pub async fn ensure_provisional_grade(
             prefer_points_over_scheme,
         );
         if let Some(ex) = existing {
+            before = Some(ex.clone());
             let updated = sgdb::update_provisional_grade_score(
                 pool,
                 ex.id,
@@ -200,28 +209,38 @@ pub async fn ensure_provisional_grade(
     sgdb::touch_submissions_on_shard(pool, &[sub_id], now).await?;
     sgdb::delete_non_permanent_moderation_ignores(pool, sga.id).await?;
     if sga.moderated_grading || sga.anonymous_grading {
-        let ev = if created {
-            "provisional_grade_created"
-        } else {
-            "provisional_grade_updated"
+        // `create_provisional_grade_created_event` / `..._updated_event`:
+        // the auditable attributes, or their saved changes, plus the id
+        let t = |v: Option<chrono::NaiveDateTime>| v.map(|d| d.and_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        let (ev, payload) = match &before {
+            None => ("provisional_grade_created", json!({
+                "id": pg.id,
+                "score": pg.score,
+                "grade": pg.grade,
+                "graded_at": t(pg.graded_at),
+                "final": pg.r#final,
+                "source_provisional_grade_id": pg.source_provisional_grade_id,
+                "graded_anonymously": pg.graded_anonymously,
+                "scorer_id": pg.scorer_id,
+            })),
+            Some(ex) => {
+                let mut m = serde_json::Map::new();
+                if ex.score != pg.score {
+                    m.insert("score".into(), json!([ex.score, pg.score]));
+                }
+                if ex.grade != pg.grade {
+                    m.insert("grade".into(), json!([ex.grade, pg.grade]));
+                }
+                if ex.graded_at != pg.graded_at {
+                    m.insert("graded_at".into(), json!([t(ex.graded_at), t(pg.graded_at)]));
+                }
+                m.insert("id".into(), json!(pg.id));
+                ("provisional_grade_updated", Value::Object(m))
+            }
         };
-        let payload = json!({
-            "provisional_grade_id": pg.id,
-            "grade": pg.grade,
-            "score": pg.score,
-            "final": pg.r#final,
-        })
-        .to_string();
-        let _ = sgdb::create_moderation_event(
-            pool,
-            sga.id,
-            Some(sub_id),
-            scorer_id,
-            ev,
-            &payload,
-            now,
-        )
-        .await;
+        if created || before.as_ref().is_some_and(|ex| ex.score != pg.score || ex.grade != pg.grade || ex.graded_at != pg.graded_at) {
+            sgdb::create_moderation_event_on(pool, sga.id, Some(sub_id), scorer_id, ev, &payload.to_string(), now).await?;
+        }
     }
     Ok(pg)
 }

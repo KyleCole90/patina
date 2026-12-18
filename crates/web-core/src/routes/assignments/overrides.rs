@@ -269,6 +269,10 @@ pub async fn interpret_override_input(
                     let formatted: Vec<String> = bad.iter().map(|b| format!("\"{b}\"")).collect();
                     errors.push(format!("unknown student ids: [{}]", formatted.join(", ")));
                 }
+                // `api_find_all(context.all_students, ids)` returns the
+                // course shard's rows in their stored-key order.
+                let login = canvas_db::default_shard_id(pool).await?;
+                uniq.sort_by_key(|&id| canvas_db::shards::stored_key(id, login, course_id));
                 student_ids = Some(uniq);
             }
             other => {
@@ -948,6 +952,12 @@ pub async fn prepare_sync_object_overrides_inner(
                     return Ok(Err(json!({ "errors": { "assignment_override_students": [{ "attribute": "assignment_override_students", "message": "already belongs to an assignment override", "type": "taken" }] } })));
                 }
             }
+            // `AssignmentOverride.new` belongs to the login shard, and so do
+            // its new links: `no_enrollment?` looks there for a remote course.
+            if matched.is_none() && canvas_core::id::GlobalId(course_id).shard() != 0 {
+                let msg = "is not in the assignment's course";
+                return Ok(Err(json!({ "errors": { "assignment_override_students": [{ "attribute": "assignment_override_students", "message": msg, "type": msg }] } })));
+            }
         }
 
         match matched {
@@ -1122,9 +1132,9 @@ pub async fn apply_sync_assignment_overrides(
     asg_root_account_id: Option<i64>,
     plan: &PreparedOverrideSync,
     now: NaiveDateTime,
-) -> Result<usize, Fallback> {
+) -> Result<Vec<OverrideSave>, Fallback> {
     if plan.affected_count() == 0 {
-        return Ok(0);
+        return Ok(vec![]);
     }
     let root_acct = asg_root_account_id.or(Some(course_root_account_id));
     let quiz_info = store::find_quiz_for_assignment(pool, asg_id).await?;
@@ -1134,8 +1144,8 @@ pub async fn apply_sync_assignment_overrides(
         quiz_id: quiz_info.map(|(qid, _)| qid),
         quiz_version: quiz_info.map(|(_, qv)| qv),
     };
-    // the caller versions these from `override_stamps`
-    Ok(apply_sync_object_overrides(pool, root_acct, target, plan, now).await?.0)
+    // the caller versions these from `override_stamps`, with their precise times
+    Ok(apply_sync_object_overrides(pool, root_acct, target, plan, now).await?.1)
 }
 
 pub async fn override_attrs(pool: &canvas_db::PgPool, id: i64) -> Result<av::RowAttrs, Fallback> {

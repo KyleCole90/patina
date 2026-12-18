@@ -65,8 +65,7 @@ pub async fn feed(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    let has_json_ext = req.uri().path().ends_with(".json");
-    api::serve(app, req, move |call| handle_feed(call, course_id, has_json_ext)).await
+    api::serve(app, req, move |call| handle_feed(call, course_id)).await
 }
 
 fn parse_day_bounds(
@@ -168,7 +167,7 @@ async fn handle_days(call: Call, raw_course_id: String) -> Outcome {
     let shown = page.slice(&all_subs);
     let base = format!(
         "{}/api/v1/courses/{}/gradebook_history/days",
-        call.origin, course.id
+        call.origin, canvas_core::id::GlobalId(course.id).to_param()
     );
     if shown.is_empty() {
         return Ok(api::with_link(
@@ -264,7 +263,7 @@ async fn handle_day_details(call: Call, raw_course_id: String, raw_date: String)
     let clean_date = strip_json_ext(&raw_date);
     let base = format!(
         "{}/api/v1/courses/{}/gradebook_history/{clean_date}",
-        call.origin, course.id
+        call.origin, canvas_core::id::GlobalId(course.id).to_param()
     );
     if shown.is_empty() {
         return Ok(api::with_link(
@@ -513,7 +512,7 @@ async fn handle_submissions(
     let clean_grader = strip_json_ext(&raw_grader_id);
     let base = format!(
         "{}/api/v1/courses/{}/gradebook_history/{clean_date}/graders/{clean_grader}/assignments/{aid}/submissions",
-        call.origin, course.id
+        call.origin, canvas_core::id::GlobalId(course.id).to_param()
     );
     if shown.is_empty() {
         return Ok(api::with_link(
@@ -598,7 +597,6 @@ fn feed_link_header(
     page: &Page,
     base: &str,
     course_id: i64,
-    has_json_ext: bool,
     params: &crate::api::Params,
 ) -> String {
     let mut extras: Vec<(&str, String)> = Vec::new();
@@ -609,9 +607,8 @@ fn feed_link_header(
         extras.push(("assignment_id", v.to_string()));
     }
     extras.push(("course_id", course_id.to_string()));
-    if has_json_ext {
-        extras.push(("format", "json".to_string()));
-    }
+    // `ApiRouteSet#route` defaults `format` to json, with or without `.json`
+    extras.push(("format", "json".to_string()));
     if let Some(v) = params.get("user_id") {
         extras.push(("user_id", v.to_string()));
     }
@@ -648,7 +645,7 @@ fn feed_link_header(
     links.join(",")
 }
 
-async fn handle_feed(call: Call, raw_course_id: String, has_json_ext: bool) -> Outcome {
+async fn handle_feed(call: Call, raw_course_id: String) -> Outcome {
     let course = match load_course(&call, &raw_course_id).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -698,9 +695,9 @@ async fn handle_feed(call: Call, raw_course_id: String, has_json_ext: bool) -> O
     let shown_ids = page.slice(&version_ids);
     let base = format!(
         "{}/api/v1/courses/{}/gradebook_history/feed",
-        call.origin, course.id
+        call.origin, canvas_core::id::GlobalId(course.id).to_param()
     );
-    let link = feed_link_header(&page, &base, course.id, has_json_ext, &call.params);
+    let link = feed_link_header(&page, &base, course.id, &call.params);
     if shown_ids.is_empty() {
         return Ok(api::with_link(call.json(Value::Array(vec![])), &link));
     }

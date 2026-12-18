@@ -1395,6 +1395,10 @@ async fn api_update_action(
                             return grade_error_to_outcome(&call, e).map_err(Fallback::after_write);
                         }
                         sub.posted_at = Some(now.into());
+                        // the `update!(posted_at:)` save also filled a missing lti_id
+                        if sub.lti_id.is_none() {
+                            sub.lti_id = sg::load_submission_by_id(pool, sub.id).await?.and_then(|s| s.lti_id);
+                        }
                     }
                 }
 
@@ -1441,7 +1445,7 @@ async fn api_update_action(
                         "provisional_grade_id": provisional_grade_id,
                     })
                     .to_string();
-                    let _ = canvas_db::speedgrader_rows::create_moderation_event(
+                    let _ = canvas_db::speedgrader_rows::create_moderation_event_on(
                         pool,
                         asg.id,
                         Some(sub.id),
@@ -1854,13 +1858,13 @@ async fn render_updated_submission_json(
                         let sg_url = if can_see_names {
                             format!(
                                 "{}/courses/{}/gradebook/speed_grader?assignment_id={}&student_id={}",
-                                call.origin, sga.context_id, sga.id, sub.user_id
+                                call.origin, sga.context_id, canvas_core::id::GlobalId(sga.id).to_param(), sub.user_id
                             )
                         } else {
                             let anon = sub.anonymous_id.as_deref().unwrap_or("");
                             format!(
                                 "{}/courses/{}/gradebook/speed_grader?anonymous_id={anon}&assignment_id={}",
-                                call.origin, sga.context_id, sga.id
+                                call.origin, sga.context_id, canvas_core::id::GlobalId(sga.id).to_param()
                             )
                         };
                         pgs.into_iter()
@@ -3187,7 +3191,7 @@ async fn web_comment(
                     "provisional_grade_id": pg.id,
                 })
                 .to_string();
-                let _ = sgdb::create_moderation_event(
+                let _ = sgdb::create_moderation_event_on(
                     pool,
                     asg.id,
                     Some(t_sub_id),

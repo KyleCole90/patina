@@ -424,7 +424,7 @@ async fn select_action(
     };
 
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, assignment.id).await?;
     db::update_selection_grade(&mut *tx, selection.id, pg.id, now).await?;
     let payload = json!({ "id": pg.id, "student_id": selection.student_id }).to_string();
     db::create_moderation_event(
@@ -534,7 +534,7 @@ async fn bulk_select_action(
     let mut changed_submission_ids: Vec<i64> = Vec::new();
     let mut out_items: Vec<Value> = Vec::new();
 
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, assignment.id).await?;
     for student_id in ordered_students {
         let (pg_id, sel, sub) = chosen_by_student[&student_id];
         if sel.selected_provisional_grade_id == Some(pg_id) {
@@ -684,7 +684,6 @@ async fn publish_action(
     let now = call.ctx.clock.now_naive();
 
     if !grades_to_publish.is_empty() {
-        db::ensure_grade_change_partition(pool, now).await?;
         // `track_outcomes` on each published assessment: plan before writing
         let mut outcome_plans: HashMap<i64, PublishedOutcomes> = HashMap::new();
         for (sub, pg) in graded_submissions.iter().zip(grades_to_publish.iter()) {
@@ -730,75 +729,27 @@ async fn publish_action(
 
         // Publish each selected provisional grade (`ProvisionalGrade#publish!(skip_grade_calc: true)`)
         let mut graded_user_ids: Vec<i64> = Vec::with_capacity(graded_submissions.len());
+        let post_manually = db::assignment_post_manually(pool, course.id, assignment.id).await?;
         for (sub, pg) in graded_submissions.iter().zip(grades_to_publish.iter()) {
             graded_user_ids.push(sub.user_id);
-            let previously_graded = sub.grade.is_some() || sub.excused.unwrap_or(false);
-            let wf_state = if (pg.score.is_some() && pg.grade.is_some())
-                || sub.excused.unwrap_or(false)
-            {
-                "graded"
-            } else if pg.score.is_none() && sub.attempt.unwrap_or(0) == 0 {
-                "unsubmitted"
-            } else {
-                sub.workflow_state.as_str()
-            };
-
-            db::apply_provisional_grade_to_submission(
+            submissions_grading::publish_provisional_grade(
                 pool,
                 sub.id,
-                pg.grade.as_deref(),
-                pg.score,
-                pg.graded_anonymously,
-                pg.scorer_id,
-                wf_state,
+                &submissions_grading::PublishedGrade {
+                    grade: pg.grade.as_deref(),
+                    score: pg.score,
+                    graded_anonymously: pg.graded_anonymously,
+                    scorer_id: pg.scorer_id,
+                    post_manually,
+                },
+                "MISSING",
                 now,
             )
-            .await?;
-
-            let ver_num = if let Some(full) =
-                submissions_grading::load_submission_by_id(pool, sub.id).await?
-            {
-                let yaml_body = full.to_version_yaml();
-                if previously_graded {
-                    db::insert_submission_version(pool, sub.id, &yaml_body, now).await?
-                } else {
-                    let cur = db::max_submission_version_number(pool, sub.id).await?;
-                    if cur == 0 {
-                        db::insert_submission_version(pool, sub.id, &yaml_body, now).await?
-                    } else {
-                        cur
-                    }
-                }
-            } else {
-                db::max_submission_version_number(pool, sub.id).await?
-            };
-
-            if pg.score.is_some() || sub.excused.unwrap_or(false) {
-                let uuid = random_uuid_v4();
-                db::insert_grade_change_record(
-                    pool,
-                    &uuid,
-                    course.account_id,
-                    course.root_account_id,
-                    assignment.id,
-                    course.id,
-                    sub.user_id,
-                    sub.id,
-                    ver_num,
-                    Some(pg.scorer_id),
-                    pg.graded_anonymously.unwrap_or(false),
-                    sub.grade.as_deref(),
-                    pg.grade.as_deref(),
-                    sub.score,
-                    pg.score,
-                    sub.excused.unwrap_or(false),
-                    sub.excused.unwrap_or(false),
-                    assignment.points_possible,
-                    sub.grading_period_id,
-                    now,
-                )
-                .await?;
-            }
+            .await
+            .map_err(|e| match e {
+                submissions_grading::GradeError::Db(err) => Fallback::after_write(err),
+                _ => Fallback::AFTER_WRITE,
+            })?;
 
             db::publish_provisional_comments(pool, pg.id, now).await?;
             let published =
@@ -831,12 +782,26 @@ async fn publish_action(
 
         // `@context.recompute_student_scores(graded_users_ids)` (`delay_if_production`)
         if call.ctx.app.test_mode {
+            // Off the login shard, `pluck(:user_id)` hands GradeCalculator the
+            // course shard's stored ids, which it reads as login-relative, and
+            // ScoreStatisticsGenerator queries the login shard: neither finds
+            // the course shard's own students.
+            let login = canvas_db::default_shard_id(pool).await?;
+            let user_ids: Vec<i64> = graded_user_ids
+                .iter()
+                .map(|&u| canvas_db::shards::stored_key(u, login, course.id))
+                // a stored login id (`login * 10^13 + n`) is login user `n`
+                .map(|k| if canvas_core::id::GlobalId(k).shard() == login { canvas_core::id::GlobalId(k).local() } else { k })
+                .collect();
             grade_calculator::recompute_final_score(
                 pool,
-                &graded_user_ids,
+                &user_ids,
                 course.id,
                 now,
-                RecomputeOptions::default(),
+                RecomputeOptions {
+                    score_statistics: canvas_core::id::GlobalId(course.id).shard() == 0,
+                    ..RecomputeOptions::default()
+                },
             )
             .await?;
         } else {
@@ -850,40 +815,30 @@ async fn publish_action(
                 true,
                 shard_id,
             );
-            let mut conn = pool.acquire().await.map_err(canvas_db::Error::from)?;
+            let mut conn = canvas_db::shards::begin_write(pool).await.map_err(canvas_db::Error::from)?;
             canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
                 .await
                 .map_err(Fallback::after_write)?;
+            conn.commit().await.map_err(canvas_db::Error::from)?;
         }
     }
 
     // Mark assignment grades published & record `grades_posted` audit event
-    db::mark_assignment_grades_published(pool, assignment.id, now).await?;
+    canvas_db::assignment_versions::publish_grades(pool, assignment.id, course.id, now).await?;
     let payload = json!({
         "grades_published_at": [Value::Null, crate::api::json::time(now.and_utc())]
     })
     .to_string();
-    db::create_moderation_event(
+    canvas_db::assignments_store::insert_assignment_audit_event(
         pool,
         assignment.id,
-        None,
-        me,
+        Some(me),
         "grades_posted",
         &payload,
         now,
     )
     .await?;
     Ok(call.json(json!({ "message": "OK" })))
-}
-
-fn random_uuid_v4() -> String {
-    let mut b = super::super::auth::crypto::random_bytes::<16>();
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
-    )
 }
 
 // ============================================================================
@@ -920,7 +875,9 @@ async fn moderation_index_action(
 
     let selections = db::selections_for_assignment(pool, assignment.id).await?;
     let mut student_ids = unique_i64s(selections.iter().map(|s| s.student_id));
-    student_ids.sort_unstable();
+    // `.order(:id)` under `@assignment.shard.activate`: stored ids
+    let login = canvas_db::default_shard_id(pool).await?;
+    student_ids.sort_unstable_by_key(|&id| canvas_db::shards::stored_key(id, login, assignment.id));
 
     let page = Page::from_params(&call.params, student_ids.len())
         .ok_or(Fallback::INVALID_PAGE)?;
@@ -929,7 +886,7 @@ async fn moderation_index_action(
     let users_json = serialize_users(&call, course.id, me, &slice).await?;
     let base_url = format!(
         "{}/api/v1/courses/{}/assignments/{}/moderated_students",
-        call.origin, course.id, assignment.id
+        call.origin, canvas_core::id::GlobalId(course.id).to_param(), canvas_core::id::GlobalId(assignment.id).to_param()
     );
     let link = page.link_header(&base_url, &call.params);
     Ok(api::with_link(call.json(Value::Array(users_json)), &link))
@@ -995,11 +952,14 @@ async fn moderation_create_action(
         db::create_selection(pool, assignment.id, student_id, now).await?;
     }
 
-    let matched_ids: Vec<i64> = unique_i64s(
+    let mut matched_ids: Vec<i64> = unique_i64s(
         requested_set
             .into_iter()
             .filter(|id| visible_set.contains(id)),
     );
+    // the course's students come back in its shard's stored id order
+    let login = canvas_db::default_shard_id(pool).await?;
+    matched_ids.sort_by_key(|&id| canvas_db::shards::stored_key(id, login, course.id));
     let users_json = serialize_users(&call, course.id, me, &matched_ids).await.map_err(Fallback::after_write)?;
     Ok(call.json(Value::Array(users_json)))
 }

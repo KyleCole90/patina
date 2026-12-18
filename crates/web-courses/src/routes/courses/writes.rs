@@ -962,7 +962,10 @@ async fn run_course_update(
             }
         } else if let Ok(gs_id) = raw_gs.parse::<i64>() {
             let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
-            if cdb::grading_standard_for_course_exists(pool, gs_id, course.id, &chain_ids).await?
+            // `GradingStandard.for(course)` matches global `context_code`s, which
+            // a course on another shard stores relative to it: never found there.
+            if canvas_core::id::GlobalId(course.id).shard() == 0
+                && cdb::grading_standard_for_course_exists(pool, gs_id, course.id, &chain_ids).await?
                 && fields.grading_standard_id != Some(gs_id)
             {
                 audit_changes.insert(
@@ -1827,7 +1830,7 @@ async fn run_course_update(
                             fields.workflow_state = "deleted".into();
                         }
                         _ => {
-                            let mut tx = pool.begin().await?;
+                            let mut tx = canvas_db::shards::begin_translated(pool, course.id).await?;
                             cdb::unconclude_course_in_tx(&mut tx, course.id, now).await?;
                             tx.commit().await?;
                             fields.workflow_state = "available".into();
@@ -1899,7 +1902,7 @@ async fn run_course_update(
         }).cloned().collect();
         saved.settings_yaml = yaml::encode(&YamlVal::Hash(early));
         saved.updated_at = call.ctx.clock.now_naive();
-        let mut tx = pool.begin().await?;
+        let mut tx = canvas_db::shards::begin_translated(pool, course.id).await?;
         cdb::update_course_full(&mut tx, course.id, &saved).await?;
         tx.commit().await?;
     }
@@ -1908,7 +1911,7 @@ async fn run_course_update(
         // failed save
         if lock_announcements_now || !republish_paces.is_empty() {
             let now = call.ctx.clock.now_naive();
-            let mut tx = pool.begin().await?;
+            let mut tx = canvas_db::shards::begin_translated(pool, course.id).await?;
             if lock_announcements_now {
                 cdb::lock_course_announcements(&mut tx, course.id, now).await?;
             }
@@ -2009,7 +2012,7 @@ async fn run_course_update(
     } else {
         None
     };
-    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    let mut tx = canvas_db::shards::begin_translated(pool, course.id).await.map_err(Fallback::after_write)?;
     if lock_announcements_now {
         cdb::lock_course_announcements(&mut tx, course.id, now)
             .await
@@ -2142,9 +2145,13 @@ async fn run_course_update(
             return Err(Fallback::AFTER_WRITE);
         }
     }
-    cdb::touch_user(&mut tx, me, now)
-        .await
-        .map_err(Fallback::after_write)?;
+    // `@current_user.touch`, on the user's own shard
+    {
+        let mut user_scope = canvas_db::shards::WriteScope::for_parent(pool, me).await.map_err(Fallback::after_write)?;
+        let local_me = user_scope.stored(me).map_err(Fallback::after_write)?;
+        cdb::touch_user(&mut user_scope.tx, local_me, now).await.map_err(Fallback::after_write)?;
+        user_scope.tx.commit().await.map_err(Fallback::after_write)?;
+    }
     // `Course#update_enrollments_later` -> `update_enrolled_users` (after commit)
     let mut touch_enrolled = fields.name != course.name
         || fields.course_code != course.course_code

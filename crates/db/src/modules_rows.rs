@@ -5688,12 +5688,17 @@ pub async fn effective_due_date_rows(
         LEFT OUTER JOIN applied_grading_periods periods
           ON periods.start_date < overrides.trunc_due_at AND overrides.trunc_due_at <= periods.end_date"
     );
-    sqlx::query_as(&sql)
+    let mut rows: Vec<SlmEffectiveDueDate> = sqlx::query_as(&sql)
         .bind(assignment_ids)
         .bind(course_id)
         .bind(student_ids)
         .fetch_all(pool)
-        .await
+        .await?;
+    // `ORDER BY student_id` on the course's shard sorts the stored keys.
+    let login = crate::default_shard_id(pool).await?;
+    let key = |id| crate::shards::stored_key(id, login, course_id);
+    rows.sort_by_key(|r| (key(r.student_id), key(r.assignment_id)));
+    Ok(rows)
 }
 
 fn generate_anonymous_id(existing: &mut HashSet<String>, assignment_id: i64, student_id: i64) -> String {

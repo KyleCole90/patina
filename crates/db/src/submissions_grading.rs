@@ -2133,6 +2133,13 @@ struct SaveOpts<'a> {
     suspend_assignment_callbacks: bool,
     /// `update_student_submissions`: `assignment_changed_not_sub` and `skip_grade_calc`
     assignment_changed: Option<AssignmentChanged>,
+    /// `skip_grade_calc`: the caller recomputes scores
+    skip_grade_calc: bool,
+    /// `ProvisionalGrade#publish!`: a nested save leaves `saved_changes`
+    /// empty by `grade_change_audit`, so no audit record is written
+    skip_grade_change_audit: bool,
+    /// the stream item's attribute order, when it differs from the version's
+    stream_leading: Option<&'a [&'a str]>,
 }
 
 /// An assignment change saving its graded submissions.
@@ -2562,7 +2569,7 @@ async fn save_submission_with_callbacks(
     // after_update `queue_update_stream_items` (before the after_save callbacks)
     let leading = opts.loaded_version_leading.unwrap_or(&[]);
     if !opts.already_sent_to_stream {
-        crate::submission_callbacks::send_to_stream(pool, sub, leading, now).await?;
+        crate::submission_callbacks::send_to_stream(pool, sub, opts.stream_leading.unwrap_or(leading), now).await?;
     }
     // after_save `update_body_word_count_later`, `touch_user`, `touch_graders`,
     // `update_assignment`, `queue_websnap`
@@ -2643,6 +2650,7 @@ async fn save_submission_with_callbacks(
 
     // 9. after_save :update_final_score (`skip_grade_calc`: the caller recomputes)
     if matches!(opts.mode, GradingMode::Individual | GradingMode::BulkRubric | GradingMode::ImportedRubric) && opts.assignment_changed.is_none()
+        && !opts.skip_grade_calc
         && (score_changed
             || excused_changed
             || (before.workflow_state == "pending_review" && sub.workflow_state == "graded"))
@@ -2833,7 +2841,7 @@ async fn save_submission_with_callbacks(
     // 15. after_save :grade_change_audit
     let audit_grade_changed =
         grade_changed || score_changed || excused_changed || (wf_changed && sub.workflow_state == "graded");
-    if audit_grade_changed {
+    if audit_grade_changed && !opts.skip_grade_change_audit {
         let (prev_grade, prev_score, prev_excused) = if version_number > 0 {
             previous_version_grade_snapshot(pool, sub.id, version_number).await?
         } else {
@@ -2952,6 +2960,9 @@ pub async fn save_provisional_grade_submission_as(
         &before,
         &mut sub,
         &SaveOpts {
+            skip_grade_calc: false,
+            skip_grade_change_audit: false,
+            stream_leading: None,
             regraded: false,
             // `audit_grade_changes = did_grade || submission.excused_changed?`
             audit_grade_changes: excused_changed,
@@ -3708,6 +3719,9 @@ async fn grade_student_full(
             &before,
             &mut sub,
             &SaveOpts {
+                skip_grade_calc: false,
+                skip_grade_change_audit: false,
+                stream_leading: None,
                 regraded: did_grade,
                 audit_grade_changes,
                 versioning: if previously_graded { Versioning::Explicit } else { Versioning::Save },
@@ -4214,6 +4228,9 @@ pub async fn save_quiz_submission_grade(
         &before,
         &mut sub,
         &SaveOpts {
+            skip_grade_calc: false,
+            skip_grade_change_audit: false,
+            stream_leading: None,
             regraded,
             audit_grade_changes: false,
             versioning: if created { Versioning::Explicit } else { Versioning::Save },
@@ -4292,6 +4309,71 @@ pub async fn save_quiz_submission_explicit_version(
     )
     .await?;
     Ok(crate::submission_callbacks::sends_to_stream(&sub, now))
+}
+
+/// A selected provisional grade's values, as `ProvisionalGrade#publish!` assigns them.
+pub struct PublishedGrade<'a> {
+    pub grade: Option<&'a str>,
+    pub score: Option<f64>,
+    pub graded_anonymously: Option<bool>,
+    pub scorer_id: i64,
+    pub post_manually: bool,
+}
+
+/// `ProvisionalGrade#publish!(skip_grade_calc: true)`: assign the grade and
+/// `save!`, or `with_versioning(explicit: true) { save! }` when the
+/// submission was already graded.
+pub async fn publish_provisional_grade(
+    pool: &PgPool,
+    submission_id: i64,
+    pg: &PublishedGrade<'_>,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    let before = load_submission_by_id(pool, submission_id).await?.ok_or(GradeError::NotFound)?;
+    let asg = load_grading_assignment(pool, before.assignment_id).await?.ok_or(GradeError::NotFound)?;
+    let course = load_grading_course(pool, asg.context_id).await?.ok_or(GradeError::NotFound)?;
+    let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
+    let late_policy = load_late_policy(pool, course.id).await?;
+    let previously_graded = before.grade.is_some() || before.excused_bool();
+    let mut sub = before.clone();
+    sub.grade = pg.grade.map(str::to_string);
+    sub.score = pg.score;
+    sub.graded_anonymously = pg.graded_anonymously;
+    sub.grader_id = Some(pg.scorer_id);
+    sub.graded_at = Some(now.into());
+    sub.grade_matches_current_submission = Some(true);
+    save_submission_with_callbacks(
+        pool,
+        &course,
+        &asg,
+        &gs,
+        late_policy.as_ref(),
+        &before,
+        &mut sub,
+        &SaveOpts {
+            versioning: if previously_graded { Versioning::Explicit } else { Versioning::Save },
+            graded_anonymously_set: true,
+            post_manually: pg.post_manually,
+            request_id,
+            loaded_version_leading: Some(&[]),
+            stream_leading: Some(&[
+                "assignment_id",
+                "grade",
+                "score",
+                "graded_anonymously",
+                "grader_id",
+                "graded_at",
+                "grade_matches_current_submission",
+                "workflow_state",
+            ]),
+            skip_grade_calc: true,
+            skip_grade_change_audit: true,
+            ..SaveOpts::default()
+        },
+        now,
+    )
+    .await
 }
 
 /// `quiz_submission.latest_submitted_attempt.pending_review?`: the submission
@@ -4498,6 +4580,9 @@ pub async fn apply_status_and_sticker(
             &before,
             &mut sub,
             &SaveOpts {
+                skip_grade_calc: false,
+                skip_grade_change_audit: false,
+                stream_leading: None,
                 regraded: false,
                 audit_grade_changes: false,
                 versioning: if previously_graded { Versioning::Save } else { Versioning::Explicit },
@@ -5807,6 +5892,9 @@ pub async fn submit_homework_with(
         }
 
         let save_opts = SaveOpts {
+            skip_grade_calc: false,
+            skip_grade_change_audit: false,
+            stream_leading: None,
             regraded: false,
             audit_grade_changes: false,
             versioning: if opts.submission_type == Some("discussion_topic") {
@@ -6647,6 +6735,9 @@ pub async fn ags_reset_or_save_submission(
         let late_policy = load_late_policy(pool, course.id).await?;
         sub.score = None;
         let save_opts = SaveOpts {
+            skip_grade_calc: false,
+            skip_grade_change_audit: false,
+            stream_leading: None,
             regraded: false,
             audit_grade_changes: false,
             versioning: Versioning::Save,
@@ -6708,6 +6799,9 @@ pub async fn ags_resave_submission(
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;
     let save_opts = SaveOpts {
+        skip_grade_calc: false,
+        skip_grade_change_audit: false,
+        stream_leading: None,
         regraded: false,
         audit_grade_changes: false,
         versioning: Versioning::Save,
@@ -6963,6 +7057,9 @@ async fn late_policy_applicator(
             // The save retains the fields already read and broadcasts the grade.
             let quiz = asg.submission_types.as_deref() == Some("online_quiz");
             let opts = SaveOpts {
+                skip_grade_calc: false,
+                skip_grade_change_audit: false,
+                stream_leading: None,
                 regraded: false,
                 audit_grade_changes: false,
                 versioning: Versioning::Save,

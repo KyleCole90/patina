@@ -624,8 +624,9 @@ pub async fn update_assignment_inner(
         store::mark_course_progressions_outdated(pool, course.id).await?;
     }
 
+    let mut override_saves = vec![];
     if let Some(ref plan) = ov_plan {
-        super::overrides::apply_sync_assignment_overrides(
+        override_saves = super::overrides::apply_sync_assignment_overrides(
             pool,
             course.root_account_id,
             asg_id,
@@ -669,6 +670,7 @@ pub async fn update_assignment_inner(
         asg_id,
         &pre_attrs,
         &pre_override_stamps,
+        &override_saves,
         (!zone.is_utc()).then_some(&zone),
         &precise,
         if target == DateTarget::ReloadedPage {

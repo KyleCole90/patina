@@ -811,7 +811,7 @@ async fn show_assignment_action(
         return Ok(unauthorized(&call));
     }
 
-    let route = format!("{}/api/v1/courses/{}/assignments/{}/date_details", call.origin, course.id, asg_id);
+    let route = format!("{}/api/v1/courses/{}/assignments/{}/date_details", call.origin, canvas_core::id::GlobalId(course.id).to_param(), canvas_core::id::GlobalId(asg_id).to_param());
     build_assignment_date_details_response(
         &call,
         &course,
@@ -1355,7 +1355,7 @@ async fn update_page_action(
             leading.push("only_visible_to_overrides");
         }
         leading.extend(["context_id", "context_type", "url", "publish_at", "title", "body"]);
-        let mut tx = pool.begin().await?;
+        let mut tx = canvas_db::shards::begin_translated(pool, page.id).await?;
         let yaml = crate::routes::pages::json::page_version_yaml(&mut tx, &saved, false, &leading, &zone)
             .await
             .map_err(crate::api::Fallback::after_write)?;

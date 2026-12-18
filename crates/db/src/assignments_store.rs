@@ -360,6 +360,28 @@ pub async fn move_group_assignments(
     .fetch_all(&mut *scope.tx)
     .await?;
 
+    if scope.active_shard() != 0 {
+        // Rails runs this under the login shard: `update_all` and
+        // `update_order` get login-relative ids, which Switchman writes raw.
+        if !moved.is_empty() {
+            sqlx::query("UPDATE assignments SET assignment_group_id = $1, updated_at = $2 WHERE id = ANY($3)")
+                .bind(target_id)
+                .bind(now)
+                .bind(&moved)
+                .execute(&mut *scope.tx)
+                .await?;
+            order.extend(moved);
+        }
+        remote_update_order(&mut scope.tx, &order).await?;
+        sqlx::query("UPDATE assignment_groups SET updated_at = $1 WHERE id = $2")
+            .bind(now)
+            .bind(local_target)
+            .execute(&mut *scope.tx)
+            .await?;
+        scope.tx.commit().await?;
+        return Ok(());
+    }
+
     if !moved.is_empty() {
         sqlx::query(
             "UPDATE assignments SET assignment_group_id = $1, updated_at = $2 \
@@ -390,6 +412,42 @@ pub async fn move_group_assignments(
     Ok(())
 }
 
+/// acts_as_list `update_order(ids)` on a remote shard with login-relative
+/// ids: no `WHEN id=` arm matches a stored id, so only the shift arms for
+/// the list rows' positions apply. The list is the first record's group.
+async fn remote_update_order(tx: &mut sqlx::Transaction<'static, sqlx::Postgres>, local_ids: &[i64]) -> Result<(), sqlx::Error> {
+    let Some(&first) = local_ids.iter().min() else { return Ok(()) };
+    let group: Option<i64> = sqlx::query_scalar("SELECT assignment_group_id FROM assignments WHERE id = $1")
+        .bind(first)
+        .fetch_one(&mut **tx)
+        .await?;
+    let positions: Vec<Option<i32>> = sqlx::query_scalar(
+        "SELECT position FROM assignments WHERE assignment_group_id IS NOT DISTINCT FROM $1 AND id = ANY($2) \
+         ORDER BY position ASC, id ASC",
+    )
+    .bind(group)
+    .bind(local_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    let n = positions.len();
+    let arms: Vec<String> = positions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| p.map(|p| format!("WHEN position<={p} THEN position+{}", n - i)))
+        .collect();
+    if arms.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(&format!(
+        "UPDATE assignments SET position = CASE {} ELSE position END WHERE assignment_group_id IS NOT DISTINCT FROM $1",
+        arms.join(" ")
+    ))
+    .bind(group)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// `AssignmentGroup#destroy`: soft-deletes the group and its scores, closes the
 /// position gap, and `touch_context` touches the course.
 pub async fn destroy_assignment_group(
@@ -399,22 +457,27 @@ pub async fn destroy_assignment_group(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
+    // Rails' `destroy_scores` and the position shift query the login shard
+    // with the group's login-relative ids: on a remote shard they match nothing.
+    let remote = scope.active_shard() != 0;
     // Soft-delete active scores for this assignment group (matches `AssignmentGroup#destroy_scores`).
-    sqlx::query(
-        "UPDATE scores SET workflow_state = 'deleted', updated_at = $1 \
-         WHERE assignment_group_id = $2 AND workflow_state = 'active' \
-           AND enrollment_id IN ( \
-             SELECT id FROM enrollments \
-             WHERE course_id = $3 \
-               AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
-               AND workflow_state <> 'completed' \
-           )",
-    )
-    .bind(now)
-    .bind(scope.stored(from_group_id)?)
-    .bind(scope.stored(course_id)?)
-    .execute(&mut *scope.tx)
-    .await?;
+    if !remote {
+        sqlx::query(
+            "UPDATE scores SET workflow_state = 'deleted', updated_at = $1 \
+             WHERE assignment_group_id = $2 AND workflow_state = 'active' \
+               AND enrollment_id IN ( \
+                 SELECT id FROM enrollments \
+                 WHERE course_id = $3 \
+                   AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+                   AND workflow_state <> 'completed' \
+               )",
+        )
+        .bind(now)
+        .bind(scope.stored(from_group_id)?)
+        .bind(scope.stored(course_id)?)
+        .execute(&mut *scope.tx)
+        .await?;
+    }
 
     let deleted_pos: Option<i32> = sqlx::query_scalar(
         "UPDATE assignment_groups SET workflow_state = 'deleted', updated_at = $1 \
@@ -424,7 +487,8 @@ pub async fn destroy_assignment_group(
     .bind(scope.stored(from_group_id)?)
     .fetch_optional(&mut *scope.tx)
     .await?
-    .flatten();
+    .flatten()
+    .filter(|_| !remote);
 
     if let Some(pos) = deleted_pos {
         sqlx::query(
@@ -2753,7 +2817,7 @@ pub async fn reorder_group_assignments(
     order: &[i64],
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::shards::begin_translated(pool, course_id).await?;
     let mut done_ids: Vec<i64> = Vec::new();
     for &id in order {
         if id > 0 && !done_ids.contains(&id) {
@@ -3239,6 +3303,18 @@ pub async fn delete_assessment_request_by_id(
 ) -> Result<(), sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, request_id).await?;
     sqlx::query("DELETE FROM assessment_requests WHERE id = $1")
+        .bind(scope.stored(request_id)?)
+        .execute(&mut *scope.tx)
+        .await?;
+    // `send_to_streams`' destroy: the item and its instances on its own shard
+    sqlx::query(
+        "DELETE FROM stream_item_instances WHERE stream_item_id IN ( \
+           SELECT id FROM stream_items WHERE asset_type = 'AssessmentRequest' AND asset_id = $1)",
+    )
+    .bind(scope.stored(request_id)?)
+    .execute(&mut *scope.tx)
+    .await?;
+    sqlx::query("DELETE FROM stream_items WHERE asset_type = 'AssessmentRequest' AND asset_id = $1")
         .bind(scope.stored(request_id)?)
         .execute(&mut *scope.tx)
         .await?;
@@ -4519,7 +4595,7 @@ pub async fn create_peer_review_sub_assignment(
     pool: &PgPool,
     input: &NewPeerReviewSubRow<'_>,
 ) -> Result<i64, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::shards::begin_translated(pool, input.course_id).await?;
     let max_pos: Option<i32> = if let Some(gid) = input.assignment_group_id {
         sqlx::query_scalar(
             "SELECT MAX(position) FROM assignments WHERE assignment_group_id = $1",
@@ -4680,7 +4756,7 @@ pub async fn soft_delete_peer_review_sub_assignment(
     pr_sub_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::shards::begin_translated(pool, pr_sub_id).await?;
     sqlx::query(
         "UPDATE assignment_override_students SET workflow_state = 'deleted', updated_at = $1 \
          WHERE assignment_id = $2 AND workflow_state = 'active'",
@@ -4791,7 +4867,7 @@ pub async fn destroy_override_and_peer_review_children(
     override_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::shards::begin_translated(pool, override_id).await?;
     let child_ids: Vec<i64> = sqlx::query_scalar(
         "SELECT ao.id FROM assignment_overrides ao \
          JOIN assignments a ON a.id = ao.assignment_id \
@@ -4838,6 +4914,11 @@ pub async fn destroy_override_and_peer_review_children(
     .bind(override_id)
     .execute(&mut *tx)
     .await?;
+    // `AssignmentOverride#destroy`: `ScheduledSmartAlert.where(context: self).destroy_all`
+    sqlx::query("DELETE FROM scheduled_smart_alerts WHERE context_type = 'AssignmentOverride' AND context_id = $1")
+        .bind(override_id)
+        .execute(&mut *tx)
+        .await?;
 
     tx.commit().await?;
     Ok(())
@@ -4868,7 +4949,7 @@ pub async fn create_peer_review_child_override(
     pool: &PgPool,
     input: &PeerReviewOverrideWrite<'_>,
 ) -> Result<AssignmentOverride, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::shards::begin_translated(pool, input.pr_sub_id).await?;
     let ov: AssignmentOverride = sqlx::query_as(
         "INSERT INTO assignment_overrides ( \
            assignment_id, assignment_version, root_account_id, parent_override_id, \
@@ -4934,7 +5015,7 @@ pub async fn update_peer_review_child_override(
     override_id: i64,
     input: &PeerReviewOverrideWrite<'_>,
 ) -> Result<AssignmentOverride, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::shards::begin_translated(pool, override_id).await?;
     let ov: AssignmentOverride = sqlx::query_as(
         "UPDATE assignment_overrides SET \
            parent_override_id = $1, set_id = $2, title = $3, \
@@ -6758,21 +6839,23 @@ pub async fn touch_course(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> 
 /// who sees the whole course: Rails' pluck, same SQL, so the same row order
 /// (it has no ORDER BY).
 pub async fn adhoc_preloaded_student_ids(pool: &PgPool, override_id: i64, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    // Rails plucks on the course's shard (`visible_user_ids.primary_shard`).
+    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
     let rows: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT DISTINCT \"assignment_override_students\".\"assignment_override_id\", \"assignment_override_students\".\"user_id\" \
-         FROM \"public\".\"assignment_override_students\" \
-         INNER JOIN \"public\".\"enrollments\" ON assignment_override_students.user_id=enrollments.user_id \
+         FROM \"assignment_override_students\" \
+         INNER JOIN \"enrollments\" ON assignment_override_students.user_id=enrollments.user_id \
          WHERE \"assignment_override_students\".\"assignment_override_id\" = $1 \
          AND \"assignment_override_students\".\"workflow_state\" = 'active' \
          AND \"enrollments\".\"course_id\" = $2 \
          AND (enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive'))",
     )
-    .bind(override_id)
-    .bind(course_id)
+    .bind(scope.stored(override_id)?)
+    .bind(scope.stored(course_id)?)
     .persistent(false)
-    .fetch_all(pool)
+    .fetch_all(&mut *scope.tx)
     .await?;
-    Ok(rows.into_iter().map(|r| r.1).collect())
+    rows.into_iter().map(|r| scope.returned(r.1)).collect()
 }
 
 /// An override as `OverrideListPresenter` reads it.

@@ -712,6 +712,31 @@ pub async fn existing_course_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>,
         .await
 }
 
+/// `Model.where(id: ids).to_a` with no ORDER BY: Switchman queries each
+/// shard in first-seen order and each returns its rows in heap order.
+pub async fn heap_ordered_ids(pool: &PgPool, table: &'static str, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    let sql = format!("SELECT id FROM {table} WHERE id = ANY($1)");
+    let login = crate::shards::default_shard_id(pool).await?;
+    let mut out = Vec::new();
+    for (shard, group) in crate::shards::group_by_shard(ids) {
+        if login == 0 {
+            out.extend(sqlx::query_scalar::<_, i64>(&sql).bind(&group).fetch_all(pool).await?);
+            continue;
+        }
+        // the shard's own table, not the cross-shard view, keeps its heap order
+        if shard == 0 || shard == login {
+            let mut tx = crate::shards::read_on(pool, Some(login)).await?;
+            out.extend(sqlx::query_scalar::<_, i64>(&sql).bind(&group).fetch_all(&mut *tx).await?);
+            continue;
+        }
+        let locals: Vec<i64> = group.iter().map(|&id| canvas_core::id::GlobalId(id).local()).collect();
+        let mut tx = crate::shards::read_on(pool, Some(shard)).await?;
+        let found: Vec<i64> = sqlx::query_scalar(&sql).bind(&locals).fetch_all(&mut *tx).await?;
+        out.extend(found.into_iter().map(|id| crate::shards::global_id(shard, id)));
+    }
+    Ok(out)
+}
+
 /// `User.where(id: ids)` has no ORDER BY: rows come in heap order.
 pub async fn existing_user_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
     if ids.is_empty() {

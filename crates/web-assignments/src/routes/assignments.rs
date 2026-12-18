@@ -28,6 +28,7 @@ pub(crate) mod rubric_views;
 mod unregistered;
 mod web_actions;
 
+use canvas_core::id::GlobalId;
 use std::collections::HashMap;
 
 use axum::extract::{Path, Request, State};
@@ -1450,7 +1451,13 @@ pub(super) async fn assignments_action_for_user(
 
     let page = Page::from_params(params, visible_ids.len()).ok_or(Fallback::INVALID_PAGE)?;
     let page_asgs = page.slice(&visible_ids);
-    let course_param = canvas_core::id::GlobalId(course.id).to_param();
+    let mut course_param = canvas_core::id::GlobalId(course.id).to_param();
+    if let Some(uid) = target_user.filter(|&u| GlobalId(u).shard() != 0) {
+        // `user_index` paginates inside `@user.shard.activate`
+        let login = canvas_db::default_shard_id(call.ctx.app.db.default_pool()).await?;
+        let rel = canvas_db::shards::relative_to(course.id, login, GlobalId(uid).shard()).unwrap_or(course.id);
+        course_param = GlobalId(rel).to_param();
+    }
     let base_url = match raw_group_filter {
         Some(g) => format!(
             "{}/api/v1/courses/{course_param}/assignment_groups/{}/assignments",
@@ -1528,6 +1535,11 @@ pub(super) async fn assignments_action_for_user(
     };
     let mut rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
     rows.defer_submissions = include_submission;
+    if GlobalId(course.id).shard() != target_user.map_or(0, |u| GlobalId(u).shard()) {
+        // `DatesOverridable.preload_override_data_for_objects` runs on the
+        // active shard with the course shard's assignment ids: no overrides.
+        rows.association_overrides = Some(std::mem::take(&mut rows.overrides));
+    }
     crate::user_content::prerender_assignments(&call, &mut rows, subject).await;
 
     let mc_status = if read_as_admin { master_course_status(&rows, course.id) } else { None };
@@ -1603,7 +1615,52 @@ pub(super) async fn assignments_action_for_user(
         splice_full_submissions(&call, subject, course.id, &mut body, &subs_by_asg, &includes, &[]).await?;
     }
     refresh_legacy_statistics(&call, course.id, course.root_account_id, &rows, &body).await?;
+    if let Some(uid) = target_user.filter(|&u| GlobalId(u).shard() != 0) {
+        let login = canvas_db::default_shard_id(call.ctx.app.db.default_pool()).await?;
+        for item in &mut body {
+            render_on_user_shard(item, login, GlobalId(uid).shard());
+        }
+    }
     Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+/// `assignments_api#user_index` renders inside `@user.shard.activate`, so
+/// Switchman prints ids, and the ids in urls, relative to the user's shard.
+fn render_on_user_shard(item: &mut Value, login: i64, shard: i64) {
+    let rel = |id: i64| canvas_db::shards::relative_to(id, login, shard).unwrap_or(id);
+    let Some(obj) = item.as_object_mut() else { return };
+    for key in ["id", "assignment_group_id", "course_id"] {
+        let out: Option<Value> = match obj.get(key) {
+            Some(Value::Number(n)) => n.as_i64().map(|id| rel(id).into()),
+            Some(Value::String(t)) => t.parse::<i64>().ok().map(|id| rel(id).to_string().into()),
+            _ => None,
+        };
+        if let Some(v) = out {
+            obj.insert(key.into(), v);
+        }
+    }
+    // `course_assignment_url(@context.id, ...)` vs record-based helpers.
+    for (key, full_course) in [("html_url", true), ("submissions_download_url", false)] {
+        let Some(url) = obj.get(key).and_then(Value::as_str).map(str::to_owned) else { continue };
+        let Some(start) = url.find("/courses/") else { continue };
+        let rest = &url[start + "/courses/".len()..];
+        let mut parts = rest.splitn(3, '/');
+        let (Some(c), Some("assignments"), Some(a)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let a_seg = a.split(['?', '/']).next().unwrap_or(a);
+        let (Some(cid), Some(aid)) = (parse_param(c), parse_param(a_seg)) else { continue };
+        let c_out = if full_course { rel(cid).to_string() } else { GlobalId(rel(cid)).to_param() };
+        let tail = &rest[c.len() + "/assignments/".len() + a_seg.len()..];
+        let new_url = format!("{}/courses/{c_out}/assignments/{}{tail}", &url[..start], GlobalId(rel(aid)).to_param());
+        obj.insert(key.into(), new_url.into());
+    }
+}
+
+/// A login-relative id from a url segment (`2~1` or a full id).
+fn parse_param(seg: &str) -> Option<i64> {
+    match seg.split_once('~') {
+        Some((sh, local)) => Some(canvas_db::shards::global_id(sh.parse().ok()?, local.parse().ok()?)),
+        None => seg.parse().ok(),
+    }
 }
 
 /// `setup_master_course_restrictions`' status once the caller has checked `read_as_admin`.

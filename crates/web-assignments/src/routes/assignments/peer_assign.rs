@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 
-use canvas_core::yaml::Value as Y;
 use canvas_db::assignments_submittable::{self as sdb, PeerSubmission};
 use chrono::NaiveDateTime;
 use canvas_db::{assignment_versions as av, assignments_store as store, notify_store as ns, rubric_assessments_extra as edb, submissions_rows as rows};
@@ -23,10 +22,6 @@ fn rand_u64() -> u64 {
 fn securish_uuid() -> String {
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     (0..40).map(|_| CHARS[(rand_u64() % CHARS.len() as u64) as usize] as char).collect()
-}
-
-fn ystr(s: Option<&str>) -> Y {
-    s.map_or(Y::Nil, |s| Y::Str(s.to_string()))
 }
 
 struct ReviewContext<'a> {
@@ -209,6 +204,8 @@ pub(super) async fn submission(
 /// and automatic assignment. Resolve the recipient policy before any saves.
 pub(super) struct Review {
     reviewer: i64,
+    /// attributes the caller read or assigned before the save, dumped first
+    stream_leading: &'static [&'static str],
     rubric: Option<i64>,
     child: Option<i64>,
     notice: Option<(ns::Notification, ns::Plan)>,
@@ -231,7 +228,13 @@ impl Review {
                 pool, name, &[reviewer], a.root_account_id.unwrap_or(ctx.root), &[a.context_id],
             ).await?;
         }
-        Ok(Self { reviewer, rubric, child, notice })
+        Ok(Self { reviewer, stream_leading: &edb::ASSIGN_EXISTING_LEAD, rubric, child, notice })
+    }
+
+    /// `send_reminder!` alone: it assigns `updated_at` and the save reads
+    /// `workflow_state` before it sends to the stream.
+    pub(super) fn reminding(self) -> Self {
+        Self { stream_leading: &["updated_at", "workflow_state"], ..self }
     }
 
     pub(super) async fn save(self, call: &Call, reviewer_sub: i64, submission: i64, reviewee: i64, now: NaiveDateTime) -> Result<i64, Fallback> {
@@ -244,37 +247,17 @@ impl Review {
             pool, submission, reviewee, reviewer_sub, self.reviewer, self.rubric, self.child, &securish_uuid(), now,
         ).await?;
         let info = edb::remind_submission_info(pool, submission).await?.ok_or(Fallback::AFTER_WRITE)?;
-        let users = canvas_db::speedgrader_rows::users_by_ids(pool, &[reviewee]).await?;
-        let user = users.first();
         let zone = match ctx.request {
             Some(request) => crate::time_parse::request_zone(request).await.map_err(Fallback::after_write)?,
             None => crate::routes::calendar::tz::CalTz::utc(),
         };
-        let data = av::stream_item_yaml(vec![
-            ("id".into(), Y::Int(ar.id)),
-            ("rubric_assessment_id".into(), ar.rubric_assessment_id.map_or(Y::Nil, Y::Int)),
-            ("user_id".into(), Y::Int(ar.user_id)),
-            ("asset_id".into(), Y::Int(ar.asset_id)),
-            ("asset_type".into(), Y::Str(ar.asset_type.clone())),
-            ("assessor_asset_id".into(), Y::Int(ar.assessor_asset_id)),
-            ("assessor_asset_type".into(), Y::Str(ar.assessor_asset_type.clone())),
-            ("workflow_state".into(), Y::Str(ar.workflow_state.clone())),
-            ("created_at".into(), ar.created_at.map_or(Y::Nil, av::yaml_time)),
-            ("updated_at".into(), ar.updated_at.map_or(Y::Nil, av::yaml_time)),
-            ("uuid".into(), ystr(ar.uuid.as_deref())),
-            ("rubric_association_id".into(), ar.rubric_association_id.map_or(Y::Nil, Y::Int)),
-            ("assessor_id".into(), Y::Int(ar.assessor_id)),
-            ("peer_review_sub_assignment_id".into(), ar.peer_review_sub_assignment_id.map_or(Y::Nil, Y::Int)),
-            ("context_short_name".into(), ystr(info.course_short_name.as_deref())),
-            ("type".into(), Y::Str("AssessmentRequest".into())),
-            ("user_short_name".into(), ystr(user.and_then(|u| u.short_name.as_deref().or(u.name.as_deref())))),
-        ], &zone.iana, |t| zone.utc_to_local(t));
         // assign_assessment appends a newly created request to the
         // reviewer's association. Both create and update send to streams.
-        if created {
-            sdb::insert_assessment_request_stream_item(pool, ar.id, info.course_id, self.reviewer, &data, now).await?;
-        }
-        edb::upsert_assessment_request_stream_item(pool, ar.id, Some(info.course_id), self.reviewer, &data, now).await?;
+        // a new request dumps in column order
+        let leading = if created { &[][..] } else { self.stream_leading };
+        edb::send_assessment_request_to_stream(pool, &ar, &info, created, leading, &zone.iana, |t| zone.utc_to_local(t), now).await?;
+        let users = canvas_db::speedgrader_rows::users_by_ids(pool, &[reviewee]).await?;
+        let user = users.first();
         if ar.workflow_state == "completed" {
             edb::delete_completed_ar_ignores(pool, ar.id, self.reviewer).await?;
         }

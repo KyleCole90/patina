@@ -1245,7 +1245,7 @@ async fn regrade(
     }
     // Version#model rehydrates an ActiveRecord in schema order.
     let columns = rdb::submission_attribute_names(pool).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_write(pool).await?;
     for ver in &versions {
         let pp = ver.points_possible.unwrap_or(0.0);
         if pp <= 0.0 {

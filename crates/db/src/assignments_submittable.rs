@@ -541,49 +541,6 @@ pub async fn user_short_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Op
     sqlx::query_as("SELECT id, short_name FROM users WHERE id = ANY($1)").bind(ids).fetch_all(pool).await
 }
 
-/// `AssessmentRequest`'s stream item (`on_create_send_to_streams { assessor }`):
-/// the item and its assessor's instance (`workflow_state` nil), then the user touch.
-pub async fn insert_assessment_request_stream_item(
-    pool: &PgPool,
-    request_id: i64,
-    course_id: i64,
-    assessor_id: i64,
-    data_yaml: &str,
-    now: NaiveDateTime,
-) -> Result<(), sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
-    let __res = {
-    let item: i64 = sqlx::query_scalar(
-        "INSERT INTO stream_items (data, created_at, updated_at, context_type, context_id, asset_type, asset_id) \
-         VALUES ($1, $2, $2, 'Course', $3, 'AssessmentRequest', $4) RETURNING id",
-    )
-    .bind(data_yaml)
-    .bind(now)
-    .bind(scope.stored(course_id)?)
-    .bind(scope.stored(request_id)?)
-    .fetch_one(&mut *scope.tx)
-    .await?;
-    sqlx::query(
-        "INSERT INTO stream_item_instances (stream_item_id, user_id, hidden, workflow_state, context_type, context_id) \
-         VALUES ($1, $2, FALSE, NULL, 'Course', $3) ON CONFLICT DO NOTHING",
-    )
-    .bind(item)
-    .bind(scope.stored(assessor_id)?)
-    .bind(scope.stored(course_id)?)
-    .execute(&mut *scope.tx)
-    .await?;
-    sqlx::query("UPDATE users SET updated_at = $2 WHERE id = $1")
-        .bind(scope.stored(assessor_id)?)
-        .bind(now)
-        .execute(&mut *scope.tx)
-        .await
-        .map(drop)
-
-    }?;
-    scope.tx.commit().await?;
-    Ok(__res)
-}
-
 /// `assign_peer_reviews`' closing `save`: the count and `peer_reviews_assigned`.
 pub async fn mark_peer_reviews_assigned(pool: &PgPool, assignment_id: i64, count: i32, intra_group: bool, assigned: bool, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, assignment_id).await?;

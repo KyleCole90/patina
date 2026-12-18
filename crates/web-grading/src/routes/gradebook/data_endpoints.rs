@@ -28,7 +28,9 @@ pub async fn user_ids(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, move |call| handle_user_ids(call, course_id)).await
+    let xhr = crate::page::error_pages::is_xhr(req.headers());
+    let res = api::serve(app, req, move |call| handle_user_ids(call, course_id)).await;
+    crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res)
 }
 
 fn json_str_val(v: Option<&Value>) -> Option<String> {
@@ -219,6 +221,9 @@ async fn handle_user_ids(call: Call, raw_course_id: String) -> Outcome {
 
     // Note: `gradebooks#user_ids` is NOT an API route (`canvas-string-ids` still applies if Accept header asks for it via `call.json`!)
     // In Rails, `render json: { user_ids: gradebook_user_ids.user_ids }` returns integer IDs (or stringified if `application/json+canvas-string-ids`!)
+    // `GradebookUserIds#students` starts from `User.joins(...)`, which runs on
+    // the request's shard: a course on another shard has no students there.
+    let ids = if canvas_core::id::GlobalId(course.id).shard() != 0 { Vec::new() } else { ids };
     Ok(call.json(json!({ "user_ids": ids })))
 }
 
@@ -231,10 +236,12 @@ pub async fn grading_period_assignments(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, move |call| {
+    let xhr = crate::page::error_pages::is_xhr(req.headers());
+    let res = api::serve(app, req, move |call| {
         handle_grading_period_assignments(call, course_id)
     })
-    .await
+    .await;
+    crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res)
 }
 
 async fn handle_grading_period_assignments(call: Call, raw_course_id: String) -> Outcome {
@@ -292,10 +299,12 @@ pub async fn final_grade_overrides(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, move |call| {
+    let xhr = crate::page::error_pages::is_xhr(req.headers());
+    let res = api::serve(app, req, move |call| {
         handle_final_grade_overrides(call, course_id)
     })
-    .await
+    .await;
+    crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res)
 }
 
 async fn handle_final_grade_overrides(call: Call, raw_course_id: String) -> Outcome {
@@ -538,7 +547,7 @@ async fn gradebook_csv_enqueue(
     let root = call.ctx.domain_root_account.id;
     let shard = canvas_db::default_shard_id(pool).await?;
 
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_write(pool).await?;
     let progress = canvas_jobs::progress::create(&mut tx, "gradebook_to_csv", "Course", course.id, Some(me), now).await?;
     tx.commit().await?;
     let folder = canvas_db::files_store::get_or_create_unfiled_folder(pool, "User", me, root, now).await?;
@@ -567,7 +576,7 @@ async fn gradebook_csv_enqueue(
         },
     )
     .await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_write(pool).await?;
     db::upsert_gradebook_csv(&mut tx, course.id, me, att.id, progress.id).await?;
     let mut opts = ruby::progress_job_options(ruby::shard_id_from_default(shard));
     opts.priority = canvas_jobs::queue::priority::HIGH;

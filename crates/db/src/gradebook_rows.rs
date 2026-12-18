@@ -638,31 +638,49 @@ pub async fn soft_delete_custom_column(
     Ok(__res)
 }
 
-/// `acts_as_list` `update_order(order)` on `custom_gradebook_columns` scoped by `course_id`.
+/// `acts_as_list` `update_order(order)` on `custom_gradebook_columns` scoped by
+/// `course_id`, on the course's shard. The `WHEN "id"=` arms carry the ids as
+/// given (login-relative), so on another shard only the shift arms match.
 pub async fn reorder_custom_columns(
     pool: &PgPool,
     course_id: i64,
     ordered_ids: &[i64],
-    now: NaiveDateTime,
+    _now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    if ordered_ids.is_empty() {
+    let mut done: Vec<i64> = Vec::new();
+    let mut updates: Vec<String> = Vec::new();
+    for &id in ordered_ids {
+        if id <= 0 || done.contains(&id) {
+            continue;
+        }
+        done.push(id);
+        updates.push(format!("WHEN \"id\"={id} THEN {}", done.len()));
+    }
+    if updates.is_empty() {
         return Ok(());
     }
     let mut scope = crate::shards::WriteScope::for_parent(pool, course_id).await?;
-    for (idx, col_id) in ordered_ids.iter().enumerate() {
-        let pos = (idx + 1) as i32;
-        sqlx::query(
-            "UPDATE custom_gradebook_columns
-             SET position = $1, updated_at = $2
-             WHERE course_id = $3 AND id = $4",
-        )
-        .bind(pos)
-        .bind(now)
-        .bind(scope.stored(course_id)?)
-        .bind(*col_id)
-        .execute(&mut *scope.tx)
-        .await?;
+    let course = scope.stored(course_id)?;
+    let stored_ids = scope.stored_slice(&done)?;
+    let moving: Vec<Option<i32>> = sqlx::query_scalar(
+        "SELECT position FROM custom_gradebook_columns WHERE course_id = $1 AND id = ANY($2) ORDER BY position ASC, id ASC",
+    )
+    .bind(course)
+    .bind(&stored_ids)
+    .fetch_all(&mut *scope.tx)
+    .await?;
+    let n = moving.len();
+    for (index, position) in moving.iter().enumerate() {
+        let Some(position) = position else { continue };
+        updates.push(format!("WHEN position<={position} THEN position+{}", n - index));
     }
+    sqlx::query(&format!(
+        "UPDATE custom_gradebook_columns SET position=CASE {} ELSE position END WHERE course_id = $1",
+        updates.join(" ")
+    ))
+    .bind(course)
+    .execute(&mut *scope.tx)
+    .await?;
     scope.tx.commit().await?;
     Ok(())
 }
@@ -683,27 +701,49 @@ pub async fn list_custom_column_data(
     if allowed_user_ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as(
-        "SELECT id, content, user_id, custom_gradebook_column_id
+    let sql = "SELECT id, content, user_id, custom_gradebook_column_id
          FROM custom_gradebook_column_data
          WHERE custom_gradebook_column_id = $1 AND user_id = ANY($2)
-         ORDER BY id ASC",
-    )
-    .bind(column_id)
-    .bind(allowed_user_ids)
-    .fetch_all(pool)
-    .await
+         ORDER BY id ASC";
+    let shard = canvas_core::id::GlobalId(column_id).shard();
+    if shard == 0 {
+        return sqlx::query_as(sql).bind(column_id).bind(allowed_user_ids).fetch_all(pool).await;
+    }
+    // Rails filters the column's shard by the login-relative student ids as
+    // raw integers (`where(user_id: student_ids)` is not translated there)
+    let login = crate::shards::default_shard_id(pool).await?;
+    let mut tx = crate::shards::read_on(pool, Some(shard)).await?;
+    let rows: Vec<CustomColumnDatumRow> = sqlx::query_as(sql)
+        .bind(canvas_core::id::GlobalId(column_id).local())
+        .bind(allowed_user_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+    rows.into_iter()
+        .map(|r| {
+            Ok(CustomColumnDatumRow {
+                id: crate::shards::relative_to(r.id, shard, login)?,
+                // the stored user ids are the raw login-relative ones Rails wrote
+                user_id: r.user_id,
+                custom_gradebook_column_id: crate::shards::relative_to(r.custom_gradebook_column_id, shard, login)?,
+                content: r.content,
+            })
+        })
+        .collect()
 }
 
+/// `user_id_untranslated`: `custom_gradebook_column_data.find_or_initialize_by(user_id: user.id)`
+/// writes the login-relative integer as is on the column's shard.
 pub async fn upsert_custom_column_datum(
     pool: &PgPool,
     column_id: i64,
     user_id: i64,
+    user_id_untranslated: bool,
     content: &str,
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<CustomColumnDatumRow, sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, root_account_id).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, column_id).await?;
+    let user_bind = if user_id_untranslated { user_id } else { scope.stored(user_id)? };
     let mut __res: CustomColumnDatumRow = {
     sqlx::query_as(
         "INSERT INTO custom_gradebook_column_data
@@ -714,7 +754,7 @@ pub async fn upsert_custom_column_datum(
          RETURNING id, content, user_id, custom_gradebook_column_id",
     )
     .bind(scope.stored(column_id)?)
-    .bind(scope.stored(user_id)?)
+    .bind(user_bind)
     .bind(content)
     .bind(scope.stored(root_account_id)?)
     .bind(now)
@@ -723,7 +763,7 @@ pub async fn upsert_custom_column_datum(
 
     }?;
     __res.id = scope.returned(__res.id)?;
-    __res.user_id = scope.returned(__res.user_id)?;
+    __res.user_id = if user_id_untranslated { user_id } else { scope.returned(__res.user_id)? };
     __res.custom_gradebook_column_id = scope.returned(__res.custom_gradebook_column_id)?;
     scope.tx.commit().await?;
     Ok(__res)
@@ -733,15 +773,17 @@ pub async fn delete_custom_column_datum(
     pool: &PgPool,
     column_id: i64,
     user_id: i64,
+    user_id_untranslated: bool,
 ) -> Result<(), sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, user_id).await?;
+    let mut scope = crate::shards::WriteScope::for_parent(pool, column_id).await?;
+    let user_bind = if user_id_untranslated { user_id } else { scope.stored(user_id)? };
     let __res = {
     sqlx::query(
         "DELETE FROM custom_gradebook_column_data
          WHERE custom_gradebook_column_id = $1 AND user_id = $2",
     )
     .bind(scope.stored(column_id)?)
-    .bind(scope.stored(user_id)?)
+    .bind(user_bind)
     .execute(&mut *scope.tx)
     .await
     .map(drop)
@@ -2191,6 +2233,11 @@ pub async fn history_submissions(
     grader_id: Option<i64>,
     assignment_id: Option<i64>,
 ) -> Result<Vec<HistorySubmissionRow>, sqlx::Error> {
+    // `Submission.for_course(course)` scopes the class to the request's
+    // shard: a course on another shard has no submissions there.
+    if canvas_core::id::GlobalId(course_id).shard() != 0 {
+        return Ok(vec![]);
+    }
     let mut q = QueryBuilder::<Postgres>::new(
         "SELECT s.id, s.assignment_id, s.user_id, s.grader_id, s.grade, s.score, s.graded_at,
                 g.name AS grader_name, u.name AS student_name, a.title AS assignment_title
@@ -2260,6 +2307,10 @@ pub async fn feed_version_ids(
     user_id: Option<i64>,
     ascending: bool,
 ) -> Result<Vec<i64>, sqlx::Error> {
+    // `SubmissionVersion.where(context_id: @context)` runs on the request's shard.
+    if canvas_core::id::GlobalId(course_id).shard() != 0 {
+        return Ok(vec![]);
+    }
     let mut q = QueryBuilder::<Postgres>::new(
         "SELECT version_id FROM submission_versions
          WHERE context_type = 'Course' AND context_id = ",

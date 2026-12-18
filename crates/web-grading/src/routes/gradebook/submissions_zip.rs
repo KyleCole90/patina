@@ -81,7 +81,7 @@ async fn upload(call: &Call, file: Option<&file_store::UploadedFile>, raw_course
             Err(_) => None,
         };
         if let Some(att) = own {
-            let mut tx = pool.begin().await?;
+            let mut tx = canvas_db::shards::begin_write(pool).await?;
             let progress = canvas_jobs::progress::create(&mut tx, "submissions_reupload", "Assignment", asg.id, Some(me), now).await?;
             tx.commit().await?;
             enqueue(pool, &progress, asg.id, att.id, me, shard, now).await?;
@@ -121,7 +121,7 @@ async fn upload(call: &Call, file: Option<&file_store::UploadedFile>, raw_course
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| file_store::mimetype(&raw_name).to_string());
     let store = LocalStore::from_env(call.ctx.app.test_mode)?;
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_write(pool).await?;
     let progress = canvas_jobs::progress::create(&mut tx, "submissions_reupload", "Assignment", asg.id, Some(me), now).await?;
     tx.commit().await?;
     let folder = fdb::get_or_create_unfiled_folder(pool, "User", me, root, now).await?;

@@ -1160,7 +1160,12 @@ pub fn submission_history<'a>(
 ) -> Result<Vec<(adb::Submission, Option<&'a sdb::SubmissionVersionRow>)>, ProjectionError> {
     let mut selected: Vec<(adb::Submission, Option<&'a sdb::SubmissionVersionRow>)> = Vec::new();
     let mut seen_ts: HashSet<i64> = HashSet::new();
-    for v in versions.iter().rev() {
+    // `versions` (number DESC) `.sort_by(&:created_at).reverse_each`: Ruby's
+    // sort keeps a small list's equal times in number DESC order, so the
+    // reversed walk meets the lowest number first among equal times
+    let mut by_time: Vec<&'a sdb::SubmissionVersionRow> = versions.iter().collect();
+    by_time.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(b.number.cmp(&a.number)));
+    for v in by_time.into_iter().rev() {
         let Some(raw) = v.yaml.as_deref() else {
             continue;
         };
@@ -1174,7 +1179,8 @@ pub fn submission_history<'a>(
         }
     }
     if selected.is_empty() {
-        if let Some(first) = versions.first() {
+        // `versions.to_a[0, 1]`: the highest number
+        if let Some(first) = versions.iter().max_by_key(|v| v.number) {
             if let Some(raw) = first.yaml.as_deref() {
                 let model = sdb::parse_submission_version_yaml(s, raw)
                     .map_err(|_| ProjectionError::Missing("submission_history version yaml"))?;

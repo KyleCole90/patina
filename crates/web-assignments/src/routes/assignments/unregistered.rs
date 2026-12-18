@@ -575,6 +575,14 @@ async fn duplicate_action(
         } else {
             None
         };
+        // `insert_at` returns early when the clone's default position (after
+        // the group's last assignment) is the target: `save!` is the only save.
+        let single_save = !linked
+            && blueprint.is_none()
+            && match group_id {
+                Some(gid) => store::next_assignment_position(pool, gid).await? == position,
+                None => false,
+            };
         if let Some(gid) = group_id {
             store::shift_group_positions_for_insert(pool, gid, position).await?;
         }
@@ -631,6 +639,9 @@ async fn duplicate_action(
         }
         // insert_at saves the clone before the controller's second save
         // initializes lti_context_id. Each save gets its own version.
+        if single_save {
+            store::set_assignment_lti_context_id_uuid(pool, new_id, now).await?;
+        }
         let mut attrs1 = av::load_attrs(pool, new_id)
             .await
             .map_err(crate::api::Fallback::after_write)?;
@@ -641,10 +652,10 @@ async fn duplicate_action(
         }
         let first = if topic.is_some() { attrs1.version_yaml(&[]) } else { attrs1.new_record_version_yaml() };
         av::insert_version_now(pool, new_id, &first, now).await?;
-        if !linked {
+        if !linked && !single_save {
             store::set_assignment_lti_context_id_uuid(pool, new_id, now).await?;
         }
-        if !linked || quiz_tool.is_some() || blueprint.is_some() {
+        if (!linked && !single_save) || quiz_tool.is_some() || blueprint.is_some() {
             if let Some(migration) = blueprint {
                 restored_module = canvas_db::assignments_submittable::retry_blueprint_copy(pool, target.id, new_id, migration, now).await?;
             }
@@ -773,7 +784,7 @@ async fn retry_alignment_clone_action(
     let attrs = av::load_attrs(pool, asg_id)
         .await
         .map_err(crate::api::Fallback::after_write)?;
-    let mut tx = pool.begin().await?;
+    let mut tx = canvas_db::shards::begin_translated(pool, asg_id).await?;
     let lead = [
         "context_id",
         "workflow_state",
@@ -803,7 +814,7 @@ async fn retry_alignment_clone_action(
     if !cloned {
         store::set_assignment_workflow_state(pool, asg_id, "failed_to_clone_outcome_alignment", now).await?;
         let attrs = av::load_attrs(pool, asg_id).await.map_err(Fallback::after_write)?;
-        let mut tx = pool.begin().await?;
+        let mut tx = canvas_db::shards::begin_translated(pool, asg_id).await?;
         av::insert_version(&mut tx, asg_id, &attrs.version_yaml(&lead), now).await?;
         tx.commit().await?;
         super::recompute_student_scores(call.ctx.app.test_mode, pool, target.context_id, super::RecomputeFrom::Controller, now)
@@ -899,14 +910,14 @@ async fn bulk_update_action(call: Call, raw_course: String, lang: Option<String>
                         dpairs.push((canvas_jobs::ruby::RubyValue::Str(k.into()), rv));
                     }
                 }
-                ruby_dates.push(canvas_jobs::ruby::RubyValue::Hash(dpairs));
+                ruby_dates.push(canvas_jobs::ruby::RubyValue::HashWithIndifferentAccess(dpairs));
             }
             entry_pairs.push((
                 canvas_jobs::ruby::RubyValue::Str("all_dates".into()),
                 canvas_jobs::ruby::RubyValue::Array(ruby_dates),
             ));
         }
-        ruby_data.push(canvas_jobs::ruby::RubyValue::Hash(entry_pairs));
+        ruby_data.push(canvas_jobs::ruby::RubyValue::HashWithIndifferentAccess(entry_pairs));
     }
 
     let mut unique_ids = asg_ids.clone();
@@ -946,7 +957,7 @@ async fn bulk_update_action(call: Call, raw_course: String, lang: Option<String>
 
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let gid = canvas_db::shards::global_id(default_shard, course.id);
-    let mut conn = pool.acquire().await?;
+    let mut conn = canvas_db::shards::begin_write(pool).await?;
     let progress = canvas_jobs::progress::create(
         &mut conn,
         "assignment_bulk_update",
@@ -993,6 +1004,7 @@ async fn bulk_update_action(call: Call, raw_course: String, lang: Option<String>
     .await
     .map_err(Fallback::after_write)?;
 
+    conn.commit().await?;
     let t = |dt: NaiveDateTime| crate::api::json::time(dt.and_utc());
     Ok(call.json(json!({
         "id": progress.id,
@@ -1126,7 +1138,7 @@ async fn accessibility_scan_action(
         None
     };
 
-    let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
+    let mut tx = canvas_db::shards::begin_translated(pool, asg.id).await.map_err(crate::api::Fallback::after_write)?;
     let scan = store::upsert_assignment_a11y_scan(
         &mut tx,
         course.id,
@@ -1845,7 +1857,7 @@ async fn publish_or_unpublish_quizzes_action(
         let attrs = av::load_attrs(pool, a.id)
             .await
             .map_err(crate::api::Fallback::after_write)?;
-        let mut tx = pool.begin().await?;
+        let mut tx = canvas_db::shards::begin_translated(pool, a.id).await?;
         av::insert_version(&mut tx, a.id, &attrs.version_yaml(&["context_id", "workflow_state", "context_type", "title", "points_possible"]), now).await?;
         tx.commit().await?;
         store::touch_assignment_group_of(pool, a.id, now).await?;

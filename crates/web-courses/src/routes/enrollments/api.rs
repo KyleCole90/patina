@@ -1002,6 +1002,11 @@ async fn course_or_section_index_in(
         per_page + 1,
     )
     .await?;
+    // `ShardedBookmarkedCollection.build` pages the relation on the request's
+    // shard: a course on another shard finds no enrollments there.
+    if canvas_core::id::GlobalId(course.id).shard() != 0 {
+        keys.clear();
+    }
 
     let has_more = keys.len() as i64 > per_page;
     if has_more {

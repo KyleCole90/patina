@@ -136,7 +136,7 @@ async fn handle_update_final_grade_overrides(
     let now = call.ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = ruby::shard_id_from_default(default_shard);
-    let mut conn = pool.acquire().await?;
+    let mut conn = canvas_db::shards::begin_write(pool).await?;
     let progress = db::create_progress(
         &mut conn,
         course.id,
@@ -176,7 +176,7 @@ async fn handle_update_final_grade_overrides(
     if let Some(job_id) = enqueued.id() {
         db::set_progress_delayed_job_id(&mut conn, progress.id, &job_id.to_string(), now).await?;
     }
-    drop(conn);
+    conn.commit().await?;
 
     Ok(call.json(progress_json(&progress, &call.origin)?))
 }
@@ -290,7 +290,7 @@ async fn handle_apply_score_to_ungraded_submissions(
     let now = call.ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = ruby::shard_id_from_default(default_shard);
-    let mut conn = pool.acquire().await?;
+    let mut conn = canvas_db::shards::begin_write(pool).await?;
     let progress = db::create_progress(
         &mut conn,
         course.id,
@@ -322,7 +322,7 @@ async fn handle_apply_score_to_ungraded_submissions(
     if let Some(job_id) = enqueued.id() {
         db::set_progress_delayed_job_id(&mut conn, progress.id, &job_id.to_string(), now).await?;
     }
-    drop(conn);
+    conn.commit().await?;
 
     Ok(call.json(progress_json(&progress, &call.origin)?))
 }

@@ -552,6 +552,7 @@ impl CommentAction {
             comment.submission_id,
             comment.hidden.unwrap_or(false),
             comment.provisional_grade_id,
+            now,
         )
         .await?;
         if let Some(ref gcid) = comment.group_comment_id {

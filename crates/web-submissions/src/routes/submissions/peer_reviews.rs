@@ -225,8 +225,13 @@ async fn index_action(
         .await?;
 
     let assessee_filter = if can_grade { None } else { Some(viewer) };
-    let ars = sdb::assessment_requests_for_assignment(pool, asg.id, sub_filter, assessee_filter)
+    let mut ars = sdb::assessment_requests_for_assignment(pool, asg.id, sub_filter, assessee_filter)
         .await?;
+    // `AssessmentRequest.for_assignment(@assignment.id)` runs on the request's
+    // shard: an assignment on another shard has no requests there.
+    if canvas_core::id::GlobalId(asg.id).shard() != 0 {
+        ars.clear();
+    }
 
     if ars.is_empty() {
         return Ok(call.json(Value::Array(vec![])));
@@ -339,6 +344,7 @@ async fn create_action(
         sub_id,
         student_id,
         reviewer_id,
+        if call.ctx.app.test_mode { Some(crate::time_parse::request_zone(&call.ctx).await?) } else { None },
         now,
     )
     .await?;
@@ -359,6 +365,7 @@ async fn assign_peer_review_with_jobs(
     reviewee_sub_id: i64,
     reviewee_user_id: i64,
     reviewer_user_id: i64,
+    inline_zone: Option<crate::routes::calendar::tz::CalTz>,
     now: chrono::NaiveDateTime,
 ) -> Result<sdb::AssessmentRequestRow, Fallback> {
     let reviewer_sub_id = sdb::find_or_create_submission_minimal(
@@ -377,18 +384,8 @@ async fn assign_peer_review_with_jobs(
         None
     };
 
-    let mut rand_bytes = [0u8; 16];
-    let _ = getrandom::fill(&mut rand_bytes);
-    rand_bytes[6] = (rand_bytes[6] & 0x0f) | 0x40;
-    rand_bytes[8] = (rand_bytes[8] & 0x3f) | 0x80;
-    let uuid = format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        rand_bytes[0], rand_bytes[1], rand_bytes[2], rand_bytes[3],
-        rand_bytes[4], rand_bytes[5],
-        rand_bytes[6], rand_bytes[7],
-        rand_bytes[8], rand_bytes[9],
-        rand_bytes[10], rand_bytes[11], rand_bytes[12], rand_bytes[13], rand_bytes[14], rand_bytes[15],
-    );
+    // `AssessmentRequest#generate_uuid`: `CanvasSlug.generate_securish_uuid`
+    let uuid = canvas_web_core::routes::users::profile_api::securish_uuid();
 
     let (ar, is_new) = sdb::assign_peer_review_request(
         pool,
@@ -406,7 +403,18 @@ async fn assign_peer_review_with_jobs(
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = canvas_jobs::ruby::shard_id_from_default(default_shard);
 
-    if is_new {
+    // `delay_if_production.create_stream_items` runs inline outside production
+    if let Some(zone) = inline_zone {
+        let info = canvas_db::rubric_assessments_extra::remind_submission_info(pool, reviewee_sub_id)
+            .await?
+            .ok_or(Fallback::AFTER_WRITE)?;
+        canvas_db::rubric_assessments_extra::send_assessment_request_to_stream(
+            pool, &ar, &info, is_new,
+            if is_new { &[] } else { &canvas_db::rubric_assessments_extra::ASSIGN_EXISTING_LEAD },
+            &zone.iana, |t| zone.utc_to_local(t), now,
+        )
+        .await?;
+    } else if is_new {
         let stream_job = canvas_jobs::ruby::RubyJob::PerformableMethod(
             canvas_jobs::ruby::PerformableMethod::on_record(
                 "AssessmentRequest",
@@ -419,10 +427,11 @@ async fn assign_peer_review_with_jobs(
             shard_id,
             ..canvas_jobs::ruby::RubyOptions::default()
         };
-        let mut conn = pool.acquire().await?;
+        let mut conn = canvas_db::shards::begin_write(pool).await?;
         canvas_jobs::ruby::enqueue(&mut conn, &stream_job, &opts, now)
             .await
             .map_err(Fallback::after_write)?;
+        conn.commit().await?;
     }
 
     if course_workflow_state == "available"
@@ -564,7 +573,13 @@ async fn destroy_action(
         return Ok(unauthorized(&call));
     }
 
-    let Some(ar) = sdb::assessment_request_by_keys(pool, sub_id, reviewer_id, student_id).await?
+    // `AssessmentRequest.for_asset(@submission)` runs on the request's shard.
+    let found = if canvas_core::id::GlobalId(sub_id).shard() != 0 {
+        None
+    } else {
+        sdb::assessment_request_by_keys(pool, sub_id, reviewer_id, student_id).await?
+    };
+    let Some(ar) = found
     else {
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
@@ -845,6 +860,8 @@ async fn allocate_action(
     };
 
     let mut newly_allocated: Vec<sdb::AssessmentRequestRow> = Vec::new();
+    let inline_zone =
+        if call.ctx.app.test_mode { Some(crate::time_parse::request_zone(&call.ctx).await?) } else { None };
 
     // 1. Enforce `must_review` rules regardless of submission availability
     if remaining_needed > 0 && !must_review.is_empty() {
@@ -877,6 +894,7 @@ async fn allocate_action(
                 target_sub_id,
                 uid,
                 viewer,
+                inline_zone.clone(),
                 now,
             )
             .await?;
@@ -959,6 +977,7 @@ async fn allocate_action(
                 sub.id,
                 sub.user_id,
                 viewer,
+                inline_zone.clone(),
                 now,
             )
             .await?;

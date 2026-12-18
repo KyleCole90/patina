@@ -21,7 +21,22 @@ pub async fn speed_grader_settings(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, move |call| settings_action(call, course_id)).await
+    // `head :ok` types the empty body with the request's first format.
+    let mime = match crate::api::format::request_formats(req.headers(), crate::api::format::Format::None).first() {
+        Some(&"json") => Some("application/json"),
+        Some(&"html") => Some("text/html"),
+        Some(&"js") => Some("text/javascript"),
+        Some(&"xml") => Some("application/xml"),
+        _ => None,
+    };
+    let xhr = crate::page::error_pages::is_xhr(req.headers());
+    let mut res = api::serve_json(app, req, move |call| settings_action(call, course_id)).await;
+    if res.status() == StatusCode::OK && !res.headers().contains_key(axum::http::header::CONTENT_TYPE) {
+        if let Some(m) = mime {
+            res.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static(m));
+        }
+    }
+    crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res)
 }
 
 async fn settings_action(call: Call, course_raw: String) -> Outcome {
