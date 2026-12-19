@@ -47,7 +47,10 @@ pub(in crate::job_handlers) async fn perform(env: &Env<'_>, call: &Call) -> Resu
             .unwrap_or_else(|_| "en".into());
         sqlx::query("UPDATE account_reports SET parameters=coalesce(parameters,$2) WHERE id=$1")
             .bind(id)
-            .bind(format!("---\nlocale: {locale}\n"))
+            .bind(canvas_core::yaml::encode(&canvas_core::yaml::Value::Hash(vec![(
+                canvas_core::yaml::Value::Str("locale".into()),
+                canvas_core::yaml::Value::Str(locale),
+            )])))
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;

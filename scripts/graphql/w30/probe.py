@@ -75,7 +75,18 @@ REDIS = str(int(SLOT) + 1)
 SNAP = os.path.join(D, f"seed_{SLOT}.sql")
 snap = open(SNAP).read()
 SEED_TS = datetime.datetime.fromtimestamp(os.path.getmtime(SNAP), datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+UUID = re.compile(r"(')?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?(1)')")
+# Psych single-quotes a YAML string that starts like an invalid octal number
+PSYCH_QUOTED = re.compile(r"0[0-7]*[89]")
+
+
+def mask_uuid(m):
+    """A random uuid becomes <uuid> only where its YAML quoting is the one
+    Psych gives that uuid, so a wrongly quoted (or unquoted) uuid still diffs."""
+    quoted, u = m.group(1) is not None, m.group(2)
+    yaml_scalar = m.string[max(0, m.start() - 2):m.start()] in (": ", "- ")
+    want = bool(PSYCH_QUOTED.match(u)) and yaml_scalar
+    return "<uuid>" if quoted == want else m.group(0)
 TS = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?")
 # random 40-char tokens (attachments.uuid, courses.uuid)
 TOKEN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]{40}(?![A-Za-z0-9])")
@@ -101,7 +112,7 @@ def mask(row, table="", cols=""):
             if c in names and names.index(c) < len(vals):
                 vals[names.index(c)] = "<random>"
         row = "\t".join(vals)
-    row = XLOG.sub(":xlog_location: <xlog>", UUID.sub("<uuid>", row))
+    row = XLOG.sub(":xlog_location: <xlog>", UUID.sub(mask_uuid, row))
     return TS.sub(lambda m: "<now>" if m.group(0)[:19] > SEED_TS and not m.group(0).startswith("2026-12-12")
                   else m.group(0), TOKEN.sub("<token>", row))
 
@@ -161,6 +172,27 @@ def db_diff(a, b):
     return out
 
 
+COPY_ESC = re.compile(r"\\(.)")
+YAML_SEEN = set()
+
+
+def dump_yaml(side, tables):
+    """YAML_DUMP=file: append each YAML column value the case left (JSON lines)
+    for rust/scripts/yaml-fuzz/roundtrip.rb."""
+    path = os.environ.get("YAML_DUMP")
+    if not path:
+        return
+    esc = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v"}
+    with open(path, "a") as f:
+        for t, (cols, rows) in tables.items():
+            for r in rows:
+                for c, v in zip(cols.split(", "), r.split("\t")):
+                    if v.startswith("---") and (side, t, c, v) not in YAML_SEEN:
+                        YAML_SEEN.add((side, t, c, v))
+                        y = COPY_ESC.sub(lambda m: esc.get(m.group(1), m.group(1)), v)
+                        f.write(json.dumps({"case": CUR, "side": side, "table": t, "col": c, "y": y}) + "\n")
+
+
 def run_write(base, pid, d, v, pre):
     gate_db.restore(DB, snap, REDIS)
     # DELETE + COPY leaves each run's heap layout to the free space map, and an
@@ -169,7 +201,9 @@ def run_write(base, pid, d, v, pre):
     psql("".join(f"CLUSTER {t} USING {t}_pkey;\n" for t in ns.get("CLUSTER", [])))
     psql(pre)
     r = send(base, pid, d, v)
-    return r, gate_db.tables(gate_db.snapshot(DB))
+    tables = gate_db.tables(gate_db.snapshot(DB))
+    dump_yaml("rails" if base == rails else "rust", tables)
+    return r, tables
 
 
 ns = {"S": S, "UI": UI, "json": json, "DOCS": DOCS, "__file__": os.path.abspath(sys.argv[1])}
@@ -183,6 +217,7 @@ for c in ns["CASES"]:
     label, d, v, pid = c[:4]
     if flt not in label:
         continue
+    CUR = label
     write = len(c) > 4 and c[4] == "w"
     pre = c[5] if len(c) > 5 else ""
     if write:

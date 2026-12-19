@@ -235,8 +235,13 @@ pub fn encode(value: &Value) -> String {
 /// Encode a [`Value`] to Psych 5.3 / libyaml 0.2 YAML bytes without line
 /// wrapping (`to_yaml(line_width: -1)`).
 pub fn encode_unwrapped(value: &Value) -> String {
+    encode_ruby_unwrapped(&value.clone().into())
+}
+
+/// Encode a [`RubyValue`] without line wrapping (`to_yaml(line_width: -1)`).
+pub fn encode_ruby_unwrapped(value: &RubyValue) -> String {
     let mut emitter = Emitter::with_width(usize::MAX);
-    emitter.emit_ruby_document(&value.clone().into());
+    emitter.emit_ruby_document(value);
     emitter.out
 }
 
@@ -882,7 +887,8 @@ fn matches_scalar_string_prefix(s: &str) -> bool {
 /// Returns true if `Psych::ScalarScanner#tokenize(s)` returns a `String` (as opposed to
 /// nil/bool/int/float/symbol/date/time). Used by the encoder to match Psych's quoting.
 fn scanner_returns_string(s: &str) -> bool {
-    matches!(tokenize_scalar(s), Ok(Value::Str(_)))
+    // an integer too big for i64 tokenizes as a Str here but a bignum in Ruby
+    matches!(tokenize_scalar(s), Ok(Value::Str(_))) && psych_int_digits(s).is_none()
 }
 
 fn parse_date(s: &str) -> Option<Date> {
@@ -964,7 +970,8 @@ fn parse_time(s: &str) -> Option<Time> {
     }
     let month: u8 = ms.parse().ok()?;
     let day: u8 = ds.parse().ok()?;
-    if !valid_date(year, month, day) {
+    // Ruby's `Time.utc` takes any day up to 31 and rolls it into the next month
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
 
@@ -986,7 +993,8 @@ fn parse_time(s: &str) -> Option<Time> {
     let hour: u8 = hs.parse().ok()?;
     let min: u8 = mins.parse().ok()?;
     let sec: u8 = secs.parse().ok()?;
-    if hour > 23 || min > 59 || sec > 60 {
+    // Ruby allows 24:00:00 and a leap second, and rolls both over
+    if hour > 24 || min > 59 || sec > 60 || (hour == 24 && (min, sec) != (0, 0)) {
         return None;
     }
 
@@ -1046,23 +1054,59 @@ fn parse_time(s: &str) -> Option<Time> {
         }
         let h: i32 = tzh.parse().ok()?;
         let m: i32 = tzm.parse().ok()?;
-        if h > 23 || m > 59 {
+        // `Time.new` rejects an offset of a day or more
+        if h * 3600 + m * 60 >= 86_400 {
             return None;
         }
         (false, sign * (h * 3600 + m * 60))
     };
+    if hour == 24 && nsec != 0 {
+        return None;
+    }
 
+    // Normalize the wall clock the way Ruby's `Time` does (Feb 30 -> Mar 2,
+    // 24:00:00 -> next day, :60 -> next minute).
+    let secs = days_from_civil(year, month, 1) * 86_400
+        + (i64::from(day) - 1) * 86_400
+        + i64::from(hour) * 3600
+        + i64::from(min) * 60
+        + i64::from(sec);
+    let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400);
     Some(Time {
         year,
         month,
         day,
-        hour,
-        min,
-        sec,
+        hour: (rem / 3600) as u8,
+        min: (rem % 3600 / 60) as u8,
+        sec: (rem % 60) as u8,
         nsec,
         utc,
         utc_offset,
     })
+}
+
+/// Days since 1970-01-01 in the proleptic Gregorian calendar (Hinnant).
+fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i32, u8, u8) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
+    ((yoe + era * 400 + i64::from(month <= 2)) as i32, month, day)
 }
 
 fn parse_sexagesimal(s: &str) -> Option<Value> {
@@ -1166,6 +1210,22 @@ fn parse_psych_float(s: &str) -> Option<f64> {
 }
 
 fn parse_psych_int(s: &str) -> Option<i64> {
+    let (neg, radix, clean) = psych_int_digits(s)?;
+    if neg {
+        if radix == 10 {
+            format!("-{clean}").parse::<i64>().ok()
+        } else {
+            let v = u64::from_str_radix(&clean, radix).ok()?;
+            i64::try_from(-(v as i128)).ok()
+        }
+    } else {
+        i64::from_str_radix(&clean, radix).ok()
+    }
+}
+
+/// The sign, radix and digits of a string Psych's `INTEGER` regex accepts,
+/// whether or not the value fits an `i64` (Ruby loads a bignum).
+fn psych_int_digits(s: &str) -> Option<(bool, u32, String)> {
     let (neg, body) = match s.as_bytes().first()? {
         b'-' => (true, &s[1..]),
         b'+' => (false, &s[1..]),
@@ -1201,7 +1261,7 @@ fn parse_psych_int(s: &str) -> Option<i64> {
         }
         (8, r)
     } else if body == "0" {
-        return Some(0);
+        return Some((neg, 10, "0".into()));
     } else {
         // [1-9](?:[0-9]|,[0-9]|_[0-9])*
         let bytes = body.as_bytes();
@@ -1225,16 +1285,7 @@ fn parse_psych_int(s: &str) -> Option<i64> {
     };
 
     let clean: String = digits.chars().filter(|&c| c != ',' && c != '_').collect();
-    if neg {
-        if radix == 10 {
-            format!("-{clean}").parse::<i64>().ok()
-        } else {
-            let v = u64::from_str_radix(&clean, radix).ok()?;
-            i64::try_from(-(v as i128)).ok()
-        }
-    } else {
-        i64::from_str_radix(&clean, radix).ok()
-    }
+    Some((neg, radix, clean))
 }
 
 // ============================================================================
@@ -1257,6 +1308,8 @@ struct Emitter {
     out: String,
     col: usize,
     best_width: usize,
+    /// The last scalar was a block literal that ended on a line break.
+    ended_on_break: bool,
 }
 
 impl Emitter {
@@ -1269,6 +1322,7 @@ impl Emitter {
             out: String::new(),
             col: 0,
             best_width,
+            ended_on_break: false,
         }
     }
 
@@ -1297,6 +1351,9 @@ impl Emitter {
         self.col = indent;
     }
 
+    /// libyaml `yaml_emitter_emit_scalar`: `tag` is the explicit tag Psych
+    /// passes; `quoted_implicit` is false where Psych calls `scalar(..., plain,
+    /// false, ...)` (symbols), so a quoted style gets libyaml's `!` tag.
     fn emit_scalar(
         &mut self,
         s: &str,
@@ -1305,175 +1362,42 @@ impl Emitter {
         indent: usize,
         is_key: bool,
     ) {
+        self.emit_scalar_implicit(s, tag, requested, indent, is_key, true);
+    }
+
+    fn emit_scalar_implicit(
+        &mut self,
+        s: &str,
+        tag: Option<&str>,
+        requested: ScalarStyle,
+        indent: usize,
+        is_key: bool,
+        quoted_implicit: bool,
+    ) {
+        let info = analyze_scalar(s);
+        let style = select_scalar_style(requested, &info, is_key);
+        let tag = tag.or((!quoted_implicit && style != ScalarStyle::Plain).then_some("!"));
         if let Some(t) = tag {
             self.push_str(t);
             self.push_char(' ');
         }
-
-        let info = analyze_scalar(s);
-        let style = select_scalar_style(requested, &info, is_key);
-
+        // libyaml writes a scalar at one indent level past its node
+        let mut w = ScalarWriter { e: self, indent: indent + BEST_INDENT, allow_breaks: !is_key, whitespace: false, indention: false };
         match style {
-            ScalarStyle::Plain => self.write_plain(s, indent),
-            ScalarStyle::SingleQuoted => self.write_single_quoted(s, indent),
-            ScalarStyle::DoubleQuoted => self.write_double_quoted(s, indent),
-            ScalarStyle::Literal => self.write_literal(s, indent),
+            ScalarStyle::Plain => w.plain(s),
+            ScalarStyle::SingleQuoted => w.single_quoted(s),
+            ScalarStyle::DoubleQuoted => w.double_quoted(s),
+            ScalarStyle::Literal => w.literal(s),
             ScalarStyle::Any => unreachable!(),
         }
+        self.ended_on_break = style == ScalarStyle::Literal && self.col == 0;
     }
 
-    fn write_plain(&mut self, s: &str, indent: usize) {
-        let mut spaces = false;
-        let wrap_indent = indent + BEST_INDENT;
-        let bytes = s.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            let ch = s[i..].chars().next().unwrap();
-            let clen = ch.len_utf8();
-            if ch == ' ' {
-                if !spaces && self.col > self.best_width && i + clen < bytes.len() && bytes[i + clen] != b' ' {
-                    self.push_char('\n');
-                    self.push_indent(wrap_indent);
-                } else {
-                    self.push_char(' ');
-                }
-                spaces = true;
-            } else {
-                self.push_char(ch);
-                spaces = false;
-            }
-            i += clen;
-        }
-    }
-
-    fn write_single_quoted(&mut self, s: &str, indent: usize) {
-        let wrap_indent = indent + BEST_INDENT;
-        self.push_char('\'');
-        let mut spaces = false;
-        let mut breaks = false;
-        let bytes = s.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            let ch = s[i..].chars().next().unwrap();
-            let clen = ch.len_utf8();
-            if ch == ' ' {
-                if !spaces
-                    && self.col > self.best_width
-                    && i > 0
-                    && i + clen < bytes.len()
-                    && bytes[i + clen] != b' '
-                {
-                    self.push_char('\n');
-                    self.push_indent(wrap_indent);
-                } else {
-                    self.push_char(' ');
-                }
-                spaces = true;
-            } else if ch == '\n' {
-                if !breaks {
-                    self.push_char('\n');
-                }
-                self.push_char('\n');
-                self.push_indent(wrap_indent);
-                breaks = true;
-            } else {
-                if ch == '\'' {
-                    self.push_str("''");
-                } else {
-                    self.push_char(ch);
-                }
-                spaces = false;
-                breaks = false;
-            }
-            i += clen;
-        }
-        self.push_char('\'');
-    }
-
-    fn write_double_quoted(&mut self, s: &str, indent: usize) {
-        let wrap_indent = indent + BEST_INDENT;
-        self.push_char('"');
-        let bytes = s.as_bytes();
-        let mut i = 0;
-        let mut spaces = false;
-        while i < bytes.len() {
-            let ch = s[i..].chars().next().unwrap();
-            let clen = ch.len_utf8();
-            let escaped = match ch {
-                '\0' => Some("\\0".to_string()),
-                '\x07' => Some("\\a".to_string()),
-                '\x08' => Some("\\b".to_string()),
-                '\t' => Some("\\t".to_string()),
-                '\n' => Some("\\n".to_string()),
-                '\x0b' => Some("\\v".to_string()),
-                '\x0c' => Some("\\f".to_string()),
-                '\r' => Some("\\r".to_string()),
-                '\x1b' => Some("\\e".to_string()),
-                '"' => Some("\\\"".to_string()),
-                '\\' => Some("\\\\".to_string()),
-                '\u{0085}' => Some("\\N".to_string()),
-                '\u{2028}' => Some("\\L".to_string()),
-                '\u{2029}' => Some("\\P".to_string()),
-                c if !is_libyaml_printable(c) => {
-                    let cp = c as u32;
-                    if cp <= 0xFF {
-                        Some(format!("\\x{cp:02X}"))
-                    } else if cp <= 0xFFFF {
-                        Some(format!("\\u{cp:04X}"))
-                    } else {
-                        Some(format!("\\U{cp:08X}"))
-                    }
-                }
-                _ => None,
-            };
-            // libyaml `yaml_emitter_write_double_quoted_scalar`: fold at the first
-            // space of a run once past the width (never the first or last
-            // character); a `\` keeps a following space from being folded away
-            if let Some(esc) = escaped {
-                self.push_str(&esc);
-                spaces = false;
-            } else if ch == ' ' {
-                if !spaces && self.col > self.best_width && i != 0 && i + clen != bytes.len() {
-                    self.push_char('\n');
-                    self.push_indent(wrap_indent);
-                    if bytes[i + clen] == b' ' {
-                        self.push_char('\\');
-                    }
-                } else {
-                    self.push_char(ch);
-                }
-                spaces = true;
-            } else {
-                self.push_char(ch);
-                spaces = false;
-            }
-            i += clen;
-        }
-        self.push_char('"');
-    }
-
-    fn write_literal(&mut self, s: &str, indent: usize) {
-        let block_indent = indent + BEST_INDENT;
-        self.push_char('|');
-        // Explicit indentation indicator if the first character is a space or newline
-        if s.starts_with([' ', '\n']) {
-            self.push_char('2');
-        }
-        // Chomping indicator
-        if !s.ends_with('\n') {
-            self.push_char('-');
-        } else if s.ends_with("\n\n") || s == "\n" {
-            self.push_char('+');
-        }
-
-        // Split lines preserving trailing empty lines
-        let content = s.strip_suffix('\n').unwrap_or(s);
-        for line in content.split('\n') {
+    /// End the line after an inline node. libyaml's next `write_indent` only
+    /// breaks when the last scalar didn't already end on a line break.
+    fn end_line(&mut self) {
+        if !std::mem::take(&mut self.ended_on_break) {
             self.push_char('\n');
-            if !line.is_empty() {
-                self.push_indent(block_indent);
-                self.push_str(line);
-            }
         }
     }
 
@@ -1491,7 +1415,7 @@ impl Emitter {
             _ => {
                 self.push_char(' ');
                 self.emit_ruby_inline_value(value, 0, false);
-                self.push_char('\n');
+                self.end_line();
             }
         }
     }
@@ -1553,14 +1477,14 @@ impl Emitter {
                 let _ = write!(s, "{}-{:02}-{:02}", format_year(d.year), d.month, d.day);
                 self.push_str(&s);
             }
+            // Psych passes times to libyaml as plain scalars, which fold at
+            // a space past the line width like any other
             RubyValue::Time(t) => {
-                let s = format_ruby_time(t);
-                self.push_str(&s);
+                self.emit_scalar_implicit(&format_ruby_time(t), None, ScalarStyle::Any, indent, is_key, false);
             }
             RubyValue::DateTime(t) => {
-                self.push_str("!ruby/object:DateTime ");
                 let s = format_ruby_time(t);
-                self.push_str(&s);
+                self.emit_scalar_implicit(&s, Some("!ruby/object:DateTime"), ScalarStyle::Any, indent, is_key, false);
             }
             RubyValue::Symbol(sym) => {
                 if sym.is_empty() {
@@ -1571,7 +1495,7 @@ impl Emitter {
                     }
                 } else {
                     let s = format!(":{sym}");
-                    self.emit_scalar(&s, None, ScalarStyle::Any, indent, is_key);
+                    self.emit_scalar_implicit(&s, None, ScalarStyle::Any, indent, is_key, false);
                 }
             }
             RubyValue::Binary(bytes) => {
@@ -1698,7 +1622,7 @@ impl Emitter {
             }
             _ => {
                 self.emit_ruby_inline_value(item, indent, false);
-                self.push_char('\n');
+                self.end_line();
             }
         }
     }
@@ -1711,8 +1635,8 @@ impl Emitter {
             // libyaml requires an explicit key for collections, multiline
             // scalars and keys exceeding the 128-byte simple-key limit.
             let explicit = is_ruby_block_value(k) || match k {
-                RubyValue::Str(s) => s.len() > 128 || s.contains(['\n', '\r']),
-                RubyValue::Symbol(s) => s.len() >= 128 || s.contains(['\n', '\r']),
+                RubyValue::Str(s) => s.len() > 128 || s.contains(is_break),
+                RubyValue::Symbol(s) => s.len() >= 128 || s.contains(is_break),
                 RubyValue::Binary(b) => b.len().div_ceil(3) * 4 + "!binary".len() > 128,
                 _ => false,
             };
@@ -1740,7 +1664,7 @@ impl Emitter {
                 _ => {
                     self.push_char(' ');
                     self.emit_ruby_inline_value(v, indent, false);
-                    self.push_char('\n');
+                    self.end_line();
                 }
             }
         }
@@ -1824,10 +1748,219 @@ fn is_invalid_octal(s: &str) -> bool {
     false
 }
 
-/// libyaml 0.2.2 `IS_PRINTABLE` (for Unicode BMP printable characters).
+fn is_break(c: char) -> bool {
+    matches!(c, '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+fn is_blankz(c: Option<char>) -> bool {
+    c.is_none_or(|c| c == ' ' || c == '\t' || is_break(c))
+}
+
+/// libyaml 0.2.2's scalar writers (`yaml_emitter_write_*_scalar`) with the
+/// emitter state they read: `indent`, `whitespace`, `indention`, `column`.
+struct ScalarWriter<'a> {
+    e: &'a mut Emitter,
+    indent: usize,
+    allow_breaks: bool,
+    whitespace: bool,
+    indention: bool,
+}
+
+impl ScalarWriter<'_> {
+    fn write_indent(&mut self) {
+        if !self.indention || self.e.col > self.indent || (self.e.col == self.indent && !self.whitespace) {
+            self.e.push_char('\n');
+        }
+        while self.e.col < self.indent {
+            self.e.push_char(' ');
+        }
+        self.whitespace = true;
+        self.indention = true;
+    }
+
+    /// `WRITE_BREAK`: `\n` is a newline; other breaks are copied as is.
+    fn write_break(&mut self, c: char) {
+        self.e.out.push(c);
+        self.e.col = 0;
+    }
+
+    fn plain(&mut self, s: &str) {
+        let (mut spaces, mut breaks) = (false, false);
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            let next = chars.peek().copied();
+            if c == ' ' {
+                if self.allow_breaks && !spaces && self.e.col > self.e.best_width && next != Some(' ') {
+                    self.write_indent();
+                } else {
+                    self.e.push_char(c);
+                }
+                spaces = true;
+            } else if is_break(c) {
+                if !breaks && c == '\n' {
+                    self.e.push_char('\n');
+                }
+                self.write_break(c);
+                self.indention = true;
+                breaks = true;
+            } else {
+                if breaks {
+                    self.write_indent();
+                }
+                self.e.push_char(c);
+                self.indention = false;
+                spaces = false;
+                breaks = false;
+            }
+        }
+    }
+
+    fn single_quoted(&mut self, s: &str) {
+        let (mut spaces, mut breaks) = (false, false);
+        self.e.push_char('\'');
+        let mut chars = s.chars().peekable();
+        let mut first = true;
+        while let Some(c) = chars.next() {
+            let next = chars.peek().copied();
+            if c == ' ' {
+                if self.allow_breaks
+                    && !spaces
+                    && self.e.col > self.e.best_width
+                    && !first
+                    && next.is_some()
+                    && next != Some(' ')
+                {
+                    self.write_indent();
+                } else {
+                    self.e.push_char(c);
+                }
+                spaces = true;
+            } else if is_break(c) {
+                if !breaks && c == '\n' {
+                    self.e.push_char('\n');
+                }
+                self.write_break(c);
+                self.indention = true;
+                breaks = true;
+            } else {
+                if breaks {
+                    self.write_indent();
+                }
+                if c == '\'' {
+                    self.e.push_char('\'');
+                }
+                self.e.push_char(c);
+                self.indention = false;
+                spaces = false;
+                breaks = false;
+            }
+            first = false;
+        }
+        if breaks {
+            self.write_indent();
+        }
+        self.e.push_char('\'');
+    }
+
+    fn double_quoted(&mut self, s: &str) {
+        let mut spaces = false;
+        self.e.push_char('"');
+        let mut chars = s.chars().peekable();
+        let mut first = true;
+        while let Some(c) = chars.next() {
+            let next = chars.peek().copied();
+            if !is_libyaml_printable(c) || c == '\u{feff}' || is_break(c) || c == '"' || c == '\\' {
+                let esc = match c {
+                    '\0' => "0",
+                    '\x07' => "a",
+                    '\x08' => "b",
+                    '\t' => "t",
+                    '\n' => "n",
+                    '\x0b' => "v",
+                    '\x0c' => "f",
+                    '\r' => "r",
+                    '\x1b' => "e",
+                    '"' => "\"",
+                    '\\' => "\\",
+                    '\u{85}' => "N",
+                    '\u{a0}' => "_",
+                    '\u{2028}' => "L",
+                    '\u{2029}' => "P",
+                    _ => "",
+                };
+                self.e.push_char('\\');
+                if esc.is_empty() {
+                    let cp = c as u32;
+                    let hex = if cp <= 0xFF {
+                        format!("x{cp:02X}")
+                    } else if cp <= 0xFFFF {
+                        format!("u{cp:04X}")
+                    } else {
+                        format!("U{cp:08X}")
+                    };
+                    self.e.push_str(&hex);
+                } else {
+                    self.e.push_str(esc);
+                }
+                spaces = false;
+            } else if c == ' ' {
+                if self.allow_breaks && !spaces && self.e.col > self.e.best_width && !first && next.is_some() {
+                    self.write_indent();
+                    if next == Some(' ') {
+                        self.e.push_char('\\');
+                    }
+                } else {
+                    self.e.push_char(c);
+                }
+                spaces = true;
+            } else {
+                self.e.push_char(c);
+                spaces = false;
+            }
+            first = false;
+        }
+        self.e.push_char('"');
+    }
+
+    fn literal(&mut self, s: &str) {
+        self.e.push_char('|');
+        // `yaml_emitter_write_block_scalar_hints`
+        if s.chars().next().is_some_and(|c| c == ' ' || is_break(c)) {
+            self.e.push_char('2');
+        }
+        let mut rev = s.chars().rev();
+        match (rev.next(), rev.next()) {
+            (None, _) => self.e.push_char('-'),
+            (Some(last), _) if !is_break(last) => self.e.push_char('-'),
+            (Some(_), prev) if prev.is_none_or(is_break) => self.e.push_char('+'),
+            _ => {}
+        }
+        self.e.push_char('\n');
+        self.indention = true;
+        self.whitespace = true;
+        let mut breaks = true;
+        for c in s.chars() {
+            if is_break(c) {
+                self.write_break(c);
+                self.indention = true;
+                breaks = true;
+            } else {
+                if breaks {
+                    self.write_indent();
+                }
+                self.e.push_char(c);
+                self.indention = false;
+                breaks = false;
+            }
+        }
+    }
+}
+
+/// libyaml 0.2.2 `IS_PRINTABLE`: `\n`, `#x20-#x7E`, `#xA0-#xD7FF` and
+/// `#xE000-#xFFFD` except the BOM; never a character outside the BMP.
 fn is_libyaml_printable(c: char) -> bool {
     let cp = c as u32;
-    matches!(cp, 0x20..=0x7E | 0xA0..=0xD7FF | 0xE000..=0xFFFD)
+    cp == 0x0A || matches!(cp, 0x20..=0x7E | 0xA0..=0xD7FF | 0xE000..=0xFFFD) && cp != 0xFEFF
 }
 
 struct ScalarInfo {
@@ -1838,170 +1971,109 @@ struct ScalarInfo {
     multiline: bool,
 }
 
-/// Mirrors libyaml 0.2.2 `yaml_emitter_analyze_scalar`.
+/// libyaml 0.2.2 `yaml_emitter_analyze_scalar` (block context only: Psych
+/// never emits flow collections other than the empty `[]` and `{}`).
 fn analyze_scalar(s: &str) -> ScalarInfo {
     if s.is_empty() {
         return ScalarInfo {
-            block_plain_allowed: false,
+            block_plain_allowed: true,
             single_quoted_allowed: true,
             block_allowed: false,
             len_bytes: 0,
             multiline: false,
         };
     }
-
-    let mut block_indicators = false;
-    let mut line_breaks = false;
-    let mut special_characters = false;
-    let mut leading_space = false;
-    let mut leading_break = false;
-    let mut trailing_space = false;
-    let mut trailing_break = false;
-    let mut break_space = false;
-    let mut space_break = false;
-
-    let bytes = s.as_bytes();
-    if bytes.starts_with(b"---") || bytes.starts_with(b"...") {
-        block_indicators = true;
-    }
-
-    let mut preceeded_by_whitespace = true;
-    let mut i = 0;
-    while i < bytes.len() {
-        let ch = s[i..].chars().next().unwrap();
-        let clen = ch.len_utf8();
-        let next = if i + clen < bytes.len() {
-            s[i + clen..].chars().next()
-        } else {
-            None
-        };
-        let followed_by_whitespace = next.is_none() || matches!(next, Some(' ' | '\t' | '\n' | '\r'));
-
-        if i == 0 {
-            if matches!(
-                ch,
-                '#' | ',' | '[' | ']' | '{' | '}' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`'
-            ) {
-                block_indicators = true;
+    let mut block_indicators = s.starts_with("---") || s.starts_with("...");
+    let (mut line_breaks, mut special_characters) = (false, false);
+    let (mut leading_space, mut leading_break, mut trailing_space, mut trailing_break) = (false, false, false, false);
+    let (mut break_space, mut space_break, mut previous_space, mut previous_break) = (false, false, false, false);
+    let mut preceded_by_whitespace = true;
+    let mut chars = s.chars().peekable();
+    let mut first = true;
+    while let Some(c) = chars.next() {
+        let next = chars.peek().copied();
+        let followed_by_whitespace = is_blankz(next);
+        if first {
+            match c {
+                '#' | ',' | '[' | ']' | '{' | '}' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`' => {
+                    block_indicators = true;
+                }
+                '?' | ':' | '-' if followed_by_whitespace => block_indicators = true,
+                _ => {}
             }
-            if matches!(ch, '?' | ':') && followed_by_whitespace {
-                block_indicators = true;
-            }
-            if ch == '-' && followed_by_whitespace {
-                block_indicators = true;
-            }
-        } else {
-            if ch == ':' && followed_by_whitespace {
-                block_indicators = true;
-            }
-            if ch == '#' && preceeded_by_whitespace {
-                block_indicators = true;
-            }
+        } else if (c == ':' && followed_by_whitespace) || (c == '#' && preceded_by_whitespace) {
+            block_indicators = true;
         }
-
-        if ch == '\n' {
-            line_breaks = true;
-        } else if !is_libyaml_printable(ch) {
+        if !is_libyaml_printable(c) {
             special_characters = true;
         }
-
-        if ch == ' ' {
-            if i == 0 {
-                leading_space = true;
-            }
-            if i + clen == bytes.len() {
-                trailing_space = true;
-            }
-            if next == Some('\n') {
-                space_break = true;
-            }
-        } else if ch == '\n' {
-            if i == 0 {
-                leading_break = true;
-            }
-            if i + clen == bytes.len() {
-                trailing_break = true;
-            }
-            if next == Some(' ') {
-                break_space = true;
-            }
+        if is_break(c) {
+            line_breaks = true;
         }
-
-        preceeded_by_whitespace = matches!(ch, ' ' | '\t' | '\n' | '\r');
-        i += clen;
+        if c == ' ' {
+            leading_space |= first;
+            trailing_space |= next.is_none();
+            break_space |= previous_break;
+            (previous_space, previous_break) = (true, false);
+        } else if is_break(c) {
+            leading_break |= first;
+            trailing_break |= next.is_none();
+            space_break |= previous_space;
+            (previous_space, previous_break) = (false, true);
+        } else {
+            (previous_space, previous_break) = (false, false);
+        }
+        preceded_by_whitespace = is_blankz(Some(c));
+        first = false;
     }
-
-    let mut block_plain_allowed = true;
-    let mut single_quoted_allowed = true;
-    let mut block_allowed = true;
-
+    let mut info = ScalarInfo {
+        block_plain_allowed: true,
+        single_quoted_allowed: true,
+        block_allowed: true,
+        len_bytes: s.len(),
+        multiline: line_breaks,
+    };
     if leading_space || leading_break || trailing_space || trailing_break {
-        block_plain_allowed = false;
+        info.block_plain_allowed = false;
     }
-    if trailing_space || s.bytes().all(|b| b == b'\n') {
-        block_allowed = false;
+    if trailing_space {
+        info.block_allowed = false;
     }
     if break_space {
-        block_plain_allowed = false;
-        single_quoted_allowed = false;
+        info.block_plain_allowed = false;
+        info.single_quoted_allowed = false;
     }
     if space_break || special_characters {
-        block_plain_allowed = false;
-        single_quoted_allowed = false;
-        block_allowed = false;
+        info.block_plain_allowed = false;
+        info.single_quoted_allowed = false;
+        info.block_allowed = false;
     }
-    if line_breaks {
-        block_plain_allowed = false;
+    if line_breaks || block_indicators {
+        info.block_plain_allowed = false;
     }
-    if block_indicators {
-        block_plain_allowed = false;
-    }
-
-    ScalarInfo {
-        block_plain_allowed,
-        single_quoted_allowed,
-        block_allowed,
-        len_bytes: bytes.len(),
-        multiline: line_breaks,
-    }
+    info
 }
 
+/// libyaml 0.2.2 `yaml_emitter_select_scalar_style` in block context;
+/// `is_key` is libyaml's `simple_key_context`.
 fn select_scalar_style(requested: ScalarStyle, info: &ScalarInfo, is_key: bool) -> ScalarStyle {
-    let style = match requested {
+    let mut style = match requested {
         ScalarStyle::Any => ScalarStyle::Plain,
         s => s,
     };
-    let allow_plain = info.block_plain_allowed && (!is_key || (info.len_bytes <= 128 && !info.multiline));
-    let allow_single = info.single_quoted_allowed && (!is_key || (info.len_bytes <= 128 && !info.multiline));
-    let allow_block = info.block_allowed && !is_key;
-
-    match style {
-        ScalarStyle::Plain => {
-            if allow_plain {
-                ScalarStyle::Plain
-            } else if allow_single {
-                ScalarStyle::SingleQuoted
-            } else {
-                ScalarStyle::DoubleQuoted
-            }
-        }
-        ScalarStyle::SingleQuoted => {
-            if allow_single {
-                ScalarStyle::SingleQuoted
-            } else {
-                ScalarStyle::DoubleQuoted
-            }
-        }
-        ScalarStyle::Literal => {
-            if allow_block {
-                ScalarStyle::Literal
-            } else {
-                ScalarStyle::DoubleQuoted
-            }
-        }
-        ScalarStyle::DoubleQuoted => ScalarStyle::DoubleQuoted,
-        ScalarStyle::Any => unreachable!(),
+    if is_key && info.multiline {
+        style = ScalarStyle::DoubleQuoted;
     }
+    if style == ScalarStyle::Plain && (!info.block_plain_allowed || (info.len_bytes == 0 && is_key)) {
+        style = ScalarStyle::SingleQuoted;
+    }
+    if style == ScalarStyle::SingleQuoted && !info.single_quoted_allowed {
+        style = ScalarStyle::DoubleQuoted;
+    }
+    if style == ScalarStyle::Literal && (!info.block_allowed || is_key) {
+        style = ScalarStyle::DoubleQuoted;
+    }
+    style
 }
 
 /// Format a Ruby `Float` the way `Float#to_s` / `Psych::Visitors::YAMLTree#visit_Float` does.
@@ -2023,27 +2095,36 @@ fn format_ruby_float(x: f64) -> String {
             "0.0".to_string()
         };
     }
-    let abs = x.abs();
-    // Ruby switches to scientific notation for abs < 1e-4 or abs >= 1e15
-    if !(1e-4..1e15).contains(&abs) {
-        let s = format!("{x:e}");
-        // Rust formats `1.5e-10` or `1e-10`; Ruby always includes `.0` if mantissa has no dot
-        if let Some((mant, exp)) = s.split_once('e') {
-            let mant = if mant.contains('.') {
-                mant.to_string()
-            } else {
-                format!("{mant}.0")
-            };
-            let exp_str = if let Some(neg) = exp.strip_prefix('-') {
-                format!("-{:02}", neg.parse::<u32>().unwrap_or(0))
-            } else {
-                format!("+{:02}", exp.parse::<u32>().unwrap_or(0))
-            };
-            return format!("{mant}e{exp_str}");
-        }
-        return s;
+    // Ruby prints the shortest round-trip digits, breaking a tie between two
+    // shortest candidates to even (Rust's shortest form rounds it up; its
+    // fixed-precision form rounds to even)
+    let shortest = format!("{:e}", x.abs());
+    let n = shortest.split('e').next().unwrap_or("").replace('.', "").len();
+    let exact = format!("{:.*e}", n.saturating_sub(1), x.abs());
+    let (mant, exp) = exact.split_once('e').unwrap_or((&exact, "0"));
+    let digits = mant.replace('.', "");
+    let digits = digits.trim_end_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    let decpt = exp.parse::<i32>().unwrap_or(0) + 1;
+    let digs = digits.len() as i32;
+    let sign = if x < 0.0 { "-" } else { "" };
+    // `flo_to_s`: fixed notation while the integer part fits DBL_DIG + 1
+    // digits (DBL_DIG when there is no fraction) and above 1e-4
+    let fixed = if decpt > 0 { decpt <= if decpt < digs { 16 } else { 15 } } else { decpt > -4 };
+    if !fixed {
+        let (first, rest) = digits.split_at(1);
+        let rest = if rest.is_empty() { "0" } else { rest };
+        let e = decpt - 1;
+        return format!("{sign}{first}.{rest}e{}{:02}", if e < 0 { '-' } else { '+' }, e.unsigned_abs());
     }
-    format!("{x:?}")
+    if decpt <= 0 {
+        format!("{sign}0.{}{digits}", "0".repeat(decpt.unsigned_abs() as usize))
+    } else if decpt < digs {
+        let (int, frac) = digits.split_at(decpt as usize);
+        format!("{sign}{int}.{frac}")
+    } else {
+        format!("{sign}{digits}{}.0", "0".repeat((decpt - digs) as usize))
+    }
 }
 
 // Psych pads the magnitude to four digits before adding the sign.

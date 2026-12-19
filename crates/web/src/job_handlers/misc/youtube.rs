@@ -867,7 +867,10 @@ async fn update_resource_content(
                 .bind(now)
                 .execute(&mut *conn)
                 .await?;
-                let yaml = format!("---\nid: {}\nbody: {}\n", embed.id, serde_json::to_string(&updated).unwrap_or_default());
+                let yaml = canvas_core::yaml::encode(&canvas_core::yaml::Value::Hash(vec![
+                    (canvas_core::yaml::Value::Str("id".into()), canvas_core::yaml::Value::Int(embed.id)),
+                    (canvas_core::yaml::Value::Str("body".into()), canvas_core::yaml::Value::Str(updated.clone())),
+                ]));
                 let _ = canvas_db::pages_store::insert_version(&mut conn, embed.id, &yaml, now).await;
             }
         }

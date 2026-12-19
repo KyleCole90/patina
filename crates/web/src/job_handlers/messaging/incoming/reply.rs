@@ -674,7 +674,12 @@ async fn bounce_message(
                 &format!("IncomingMail::Errors::{error}"),
                 "",
                 Some(incoming_from),
-                &format!("---\n:ref: {reference}\n"),
+                // a random uuid, which Psych quotes when it starts like an
+                // invalid octal number
+                &canvas_core::yaml::encode(&canvas_core::yaml::Value::Hash(vec![(
+                    canvas_core::yaml::Value::Symbol("ref".into()),
+                    canvas_core::yaml::Value::Str(reference.to_string()),
+                )])),
                 now,
             )
             .await?;

@@ -113,7 +113,11 @@ async fn process_account(
                     "Error parsing email",
                     &parsed.errors.join("\n"),
                     parsed.from.first().map(String::as_str),
-                    &format!("---\n:to: {:?}\n", parsed.to),
+                    // `to: message.to.to_s`, the Array's inspect string
+                    &canvas_core::yaml::encode(&canvas_core::yaml::Value::Hash(vec![(
+                        canvas_core::yaml::Value::Symbol("to".into()),
+                        canvas_core::yaml::Value::Str(format!("{:?}", parsed.to)),
+                    )])),
                     env.now(),
                 )
                 .await;
@@ -126,7 +130,7 @@ async fn process_account(
                     "Error parsing email",
                     &err,
                     None,
-                    "---\n{}\n",
+                    "--- {}\n",
                     env.now(),
                 )
                 .await;
