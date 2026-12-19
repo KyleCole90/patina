@@ -177,7 +177,10 @@ pub(super) async fn batch(env: &Env<'_>, shard_id: Option<i64>, items: &[R]) -> 
                 .iter()
                 .filter(|id| !messages.iter().any(|(found, _)| found == *id))
                 .collect::<Vec<_>>();
-            return Err(JobError::new(format!("IDs not found: {missing:?}")));
+            return Err(JobError::raised(
+                "MessageDispatcher::MessagesInBatchNotFound",
+                format!("IDs not found: {missing:?}"),
+            ));
         }
     }
     for (id, time) in messages {

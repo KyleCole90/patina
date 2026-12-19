@@ -1809,7 +1809,8 @@ async fn save_scores_in_tx(
         .bind(shared.now)
         .bind(&rows_json)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(|e| crate::retriable::on(e, COURSE_SCORES_DEADLOCK))?;
 
     // 2. Course/GP score_metadata (only for posted branch `ignore_muted == true`)
     if ignore_muted {
@@ -1950,7 +1951,8 @@ async fn save_scores_in_tx(
                 .bind(shared.now)
                 .bind(&ag_rows_json)
                 .execute(&mut *tx)
-                .await?;
+                .await
+                .map_err(|e| crate::retriable::on(e, GROUP_SCORES_DEADLOCK))?;
 
             if ignore_muted && !ag_meta.is_empty() {
                 // one statement in score id order, as Rails writes them, so
@@ -1975,13 +1977,21 @@ async fn save_scores_in_tx(
                 .bind(&details)
                 .bind(shared.now)
                 .execute(&mut *tx)
-                .await?;
+                .await
+                .map_err(|e| crate::retriable::on(e, GROUP_SCORES_DEADLOCK))?;
             }
         }
     }
 
     Ok(())
 }
+
+/// `save_course_and_grading_period_scores`' `rescue ActiveRecord::Deadlocked`.
+const COURSE_SCORES_DEADLOCK: &[(&str, &str)] =
+    &[(crate::retriable::DEADLOCK, "Deadlock in upserting course or grading period scores")];
+/// `save_assignment_group_scores`' `rescue ActiveRecord::Deadlocked`.
+const GROUP_SCORES_DEADLOCK: &[(&str, &str)] =
+    &[(crate::retriable::DEADLOCK, "Deadlock in upserting assignment group scores")];
 
 /// Active submission belonging to `user_id` for `WhatIfGradesApiController#update`.
 pub async fn what_if_submission_lookup(

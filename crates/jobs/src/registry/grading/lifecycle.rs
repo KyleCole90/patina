@@ -85,7 +85,10 @@ async fn run(env: &Env<'_>, receiver: &R, method: &str, args: &[R]) -> Result<()
     };
     assignment_slm::recompute_for_students(env.pool, &run, &students, env.now())
         .await
-        .map_err(|e| JobError::new(format!("{e:?}")))?;
+        .map_err(|e| match e {
+            assignment_slm::SlmError::Db(e) if canvas_db::retriable::message(&e).is_some() => e.into(),
+            e => JobError::new(format!("{e:?}")),
+        })?;
     if !apply_late {
         return Ok(());
     }

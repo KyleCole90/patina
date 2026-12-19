@@ -5801,6 +5801,12 @@ pub async fn recompute_slm_for_users_with_grades(
     recompute_slm(pool, course_id, root_account_id, assignment_ids, Some(user_ids), true, false, false, now).await
 }
 
+/// `perform_submission_upsert`'s rescues around the upsert transaction.
+const SLM_UPSERT: &[(&str, &str)] = &[
+    (crate::retriable::UNIQUE, "Unique record violation when creating new submissions"),
+    (crate::retriable::DEADLOCK, "Deadlock when upserting submissions"),
+];
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn recompute_slm(
     pool: &PgPool,
@@ -6066,7 +6072,8 @@ pub(crate) async fn recompute_slm(
         .bind(anon)
         .bind(*is_qlti)
         .execute(&mut *scope.tx)
-        .await?;
+        .await
+        .map_err(|e| crate::retriable::on(e, SLM_UPSERT))?;
 
         sqlx::query(
             "INSERT INTO submissions
@@ -6087,7 +6094,8 @@ pub(crate) async fn recompute_slm(
         .bind(local_course)
         .bind(local_root)
         .execute(&mut *scope.tx)
-        .await?;
+        .await
+        .map_err(|e| crate::retriable::on(e, SLM_UPSERT))?;
     }
     scope.tx.commit().await?;
 

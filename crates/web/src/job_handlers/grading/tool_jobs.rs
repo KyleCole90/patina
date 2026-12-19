@@ -204,12 +204,20 @@ async fn key(env: &Env<'_>, id: i64, args: &[R]) -> Result<(), JobError> {
                 ruby::Sender::Bypass
             }),
     );
+    // Both methods end in `rescue; raise Delayed::RetriableError`: any
+    // failure while enqueueing retries the job with the bare class message.
+    enqueue_on_shards(env, &job, opts)
+        .await
+        .map_err(|e| JobError::retriable("Delayed::RetriableError").caused_by(&e))
+}
+
+async fn enqueue_on_shards(env: &Env<'_>, job: &RubyJob, mut opts: RubyOptions) -> Result<(), JobError> {
     let mut conn = env.pool.acquire().await?;
     let shards:Vec<i64>=sqlx::query_scalar("SELECT id FROM switchman_shards WHERE database_server_id IS NULL OR \"default\" ORDER BY id").fetch_all(&mut *conn).await?;
     let targets = if shards.is_empty() { vec![0] } else { shards };
     for shard in targets {
         opts.shard_id = ruby::shard_id_from_default(shard);
-        ruby::enqueue(&mut conn, &job, &opts, env.now())
+        ruby::enqueue(&mut conn, job, &opts, env.now())
             .await
             .map_err(|e| JobError::new(format!("{e:?}")))?;
     }

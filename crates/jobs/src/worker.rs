@@ -392,6 +392,9 @@ fn ruby_backtrace(rust: &str) -> String {
 
 impl From<sqlx::Error> for JobError {
     fn from(e: sqlx::Error) -> JobError {
+        if let Some(message) = canvas_db::retriable::message(&e) {
+            return JobError::retriable(message);
+        }
         JobError::raised("ActiveRecord::StatementInvalid", format!("database: {e}"))
     }
 }
