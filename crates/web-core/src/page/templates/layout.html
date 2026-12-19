@@ -189,6 +189,9 @@
     </span>
   </a>
   <div id="footer-links" class="ic-app-footer__links">
+{%- if opensource_linkback %}
+      <a href="http://instructure.com">{{ t("Open Source LMS", key="shared.canvas_footer.open_source_learning_management_system") }}</a>
+{%- endif %}
   </div>
 </footer>
 {%- endif %}

@@ -2,7 +2,7 @@
 //! rust/crates/web-courses/src/routes/context_pages.rs.
 
 pub mod extra;
-pub use extra::domain_config;
+pub use extra::{default_host, domain_config, file_host, protocol};
 pub mod undelete;
 pub use undelete::model_json;
 use axum::extract::{Path, Request, State};

@@ -24,3 +24,40 @@ pub fn domain_config(test_mode: bool) -> &'static (Option<String>, Option<String
         (get("domain"), get("files_domain"))
     })
 }
+
+/// `HostUrl.default_host`: the test harness's host (`X-Canvas-Test-Host`),
+/// else domain.yml's `domain`, else `RAILS_HOST_WITH_PORT`.
+pub fn default_host(test_mode: bool, test_host: Option<&str>) -> String {
+    match test_host {
+        Some(h) => h.to_string(),
+        None => domain_config(test_mode).0.clone().unwrap_or_else(crate::routes::files::default_canvas_host),
+    }
+}
+
+/// `HostUrl.file_host`: domain.yml's `files_domain`, else [`default_host`].
+pub fn file_host(test_mode: bool, test_host: Option<&str>) -> String {
+    match (test_host, &domain_config(test_mode).1) {
+        (None, Some(files)) => files.clone(),
+        _ => default_host(test_mode, test_host),
+    }
+}
+
+/// `HostUrl.protocol`: domain.yml's `ssl`, else `file_store.yml`'s `secure`,
+/// else https in production only. Read once.
+pub fn protocol(test_mode: bool) -> &'static str {
+    static P: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let env = crate::dynamic_settings::rails_env(test_mode);
+        let root = std::path::PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
+        let section = |file: &str, key: &str| {
+            let text = std::fs::read_to_string(root.join("config").join(file)).ok()?;
+            let doc = yaml_rust2::YamlLoader::load_from_str(&text).ok()?.into_iter().next()?;
+            let v = &doc[env.as_str()][key];
+            (!v.is_badvalue() && !v.is_null()).then(|| matches!(v, yaml_rust2::Yaml::Boolean(true)) || v.as_str() == Some("true"))
+        };
+        let secure = section("domain.yml", "ssl")
+            .or_else(|| section("file_store.yml", "secure"))
+            .unwrap_or(env == "production");
+        if secure { "https" } else { "http" }
+    })
+}

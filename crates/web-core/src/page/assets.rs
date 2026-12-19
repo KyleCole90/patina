@@ -12,8 +12,10 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 pub struct Assets {
-    /// `dist/webpack-production` with `USE_OPTIMIZED_JS`, else `dist/webpack-dev`.
+    /// `dist/webpack-production` in production or with `USE_OPTIMIZED_JS`, else `dist/webpack-dev`.
     webpack_dir: &'static str,
+    /// `Registry#include?`: every webpack and gulp file's real path.
+    files: std::collections::HashSet<String>,
     webpack: Map<String, Value>,
     /// gulp `rev-manifest.json`: logical path to fingerprinted path, under `dist/`.
     rev: HashMap<String, String>,
@@ -36,10 +38,10 @@ pub fn get() -> Result<&'static Assets, &'static str> {
     ASSETS
         .get_or_init(|| {
             let root = PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
-            let optimized = matches!(
-                std::env::var("USE_OPTIMIZED_JS").as_deref(),
-                Ok("1" | "True" | "true")
-            );
+            // `Canvas::Cdn.registry`: production's environment sets
+            // USE_OPTIMIZED_JS itself (config/environments/production.rb)
+            let optimized = matches!(std::env::var("USE_OPTIMIZED_JS").as_deref(), Ok("1" | "True" | "true"))
+                || crate::api::outgoing_mail::rails_env() == "production";
             let assets = Assets::load(&root, optimized);
             if let Err(e) = &assets {
                 tracing::error!("page assets: {e}");
@@ -83,8 +85,15 @@ impl Assets {
         let default_brand_md5 = default_brand_md5(&dist.join("brandable_css/default"))?;
         let jwt_key = jwt_key(&read(&root.join("config/security.yml"))?)?;
         let forwarding_rev = forwarding_rev(root, &rev)?;
+        let files = webpack
+            .values()
+            .filter_map(Value::as_str)
+            .map(|f| format!("/{webpack_dir}/{f}"))
+            .chain(rev.values().map(|p| format!("/dist/{p}")))
+            .collect();
         Ok(Assets {
             webpack_dir,
+            files,
             webpack,
             rev,
             css,
@@ -106,6 +115,22 @@ impl Assets {
     pub fn path_to_asset(&self, logical: &str) -> String {
         self.url_for(logical)
             .unwrap_or_else(|| format!("/{}", logical.trim_start_matches('/')))
+    }
+
+    /// `path` as an asset tag helper writes it: `Canvas::Cdn.asset_host_for`
+    /// puts the CDN host (`host`, from [`crate::cdn::asset_host`]) on the
+    /// brandable_css files and the files the registry tracks.
+    pub fn hosted(&self, host: Option<&str>, path: String) -> String {
+        match host {
+            Some(h) if path.starts_with("/dist/brandable_css") || self.files.contains(&path) => crate::cdn::join(h, &path),
+            _ => path,
+        }
+    }
+
+    /// `path_to_asset` as a view helper (`image_tag`, ...) calls it for a
+    /// request over `scheme`: the fingerprinted path with the CDN host.
+    pub fn tag_path(&self, scheme: &str, logical: &str) -> String {
+        self.hosted(crate::cdn::asset_host(scheme).as_deref(), self.path_to_asset(logical))
     }
 
     /// `Registry::Webpack#scripts_for`.
@@ -211,6 +236,7 @@ mod tests {
         rev.insert("timezone/Etc/UTC.js".into(), "timezone/Etc/UTC-abc.js".into());
         let a = Assets {
             webpack_dir: "dist/webpack-dev",
+            files: Default::default(),
             webpack: Map::new(),
             rev,
             css: HashMap::new(),

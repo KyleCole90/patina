@@ -14,55 +14,11 @@ pub struct Bucket {
     credentials: String,
 }
 
-/// `Canvas::Cdn.config`: `Canvas.load_config_file_or_consul("canvas_cdn",
-/// failsafe_cache: true)` (this environment's yml section, else Consul's private
-/// `canvas_cdn.yml`, cached to `config/canvas_cdn.yml.cached`) with
-/// `credentials.canvas_cdn_creds` merged over it. A JSON object, empty when unset.
-pub async fn config(environment: &str) -> Result<serde_json::Value> {
-    let test = environment == "test";
-    let path = PathBuf::from(
-        env::var_os("CANVAS_CDN_CONFIG").unwrap_or_else(|| {
-            PathBuf::from(env::var_os("CANVAS_ROOT").unwrap_or_else(|| ".".into())).join("config/canvas_cdn.yml").into()
-        }),
-    );
-    let file = match fs::read_to_string(&path) {
-        Ok(text) => yaml::decode(&text).map_err(|_| "Cannot parse canvas_cdn.yml")?.as_json()?[environment].take(),
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                && env::var_os("CANVAS_CDN_CONFIG").is_none() =>
-        {
-            serde_json::Value::Null
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let mut config = match file {
-        serde_json::Value::Object(map) => map,
-        // `load_config_from_consul` rescues a Consul error (or bad YAML) to `{}`.
-        _ => canvas_web_core::dynamic_settings::find(None)
-            .tree("private")
-            .failsafe_cache()
-            .get_failsafe(None, test, "canvas_cdn.yml")
-            .await
-            .and_then(|raw| yaml::decode(&raw).ok()?.as_json().ok())
-            .and_then(|v| match v {
-                serde_json::Value::Object(map) => Some(map),
-                _ => None,
-            })
-            .unwrap_or_default(),
-    };
-    if let Some(serde_json::Value::Object(creds)) = canvas_web_core::vault::credential("canvas_cdn_creds", test)
-        .ok()
-        .flatten()
-        .map(|c| canvas_web_core::routes::misc::yaml_to_json_simple(&c))
-    {
-        config.extend(creds);
-    }
-    Ok(serde_json::Value::Object(config))
-}
+pub use canvas_web_core::cdn::config;
 
 /// `Canvas::Cdn.config.host`, empty when unset.
 pub async fn host(environment: &str) -> Result<String> {
-    Ok(config(environment).await?["host"].as_str().unwrap_or_default().to_owned())
+    canvas_web_core::cdn::host_for(environment).await
 }
 
 impl Bucket {

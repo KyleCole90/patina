@@ -105,6 +105,8 @@ pub struct Inputs<'a> {
     pub session_timezone: Option<&'a str>,
     pub shell: &'a Shell,
     pub assets: &'a Assets,
+    /// [`crate::cdn::asset_host`] for this request.
+    pub asset_host: Option<&'a str>,
     /// `CanvasSecurity.encryption_key`.
     pub encryption_key: &'a str,
     pub rails_env: &'static str,
@@ -125,7 +127,9 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     let hc = s.flag(Owner::User, "high_contrast");
     let variant = s.css_variant(false);
     let hc_variant = s.css_variant(true);
-    let fonts = a.css_url("fonts", &variant)?;
+    // `view_context.stylesheet_path`/`path_to_asset`: with the CDN host
+    let hosted = |p: String| a.hosted(i.asset_host, p);
+    let fonts = hosted(a.css_url("fonts", &variant)?);
     let uuid = s.user.uuid.as_deref().unwrap_or_default();
     let user_flag = |f| s.flag(Owner::User, f);
 
@@ -172,17 +176,17 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     let mut put = |k: &str, v: Value| {
         env.insert(k.to_string(), v);
     };
-    put("ASSET_HOST", Value::Null);
+    put("ASSET_HOST", json!(crate::cdn::host()));
     put("active_brand_config_json_url", json!(s.brand_url_in(cx, a, "json", false)));
     put("active_brand_config", s.brand_in(cx).map_or(Value::Null, |b| b.json.clone()));
     put("confetti_branding_enabled", json!(s.flag(Owner::SiteAdmin, "confetti_branding")));
     put(
         "url_to_what_gets_loaded_inside_the_tinymce_editor_css",
-        json!([s.brand_url_in(cx, a, "css", false), a.css_url("what_gets_loaded_inside_the_tinymce_editor", &variant)?, fonts]),
+        json!([s.brand_url_in(cx, a, "css", false), hosted(a.css_url("what_gets_loaded_inside_the_tinymce_editor", &variant)?), fonts]),
     );
     put(
         "url_for_high_contrast_tinymce_editor_css",
-        json!([a.default_brand_url("css", true), a.css_url("what_gets_loaded_inside_the_tinymce_editor", &hc_variant)?, fonts]),
+        json!([s.brand_url_in(None, a, "css", true), hosted(a.css_url("what_gets_loaded_inside_the_tinymce_editor", &hc_variant)?), fonts]),
     );
     // `Rails.application.credentials.dig(:recaptcha_keys, :client_key)`
     let captcha_key = crate::vault::credential("recaptcha_keys", i.rails_env == "test").map_err(|f| f.0)?;
@@ -200,7 +204,7 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
         s.visited_tabs.as_ref().map_or(Value::Null, |v| json!(v)),
     );
     put("discussions_reporting", json!(s.flag(Owner::Root, "discussions_reporting")));
-    put("files_domain", json!(s.default_host));
+    put("files_domain", json!(s.file_host));
     put(
         "group_information",
         cx.and_then(|c| c.group.as_ref())
@@ -291,7 +295,7 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     put("K5_SUBJECT_COURSE", json!(course.is_some_and(|c| c.k5_subject)));
     put(
         "LOCALE_TRANSLATION_FILE",
-        json!(a.path_to_asset(&format!("javascripts/translations/{}.json", locales[0]))),
+        json!(hosted(a.path_to_asset(&format!("javascripts/translations/{}.json", locales[0])))),
     );
     put("ACCOUNT_ID", json!(cx.map_or(s.root.id, |c| c.account_id)));
     let mut mac = Hmac::<Sha512>::new_from_slice(i.encryption_key.as_bytes()).expect("any key length");

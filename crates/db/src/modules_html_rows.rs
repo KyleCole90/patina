@@ -283,7 +283,8 @@ pub async fn dialog_wiki_pages(
          FROM wiki_pages wp
          JOIN courses c ON c.wiki_id = wp.wiki_id
          WHERE c.id = $1 AND wp.workflow_state <> 'deleted'
-         ORDER BY LOWER(COALESCE(wp.title, '')), wp.id",
+         -- `reorder(WikiPage.best_unicode_collation_key('title'))`
+         ORDER BY (wp.title COLLATE public.\"und-u-kn-true\"), wp.id",
     )
     .bind(course_id)
     .fetch_all(pool)

@@ -6,6 +6,7 @@ pub mod pg_classes;
 pub mod api;
 pub mod browser_support;
 pub mod canvas_http;
+pub mod cdn;
 pub mod activity;
 pub mod auth;
 pub mod conditional;

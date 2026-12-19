@@ -37,6 +37,9 @@ pub struct Ctx {
     pub rcs_host: Option<String>,
     /// `X-Canvas-Test-Host` (`HostUrl.default_host`), only set in test mode.
     pub test_host: Option<String>,
+    /// `request.format.html?` ([`crate::page::request_format_html`]):
+    /// `get_context` adds its crumbs and sets `@set_badge_counts` only then.
+    pub format_html: bool,
     /// A non-XHR GET (or HEAD): the only requests `set_page_view` writes a
     /// page view for when no asset access is logged.
     pub page_view_request: bool,
@@ -308,6 +311,7 @@ impl Ctx {
             activity: None,
             rcs_host: None,
             test_host: None,
+            format_html: false,
             page_view_request: false,
             native_app: false,
             page_view: None,
@@ -658,6 +662,7 @@ impl Ctx {
             context_enrollment,
             rcs_host: test.rcs_host.map(str::to_string),
             test_host: test.test_host.map(str::to_string),
+            format_html: crate::page::request_format_html(parts),
             page_view_request: matches!(parts.method, Method::GET | Method::HEAD) && !is_xhr,
             page_view: parts.extensions.get::<crate::page_view::Slot>().cloned(),
             session_writes: parts.extensions.get::<crate::session_sync::UserIdSlot>().cloned(),

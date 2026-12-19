@@ -477,10 +477,12 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         // write-safety: `preflight` listed them
         user_top_navigation_tools(req, shell).await?.insert(&mut page.env);
     }
+    let asset_host = crate::cdn::asset_host(&req.scheme);
     let mut js_env = env::base(&Inputs {
         session_timezone: req.params.get("session_timezone"),
         shell: page.initial_env_shell.as_deref().unwrap_or(shell),
         assets: a,
+        asset_host: asset_host.as_deref(),
         encryption_key: key,
         rails_env: if req.ctx.app.test_mode { "test" } else { "production" },
         rce_auto_save_max_age_ms: rce_age,
@@ -623,7 +625,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     env::stringify_ids(&mut js_env);
     // `js_env` returns `{}` for a non-HTML format
     let js_env_off = !req.html_format && !page.force_html_format;
-    if js_env_off {
+    if !req.ctx.format_html {
         let n = page.context_crumbs.min(page.crumbs.len());
         page.crumbs.drain(..n);
         let m = n.min(page.crumb_ids.len());
@@ -764,7 +766,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let fonts = fonts(a);
     let user_zone = js_env.get("TIMEZONE").and_then(Value::as_str).unwrap_or(&shell.time_zone);
     let user_zone = a.path_to_asset(&format!("timezone/{user_zone}.js"));
-    let mut head_scripts = vec![shell.brand_url_in(page.context.as_ref(), a, "js", false)];
+    let mut head_scripts = vec![crate::cdn::tag_source("javascripts", shell.brand_url_in(page.context.as_ref(), a, "js", false))];
     if !js_env_off {
         head_scripts.push(user_zone);
         if let Some(ctx_tz) = js_env.get("CONTEXT_TIMEZONE").and_then(Value::as_str) {
@@ -887,6 +889,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let header_title = page.header_title.unwrap_or_else(|| title.clone());
     // write-safety: `preflight`
     let (fonts_css, common_css, apple_touch_icon, favicon) = head_assets(req, shell, page.context.as_ref(), a)?;
+    // the asset tag helpers put the CDN host on what the registry tracks
+    let hosted = |p: String| a.hosted(asset_host.as_deref(), p);
+    let hosted_all = |v: Vec<String>| v.into_iter().map(hosted).collect::<Vec<_>>();
     // `shared/_static_notices`: the theme editor preview notice, naming
     // `Context.get_account(@context) || @domain_root_account`
     // (`editing_brand_config` names no account: the theme-preview page)
@@ -927,6 +932,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     } else {
         session_overrides.iter().map(|(a, u)| [a.as_str(), u.as_str()]).collect()
     };
+    // `shared/_canvas_footer`
+    let opensource_linkback = page.show_footer
+        && canvas_db::settings::get(req.ctx.app.db.default_pool(), "show_opensource_linkback").await?.as_deref() == Some("true");
     let template_name = if styleguide {
         "styleguide.html"
     } else if bare {
@@ -954,9 +962,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
             t.render(context! {
                 title,
                 header_title,
-                font_preloads => fonts,
-                fonts_css,
-                brand_css => shell.brand_url_in(page.context.as_ref(), a, "css", false),
+                font_preloads => hosted_all(fonts),
+                fonts_css => hosted(fonts_css),
+                brand_css => crate::cdn::tag_source("stylesheets", shell.brand_url_in(page.context.as_ref(), a, "css", false)),
                 theme_preview_account,
                 bouncing_notice,
                 content_only,
@@ -977,10 +985,10 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 theme_color => shell.brand_in(page.context.as_ref()).and_then(|b| b.value("ic-brand-global-nav-bgd")).unwrap_or("#334451"),
                 head_js_env => !page.js_env_from_view && !js_env_off,
                 pre_cookie_consent => Tpl::from_safe_string(js_env["PRE_COOKIE_CONSENT"].as_str().unwrap_or("null").to_string()),
-                common_css,
-                css_bundles => css,
-                apple_touch_icon,
-                favicon,
+                common_css => hosted(common_css),
+                css_bundles => hosted_all(css),
+                apple_touch_icon => hosted(apple_touch_icon),
+                favicon => hosted(favicon),
                 head_extra => Tpl::from_safe_string(head_extra),
                 head_before_css => Tpl::from_safe_string(page.head_before_css),
                 bare_body => page.bare_body.map(Tpl::from_safe_string),
@@ -1006,12 +1014,12 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 ),
                 no_headers => page.no_headers,
                 show_fixed_bottom,
-                head_scripts,
-                entries,
-                preloads,
+                head_scripts => hosted_all(head_scripts),
+                entries => hosted_all(entries),
+                preloads => hosted_all(preloads),
                 bundles => bundles.iter().map(|(b, c)| context! { name => b, container => c }).collect::<Vec<_>>(),
                 foot_bundles => foot_bundles.iter().map(|(b, c)| context! { name => b, container => c }).collect::<Vec<_>>(),
-                foot_preloads,
+                foot_preloads => hosted_all(foot_preloads),
                 prefetches => Tpl::from_safe_string(page.prefetches),
                 body_class => if bare {
                     if shell.acting_as().is_some() {
@@ -1057,6 +1065,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 left_side => left_side.map(Tpl::from_safe_string),
                 wizard_box => wizard_box.map(Tpl::from_safe_string),
                 show_footer => page.show_footer,
+                opensource_linkback,
                 // `lti/platform_storage/_forwarding_frame`: none on login pages
                 forwarding_frame => !req.path.starts_with("/login"),
                 forwarding_url => format!(
@@ -1304,10 +1313,12 @@ pub async fn json_env(req: &Req, shell: &Shell, context: Option<&env::ContextEnv
     let pool = req.ctx.app.db.default_pool();
     let rce_age = rce_auto_save_max_age_ms(pool).await?;
     let key = req.ctx.app.encryption_keys.current();
+    let asset_host = crate::cdn::asset_host(&req.scheme);
     let mut js_env = env::base(&Inputs {
         session_timezone: req.params.get("session_timezone"),
         shell,
         assets: a,
+        asset_host: asset_host.as_deref(),
         encryption_key: key,
         rails_env: if req.ctx.app.test_mode { "test" } else { "production" },
         rce_auto_save_max_age_ms: rce_age,

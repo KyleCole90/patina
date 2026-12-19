@@ -1271,7 +1271,7 @@ pub fn render_context_module_next(
          <div class=\"unlock_details\" style=\"{unlock_style}\">\
          <div class=\"unlock_at\" style=\"display: none;\">{unlock_verbose}</div>\
          {unlock}\
-         </div>\n</div>\n</div>\n</div>\n</div>\n"
+         </div>\n</div><!-- progression_container -->\n</div><!-- footer -->\n</div>\n</div>\n"
     );
 
     Ok(())
@@ -1368,7 +1368,7 @@ pub fn render_module_item_next(
 
     let _ = write!(
         out,
-        "<li id=\"context_module_item_{dom_id}\" style=\"{style_hidden}\" class=\"{}\">\n",
+        "<li id=\"context_module_item_{dom_id}\" style=\"{style_hidden}\" class=\" {} \">\n",
         li_classes.join(" ")
     );
 
@@ -1516,11 +1516,13 @@ pub fn render_module_item_next(
     let _ = write!(
         out,
         "<div class=\"module_item_icons nobr\">\
+         <!-- dead code? -->\
          <span class=\"criterion {crit_cls}\">\
          <span class=\"min_score\" style=\"display: none;\">{crit_min_score}</span>\
          <span class=\"min_percentage\" style=\"display: none;\">{crit_min_pct}</span>\
          <span class=\"criterion_type\" style=\"display: none;\">{crit_type}</span>\
          </span>\
+         <!-- /dead code -->\
          <span class=\"type\" style=\"display: none;\">{type_span}</span>\
          <span class=\"id\" style=\"display: none;\">{id_span}</span>\
          <span class=\"graded\" style=\"display: none;\">{graded_span}</span>\
@@ -1631,7 +1633,7 @@ pub fn render_module_item_next(
         }
         out.push_str("</span>");
     }
-    out.push_str("</span></div>\n\
+    out.push_str("</span></div> <!-- requirement description end -->\n\
          <div class=\"estimated_duration_display ig-details__item\"></div>\
          <div class=\"mc_objectives ig-details__item\"></div>\n</div>\n");
 
@@ -2440,12 +2442,13 @@ pub fn render_classic_content_next(a: &ClassicContentArgs<'_>) -> Result<String,
         r##"</select><div id="display_criterion_blank" class="criterion pull-left" style="display: none;"><span class="id" style="display: none;">&nbsp;</span><span class="type" style="display: none;">&nbsp;</span><span class="name">⟦context_modules.content_next.module⟧module⟦/⟧</span><span><a href="#" class="delete_prerequisite_link" title="⟦context_modules.content_next.links.title.remove_prerequisite⟧Remove this prerequisite⟦/⟧">&#215;</a></span></div><div id="completion_criterion_option" class="completion_criterion_option"><span style="padding: 0 4px;"><select class="id assignment_picker" tabindex="0" aria-label="⟦⟧Requirement subject⟦/⟧"></select></span> <span style="padding: 0 4px;"><select class="type assignment_requirement_picker" tabindex="0" aria-label="⟦⟧Requirement⟦/⟧"><option class="any" value="must_view">⟦context_modules.content_next.requirements.must_view⟧view the item⟦/⟧</option><option class="assignment wiki_page" value="must_mark_done">⟦⟧mark as done⟦/⟧</option><option class="wiki_page discussion_topic" value="must_contribute">⟦context_modules.content_next.requirements.must_contribute⟧contribute to the page⟦/⟧</option><option class="assignment quiz graded" value="must_submit">⟦context_modules.content_next.requirements.must_submit⟧submit the assignment⟦/⟧</option><option class="assignment quiz graded" value="min_score">⟦context_modules.content_next.requirements.must_score_at_least⟧score at least⟦/⟧</option></select></span><span class="min_score_box" style="display: none;" tabindex="0"><label class="screenreader-only" for="criterion_min_score">⟦⟧Minimum Score⟦/⟧</label><input id="criterion_min_score" type="text" class="min_score" style="width: 30px; margin-right: 5px;"/><span class="points_possible_parent">/ <span class="points_possible">&nbsp;</span></span></span></div>"##,
         locale,
     ).expect("completion criterion translations"));
+    // `image_tag`: on the CDN host when one is configured
+    let scheme = a.origin.split_once("://").map_or("http", |(s, _)| s);
     let img_url = |name: &str| -> String {
         let logical = format!("images/{name}");
         crate::page::assets::get()
-            .ok()
-            .and_then(|a| a.url_for(&logical))
-            .unwrap_or_else(|| format!("/{logical}"))
+            .map(|assets| assets.tag_path(scheme, &logical))
+            .unwrap_or_else(|_| format!("/{logical}"))
     };
     let img_min_score = img_url("flagged_question_dim.png");
     let img_must_view = img_url("preview_dim.png");

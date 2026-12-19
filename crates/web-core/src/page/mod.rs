@@ -611,6 +611,42 @@ fn format_of(parts: &Parts) -> Format {
     }
 }
 
+/// `request.format.html?` itself: false for a lone `Accept: */*`, which
+/// Rails parses as an unregistered type, while `respond_to` still renders
+/// HTML for it ([`Req::html_format`]).
+pub fn request_format_html(parts: &Parts) -> bool {
+    page_suffix(parts.uri.path()).map_or_else(|| format_is_html(parts), |f| f == "html")
+}
+
+/// `ActionDispatch::Http::MimeNegotiation#formats`' first entry is HTML,
+/// for a path without an extension: an Accept list Rails trusts (not
+/// browser-like, or any from an XHR) decides by its highest-q type; else an
+/// XHR is JS and anything else HTML.
+fn format_is_html(parts: &Parts) -> bool {
+    let accept = parts.headers.get("accept").and_then(|v| v.to_str().ok()).unwrap_or("").trim();
+    let xhr = parts.headers.get("x-requested-with").and_then(|v| v.to_str().ok()) == Some("XMLHttpRequest");
+    let browser_like = {
+        let parts: Vec<&str> = accept.split(',').map(str::trim).collect();
+        parts.len() > 1 && parts.iter().any(|t| *t == "*/*" || t.starts_with("*/*;"))
+    };
+    if accept.is_empty() || (browser_like && !xhr) {
+        return !xhr;
+    }
+    // `Mime::Type.parse`: the highest q wins, the earlier on a tie
+    let mut best: Option<(f32, &str)> = None;
+    for item in accept.split(',') {
+        let mut fields = item.split(';').map(str::trim);
+        let ty = fields.next().unwrap_or("");
+        let q = fields
+            .find_map(|f| f.strip_prefix("q=").and_then(|q| q.parse::<f32>().ok()))
+            .unwrap_or(1.0);
+        if best.is_none_or(|(bq, _)| q > bq) {
+            best = Some((q, ty));
+        }
+    }
+    best.is_some_and(|(_, ty)| ty.contains("html"))
+}
+
 /// An XHR whose browser-like Accept list starts with a JSON type.
 fn format_of_xhr_json(parts: &Parts) -> bool {
     let accept = parts.headers.get("accept").and_then(|v| v.to_str().ok()).unwrap_or("");

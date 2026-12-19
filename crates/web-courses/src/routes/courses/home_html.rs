@@ -1363,11 +1363,11 @@ async fn show_after_invitation(
             } else {
                 None
             };
+            // `image_tag`: on the CDN host when one is configured
             let img_url = |name: &str| -> String {
                 page::assets::get()
-                    .ok()
-                    .and_then(|a| a.url_for(&format!("images/{name}")))
-                    .unwrap_or_else(|| format!("/images/{name}"))
+                    .map(|a| a.tag_path(&req.scheme, &format!("images/{name}")))
+                    .unwrap_or_else(|_| format!("/images/{name}"))
             };
             let img_min_score = img_url("flagged_question_dim.png");
             let img_must_view = img_url("preview_dim.png");
@@ -2133,6 +2133,8 @@ async fn render_home(
         context.is_student = false;
     }
     page.crumb_ids = vec![Some(format!("crumb_course_{cid}"))];
+    // courses#show adds this crumb itself (it never runs `get_context`), for any format
+    page.context_crumbs = 0;
     let mut res = page::render(req, shell, page).await?;
     // `COURSE.front_page_title = @context&.wiki&.front_page&.title`: `wiki`
     // creates the course's wiki on first use (done here, once no Fallback can follow)

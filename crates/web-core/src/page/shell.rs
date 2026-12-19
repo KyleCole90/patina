@@ -35,9 +35,10 @@ pub struct Shell {
     pub base_url: String,
     /// `request.fullpath`.
     pub fullpath: String,
-    /// `HostUrl.default_host` (also `file_host` and `context_host`):
-    /// `X-Canvas-Test-Host`, else `config/domain.yml`'s test domain.
+    /// `HostUrl.default_host` (also `context_host`).
     pub default_host: String,
+    /// `HostUrl.file_host`.
+    pub file_host: String,
     /// `AvatarHelper#avatar_url_for_user` (or `User.avatar_fallback_url` when avatars are off).
     pub avatar_url: String,
     /// `AvatarHelper.avatars_enabled_for_user?` (`root.service_enabled?(:avatars)`).
@@ -319,7 +320,8 @@ impl Shell {
                     // `avatar_url_for_user`: a thumbnail on the root account's own
                     // domain (`Account.find_by_domain`: `Account.default` for
                     // `HostUrl.default_host`) loads from the request's
-                    let default_host = req.test_host.as_deref().unwrap_or("localhost");
+                    let default_host = crate::routes::context_pages::default_host(req.ctx.app.test_mode, req.test_host.as_deref());
+                    let default_host = default_host.as_str();
                     let same_domain_path = match img.strip_prefix("http://").or_else(|| img.strip_prefix("https://")) {
                         Some(rest) => match rest.split_once('/') {
                             Some((host, p)) if !host.is_empty() && host == default_host && p.len() > "images/thumbnails/".len() && p.starts_with("images/thumbnails/") && !p.contains('\n') => {
@@ -648,7 +650,8 @@ impl Shell {
             facts,
             base_url: req.base_url(),
             fullpath: req.fullpath.clone(),
-            default_host: req.test_host.clone().unwrap_or_else(|| "localhost".into()),
+            default_host: crate::routes::context_pages::default_host(req.ctx.app.test_mode, req.test_host.as_deref()),
+            file_host: crate::routes::context_pages::file_host(req.ctx.app.test_mode, req.test_host.as_deref()),
             avatar_url,
             avatars_enabled,
             avatar_is_fallback,
@@ -857,7 +860,8 @@ impl Shell {
             facts,
             base_url: req.base_url(),
             fullpath: req.fullpath.clone(),
-            default_host: req.test_host.clone().unwrap_or_else(|| "localhost".into()),
+            default_host: crate::routes::context_pages::default_host(req.ctx.app.test_mode, req.test_host.as_deref()),
+            file_host: crate::routes::context_pages::file_host(req.ctx.app.test_mode, req.test_host.as_deref()),
             avatar_url: default_avatar,
             avatars_enabled: root_service_enabled(root.allowed_services.as_deref(), "avatars"),
             avatar_is_fallback: true,
@@ -1143,10 +1147,12 @@ impl Shell {
     pub fn brand_url_in(
         &self, context: Option<&super::env::ContextEnv>, a: &super::assets::Assets, kind: &str, force_high_contrast: bool,
     ) -> String {
-        match self.brand_in(context) {
+        let path = match self.brand_in(context) {
             Some(b) if !force_high_contrast => b.url(kind, &a.default_brand_md5),
             _ => a.default_brand_url(kind, force_high_contrast || self.flag(Owner::User, "high_contrast")),
-        }
+        };
+        // `"#{Canvas::Cdn.config.host}/#{path}"`
+        format!("{}{path}", crate::cdn::host().unwrap_or_default())
     }
 
     pub fn css_variant(&self, force_high_contrast: bool) -> String {

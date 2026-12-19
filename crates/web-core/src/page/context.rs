@@ -494,7 +494,12 @@ impl CourseShell {
             && user_course_enrollments.iter().all(|e| e.kind == EnrollmentType::Observer);
         // `@set_badge_counts` comes from get_context; courses#show sets it
         // only once authorized (`defer_badge`, then `set_badge`)
-        let (badge, badge_write) = if defer_badge { (None, None) } else { badge_for(req, shell, id, course.root_account_id, is_student).await? };
+        // (`request.format.html?`: none for a lone `Accept: */*`)
+        let (badge, badge_write) = if defer_badge || !req.ctx.format_html {
+            (None, None)
+        } else {
+            badge_for(req, shell, id, course.root_account_id, is_student).await?
+        };
         let account_chain = chain(&facts, course.account_id);
         let is_admin = facts.account_users.iter().any(|au| {
             au.active && au.user == UserId(me) && (account_chain.contains(&au.account.0) || au.account.0 == shell.site_admin)

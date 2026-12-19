@@ -310,7 +310,8 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
                     None => super::ascii_natural_cmp(a.name.as_deref().unwrap_or(""), b.name.as_deref().unwrap_or("")),
                 })
             });
-            let pages_origin = format!("http://{}", shell.default_host);
+            // `polymorphic_url`: the routes' `HostUrl.protocol` and default host
+            let pages_origin = format!("{}://{}", canvas_web_core::routes::context_pages::protocol(req.ctx.app.test_mode), shell.default_host);
             let mapped = map_courses_for_menu_parts(
                 &req.ctx.app,
                 &shell.locale,

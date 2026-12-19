@@ -5024,7 +5024,10 @@ pub async fn recent_feedback_rows(
              ORDER BY sc.created_at DESC, sc.id DESC
              LIMIT 1
          ) lc ON true
-         ORDER BY COALESCE(s.last_comment_at, s.created_at) DESC, s.id DESC
+         -- `sort_by { last_comment_at || created_at }.reverse` is a stable
+         -- sort reversed: ties come out opposite to the `created_at DESC`
+         -- query, whose top-N sort hands equal times back newest row first
+         ORDER BY COALESCE(s.last_comment_at, s.created_at) DESC, s.id ASC
          LIMIT $4",
     )
     .bind(user_id)
