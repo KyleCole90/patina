@@ -15,6 +15,26 @@ the same Postgres schema and data and produces the same responses, the same
 database rows, the same emails and the same job side effects. Each area is
 gated by running Rails and Rust on the same snapshot and diffing the results.
 
+## Status
+
+Every request path, background job and operator task Canvas uses runs in
+Rust with no Rails fallback, verified against Rails wherever a check exists.
+GraphQL coverage beyond the UI's queries and some parity tails are still in
+progress.
+
+What that does not yet cover:
+- **GraphQL.** Rust answers every query Canvas's UI sends and a growing set
+  of others. A query outside that set can still get Rust's "not ported"
+  error where Rails would answer it.
+- **Parity is proven where a check exists.** Widening a check still turns up
+  differences, which the current wave is fixing.
+- **Outside services** (Turnitin, LTI tools, Kaltura and others) are tested
+  only against local fakes, never the real services.
+- **It has never served real users.** All evidence comes from test snapshots
+  and benchmark data.
+- **The frontend** is out of scope. Rust serves the JavaScript bundles that
+  Canvas's existing Node build produces.
+
 ## Why
 
 The TypeScript team's native port of their compiler inspired this project.
