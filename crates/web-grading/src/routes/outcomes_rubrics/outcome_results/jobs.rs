@@ -180,7 +180,9 @@ pub async fn rollup_job(env: &Env<'_>, call: &Job) -> Result<(), JobError> {
     let uids: Vec<_> = students.iter().map(|s| s.id).collect();
     let outcomes = db::outcomes_by_ids(pool, &ids).await?;
     let mut results =
-        db::find_outcome_results_for_course(pool, cid, &uids, &ids, false, false).await?;
+        db::find_outcome_results_for_course(pool, cid, &uids, &ids, false, false,
+        crate::api::locale::collation(crate::api::locale::current()),
+    ).await?;
     let flags = canvas_flags::Env {
         pool,
         registry: env.flags,

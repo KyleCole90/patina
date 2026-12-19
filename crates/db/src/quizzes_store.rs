@@ -3296,14 +3296,16 @@ pub async fn find_assessment_question_bank_ctx(
 }
 
 /// Ordered student user IDs in a course including inactive enrollments, matching
-/// `Course#students_visible_to(user, include: :inactive).order_by_sortable_name`.
+/// `Course#students_visible_to(user, include: :inactive).order_by_sortable_name`
+/// (`collation` is `best_unicode_collation_key`'s, a fixed name).
 pub async fn course_students_ordered_with_inactive(
     pool: &PgPool,
     course_id: i64,
     limited_section_ids: Option<&[i64]>,
+    collation: &'static str,
 ) -> Result<Vec<i64>, sqlx::Error> {
     if let Some(secs) = limited_section_ids {
-        sqlx::query_scalar(
+        sqlx::query_scalar(&format!(
             "SELECT u.id FROM users u \
              JOIN enrollments e ON e.user_id = u.id \
              WHERE e.course_id = $1 \
@@ -3311,22 +3313,22 @@ pub async fn course_students_ordered_with_inactive(
                AND e.workflow_state IN ('active', 'invited', 'creation_pending', 'completed', 'inactive') \
                AND e.course_section_id = ANY($2) \
              GROUP BY u.id, u.sortable_name \
-             ORDER BY LOWER(COALESCE(u.sortable_name, '')) ASC, u.id ASC",
-        )
+             ORDER BY (u.sortable_name COLLATE public.\"{collation}\") ASC, u.id ASC",
+        ))
         .bind(course_id)
         .bind(secs)
         .fetch_all(pool)
         .await
     } else {
-        sqlx::query_scalar(
+        sqlx::query_scalar(&format!(
             "SELECT u.id FROM users u \
              JOIN enrollments e ON e.user_id = u.id \
              WHERE e.course_id = $1 \
                AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
                AND e.workflow_state IN ('active', 'invited', 'creation_pending', 'completed', 'inactive') \
              GROUP BY u.id, u.sortable_name \
-             ORDER BY LOWER(COALESCE(u.sortable_name, '')) ASC, u.id ASC",
-        )
+             ORDER BY (u.sortable_name COLLATE public.\"{collation}\") ASC, u.id ASC",
+        ))
         .bind(course_id)
         .fetch_all(pool)
         .await

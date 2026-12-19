@@ -976,6 +976,7 @@ pub async fn find_outcome_results_for_course(
     outcome_ids: &[i64],
     include_hidden: bool,
     exclude_muted: bool,
+    collation: &'static str,
 ) -> Result<Vec<LearningOutcomeResultRow>, Error> {
     if user_ids.is_empty() || outcome_ids.is_empty() {
         return Ok(vec![]);
@@ -1024,7 +1025,7 @@ pub async fn find_outcome_results_for_course(
            AND lor.user_id = ANY($2) \
            AND lor.learning_outcome_id = ANY($3) \
            {hidden_clause} {muted_where} \
-         ORDER BY LOWER(COALESCE(u.sortable_name, '')) ASC, u.id ASC, lor.learning_outcome_id ASC, lor.id ASC"
+         ORDER BY (u.sortable_name COLLATE public.\"{collation}\"), u.id ASC, lor.learning_outcome_id ASC, lor.id ASC"
     );
     sqlx::query_as(&sql)
         .bind(&context_code)

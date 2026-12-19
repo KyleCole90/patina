@@ -168,16 +168,19 @@ pub async fn user_section_ids(pool: &PgPool, course_id: i64, user_id: i64) -> Re
     .await
 }
 
-/// `Course#users_not_in_groups` ordered by `LOWER(users.sortable_name)`, with
+/// `Course#users_not_in_groups` ordered by
+/// `User.sortable_name_order_by_clause("users")` (`collation` is
+/// `best_unicode_collation_key`'s, a fixed name), with
 /// `where(enrollments: { course_section_id: sections })` when given.
 pub async fn course_unassigned_members(
     pool: &PgPool,
     course_id: i64,
     group_ids: &[i64],
     sections: Option<&[i64]>,
+    collation: &'static str,
 ) -> Result<Vec<(i64, Option<String>, Option<String>)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT DISTINCT u.id, u.sortable_name, COALESCE(NULLIF(u.short_name, ''), u.name), LOWER(COALESCE(u.sortable_name, '')) AS sort_key
+    sqlx::query_as(&format!(
+        "SELECT DISTINCT u.id, u.sortable_name, COALESCE(NULLIF(u.short_name, ''), u.name), (u.sortable_name COLLATE public.\"{collation}\") AS sort_key
          FROM users u
          JOIN enrollments e ON e.user_id = u.id
          LEFT JOIN enrollment_states es ON es.enrollment_id = e.id
@@ -190,13 +193,13 @@ pub async fn course_unassigned_members(
            ))
            AND ($3::bigint[] IS NULL OR e.course_section_id = ANY($3))
          ORDER BY sort_key ASC, u.id ASC",
-    )
+    ))
     .bind(course_id)
     .bind(group_ids)
     .bind(sections)
     .fetch_all(pool)
     .await
-    .map(|rows: Vec<(i64, Option<String>, Option<String>, String)>| {
+    .map(|rows: Vec<(i64, Option<String>, Option<String>, Option<String>)>| {
         rows.into_iter().map(|(id, sn, sh, _)| (id, sn, sh)).collect()
     })
 }

@@ -315,7 +315,7 @@ async fn quizzes_moderate_json_action(
     let limited_secs =
         super::stats_reports_api::caller_limited_sections(pool, course.id, &cp, me).await?;
     let mut students =
-        qdb::course_students_ordered_with_inactive(pool, course.id, limited_secs.as_deref())
+        qdb::course_students_ordered_with_inactive(pool, course.id, limited_secs.as_deref(), crate::api::locale::collation(crate::api::locale::current()))
             .await?;
     if let Some(term) = call
         .params
@@ -422,7 +422,7 @@ async fn quizzes_moderate_html_inner(
     let limited_secs =
         super::stats_reports_api::caller_limited_sections(pool, course_id, &cp, Some(me)).await?;
     let mut uids =
-        qdb::course_students_ordered_with_inactive(pool, course_id, limited_secs.as_deref())
+        qdb::course_students_ordered_with_inactive(pool, course_id, limited_secs.as_deref(), crate::api::locale::collation(crate::api::locale::current()))
             .await?;
     let user_rows_all = canvas_db::serializer_rows::users(pool, &uids).await?;
     if let Some(term) = req

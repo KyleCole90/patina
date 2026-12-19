@@ -296,7 +296,7 @@ async fn unassigned_members_action(
                 .map(api::paginate::ruby_to_i)
                 .unwrap_or(15)
                 .clamp(1, 100) as usize;
-            let all_users = gwdb::course_unassigned_members(pool, c.id, &group_ids, sections.as_deref()).await?;
+            let all_users = gwdb::course_unassigned_members(pool, c.id, &group_ids, sections.as_deref(), api::locale::collation(api::locale::current())).await?;
             let total = all_users.len();
             // `paginate` raises `Folio::InvalidPage` past the last page, before `authorized_action`
             if page_num > 1 && page_num > total.div_ceil(per_page) {

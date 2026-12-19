@@ -1046,7 +1046,7 @@ async fn submission_users_index_action(
     let limited_secs = caller_limited_sections(pool, course.id, &cp, me).await?;
 
     let all_student_ids =
-        qdb::course_students_ordered_with_inactive(pool, course.id, limited_secs.as_deref())
+        qdb::course_students_ordered_with_inactive(pool, course.id, limited_secs.as_deref(), crate::api::locale::collation(crate::api::locale::current()))
             .await?;
 
     // Differentiated assignments filter (`able_to_see_quiz_in_course_with_da`)
@@ -1244,12 +1244,13 @@ async fn submission_users_index_action(
     link_parts.push(format!("<{first_url}>; rel=\"first\""));
     link_parts.push(format!("<{last_url}>; rel=\"last\""));
 
+    // AMS ArraySerializer#as_json order: root, sideloads, then meta.
     let mut root = Map::new();
-    root.insert("meta".into(), json!({ "pagination": Value::Object(pag) }));
+    root.insert("users".into(), Value::Array(users_out));
     if inc_qs {
         root.insert("quiz_submissions".into(), Value::Array(qs_sideload));
     }
-    root.insert("users".into(), Value::Array(users_out));
+    root.insert("meta".into(), json!({ "pagination": Value::Object(pag) }));
     let res = call.json(Value::Object(root));
     Ok(api::with_link(res, &link_parts.join(",")))
 }
@@ -1302,7 +1303,7 @@ async fn managed_quiz_data_action(
     }
     let limited_secs = caller_limited_sections(pool, course.id, &cp, me).await?;
     let mut students =
-        qdb::course_students_ordered_with_inactive(pool, course.id, limited_secs.as_deref())
+        qdb::course_students_ordered_with_inactive(pool, course.id, limited_secs.as_deref(), crate::api::locale::collation(crate::api::locale::current()))
             .await?;
     if quiz.only_visible_to_overrides {
         students = filter_students_for_differentiated_quiz(pool, course.id, &quiz, students).await?;
@@ -1491,7 +1492,7 @@ async fn submission_users_message_action(
     // `QuizUserFinder`: `students_visible_to(include: :inactive).order_by_sortable_name`,
     // split on a non-preview, non-settings-only quiz submission
     let mut students =
-        qdb::course_students_ordered_with_inactive(pool, course.id, limited_secs.as_deref())
+        qdb::course_students_ordered_with_inactive(pool, course.id, limited_secs.as_deref(), crate::api::locale::collation(crate::api::locale::current()))
             .await?;
     if quiz.only_visible_to_overrides {
         students = filter_students_for_differentiated_quiz(pool, course.id, &quiz, students).await?;

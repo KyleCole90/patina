@@ -1219,6 +1219,7 @@ async fn compute_user_rollups(
             &outcome_ids,
             false,
             !setup.can_view_all_grades,
+            crate::api::locale::collation(crate::api::locale::current()),
         )
         .await?);
         rows
@@ -2120,6 +2121,7 @@ async fn rollups_response(call: Call, mut setup: Setup) -> Outcome {
             &outcome_ids,
             false,
             !setup.can_view_all_grades,
+            crate::api::locale::collation(crate::api::locale::current()),
         )
         .await?);
         // Compute per-user rollups, then aggregate per outcome (mean or median)
@@ -2196,6 +2198,7 @@ async fn rollups_response(call: Call, mut setup: Setup) -> Outcome {
             &all_outcome_ids,
             false,
             !setup.can_view_all_grades,
+            crate::api::locale::collation(crate::api::locale::current()),
         )
         .await?;
         all_results.extend(service_results(&call, &setup, &all_user_ids).await?);
@@ -2343,6 +2346,7 @@ async fn index_action(call: Call, raw_course_id: String) -> Outcome {
         &outcome_ids,
         include_hidden,
         !setup.can_view_all_grades,
+        crate::api::locale::collation(crate::api::locale::current()),
     )
     .await?);
 
@@ -2799,6 +2803,7 @@ async fn mastery_distribution_action(call: Call, raw_course_id: String) -> Outco
             &outcome_ids,
             false,
             false,
+            crate::api::locale::collation(crate::api::locale::current()),
         )
         .await?;
         all_results.extend(service_results(&call, &setup, &all_user_ids).await?);
@@ -3174,6 +3179,7 @@ async fn contributing_scores_action(
         &[outcome.id],
         false,
         false,
+        crate::api::locale::collation(crate::api::locale::current()),
     )
     .await?;
     results.extend(service_results(&call, &setup, &user_ids).await?);
