@@ -84,18 +84,19 @@ async fn process_account(
                             .await;
                         } else {
                             let escaped = account.escaped_address();
-                            mailbox::emit_statsd(
+                            crate::job_handlers::statsd::distributed_increment(
                                 &format!("incoming_mail_processor.incoming_message_processed.{escaped}"),
-                                1,
-                                "c",
+                                Some("incoming_mail_processor.incoming_message_processed"),
+                                &[("mailbox", &escaped)],
                             )
                             .await;
                             if let Some(date) = parsed.date {
                                 let age_ms = (env.now().and_utc() - date).num_seconds() * 1000;
-                                mailbox::emit_statsd(
+                                crate::job_handlers::statsd::timing(
                                     &format!("incoming_mail_processor.message_age.{escaped}"),
                                     age_ms,
-                                    "ms",
+                                    Some("incoming_mail_processor.message_age"),
+                                    &[("mailbox", &escaped)],
                                 )
                                 .await;
                             }
@@ -149,12 +150,18 @@ pub(in crate::job_handlers) async fn instrumentation(_env: &Env<'_>) -> Result<(
     }
     for (escaped, count) in gauges {
         if let Some(count) = count {
-            gauge(&format!("incoming_mail_processor.mailbox_queue_size.{escaped}"), count).await;
+            crate::job_handlers::statsd::gauge(
+                &format!("incoming_mail_processor.mailbox_queue_size.{escaped}"),
+                count,
+                Some("incoming_mail_processor.mailbox_queue_size"),
+                &[("identifier", &escaped)],
+            )
+            .await;
         }
     }
     Ok(())
 }
 
 pub(in crate::job_handlers) async fn gauge(name: &str, count: i64) {
-    mailbox::emit_statsd(name, count, "g").await;
+    crate::job_handlers::statsd::gauge(name, count, None, &[]).await;
 }

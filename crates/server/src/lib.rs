@@ -38,6 +38,7 @@ pub async fn boot() -> Result<canvas_web::AppState, String> {
         }
     };
     canvas_web::security_yml::validate_encryption_key(db.default_pool(), &encryption_keys).await?;
+    canvas_web::job_handlers::init_statsd().await?;
 
     let flags = load_flags(test_mode)?;
     let app = Arc::new(App {

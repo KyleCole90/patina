@@ -10,7 +10,7 @@ use canvas_web_core::routes::auth::otp_mail;
 use canvas_web_core::routes::misc::yaml_to_json_simple;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::ServerName;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
@@ -901,26 +901,3 @@ impl SqsSession {
     }
 }
 
-// ============================================================================
-// StatsD UDP reporting (`InstStatsd.settings`)
-// ============================================================================
-
-pub(super) async fn emit_statsd(metric: &str, value: i64, kind: &str) {
-    let Some(raw) = crate::job_handlers::statsd::settings().await else {
-        return;
-    };
-    let cfg = yaml_to_json_simple(&raw);
-    let Some(host) = cfg["host"].as_str().filter(|s| !s.is_empty()) else {
-        return;
-    };
-    let port = cfg["port"].as_u64().unwrap_or(8125) as u16;
-    let ns = cfg["namespace"].as_str().filter(|s| !s.is_empty());
-    let full = match ns {
-        Some(prefix) => format!("{prefix}.{metric}"),
-        None => metric.to_owned(),
-    };
-    let payload = format!("{full}:{value}|{kind}");
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await {
-        let _ = sock.send_to(payload.as_bytes(), (host, port)).await;
-    }
-}

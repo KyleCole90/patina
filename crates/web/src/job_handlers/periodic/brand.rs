@@ -75,6 +75,13 @@ async fn reconcile(env: &Env<'_>, call: &Call, root: i64) -> Result<(), JobError
                 Ok(updated) => changed |= updated,
                 Err(e) => {
                     failed.insert((shared, id));
+                    // handle_error: Canvas::Errors.capture_exception(:brand_config_reconciler, e).
+                    // ErrorReport lives on the default shard.
+                    let login = env.login_pool();
+                    let home = Env { pool: &login, flags: env.flags, local: env.local, now: env.now };
+                    let tag = vec![(Y::Str("type".into()), Y::Str("brand_config_reconciler".into()))];
+                    crate::job_handlers::grading::capture::capture(&home, "brand_config_reconciler", &e.message, tag)
+                        .await?;
                     tracing::error!(root,shared,id,error=%e.message,"failed to reconcile brand");
                 }
             }

@@ -24,22 +24,40 @@ fn get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
         .map(|(_, v)| v)
 }
 
+/// This environment's `config/canvas_cdn.yml` section (or `CANVAS_CDN_CONFIG`).
+fn section(environment: &str) -> Result<Value> {
+    let path = PathBuf::from(
+        env::var_os("CANVAS_CDN_CONFIG").unwrap_or_else(|| "config/canvas_cdn.yml".into()),
+    );
+    let config = match fs::read_to_string(&path) {
+        Ok(text) => yaml::decode(&text).map_err(|_| "Cannot parse canvas_cdn.yml")?,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && env::var_os("CANVAS_CDN_CONFIG").is_none() =>
+        {
+            Value::Nil
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(get(&config, environment).cloned().unwrap_or(Value::Nil))
+}
+
+/// `Canvas::Cdn.config.host` (credentials over the yml), empty when unset.
+pub fn host(environment: &str) -> Result<String> {
+    let creds = canvas_web_core::vault::credential("canvas_cdn_creds", environment == "test").ok().flatten();
+    if let Some(host) = creds.as_ref().and_then(|c| c["host"].as_str()) {
+        return Ok(host.to_owned());
+    }
+    Ok(match get(&section(environment)?, "host") {
+        Some(Value::Str(s)) => s.clone(),
+        _ => String::new(),
+    })
+}
+
 impl Bucket {
     pub fn load(environment: &str) -> Result<Option<Self>> {
-        let path = PathBuf::from(
-            env::var_os("CANVAS_CDN_CONFIG").unwrap_or_else(|| "config/canvas_cdn.yml".into()),
-        );
-        let config = match fs::read_to_string(&path) {
-            Ok(text) => yaml::decode(&text).map_err(|_| "Cannot parse canvas_cdn.yml")?,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    && env::var_os("CANVAS_CDN_CONFIG").is_none() =>
-            {
-                Value::Nil
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let section = get(&config, environment).unwrap_or(&Value::Nil);
+        let config = section(environment)?;
+        let section = &config;
         // Canvas::Cdn.config merges Rails.application.credentials.canvas_cdn_creds
         // over the yml; aws-sdk falls back to the environment for the rest.
         let creds = canvas_web_core::vault::credential("canvas_cdn_creds", environment == "test")

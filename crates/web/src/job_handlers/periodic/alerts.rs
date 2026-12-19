@@ -134,7 +134,9 @@ async fn evaluate(env: &Env<'_>, course: i64) -> Result<(), JobError> {
                 alert.updated_at.and_utc().timestamp_micros(),
                 student
             );
-            if let Ok(mut cache) = RedisClient::connect(env.local) {
+            if rails_cache_redis(env).await
+                && let Ok(mut cache) = RedisClient::connect(env.local)
+            {
                 if let Some(sent) = cache.get(&key).ok().flatten().and_then(|s| s.parse::<i64>().ok())
                     && alert
                         .repetition
@@ -337,4 +339,22 @@ fn number(locale: &str, n: f64) -> String {
         out.push_str(frac);
     }
     out
+}
+
+/// Whether `Rails.cache` remembers the last send. `config/initializers/cache_store.rb`
+/// takes `Canvas.cache_store_config_for(Rails.env)` (Consul's `cache_store.yml`,
+/// else the yml section, else the failsafe copy) and falls back to `:null_store`,
+/// which never remembers anything, when neither names a store.
+async fn rails_cache_redis(env: &Env<'_>) -> bool {
+    use canvas_web_core::{dynamic_settings, routes::auth::otp_mail::config_file};
+    use yaml_rust2::{Yaml, YamlLoader};
+    let consul = dynamic_settings::find(None)
+        .tree("private")
+        .get_failsafe(Some(env.pool), env.local, "cache_store.yml")
+        .await
+        .and_then(|raw| YamlLoader::load_from_str(&raw).ok()?.into_iter().next())
+        .filter(|y| matches!(y, Yaml::Hash(h) if !h.is_empty()));
+    let config = consul.or_else(|| config_file("cache_store"));
+    let store = config.as_ref().and_then(|c| c["cache_store"].as_str().map(str::to_owned));
+    matches!(store.as_deref(), Some("redis_cache_store" | "ha_store" | "zonal_redis_cache_store"))
 }

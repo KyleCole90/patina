@@ -14,6 +14,7 @@ mod rotation;
 mod services;
 mod sis_accounts;
 mod statsd;
+pub use statsd::init as init_statsd;
 
 static APP: std::sync::OnceLock<crate::AppState> = std::sync::OnceLock::new();
 

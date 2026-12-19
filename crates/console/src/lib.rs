@@ -694,6 +694,7 @@ pub async fn run_jobs(env: &canvas_jobs::worker::Env<'_>, queue: &str) -> Result
         ),
     });
     canvas_web::job_handlers::register(app);
+    canvas_web::job_handlers::init_statsd().await?;
     let name = format!("console:{}", std::process::id());
     if queue != "all" {
         return Ok(canvas_jobs::worker::drain_registered_queue(env, &name, queue).await?);

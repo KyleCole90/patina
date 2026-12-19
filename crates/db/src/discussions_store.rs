@@ -1827,7 +1827,28 @@ pub async fn upsert_topic_participant(
     tx.commit().await
 }
 
+/// DiscussionTopic.unique_constraint_retry: each try runs in a savepoint. When a
+/// concurrent request inserts the same (topic, user) row first, the first try
+/// fails on the unique index and the second finds that row and updates it.
 async fn save_topic_participant(
+    conn: &mut sqlx::PgConnection,
+    u: &TopicParticipantUpsert<'_>,
+    skip_unchanged_count: bool,
+) -> Result<(), sqlx::Error> {
+    let mut sp = sqlx::Connection::begin(&mut *conn).await?;
+    match save_topic_participant_once(&mut sp, u, skip_unchanged_count).await {
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => sp.rollback().await?,
+        r => {
+            r?;
+            return sp.commit().await;
+        }
+    }
+    let mut sp = sqlx::Connection::begin(&mut *conn).await?;
+    save_topic_participant_once(&mut sp, u, skip_unchanged_count).await?;
+    sp.commit().await
+}
+
+async fn save_topic_participant_once(
     conn: &mut sqlx::PgConnection,
     u: &TopicParticipantUpsert<'_>,
     skip_unchanged_count: bool,

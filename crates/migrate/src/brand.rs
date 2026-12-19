@@ -1,116 +1,198 @@
 //! BrandableCSS defaults and asset paths from the Canvas asset build.
+//! `BrandConfig#save_all_files!` (job) and the `brand_configs` rake tasks
+//! (canvas-cli) both render through [`Theme`].
 use crate::Result;
 use canvas_core::yaml::{self, Value};
 use sqlx::PgConnection;
 use std::{collections::HashMap, fs, path::PathBuf};
 
-type Defaults = Vec<(String, String, String)>;
+/// `BrandableCSS.high_contrast_overrides`.
+pub const HIGH_CONTRAST: [(&str, &str); 2] = [("ic-brand-primary", "#0A5A9E"), ("ic-link-color", "#09508C")];
 
-/// `BrandableCSS.default_variables_md5` and `variables_map` defaults, with
-/// image defaults as the asset helpers resolve them: fingerprinted through
-/// `public/dist/rev-manifest.json`, or unchanged where it is missing
-/// (`Canvas::Cdn::Registry::Gulp`, which raises only in production).
-fn theme(environment: &str) -> Result<(String, Defaults)> {
-    let config = yaml::decode(&fs::read_to_string("config/brandable_css.yml")?)
-        .map_err(|e| format!("{e:?}"))?
-        .as_json()
-        .map_err(|e| format!("{e:?}"))?;
-    let path = config["paths"]["brandable_variables_json"]
-        .as_str()
-        .ok_or("missing brandable_variables_json")?;
-    let groups: Vec<serde_json::Value> = serde_json::from_str(&fs::read_to_string(path)?)?;
-    let manifest = match fs::read_to_string("public/dist/rev-manifest.json") {
-        Ok(text) => serde_json::from_str(&text)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && environment != "production" => {
-            serde_json::Value::Null
-        }
-        Err(_) => return Err("you must run \"gulp rev\" first".into()),
-    };
-    let mut defaults = Defaults::new();
-    for variable in groups.iter().flat_map(|g| g["variables"].as_array().into_iter().flatten()) {
-        let name = variable["variable_name"].as_str().ok_or("missing variable name")?;
-        let kind = variable["type"].as_str().unwrap_or("");
-        let mut default = variable["default"].as_str().unwrap_or("").to_owned();
-        if kind == "image" {
-            let virt = default.trim_start_matches('/');
-            let virt = virt.strip_prefix("dist/").unwrap_or(virt);
-            if let Some(revved) = manifest[virt].as_str() {
-                default = format!("/dist/{revved}");
-            }
-        }
-        defaults.push((name.to_owned(), kind.to_owned(), default));
-    }
-    let json = defaults
-        .iter()
-        .map(|(k, _, v)| Ok(format!("{}:{}", serde_json::to_string(k)?, serde_json::to_string(v)?)))
-        .collect::<Result<Vec<_>>>()?;
-    let json = format!("{{{}}}", json.join(","))
-        .replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e");
-    Ok((canvas_web_core::file_store::md5_hex(json.as_bytes()), defaults))
+struct Variable {
+    name: String,
+    image: bool,
+    /// `image_path(default, host: "")`: what `default_variables_md5` hashes.
+    path: String,
+    /// `image_url(default)`: `path` behind the `canvas_cdn.yml` host when
+    /// the asset is fingerprinted (`Canvas::Cdn.asset_host_for`).
+    url: String,
 }
 
-fn value(
-    defaults: &Defaults,
-    variables: &HashMap<String, String>,
-    name: &str,
-    css: bool,
-) -> String {
-    let (_, kind, default) = defaults.iter().find(|v| v.0 == name).unwrap();
-    let raw = match variables.get(name).filter(|v| !v.trim().is_empty()) {
-        Some(explicit) => explicit.as_str(),
-        None => {
-            if let Some(key) = default.strip_prefix('$') {
-                return if css {
-                    format!("var(--{key})")
-                } else {
-                    value(defaults, variables, key, false)
-                };
+/// `BrandableCSS.variables_map`, `default_variables_md5` and the values
+/// `all_brand_variable_values` renders.
+pub struct Theme {
+    pub digest: String,
+    variables: Vec<Variable>,
+    /// `compute_asset_host` outside a request: a host without a scheme
+    /// takes `request.protocol`, which raises once an image is fingerprinted.
+    url_error: Option<String>,
+}
+
+/// One theme's `variables-<digest>` files.
+pub struct Files {
+    pub json: String,
+    pub js: String,
+    pub css: String,
+}
+
+impl Theme {
+    /// Image defaults resolve as the asset helpers do: fingerprinted through
+    /// `public/dist/rev-manifest.json`, or unchanged where it is missing
+    /// (`Canvas::Cdn::Registry::Gulp`, which raises only in production).
+    /// `cdn_host` is `canvas_cdn.yml`'s `host`, empty when unset.
+    pub fn load(environment: &str, cdn_host: &str) -> Result<Self> {
+        let config = yaml::decode(&fs::read_to_string("config/brandable_css.yml")?)
+            .map_err(|e| format!("{e:?}"))?
+            .as_json()
+            .map_err(|e| format!("{e:?}"))?;
+        let path = config["paths"]["brandable_variables_json"]
+            .as_str()
+            .ok_or("missing brandable_variables_json")?;
+        let groups: Vec<serde_json::Value> = serde_json::from_str(&fs::read_to_string(path)?)?;
+        let manifest = match fs::read_to_string("public/dist/rev-manifest.json") {
+            Ok(text) => serde_json::from_str(&text)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && environment != "production" => {
+                serde_json::Value::Null
             }
-            // the asset helpers want a default image without `/images/`
-            match kind.as_str() {
-                "image" => default.strip_prefix("/images/").unwrap_or(default),
-                _ => default,
+            Err(_) => return Err("you must run \"gulp rev\" first".into()),
+        };
+        let host = cdn_host.trim_end_matches('/');
+        // ActionView's URI_REGEXP: %r{^[-a-z]+://|^(?:cid|data):|^//}i
+        let lower = cdn_host.to_ascii_lowercase();
+        let schemed = lower.starts_with("//")
+            || lower.starts_with("cid:")
+            || lower.starts_with("data:")
+            || lower.split_once("://").is_some_and(|(s, _)| !s.is_empty() && s.bytes().all(|b| b == b'-' || b.is_ascii_lowercase()));
+        let mut url_error = None;
+        let mut variables = Vec::new();
+        for variable in groups.iter().flat_map(|g| g["variables"].as_array().into_iter().flatten()) {
+            let name = variable["variable_name"].as_str().ok_or("missing variable name")?;
+            let image = variable["type"].as_str() == Some("image");
+            let mut path = variable["default"].as_str().unwrap_or("").to_owned();
+            let mut url = path.clone();
+            if image {
+                let virt = path.trim_start_matches('/');
+                let virt = virt.strip_prefix("dist/").unwrap_or(virt);
+                if let Some(revved) = manifest[virt].as_str() {
+                    path = format!("/dist/{revved}");
+                    url = format!("{host}{path}");
+                    if !host.is_empty() && !schemed {
+                        url_error = Some("undefined method 'protocol' for nil".to_owned());
+                    }
+                }
+            }
+            variables.push(Variable { name: name.to_owned(), image, path, url });
+        }
+        let json = variables
+            .iter()
+            .map(|v| Ok(format!("{}:{}", serde_json::to_string(&v.name)?, serde_json::to_string(&v.path)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let digest = canvas_web_core::file_store::md5_hex(json_text(&format!("{{{}}}", json.join(","))).as_bytes());
+        Ok(Self { digest, variables, url_error })
+    }
+
+    /// `brand_variable_value` over `variables_map_with_image_urls`; `css`
+    /// is `css_urls:`. `chosen` holds the explicit values.
+    fn value(&self, chosen: &HashMap<String, String>, name: &str, css: bool) -> Result<String> {
+        let mut name = name;
+        for _ in 0..=self.variables.len() {
+            let var = self
+                .variables
+                .iter()
+                .find(|v| v.name == name)
+                .ok_or_else(|| format!("missing brand variable {name}"))?;
+            let raw = match chosen.get(name).filter(|v| !v.trim().is_empty()) {
+                Some(explicit) => explicit.as_str(),
+                None => {
+                    if let Some(key) = var.url.strip_prefix('$') {
+                        if css {
+                            return Ok(format!("var(--{key})"));
+                        }
+                        name = key;
+                        continue;
+                    }
+                    // the asset helpers want a default image without `/images/`
+                    if var.image { var.url.strip_prefix("/images/").unwrap_or(&var.url) } else { &var.url }
+                }
+            };
+            return Ok(if css && var.image && !raw.is_empty() { format!("url('{raw}')") } else { raw.to_owned() });
+        }
+        Err("circular brand variable reference".into())
+    }
+
+    /// `all_brand_variable_values_as_json` / `_as_js` / `_as_css`.
+    pub fn render(&self, chosen: &HashMap<String, String>) -> Result<Files> {
+        if let Some(e) = &self.url_error {
+            return Err(e.clone().into());
+        }
+        let mut json = Vec::new();
+        let mut css = Vec::new();
+        let mut add = |key: &str, v: String, style: String| -> Result<()> {
+            json.push(format!("{}:{}", serde_json::to_string(key)?, serde_json::to_string(&v)?));
+            css.push(format!("--{key}: {style};"));
+            Ok(())
+        };
+        for (name, steps) in [
+            ("ic-brand-primary", &[-5, -10, -15, 5, 10, 15][..]),
+            ("ic-brand-button--primary-bgd", &[-5, -15]),
+            ("ic-brand-button--secondary-bgd", &[-5, -15]),
+            ("ic-brand-font-color-dark", &[15, 28]),
+            ("ic-link-color", &[-10, 10]),
+        ] {
+            let color = self.value(chosen, name, false)?;
+            for &step in steps {
+                let v = shade(&color, step);
+                let kind = if step > 0 { "lightened" } else { "darkened" };
+                add(&format!("{name}-{kind}-{}", step.abs()), v.clone(), v)?;
             }
         }
-    };
-    if css && kind == "image" {
-        if raw.is_empty() {
-            String::new()
-        } else {
-            format!("url('{raw}')")
+        for var in &self.variables {
+            add(&var.name, self.value(chosen, &var.name, false)?, self.value(chosen, &var.name, true)?)?;
         }
-    } else {
-        raw.to_owned()
+        let json = json_text(&format!("{{{}}}", json.join(",")));
+        Ok(Files {
+            js: format!("CANVAS_ACTIVE_BRAND_VARIABLES = {json};"),
+            css: format!(":root {{\n        {}\n      }}", css.join("\n")),
+            json,
+        })
     }
 }
 
-fn shade(color: &str, percent: i32) -> Result<String> {
-    let raw = color.trim().trim_start_matches('#');
-    let expanded;
-    let hex = if raw.is_ascii() && matches!(raw.len(), 3 | 4) {
-        expanded = raw
-            .bytes()
-            .flat_map(|b| [b as char, b as char])
-            .collect::<String>();
-        expanded.as_str()
-    } else {
-        raw
-    };
-    if !hex.is_ascii() || !matches!(hex.len(), 6 | 8) {
-        return Err(format!("Invalid brand color {color}").into());
+/// ActiveSupport's JSON escaping of `&`, `<` and `>`.
+fn json_text(json: &str) -> String {
+    json.replace('&', "\\u0026").replace('<', "\\u003c").replace('>', "\\u003e")
+}
+
+/// `CanvasColor::Color.new(color).darken/lighten(percent / 100.0).to_s`:
+/// a named color or the first 3-8 hex digits; anything else is white.
+pub fn shade(color: &str, percent: i32) -> String {
+    static NAMES: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        serde_json::from_str(include_str!("../../web-accounts/src/routes/accounts/brand_named_colors.json")).unwrap()
+    });
+    let color = names[color].as_str().unwrap_or(color);
+    let hex = color.split(|c: char| !c.is_ascii_hexdigit()).find(|x| x.len() >= 3).unwrap_or("");
+    let len = hex.len().min(8);
+    let mut rgba = [255u8; 4];
+    if matches!(len, 3 | 4 | 6 | 8) {
+        let size = if len > 4 { 2 } else { 1 };
+        for (i, part) in hex.as_bytes()[..len].chunks(size).enumerate() {
+            let n = u8::from_str_radix(std::str::from_utf8(part).unwrap(), 16).unwrap();
+            rgba[i] = if size == 1 { 17 * n } else { n };
+        }
     }
-    let mut result = String::from("#");
-    for i in [0, 2, 4] {
-        let c = i32::from_str_radix(&hex[i..i + 2], 16)?;
-        let delta = if percent > 0 { 255 - c } else { c };
-        result.push_str(&format!("{:02X}", c + delta * percent / 100));
+    let amt = f64::from(percent.abs()) / 100.0;
+    for channel in &mut rgba[..3] {
+        let c = f64::from(*channel);
+        *channel = if percent < 0 { c - (c * amt).trunc() } else { c + ((255.0 - c) * amt).trunc() } as u8;
     }
-    if hex.len() == 8 {
-        result.push_str(&hex[6..].to_ascii_uppercase());
+    let [r, g, b, a] = rgba;
+    let mut result = format!("#{r:02X}{g:02X}{b:02X}");
+    if a < 255 {
+        result.push_str(&format!("{a:02X}"));
     }
-    Ok(result)
+    result
 }
 
 #[cfg(test)]
@@ -118,14 +200,17 @@ mod tests {
     use super::shade;
 
     #[test]
-    fn shade_expands_short_hex_colors() {
-        assert_eq!(shade("#000", -10).unwrap(), "#000000");
-        assert_eq!(shade("#000", 15).unwrap(), "#262626");
-        assert_eq!(shade("#999", -10).unwrap(), "#8A8A8A");
-        assert_eq!(shade("#999", 15).unwrap(), "#A8A8A8");
-        assert_eq!(shade("#639", -10).unwrap(), "#5C2E8A");
-        assert_eq!(shade("#639f", -10).unwrap(), "#5C2E8AFF");
-        assert!(shade("#12", 10).is_err());
+    fn shade_matches_canvas_color() {
+        assert_eq!(shade("#000", -10), "#000000");
+        assert_eq!(shade("#000", 15), "#262626");
+        assert_eq!(shade("#999", -10), "#8A8A8A");
+        assert_eq!(shade("#999", 15), "#A8A8A8");
+        assert_eq!(shade("#639", -10), "#5C2E8A");
+        assert_eq!(shade("#639f", -10), "#5C2E8A");
+        assert_eq!(shade("#0008", 10), "#19191988");
+        assert_eq!(shade("#FFFFFF", -10), "#E6E6E6");
+        assert_eq!(shade("#12", 10), "#FFFFFF");
+        assert_eq!(shade("red", -10), "#E60000");
     }
 }
 
@@ -196,7 +281,7 @@ pub async fn regenerate(db: &mut PgConnection, environment: &str) -> Result<()> 
 
 pub async fn save_files(db: &mut PgConnection, environment: &str, id: &str) -> Result<()> {
     let cdn = crate::cdn::Bucket::load(environment)?;
-    let (digest, defaults) = theme(environment)?;
+    let theme = Theme::load(environment, &crate::cdn::host(environment)?)?;
     let root = PathBuf::from(
         std::env::var_os("CANVAS_BRAND_DIR").unwrap_or_else(|| "public/dist/brandable_css".into()),
     );
@@ -216,52 +301,15 @@ pub async fn save_files(db: &mut PgConnection, environment: &str, id: &str) -> R
             }
         }
     }
-    let mut json = Vec::new();
-    let mut css = Vec::new();
-    let mut add = |key: &str, v: String, style: String| -> Result<()> {
-        json.push(format!(
-            "{}:{}",
-            serde_json::to_string(key)?,
-            serde_json::to_string(&v)?
-        ));
-        css.push(format!("--{key}: {style};"));
-        Ok(())
-    };
-    for (name, steps) in [
-        ("ic-brand-primary", &[-5, -10, -15, 5, 10, 15][..]),
-        ("ic-brand-button--primary-bgd", &[-5, -15]),
-        ("ic-brand-button--secondary-bgd", &[-5, -15]),
-        ("ic-brand-font-color-dark", &[15, 28]),
-        ("ic-link-color", &[-10, 10]),
-    ] {
-        for &step in steps {
-            let v = shade(&value(&defaults, &variables, name, false), step)?;
-            let kind = if step > 0 { "lightened" } else { "darkened" };
-            add(&format!("{name}-{kind}-{}", step.abs()), v.clone(), v)?;
-        }
-    }
-    for (name, _, _) in &defaults {
-        add(
-            name,
-            value(&defaults, &variables, name, false),
-            value(&defaults, &variables, name, true),
-        )?;
-    }
+    let files = theme.render(&variables)?;
     let dir = root.join(id);
     fs::create_dir_all(&dir)?;
-    let json = format!("{{{}}}", json.join(","))
-        .replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e");
-    let file = |ext: &str| dir.join(format!("variables-{digest}.{ext}"));
-    let js = format!("CANVAS_ACTIVE_BRAND_VARIABLES = {json};");
-    let css = format!(":root {{\n        {}\n      }}", css.join("\n"));
     for (ext, mime, body) in [
-        ("json", "application/json", json),
-        ("js", "text/javascript", js),
-        ("css", "text/css; charset=utf-8", css),
+        ("json", "application/json", files.json),
+        ("js", "text/javascript", files.js),
+        ("css", "text/css; charset=utf-8", files.css),
     ] {
-        let path = file(ext);
+        let path = dir.join(format!("variables-{}.{ext}", theme.digest));
         fs::write(&path, body)?;
         if let Some(bucket) = &cdn {
             bucket.upload(&path, id, mime)?;
