@@ -1,7 +1,7 @@
 //! Full Common Cartridge / Canvas Cartridge / QTI / Moodle / AcademicBenchmark
 //! package identification and conversion (`CC::Importer::CCWorker#perform`).
 //!
-//! Produces the exact intermediary `course_export.json` and `export_overview.json`
+//! Produces the exact intermediary `course_export.json` and `overview.json`
 //! shapes consumed by `ContentMigration#import_content`.
 
 use super::qti;
@@ -673,7 +673,7 @@ pub(super) fn convert_canvas_cartridge(
     // 8. Web resources -> file_map + hidden/locked folders + all_files.zip
     let (file_map, hidden_folders, locked_folders) =
         convert_canvas_file_map(&manifest_doc, archive)?;
-    let all_files_zip = package_course_files_bytes(&file_map, archive)?;
+    let all_files_zip = package_package_root_files(archive)?;
 
     // 9. Media tracks
     let media_tracks = settings_doc("media_tracks.xml")
@@ -753,7 +753,7 @@ pub(super) fn convert_canvas_cartridge(
         "media_tracks": media_tracks,
         "lti_resource_links": lti_resource_links,
         "full_export_file_path": format!("{folder}/course_export.json"),
-        "overview_file_path": format!("{folder}/export_overview.json"),
+        "overview_file_path": format!("{folder}/overview.json"),
     });
     if let Some(hf) = hidden_folders {
         full["hidden_folders"] = json!(hf);
@@ -1434,16 +1434,17 @@ fn convert_canvas_wikis(archive: &ArchiveContents) -> Result<Vec<V>, String> {
             "notify_of_update": meta.get("notify_of_update").map(String::as_str) == Some("true"),
             "workflow_state": wf,
             "front_page": meta.get("front_page").map(String::as_str) == Some("true"),
-            "url_name": url_name,
-            "assignment": assignment,
-            "todo_date": meta.get("todo_date"),
-            "publish_at": meta.get("publish_at"),
-            "unlock_at": meta.get("unlock_at"),
-            "lock_at": meta.get("lock_at"),
         });
+        // `wiki[:text] = body if body` comes before url_name.
         if let Some(b) = body {
             w["text"] = json!(b);
         }
+        w["url_name"] = json!(url_name);
+        w["assignment"] = assignment;
+        w["todo_date"] = json!(meta.get("todo_date"));
+        w["publish_at"] = json!(meta.get("publish_at"));
+        w["unlock_at"] = json!(meta.get("unlock_at"));
+        w["lock_at"] = json!(meta.get("lock_at"));
         if let Some(be) = block_editor {
             w["block_editor"] = be;
         }
@@ -2434,6 +2435,35 @@ fn post_process_canvas_assessments(
     }
 }
 
+/// `Canvas::Migration::Migrator#package_course_files`: every file under
+/// web_resources/, or the whole package when that folder is empty, in
+/// `Dir.glob` order; nil when there are no files at all.
+fn package_package_root_files(archive: &ArchiveContents) -> Result<Option<Vec<u8>>, String> {
+    let web: Vec<(&str, &Vec<u8>)> = archive
+        .files
+        .iter()
+        .filter_map(|(k, v)| k.strip_prefix("web_resources/").filter(|r| !r.is_empty() && !r.ends_with('/')).map(|r| (r, v)))
+        .collect();
+    let mut files: Vec<(&str, &Vec<u8>)> = if web.is_empty() {
+        archive.files.iter().filter(|(k, _)| !k.ends_with('/')).map(|(k, v)| (k.as_str(), v)).collect()
+    } else {
+        web
+    };
+    if files.is_empty() {
+        return Ok(None);
+    }
+    files.sort_by(|a, b| a.0.split('/').cmp(b.0.split('/')));
+    let mut buf = Cursor::new(Vec::new());
+    let mut zw = ZipWriter::new(&mut buf);
+    let zip_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    for (name, data) in files {
+        zw.start_file(name, zip_opts).map_err(|e| e.to_string())?;
+        zw.write_all(data).map_err(|e| e.to_string())?;
+    }
+    zw.finish().map_err(|e| e.to_string())?;
+    Ok(Some(buf.into_inner()))
+}
+
 fn package_course_files_bytes(
     file_map: &Map<String, V>,
     archive: &ArchiveContents,
@@ -2799,7 +2829,7 @@ fn convert_standard_cartridge(
         "modules": modules,
         "all_files_zip": if all_files_zip.is_some() { json!(format!("{folder}/all_files.zip")) } else { V::Null },
         "full_export_file_path": format!("{folder}/course_export.json"),
-        "overview_file_path": format!("{folder}/export_overview.json"),
+        "overview_file_path": format!("{folder}/overview.json"),
     });
     if !assessment_questions.is_null() {
         full["assessment_questions"] = assessment_questions;
@@ -3149,7 +3179,7 @@ fn convert_qti_archive(
         "assessments": { "assessments": pkg.assessments },
         "all_files_zip": if all_files_zip.is_some() { json!(format!("{folder}/all_files.zip")) } else { V::Null },
         "full_export_file_path": format!("{folder}/course_export.json"),
-        "overview_file_path": format!("{folder}/export_overview.json"),
+        "overview_file_path": format!("{folder}/overview.json"),
     });
     if let Some(root_path) = pkg.files_import_root_path {
         full["files_import_root_path"] = json!(root_path);
@@ -3218,7 +3248,7 @@ fn convert_academic_benchmark(
         "learning_outcomes": learning_outcomes,
         "export_folder_path": folder,
         "full_export_file_path": format!("{folder}/course_export.json"),
-        "overview_file_path": format!("{folder}/export_overview.json"),
+        "overview_file_path": format!("{folder}/overview.json"),
     });
     let overview_json = build_overview(&full, opts.selectable_outcomes);
     Ok(ConvertResult {
@@ -3236,6 +3266,17 @@ fn convert_academic_benchmark(
 
 /// Exact port of `Importers::AssessmentQuestionImporter.preprocess_migration_data`.
 pub fn preprocess_assessment_question_banks(course: &mut V) {
+    // `QuizImporter.preprocess_migration_data` runs first:
+    // `data["assessment_questions"]["assessment_questions"] ||= []`, then
+    // the importer marks the data preprocessed.
+    if !course.get("assessment_questions").is_some_and(V::is_object) {
+        course["assessment_questions"] = json!({});
+    }
+    let aq = &mut course["assessment_questions"];
+    if aq.get("assessment_questions").is_none() {
+        aq["assessment_questions"] = json!([]);
+    }
+    aq["preprocessed"] = json!(true);
     let mut banks: Vec<V> = course
         .get("assessment_question_banks")
         .and_then(V::as_array)
@@ -3269,14 +3310,26 @@ pub fn preprocess_assessment_question_banks(course: &mut V) {
             }
         }
     }
-    if !banks.is_empty() {
+    // `data[:assessment_question_banks] = banks`, even when empty.
+    if !banks.is_empty() || course.get("assessment_question_banks").is_none() {
         course["assessment_question_banks"] = V::Array(banks);
+    }
+    // `save_to_file` sets the file paths after preprocessing.
+    if let Some(obj) = course.as_object_mut() {
+        for k in ["full_export_file_path", "overview_file_path"] {
+            if let Some(v) = obj.shift_remove(k) {
+                obj.insert(k.into(), v);
+            }
+        }
     }
 }
 
 /// Exact port of `Canvas::Migration::MigratorHelper#overview`.
 pub fn build_overview(course: &V, selectable_outcomes: bool) -> V {
     let mut ov = Map::new();
+    // Rails sets both timestamps to nil before `course`, fixing key order.
+    ov.insert("start_timestamp".into(), V::Null);
+    ov.insert("end_timestamp".into(), V::Null);
     let mut start_ts = V::Null;
     let mut end_ts = V::Null;
     if let Some(c) = course.get("course") {
@@ -3377,6 +3430,10 @@ pub fn build_overview(course: &V, selectable_outcomes: bool) -> V {
             out.push(item);
         }
         ov.insert("assessments".into(), V::Array(out));
+        // `ensure_linked_assignment` creates `@overview[:assignments]` here.
+        if !ov_assignments.is_empty() {
+            ov.insert("assignments".into(), V::Null);
+        }
     }
 
     if let Some(aqbs) = course.get("assessment_question_banks").and_then(V::as_array) {
@@ -3400,6 +3457,10 @@ pub fn build_overview(course: &V, selectable_outcomes: bool) -> V {
             .collect();
         ov.insert("calendar_events".into(), V::Array(out));
     }
+    // Rails assigns `@overview[:announcements]` here first, then again later.
+    if course.get("announcements").is_some_and(V::is_array) {
+        ov.insert("announcements".into(), V::Null);
+    }
 
     if let Some(rubrics) = course.get("rubrics").and_then(V::as_array) {
         let out: Vec<V> = rubrics
@@ -3421,6 +3482,7 @@ pub fn build_overview(course: &V, selectable_outcomes: bool) -> V {
     }
 
     if let Some(asgns) = course.get("assignments").and_then(V::as_array) {
+        ov.entry("assignments").or_insert(V::Null);
         for a in asgns {
             let mut m = json!({
                 "title": a.get("title").cloned().unwrap_or(V::Null),
@@ -3471,6 +3533,9 @@ pub fn build_overview(course: &V, selectable_outcomes: bool) -> V {
             out.push(m);
         }
         ov.insert("discussion_topics".into(), V::Array(out));
+        if !ov_assignments.is_empty() {
+            ov.entry("assignments").or_insert(V::Null);
+        }
     }
 
     if let Some(ags) = course.get("assignment_groups").and_then(V::as_array) {
@@ -3626,7 +3691,7 @@ fn md5_hex(s: &str) -> String {
     canvas_web_core::file_store::md5_hex(s.as_bytes())
 }
 
-/// Package `course_export.json`, `export_overview.json`, and optional `all_files.zip`
+/// Package `course_export.json`, `overview.json`, and optional `all_files.zip`
 /// into the `exported_data_cm_<id>.zip` bundle stored on `cm.exported_attachment_id`.
 pub fn build_exported_data_zip(result: &ConvertResult) -> Result<Vec<u8>, String> {
     let mut buf = Cursor::new(Vec::new());
@@ -3636,7 +3701,7 @@ pub fn build_exported_data_zip(result: &ConvertResult) -> Result<Vec<u8>, String
         .map_err(|e| e.to_string())?;
     zw.write_all(serde_json::to_string(&result.course_json).map_err(|e| e.to_string())?.as_bytes())
         .map_err(|e| e.to_string())?;
-    zw.start_file("export_overview.json", zip_opts)
+    zw.start_file("overview.json", zip_opts)
         .map_err(|e| e.to_string())?;
     zw.write_all(serde_json::to_string(&result.overview_json).map_err(|e| e.to_string())?.as_bytes())
         .map_err(|e| e.to_string())?;

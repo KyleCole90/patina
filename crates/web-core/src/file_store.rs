@@ -452,7 +452,10 @@ pub async fn instfs_direct_upload(
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     let ct_header = format!("multipart/form-data; boundary={boundary}");
 
-    let max_tries = if test_mode { 2 } else { 3 };
+    // `Canvas.retriable` intervals: one retry, plus a second inside a job
+    // (`Delayed::Worker.current_job`); 0.5s then 4.5s apart, none in tests.
+    let intervals = [500u64, 4500];
+    let max_tries = if canvas_jobs::worker::current_job().is_some() { 3 } else { 2 };
     let mut last_status = 0u16;
     let mut last_body = String::new();
     for attempt in 0..max_tries {
@@ -480,7 +483,7 @@ pub async fn instfs_direct_upload(
         last_body = String::from_utf8_lossy(&resp.body).into_owned();
         if resp.status >= 500 && attempt + 1 < max_tries {
             if !test_mode {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(intervals[attempt])).await;
             }
             continue;
         }

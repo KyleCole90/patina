@@ -2388,12 +2388,13 @@ impl MasterImportContext {
                 ex.id
             } else {
                 let fname = att.filename.as_deref().unwrap_or("file");
+                let att_root = crate::job_handlers::attachment_root(pool, self.root_account_id).await?;
                 let mut new_row = files::insert_attachment_at_position(
                     pool,
                     &files::NewAttachment {
                         context_type: "Course",
                         context_id: dest_course_id,
-                        root_account_id: self.root_account_id,
+                        root_account_id: att_root,
                         folder_id: Some(target_folder_id),
                         user_id: att.user_id,
                         filename: fname,
@@ -2407,7 +2408,7 @@ impl MasterImportContext {
                         file_state: att.file_state.as_deref().unwrap_or("available"),
                         workflow_state: "processed",
                         category: att.category.as_str(),
-                        namespace: Some(&format!("account_{}", self.root_account_id)),
+                        namespace: Some(att.namespace.as_deref().unwrap_or(&format!("account_{att_root}"))),
                         size: att.size,
                         md5: att.md5.as_deref(),
                         now,

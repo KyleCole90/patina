@@ -1,7 +1,7 @@
 //! SupportHelpers::*#monitor_and_fix handlers.
 use crate::job_handlers::Call;
 use canvas_core::yaml::{self, Value as Y};
-use canvas_db::{modules_rows, submissions_grading, submissions_rows as sdb, turnitin_rows as tii};
+use canvas_db::{modules_rows, submissions_grading, submissions_rows as sdb};
 use canvas_jobs::ruby::RubyValue as R;
 use canvas_jobs::worker::{Env, JobError};
 use chrono::{Months, NaiveDateTime, TimeDelta};
@@ -353,59 +353,59 @@ async fn ap_discussion_resubmission(env: &Env<'_>, call: &Call) -> Result<(), Jo
     Ok(())
 }
 
+/// `SupportHelpers::Fixer#monitor_and_fix` for the other `Tii` fixers: the
+/// fixer's `fix` (the support-helper route's port), then `notify` "Success"
+/// with `TiiFixer#success_message`, or `notify` "Error" and re-raise.
 async fn tii_fixer(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
-    let now = env.now();
-    let after = ivar_after_time(call, now);
-    let before = now - TimeDelta::hours(1);
-    let pool = env.pool;
-    let wide_after: canvas_db::civil_date::WideTime = after.into();
-    match call.tag.as_str() {
-        "SupportHelpers::Tii::MD5Fixer#monitor_and_fix" => {
-            let ids = tii::broken_assignments(pool, "%MD5 not authenticated%", wide_after).await?;
-            if ids.is_empty() {
-                return Ok(());
-            }
-        }
-        "SupportHelpers::Tii::Error2305Fixer#monitor_and_fix" => {
-            let ids = tii::broken_assignments(pool, "%2305%", wide_after).await?;
-            if ids.is_empty() {
-                return Ok(());
-            }
-        }
-        "SupportHelpers::Tii::ShardFixer#monitor_and_fix" => {
-            let rows = tii::broken_submissions(pool, None, wide_after, before, &["%error%"]).await?;
-            if rows.is_empty() {
-                return Ok(());
-            }
-        }
-        "SupportHelpers::Tii::AssignmentFixer#monitor_and_fix" => {
-            let aid = ivar_i64(call, "assignment");
-            let rows = tii::broken_submissions(pool, aid, wide_after, before, &["%error%"]).await?;
-            if rows.is_empty() {
-                return Ok(());
-            }
-        }
-        "SupportHelpers::Tii::StuckInPendingFixer#monitor_and_fix" => {
-            let pats = [
-                "--- \n:last_processed_attempt: _\n",
-                "--- \n:last_processed_attempt: _\nattachment_________: \n  :status: pending\n",
-                "--- \n:last_processed_attempt: _\nattachment_________: \n  :status: pending\n  :object_id: \"_________\"\n",
-            ];
-            let rows = tii::broken_submissions(pool, None, wide_after, before, &pats).await?;
-            if rows.is_empty() {
-                return Ok(());
-            }
-        }
-        "SupportHelpers::Tii::ExpiredAccountFixer#monitor_and_fix" => {
-            let pats = ["%:status: pending\n:status: error\n:assignment_error: !ruby/hash:ActiveSupport::HashWithIndifferentAccess\n  error_code: 217%"];
-            let rows = tii::broken_submissions(pool, None, wide_after, before, &pats).await?;
-            if rows.is_empty() {
-                return Ok(());
-            }
-        }
-        _ => {}
-    }
-    Ok(())
+    use canvas_web_core::after_write;
+    let start = env.now();
+    let name = call
+        .tag
+        .trim_start_matches("SupportHelpers::Tii::")
+        .trim_end_matches("#monitor_and_fix");
+    let after = ivar_after_time(call, start);
+    let Some(root) = canvas_db::accounts::special(env.pool, "default").await? else {
+        return Err(JobError::not_found("Account"));
+    };
+    let service = canvas_web_core::api::Call {
+        ctx: canvas_web_core::ctx::Ctx::for_service(
+            crate::job_handlers::app(),
+            canvas_web_core::ctx::Clock::Frozen(start.and_utc()),
+            root,
+        ),
+        params: Default::default(),
+        enc: Default::default(),
+        origin: String::new(),
+    };
+    let assignment = ivar_i64(call, "assignment");
+    let result = after_write::scope(async {
+        canvas_web_submissions::routes::submissions::support_helpers::run_tii_fix(
+            &service,
+            name,
+            assignment,
+            after.into(),
+        )
+        .await
+        .map_err(|e| match after_write::raised_exception() {
+            Some((class, message)) => JobError::raised(class, message),
+            None => JobError::new(e.0),
+        })
+    })
+    .await;
+    let fixer = format!(
+        "TurnItIn {name} #{}",
+        ivar_i64(call, "job_id").map_or(String::new(), |id| id.to_string())
+    );
+    let elapsed = (env.now() - start).num_seconds();
+    let (status, body) = match &result {
+        Ok(count) => ("Success", format!("{fixer} fixed {count} in {elapsed} seconds!")),
+        Err(e) => (
+            "Error",
+            format!("{fixer} failed because {}<br/><br/>{}", e.message, e.backtrace.replace('\n', "<br/>")),
+        ),
+    };
+    notify(env, ivar(call, "email"), &format!("TurnItInFixer {status}"), &body).await;
+    result.map(|_| ())
 }
 
 /// `SupportHelpers::Fixer#monitor_and_fix` for `Tii::LtiAttachmentFixer`:

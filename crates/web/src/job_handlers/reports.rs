@@ -634,12 +634,13 @@ async fn generate(
         )
     };
     let result: Result<()> = async {
+        let att_root = crate::job_handlers::attachment_root(pool, root).await?;
         let att = files::insert_attachment(
             pool,
             &files::NewAttachment {
                 context_type: "Account",
                 context_id: account,
-                root_account_id: root,
+                root_account_id: att_root,
                 folder_id: Some(folder.id),
                 user_id: Some(user),
                 filename: &name,
@@ -650,7 +651,7 @@ async fn generate(
                 file_state: "available",
                 workflow_state: "processed",
                 category: "uncategorized",
-                namespace: Some(&format!("account_{root}")),
+                namespace: Some(&format!("account_{att_root}")),
                 size: Some(bytes.len() as i64),
                 md5: Some(&file_store::md5_hex(bytes)),
                 now,

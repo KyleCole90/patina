@@ -430,12 +430,13 @@ async fn store_epub_attachment(
     bytes: &[u8],
 ) -> Result<i64, JobError> {
     let md5 = fs::md5_hex(bytes);
+    let att_root = crate::job_handlers::attachment_root(env.pool, root_account_id).await?;
     let row = files::insert_attachment_at_position(
         env.pool,
         &files::NewAttachment {
             context_type: "EpubExport",
             context_id: epub_export_id,
-            root_account_id,
+            root_account_id: att_root,
             folder_id: None,
             user_id: None,
             filename,
@@ -446,7 +447,7 @@ async fn store_epub_attachment(
             file_state: "available",
             workflow_state: "processed",
             category: "uncategorized",
-            namespace: Some(&format!("account_{root_account_id}")),
+            namespace: Some(&format!("account_{att_root}")),
             size: Some(bytes.len() as i64),
             md5: Some(&md5),
             now: env.now(),

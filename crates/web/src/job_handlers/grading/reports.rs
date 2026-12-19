@@ -59,12 +59,13 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     );
     let store = file_store::LocalStore::from_env(env.local).map_err(|e| JobError::new(e.0))?;
     let now = env.now();
+    let att_root = crate::job_handlers::attachment_root(pool, root).await?;
     let att = files::insert_attachment_at_position(
         pool,
         &files::NewAttachment {
             context_type: class,
             context_id: *id,
-            root_account_id: root,
+            root_account_id: att_root,
             folder_id: None,
             user_id: None,
             filename: &name,
@@ -75,7 +76,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             file_state: "available",
             workflow_state: "processed",
             category: "uncategorized",
-            namespace: Some(&format!("account_{root}")),
+            namespace: Some(&format!("account_{att_root}")),
             size: Some(csv.len() as i64),
             md5: Some(&file_store::md5_hex(csv.as_bytes())),
             now,

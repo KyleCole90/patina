@@ -2120,12 +2120,13 @@ async fn save_csv_attachment(
     let folder =
         files::get_or_create_unfiled_folder(pool, "Account", account_id, root_account_id, now)
             .await?;
+    let att_root = crate::job_handlers::attachment_root(pool, root_account_id).await?;
     let att = files::insert_attachment(
         pool,
         &files::NewAttachment {
             context_type: "Account",
             context_id: account_id,
-            root_account_id,
+            root_account_id: att_root,
             folder_id: Some(folder.id),
             user_id: None,
             filename,
@@ -2136,7 +2137,7 @@ async fn save_csv_attachment(
             file_state: "available",
             workflow_state: "processed",
             category: "uncategorized",
-            namespace: Some(&format!("account_{root_account_id}")),
+            namespace: Some(&format!("account_{att_root}")),
             size: Some(bytes.len() as i64),
             md5: Some(&file_store::md5_hex(bytes)),
             now,
@@ -2399,12 +2400,13 @@ async fn save_csv_attachment_in_tx(
     )
     .await
     .map_err(|e| e.to_string())?;
+    let att_root = crate::job_handlers::attachment_root(env.pool, root_account_id).await.map_err(|e| e.to_string())?;
     let att = files::insert_attachment(
         env.pool,
         &files::NewAttachment {
             context_type: "Account",
             context_id: account_id,
-            root_account_id,
+            root_account_id: att_root,
             folder_id: Some(folder.id),
             user_id: None,
             filename,
@@ -2415,7 +2417,7 @@ async fn save_csv_attachment_in_tx(
             file_state: "available",
             workflow_state: "processed",
             category: "uncategorized",
-            namespace: Some(&format!("account_{root_account_id}")),
+            namespace: Some(&format!("account_{att_root}")),
             size: Some(bytes.len() as i64),
             md5: Some(&file_store::md5_hex(bytes)),
             now,

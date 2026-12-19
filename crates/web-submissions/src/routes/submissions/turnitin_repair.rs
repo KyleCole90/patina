@@ -333,14 +333,37 @@ pub(super) async fn repair(call: &Call, id: i64, mut fix: Fix) -> Result<(), Fal
             (206, Fix::Update) => fix = Fix::Create,
             (419, Fix::Create) => fix = Fix::Update,
             _ => {
-                let message = text("rmessage").unwrap_or("");
                 return Err(Fallback::raised(
                     "RuntimeError",
-                    format!("assignment {id} is still broken: {message}"),
+                    format!("assignment {id} is still broken: {}", error_hash_inspect(code, text("rmessage"))),
                 ));
             }
         }
     }
+}
+
+/// `Turnitin::Response#error_hash.inspect` (Ruby 3.4 `Hash#inspect`).
+fn error_hash_inspect(code: i64, message: Option<&str>) -> String {
+    if (1..=99).contains(&code) {
+        return "{}".into();
+    }
+    let public = match code {
+        216 => "The student limit for this account has been reached. Please contact your account administrator.",
+        217 => "The turnitin product for this account has expired. Please contact your sales agent to renew the turnitin product.",
+        414 => "The originality report for this submission is not available yet.",
+        415 => "The originality score for this submission is not available yet.",
+        1007 => "The uploaded file is too big.",
+        1009 => "Invalid file type. (Valid file types are MS Word, Acrobat PDF, Postscript, Text, HTML, WordPerfect (WPD) and Rich Text Format.)",
+        1013 => "The student submission must be more than twenty words of text in order for it to be rated by turnitin.",
+        1023 => "The PDF file could not be read. Please make sure that the file is not password protected.",
+        _ => "There was an error submitting to the similarity detection service. Please try resubmitting the file before contacting support.",
+    };
+    let quote = |s: &str| format!("{s:?}");
+    format!(
+        "{{error_code: {code}, error_message: {}, public_error_message: {}}}",
+        message.map_or("nil".into(), quote),
+        quote(public)
+    )
 }
 
 fn remove(data: &mut Y, names: &[&str]) {

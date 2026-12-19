@@ -215,12 +215,13 @@ impl Client {
             return Err(invalid());
         }
         let store = file_store::LocalStore::from_env(env.local).map_err(|e| JobError::new(e.0))?;
+        let att_root = crate::job_handlers::attachment_root(env.pool, self.root).await?;
         let att = files::insert_attachment_at_position(
             env.pool,
             &files::NewAttachment {
                 context_type: "Assignment",
                 context_id: self.assignment,
-                root_account_id: self.root,
+                root_account_id: att_root,
                 user_id: Some(self.user),
                 folder_id: None,
                 filename: &name,
@@ -231,7 +232,7 @@ impl Client {
                 file_state: "available",
                 workflow_state: "processed",
                 category: "uncategorized",
-                namespace: Some(&format!("account_{}", self.root)),
+                namespace: Some(&format!("account_{att_root}")),
                 size: Some(data.len() as i64),
                 md5: Some(&file_store::md5_hex(data)),
                 now: env.now(),

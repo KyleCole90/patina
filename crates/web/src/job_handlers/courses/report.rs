@@ -250,12 +250,13 @@ async fn generate(env: &Env<'_>, report: i64, pid: i64) -> Result<i64, JobError>
     let store = fs::LocalStore::from_env(env.local).map_err(|e| JobError::new(e.0))?;
     // CoursePaceDocxGenerator passes the display filename as the second
     // UploadedFile argument, which Canvas stores as the content type.
+    let att_root = crate::job_handlers::attachment_root(env.pool, root).await?;
     let row = files::insert_attachment_at_position(
         env.pool,
         &files::NewAttachment {
             context_type: "CourseReport",
             context_id: report,
-            root_account_id: root,
+            root_account_id: att_root,
             folder_id: None,
             user_id: Some(user),
             filename: &filename,
@@ -266,7 +267,7 @@ async fn generate(env: &Env<'_>, report: i64, pid: i64) -> Result<i64, JobError>
             file_state: "available",
             workflow_state: "processed",
             category: "uncategorized",
-            namespace: Some(&format!("account_{root}")),
+            namespace: Some(&format!("account_{att_root}")),
             size: Some(bytes.len() as i64),
             md5: Some(&fs::md5_hex(&bytes)),
             now: env.now(),

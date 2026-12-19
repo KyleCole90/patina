@@ -300,7 +300,8 @@ impl Batch {
         let filename = file_store::sanitize_filename(name.rsplit('/').next().unwrap_or(name));
         let content_type = file_store::mimetype(&filename);
         let shard = active_shard(env, self.shard).await?;
-        let namespace = format!("account_{}", global_id(shard, self.root));
+        let att_root = crate::job_handlers::attachment_root(env.pool, self.root).await?;
+        let namespace = format!("account_{}", global_id(shard, att_root));
         let (size, md5) = stream_size_and_md5(src)?;
         let existing_roots: Vec<(i64, String)> = sqlx::query_as(
             "SELECT id, filename FROM attachments
@@ -325,7 +326,7 @@ impl Batch {
             &NewAttachment {
                 context_type: "SisBatch",
                 context_id: self.id,
-                root_account_id: self.root,
+                root_account_id: att_root,
                 folder_id: None,
                 user_id: None,
                 filename: stored_filename,

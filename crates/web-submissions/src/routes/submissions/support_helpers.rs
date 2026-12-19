@@ -147,11 +147,23 @@ fn repair_kind(raw: &str) -> Result<Option<RepairKind>, Fallback> {
 
 async fn repair(call: &Call, fixer: Tii, assignment: Option<i64>) -> Result<(), Fallback> {
     let after = after_time(call).await?;
+    fix(call, fixer, assignment, after).await.map(|_| ())
+}
+
+/// The fixer's `fix`. Returns `broken_count`, which `broken_objects`
+/// memoizes before anything is fixed.
+async fn fix(
+    call: &Call,
+    fixer: Tii,
+    assignment: Option<i64>,
+    after: crate::time_parse::WideTime,
+) -> Result<usize, Fallback> {
     let before = call.ctx.clock.now_naive() - chrono::TimeDelta::hours(1);
     let pool = call.ctx.app.db.default_pool();
     let mut pending = Vec::new();
     let mut checks = Vec::new();
     let mut repairs = Vec::new();
+    let mut broken = 0;
     match fixer {
         Tii::Md5 | Tii::Error2305 => {
             let pattern = if matches!(fixer, Tii::Md5) {
@@ -159,7 +171,9 @@ async fn repair(call: &Call, fixer: Tii, assignment: Option<i64>) -> Result<(), 
             } else {
                 "%2305%"
             };
-            for id in tii::broken_assignments(pool, pattern, after).await? {
+            let ids = tii::broken_assignments(pool, pattern, after).await?;
+            broken = ids.len();
+            for id in ids {
                 if let Some(Some(account)) = sdb::support_assignment_account(pool, id).await? {
                     if !tii::turnitin_settings(pool, account).await? { continue }
                     repairs.push((id, if matches!(fixer, Tii::Md5) { Fix::Md5 } else { Fix::Create }));
@@ -172,8 +186,14 @@ async fn repair(call: &Call, fixer: Tii, assignment: Option<i64>) -> Result<(), 
         Tii::Shard => {
             let rows = tii::broken_submissions(pool, assignment, after, before, &["%error%"]).await?;
             let mut kinds = std::collections::HashMap::new();
+            let mut assignments = std::collections::HashSet::new();
             for row in rows {
+                // ShardFixer counts assignments; AssignmentFixer its bad submissions
+                assignments.insert(row.assignment_id);
                 let Some(kind) = repair_kind(&row.turnitin_data)? else { continue };
+                if assignment.is_some() {
+                    broken += 1;
+                }
                 if !tii::turnitin_settings(pool, row.account_id).await? { continue }
                 match *kinds.entry(row.assignment_id).or_insert(kind) {
                     RepairKind::None => {}
@@ -185,6 +205,9 @@ async fn repair(call: &Call, fixer: Tii, assignment: Option<i64>) -> Result<(), 
                         pending.push(row);
                     }
                 }
+            }
+            if assignment.is_none() {
+                broken = assignments.len();
             }
         }
         Tii::Pending | Tii::Expired => {
@@ -203,36 +226,75 @@ async fn repair(call: &Call, fixer: Tii, assignment: Option<i64>) -> Result<(), 
                 if matches!(fixer, Tii::Pending) && row.turnitin_data.contains(":object_id:") {
                     checks.push(row);
                 } else {
+                    broken += 1;
                     pending.push(row);
                 }
             }
         }
     }
+    let mut seen = std::collections::HashSet::new();
+    let mut lead = |row: &tii::Repair| version_lead(fixer, seen.insert(row.assignment_id));
     // AssignmentFixer resubmits each assignment's broken rows before
     // moving on to the next assignment. Preserve this order for versions.
     for (id, fix) in repairs {
         turnitin_repair::repair(call, id, fix).await.map_err(Fallback::after_write)?;
         for row in pending.iter().filter(|r| r.assignment_id == id) {
-            resubmit_row(call, row, fixer).await.map_err(Fallback::after_write)?;
+            resubmit_row(call, row, lead(row)).await.map_err(Fallback::after_write)?;
         }
         pending.retain(|r| r.assignment_id != id);
     }
     for row in &pending {
-        resubmit_row(call, row, fixer).await.map_err(Fallback::after_write)?;
+        resubmit_row(call, row, lead(row)).await.map_err(Fallback::after_write)?;
     }
     for row in &checks {
         turnitin_repair::check_status(call, row).await.map_err(Fallback::after_write)?;
     }
-    Ok(())
+    Ok(broken)
 }
 
-async fn resubmit_row(call: &Call, row: &tii::Repair, fixer: Tii) -> Result<(), Fallback> {
-    super::turnitin_resubmit::resubmit(call, row.course_id, row.account_id, row.assignment_id, row.turnitin_enabled, row.id).await?;
-    let lead: &[&str] = match fixer {
-        Tii::Shard => &["assignment_id", "turnitin_data", "workflow_state", "grade", "id"],
+/// `SupportHelpers::Tii::<name>#fix` for the job worker, with the fixer's
+/// `@after_time` (and `@assignment` for `AssignmentFixer`). Returns
+/// `prettify_broken_count`.
+pub async fn run_tii_fix(
+    call: &Call,
+    name: &str,
+    assignment: Option<i64>,
+    after: crate::time_parse::WideTime,
+) -> Result<String, Fallback> {
+    let (fixer, object) = match name {
+        "MD5Fixer" => (Tii::Md5, "assignment"),
+        "Error2305Fixer" => (Tii::Error2305, "assignment"),
+        "ShardFixer" => (Tii::Shard, "assignment"),
+        "AssignmentFixer" => (Tii::Shard, "submission"),
+        "StuckInPendingFixer" => (Tii::Pending, "submission"),
+        "ExpiredAccountFixer" => (Tii::Expired, "submission"),
+        _ => return Err(Fallback::raised("NameError", format!("uninitialized constant SupportHelpers::Tii::{name}"))),
+    };
+    // AssignmentFixer#fix returns early without Turnitin settings; `fix`
+    // skips those rows too, and counts the same bad submissions
+    let n = fix(call, fixer, assignment.filter(|_| name == "AssignmentFixer"), after).await?;
+    Ok(pretty(n, object))
+}
+
+/// `"#{count} #{name.pluralize(count)}"`
+fn pretty(n: usize, object: &str) -> String {
+    if n == 1 { format!("1 {object}") } else { format!("{n} {object}s") }
+}
+
+/// The version yaml follows `attributes`, whose keys come in the order the
+/// fixer read them: `AssignmentFixer#fix_type_needed` (Shard and Assignment
+/// fixers) reads `broken_objects.first.turnitin_data`, so only an
+/// assignment's first resubmitted row has it early.
+fn version_lead(fixer: Tii, first_of_assignment: bool) -> &'static [&'static str] {
+    match fixer {
+        Tii::Shard if first_of_assignment => &["assignment_id", "turnitin_data", "workflow_state", "grade", "id"],
         Tii::Pending | Tii::Expired => &["workflow_state", "grade", "id"],
         _ => &["assignment_id", "workflow_state", "grade", "id"],
-    };
+    }
+}
+
+async fn resubmit_row(call: &Call, row: &tii::Repair, lead: &[&str]) -> Result<(), Fallback> {
+    super::turnitin_resubmit::resubmit(call, row.course_id, row.account_id, row.assignment_id, row.turnitin_enabled, row.id).await?;
     canvas_db::submissions_grading::refresh_plagiarism_version(call.ctx.app.db.default_pool(), row.id, lead).await?;
     Ok(())
 }

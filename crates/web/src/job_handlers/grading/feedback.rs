@@ -79,12 +79,13 @@ async fn attach(
     let name = file_store::sanitize_filename(&item.name);
     let now = env.now();
     let mime = file_store::mimetype(&name);
+    let att_root = crate::job_handlers::attachment_root(env.pool, a.root_account_id).await?;
     let att = files::insert_attachment_at_position(
         env.pool,
         &files::NewAttachment {
             context_type: "Assignment",
             context_id: a.id,
-            root_account_id: a.root_account_id,
+            root_account_id: att_root,
             folder_id: None,
             user_id: None,
             filename: &name,
@@ -95,7 +96,7 @@ async fn attach(
             file_state: "available",
             workflow_state: "processed",
             category: "uncategorized",
-            namespace: Some(&format!("account_{}", a.root_account_id)),
+            namespace: Some(&format!("account_{att_root}")),
             size: Some(data.len() as i64),
             md5: Some(&file_store::md5_hex(data)),
             now,

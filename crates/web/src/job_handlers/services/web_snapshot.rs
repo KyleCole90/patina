@@ -327,6 +327,7 @@ async fn store(env: &Env<'_>, submission_id: i64, root_account_id: i64, name: &s
     let now = env.now();
     let error = |e: &dyn std::fmt::Debug| JobError::new(format!("Cannot store the snapshot: {e:?}"));
     let local = file_store::LocalStore::from_env(env.local).map_err(|e| error(&e))?;
+    let root_account_id = crate::job_handlers::attachment_root(pool, root_account_id).await?;
     let namespace = format!("account_{root_account_id}");
     let md5 = file_store::md5_hex(bytes);
     let uuid = file_store::generate_uuid();

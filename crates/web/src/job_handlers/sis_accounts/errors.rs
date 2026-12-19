@@ -52,7 +52,6 @@ pub(super) async fn write(env: &Env<'_>, call: &Call) -> Result<i64, JobError> {
     let now = env.now();
     let shard = super::import::active_shard(env, call.shard_id).await?;
     let global = super::import::global_id(shard, *id);
-    let global_account = super::import::global_id(shard, account);
     // Rails sanitizes the Tempfile basename before storing it.
     let filename = format!(
         "{global}_processing_warnings_and_errors{}-{}-{}.csv",
@@ -60,12 +59,13 @@ pub(super) async fn write(env: &Env<'_>, call: &Call) -> Result<i64, JobError> {
         std::process::id(),
         &file_store::generate_uuid()[..6].to_ascii_lowercase()
     );
+    let att_root = crate::job_handlers::attachment_root(env.pool, account).await?;
     let attachment = insert_attachment(
         env.pool,
         &NewAttachment {
             context_type: "SisBatch",
             context_id: *id,
-            root_account_id: account,
+            root_account_id: att_root,
             folder_id: None,
             user_id: None,
             filename: &filename,
@@ -76,7 +76,7 @@ pub(super) async fn write(env: &Env<'_>, call: &Call) -> Result<i64, JobError> {
             file_state: "available",
             workflow_state: "processed",
             category: "uncategorized",
-            namespace: Some(&format!("account_{global_account}")),
+            namespace: Some(&format!("account_{}", super::import::global_id(shard, att_root))),
             size: Some(csv.len() as i64),
             md5: Some(&file_store::md5_hex(csv.as_bytes())),
             now,

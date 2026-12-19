@@ -1037,7 +1037,7 @@ fn wrap_result(
         "learning_outcomes": learning_outcomes,
         "export_folder_path": folder,
         "full_export_file_path": format!("{folder}/course_export.json"),
-        "overview_file_path": format!("{folder}/export_overview.json"),
+        "overview_file_path": format!("{folder}/overview.json"),
     });
     let overview_json = build_overview(&full, opts.selectable_outcomes);
     ConvertResult {

@@ -28,6 +28,13 @@ pub(crate) async fn job_root_account(
     Ok(canvas_db::accounts::special(env.pool, "default").await?.map(|a| a.id))
 }
 
+/// The root account (and so the `account_<id>` namespace) of an attachment a
+/// job creates: no Rails job sets one, so `set_root_account` always takes
+/// `Account.default`; `context_root` only stands in when there is none.
+pub(crate) async fn attachment_root(pool: &sqlx::PgPool, context_root: i64) -> Result<i64, sqlx::Error> {
+    Ok(canvas_db::accounts::special(pool, "default").await?.map_or(context_root, |a| a.id))
+}
+
 pub fn app() -> &'static crate::AppState {
     APP.get().expect("job handlers registered during boot")
 }

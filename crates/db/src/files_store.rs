@@ -854,7 +854,8 @@ pub async fn get_or_create_unfiled_folder(
     Ok(f)
 }
 
-/// `Folder.unique_folder(context, unique_type, default_name)`
+/// `Folder.unique_folder(context, unique_type, default_name)`: `create!`
+/// without `locked`, so it stays NULL.
 // write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn get_or_create_unique_folder(
     pool: &PgPool,

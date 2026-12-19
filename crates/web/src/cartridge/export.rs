@@ -434,8 +434,28 @@ pub async fn run_content_export_with_master(
             Ok(res)
         }
         Err(err) => {
+            // `add_error("Error running course export.", $ERROR_INFO)`: the
+            // report, its id in the settings, and the migration's issue.
+            let report = super::importer::capture_exception(env, "course_export", &err).await?;
+            let shard = canvas_db::default_shard_id(env.pool).await?;
+            let report_ref = format!(
+                "ErrorReport id: {}",
+                report.map_or(String::new(), |id| (shard * canvas_core::id::IDS_PER_SHARD + id).to_string())
+            );
+            if let Some(cm_id) = ce.content_migration_id {
+                sqlx::query(
+                    "INSERT INTO migration_issues
+                     (content_migration_id, description, workflow_state, issue_type, error_report_id, created_at, updated_at)
+                     VALUES ($1, 'Error running course export.', 'active', 'error', $2, $3, $3)",
+                )
+                .bind(cm_id)
+                .bind(report)
+                .bind(env.now())
+                .execute(env.pool)
+                .await?;
+            }
             let new_settings =
-                add_export_error_to_settings(ce.settings.as_deref(), "Error running course export.", &err.message);
+                add_export_error_to_settings(ce.settings.as_deref(), "Error running course export.", &report_ref);
             sqlx::query(
                 "UPDATE content_exports SET workflow_state='failed', settings=$2, updated_at=$3 WHERE id=$1",
             )
@@ -533,7 +553,7 @@ async fn save_export_attachment(
             .bind(row.id)
             .execute(env.pool)
             .await;
-        return Err(JobError::new(e.to_string()));
+        return Err(instfs_error(&e.to_string()));
     }
     Ok(row.id)
 }
@@ -554,6 +574,17 @@ async fn job_root_account(env: &Env<'_>, context_root: i64) -> Result<(i64, Stri
         canvas_db::shards::relative_to(default.id, login_shard, 0)?
     };
     Ok((id, format!("account_{id}")))
+}
+
+/// The `InstFS.direct_upload` error class for a failed store.
+fn instfs_error(message: &str) -> JobError {
+    let class = match message.strip_prefix("received code \"").and_then(|m| m.get(..3)) {
+        Some(code) if code.starts_with('5') => "InstFS::ServiceError",
+        Some("400") => "InstFS::BadRequestError",
+        Some(_) => "InstFS::DirectUploadError",
+        None => return JobError::new(message),
+    };
+    JobError::raised(class, message.to_string())
 }
 
 async fn context_root_account_id(pool: &PgPool, ctx_type: &str, ctx_id: i64) -> Result<i64, sqlx::Error> {
@@ -1381,7 +1412,8 @@ async fn export_course(
                 self_enrollment, restrict_enrollments_to_course_dates, time_zone,
                 show_public_context_messages, default_wiki_editing_roles, turnitin_comments,
                 show_announcements_on_home_page, home_page_announcement_limit,
-                settings, tab_configuration, wiki_id, homeroom_course
+                settings, tab_configuration, wiki_id, homeroom_course,
+                horizon_course, career_learning_library_only, content_library
          FROM courses WHERE id = $1",
     )
     .bind(course_id)
@@ -1400,6 +1432,20 @@ async fn export_course(
         global,
         ..Default::default()
     };
+
+    if !qti_only {
+        // `add_course_files` (skipped for course copies) names
+        // `Folder.media_folder(@course)`; `add_media_tracks` always reads
+        // `Folder.root_folders(@course)`. Both create the folder when missing.
+        if for_course_copy {
+            files::get_or_create_root_folder(env.pool, "Course", course_id, root_account_id, env.now()).await?;
+        } else {
+            files::get_or_create_unique_folder(
+                env.pool, "Course", course_id, root_account_id, "media", "Uploaded Media", env.now(),
+            )
+            .await?;
+        }
+    }
 
     // Preload folder paths and attachment keys for link rewriting
     let folders: Vec<(i64, String, String, Option<i64>, String, Option<bool>)> = sqlx::query_as(
@@ -1463,7 +1509,10 @@ async fn export_course(
                 peer_reviews, automatic_peer_reviews, anonymous_peer_reviews, peer_review_count, peer_reviews_due_at,
                 freeze_on_copy, grade_group_students_individually, omit_from_final_grade, hide_in_gradebook,
                 intra_group_peer_reviews, only_visible_to_overrides, post_to_sis, moderated_grading,
-                anonymous_grading, time_zone_edited, grading_standard_id, created_at, updated_at
+                anonymous_grading, time_zone_edited, grading_standard_id, created_at, updated_at,
+                group_category_id, turnitin_enabled, vericite_enabled, all_day, all_day_date, grader_count,
+                grader_comments_visible_to_graders, graders_anonymous_to_graders,
+                grader_names_visible_to_final_grader, anonymous_instructor_annotations
          FROM assignments WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'
            AND COALESCE(type, 'Assignment') = 'Assignment'
          ORDER BY position NULLS LAST, id",
@@ -2605,8 +2654,9 @@ async fn export_course(
             }
         }
 
-        // 10. context.xml (omitted when for_course_copy)
-        if !for_course_copy {
+        // 10. context.xml. Rails skips it `unless @content_export&.for_course_copy?`,
+        // but CanvasResource has no @content_export, so copies get it too.
+        {
             let ctx_xml = super::cc_course::context_info_xml(env, course_id, &course_name, root_account_id).await?;
             text_files.insert("course_settings/context.xml".into(), ctx_xml);
             settings_files.push("context.xml".into());
@@ -3792,9 +3842,11 @@ async fn export_course(
             let opts = SimpleFileOptions::default();
             // `copy_all_to_zip` adds the export dir's folders as entries too
             // (web_resources/ goes straight into the zip, so has none).
+            // QtiGenerator always makes non_cc_assessments/, even empty.
             let dirs: std::collections::BTreeSet<&str> = text_files
                 .keys()
                 .flat_map(|n| n.match_indices('/').map(move |(i, _)| &n[..=i]))
+                .chain(["non_cc_assessments/"])
                 .collect();
             for d in dirs {
                 zip.add_directory(d, opts).map_err(|e| JobError::new(e.to_string()))?;
@@ -3832,6 +3884,8 @@ async fn export_course(
             .execute(env.pool)
             .await?;
     }
+    // the manifest's last `set_progress(93)`, before the archive is stored
+    sqlx::query("UPDATE content_exports SET progress=93 WHERE id=$1").bind(ce.id).execute(env.pool).await?;
     let att_id = save_export_attachment(
         env,
         store,

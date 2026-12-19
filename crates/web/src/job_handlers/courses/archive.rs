@@ -264,12 +264,13 @@ async fn save(
     } else {
         ("ContentMigration", cm.id, "available", "unattached")
     };
+    let att_root = crate::job_handlers::attachment_root(env.pool, root).await?;
     let row = files::insert_attachment_at_position(
         env.pool,
         &files::NewAttachment {
             context_type: ct,
             context_id: cid,
-            root_account_id: root,
+            root_account_id: att_root,
             folder_id: folder,
             user_id: None,
             filename: &filename,
@@ -280,7 +281,7 @@ async fn save(
             file_state: state,
             workflow_state: workflow,
             category: "uncategorized",
-            namespace: Some(&format!("account_{root}")),
+            namespace: Some(&format!("account_{att_root}")),
             size: Some(bytes.len() as i64),
             md5: Some(&md5),
             now: env.now(),

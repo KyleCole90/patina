@@ -22,7 +22,7 @@ mod files_and_comments;
 mod peer_reviews;
 mod plagiarism;
 mod show_vericite;
-mod support_helpers;
+pub mod support_helpers;
 mod turnitin_repair;
 pub use turnitin_repair::plagiarism_jobs;
 mod what_if;
