@@ -673,7 +673,7 @@ pub fn appointment_group_deleted(
 /// renders and writes them once the topic is saved.
 pub struct AnnouncementBroadcast {
     items: Vec<(Notification, Plan)>,
-    context_path: String,
+    context: (&'static str, i64),
     course_name: String,
     root_account_id: i64,
     can_reply_users: std::collections::HashSet<i64>,
@@ -807,7 +807,7 @@ pub async fn plan_context_announcement(
     let course_name = ns::names(pool, table, &[id]).await?.pop().unwrap_or_default();
     Ok(Some(AnnouncementBroadcast {
         items,
-        context_path: format!("{table}/{id}"),
+        context: (table, id),
         course_name,
         root_account_id: f.root_account_id,
         can_reply_users,
@@ -834,27 +834,55 @@ impl AnnouncementBroadcast {
         now: chrono::NaiveDateTime,
     ) -> Result<(), crate::api::Fallback> {
         let raw = message.unwrap_or("");
+        let default_shard = canvas_db::default_shard_id(pool).await?;
+        // Each message renders on its recipient's shard, where Switchman's
+        // `to_param` gives other shards' records the short `S~L` form
+        let paths = |user_id: i64| {
+            let viewer = canvas_core::id::GlobalId(user_id).shard();
+            let (table, id) = self.context;
+            (
+                format!("{table}/{}", param_on_shard(id, viewer, default_shard)),
+                param_on_shard(topic_id, viewer, default_shard),
+            )
+        };
         for (n, p) in &self.items {
-            let rendered = if p.deliveries.is_empty() {
-                Vec::new()
-            } else if n.name == "Announcement Created By You" {
-                let r = announcement_created_by_you(base, &self.context_path, &self.course_name, topic_id, title, raw);
-                vec![r; p.deliveries.len()]
-            } else {
-                let mut out = Vec::with_capacity(p.deliveries.len());
-                for d in &p.deliveries {
+            let mut rendered = Vec::with_capacity(p.deliveries.len());
+            for d in &p.deliveries {
+                let (context_path, topic) = paths(d.user_id);
+                rendered.push(if n.name == "Announcement Created By You" {
+                    announcement_created_by_you(base, &context_path, &self.course_name, &topic, title, raw)
+                } else {
                     let replyable = self.can_reply_users.contains(&d.user_id);
-                    out.push(new_announcement(base, &self.context_path, &self.course_name, topic_id, title, raw, replyable));
-                }
-                out
-            };
-            write_notice(pool, n, p, ("DiscussionTopic", topic_id), Some(self.root_account_id), &rendered, now, |_| {
+                    new_announcement(base, &context_path, &self.course_name, &topic, title, raw, replyable)
+                });
+            }
+            // the request broadcasts with the login shard active
+            if p.summaries.is_empty() {
+                ns::write_in_zone_dispatching_on(
+                    pool, n, p, "DiscussionTopic", topic_id, Some(self.root_account_id), &rendered, now, "Etc/UTC", now, 0,
+                )
+                .await?;
+                continue;
+            }
+            write_notice(pool, n, p, ("DiscussionTopic", topic_id), Some(self.root_account_id), &rendered, now, |user_id| {
                 let text = canvas_a11y::html_text::message_text(raw, base).unwrap_or_default();
-                let link = format!("{base}/{}/announcements/{topic_id}", self.context_path);
+                let (context_path, topic) = paths(user_id);
+                let link = format!("{base}/{context_path}/announcements/{topic}");
                 (format!("{title}: {}", self.course_name), Some(link), format!("\n{}\n", truncate_text(&text, 500)))
             }).await?;
         }
         Ok(())
+    }
+}
+
+/// Switchman `to_param` of `id` while `viewer_shard` (0: the default shard)
+/// is active: the local id on its own shard, `S~L` elsewhere.
+fn param_on_shard(id: i64, viewer_shard: i64, default_shard: i64) -> String {
+    let g = canvas_core::id::GlobalId(id);
+    match g.shard() {
+        s if s == viewer_shard => g.local().to_string(),
+        0 => format!("{default_shard}~{id}"),
+        _ => g.to_param(),
     }
 }
 
@@ -863,7 +891,7 @@ fn new_announcement(
     base: &str,
     context_path: &str,
     course_name: &str,
-    topic_id: i64,
+    topic_id: &str,
     title: &str,
     message: &str,
     replyable: bool,
@@ -896,7 +924,7 @@ fn announcement_created_by_you(
     base: &str,
     context_path: &str,
     course_name: &str,
-    topic_id: i64,
+    topic_id: &str,
     title: &str,
     message: &str,
 ) -> Rendered {
@@ -2010,7 +2038,7 @@ pub async fn plan_account_group_notice(
         if items.iter().any(|(_, p)| !p.deliveries.is_empty() || !p.summaries.is_empty()) {
             validate_simple_html(message.unwrap_or(""), true)?;
         }
-        Ok((Some(AnnouncementBroadcast { items, context_path, course_name: group.name, root_account_id, can_reply_users }), None))
+        Ok((Some(AnnouncementBroadcast { items, context: ("groups", group_id), course_name: group.name, root_account_id, can_reply_users }), None))
     } else if let Some(item) = plan_context(pool, "New Discussion Topic", &users, root_account_id, &[]).await? {
         if !item.1.deliveries.is_empty() || !item.1.summaries.is_empty() {
             validate_simple_html(message.unwrap_or(""), false)?;

@@ -15,7 +15,7 @@ pub use updates::ensure_provisional_grade;
 pub use files_and_comments::{ZipSource, submission_zip, zip_attachment_json};
 
 pub use pending::{Pending, PendingContext, create_pending_intent, find_assignment as pending_assignment};
-pub use updates::enqueue_submission_save_jobs;
+pub use updates::{enqueue_repeat_submission_save_jobs, enqueue_submission_save_jobs};
 use std::collections::HashSet;
 use canvas_db::submissions_rows::CourseEnrollmentRow;
 use canvas_flags::Env;

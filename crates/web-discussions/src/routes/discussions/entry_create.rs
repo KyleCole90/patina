@@ -779,8 +779,8 @@ pub async fn submit_discussion_entry(
         resubmit::notify_submission(&n, assignment_id, res.primary_sub_id).await.map_err(crate::routes::lti::after_notify)?;
     }
     // ensure_particular_submission saves the attachment list after
-    // submit_homework. The second save also schedules the singleton jobs.
-    crate::routes::submissions::enqueue_submission_save_jobs(pool, course_id, &res.all_sub_ids, now).await?;
+    // submit_homework, and that second save upserts the singleton jobs again
+    crate::routes::submissions::enqueue_repeat_submission_save_jobs(pool, course_id, &res.all_sub_ids, now).await?;
     Ok(res.primary_sub_id)
 }
 

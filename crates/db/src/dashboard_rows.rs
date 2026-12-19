@@ -1370,20 +1370,22 @@ pub async fn participating_student_course_ids(pool: &PgPool, user_id: i64) -> Re
     .await
 }
 
-/// `User#participating_course_ids`.
+/// `User#participating_course_ids`: enrollments on the user's
+/// `in_region_associated_shards`, `[Shard.default]` in OSS.
 pub async fn participating_course_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT e.course_id
          FROM enrollments e
          JOIN courses c ON c.id = e.course_id
          JOIN enrollment_states es ON es.enrollment_id = e.id
-         WHERE e.user_id = $1
+         WHERE e.user_id = $1 AND e.id < $2
            AND e.workflow_state = 'active'
            AND (c.workflow_state = 'available' OR (c.workflow_state IN ('created', 'claimed') AND e.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment')))
            AND es.state = 'active'
            AND es.restricted_access IS NOT TRUE",
     )
     .bind(user_id)
+    .bind(canvas_core::id::IDS_PER_SHARD)
     .fetch_all(pool)
     .await
 }

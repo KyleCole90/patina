@@ -676,6 +676,26 @@ pub async fn write_in_zone(
     zone_name: &str,
     local_now: NaiveDateTime,
 ) -> Result<Vec<i64>, sqlx::Error> {
+    let ctx_shard = canvas_core::id::GlobalId(context_id).shard();
+    write_in_zone_dispatching_on(pool, n, plan, context_type, context_id, root_account_id, rendered, now, zone_name, local_now, ctx_shard).await
+}
+
+/// [`write_in_zone`] with the dispatch job on `dispatch_shard` (0: the
+/// default shard), the shard active when Rails broadcast
+#[allow(clippy::too_many_arguments)]
+pub async fn write_in_zone_dispatching_on(
+    pool: &PgPool,
+    n: &Notification,
+    plan: &Plan,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: Option<i64>,
+    rendered: &[Rendered],
+    now: NaiveDateTime,
+    zone_name: &str,
+    local_now: NaiveDateTime,
+    dispatch_shard: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
     use canvas_core::id::GlobalId;
     let cross_shard = GlobalId(context_id).shard() != 0
         || plan.deliveries.iter().any(|d| GlobalId(d.user_id).shard() != 0)
@@ -763,8 +783,7 @@ pub async fn write_in_zone(
     }
     if !ids.is_empty() {
         let default_shard = crate::default_shard_id(pool).await?;
-        let ctx_shard = GlobalId(context_id).shard();
-        let job_shard = if ctx_shard != 0 { ctx_shard } else { default_shard };
+        let job_shard = if dispatch_shard != 0 { dispatch_shard } else { default_shard };
         let rel_ids: Vec<i64> = ids
             .iter()
             .map(|&id| crate::shards::relative_to(id, default_shard, job_shard))

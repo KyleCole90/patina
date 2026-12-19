@@ -1482,6 +1482,17 @@ pub async fn observer_has_linked_enrollments(
     }
 }
 
+/// The shards a `UserObservationLink` lives on: the primary record on the
+/// student's shard, plus a copy on the observer's shard when they differ.
+fn observation_link_parents(student_id: i64, observer_id: i64) -> Vec<i64> {
+    let shard = |id: i64| canvas_core::id::GlobalId(id).shard();
+    if shard(student_id) == shard(observer_id) {
+        vec![student_id]
+    } else {
+        vec![student_id, observer_id]
+    }
+}
+
 pub async fn create_or_restore_observation_link(
     pool: &PgPool,
     student_id: i64,
@@ -1489,7 +1500,21 @@ pub async fn create_or_restore_observation_link(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, observer_id).await?;
+    for parent in observation_link_parents(student_id, observer_id) {
+        create_or_restore_observation_link_on(pool, parent, student_id, observer_id, root_account_id, now).await?;
+    }
+    Ok(())
+}
+
+async fn create_or_restore_observation_link_on(
+    pool: &PgPool,
+    parent: i64,
+    student_id: i64,
+    observer_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, parent).await?;
     let existing: Option<(i64, String)> = sqlx::query_as(
         "SELECT id, workflow_state FROM user_observers
          WHERE user_id = $1 AND observer_id = $2 AND root_account_id = $3
@@ -1537,7 +1562,24 @@ pub async fn soft_delete_observation_links(
     root_account_ids: Option<&[i64]>,
     now: NaiveDateTime,
 ) -> Result<u64, sqlx::Error> {
-    let mut scope = crate::shards::WriteScope::for_parent(pool, observer_id).await?;
+    // `destroy` also destroys the other shard's record; the count is the
+    // observer shard's (the last one), as before
+    let mut count = 0;
+    for parent in observation_link_parents(student_id, observer_id) {
+        count = soft_delete_observation_links_on(pool, parent, observer_id, student_id, root_account_ids, now).await?;
+    }
+    Ok(count)
+}
+
+async fn soft_delete_observation_links_on(
+    pool: &PgPool,
+    parent: i64,
+    observer_id: i64,
+    student_id: i64,
+    root_account_ids: Option<&[i64]>,
+    now: NaiveDateTime,
+) -> Result<u64, sqlx::Error> {
+    let mut scope = crate::shards::WriteScope::for_parent(pool, parent).await?;
     let res = match root_account_ids {
         Some(ras) => {
             sqlx::query(
@@ -1548,7 +1590,7 @@ pub async fn soft_delete_observation_links(
             )
             .bind(scope.stored(observer_id)?)
             .bind(scope.stored(student_id)?)
-            .bind(ras)
+            .bind(ras.iter().map(|&ra| scope.stored(ra)).collect::<Result<Vec<_>, _>>()?)
             .bind(now)
             .execute(&mut *scope.tx)
             .await?

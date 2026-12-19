@@ -280,9 +280,14 @@ async fn render_observed_users_json_in(
     } else {
         db::observation_links_for_observer(pool, primary_user_id, users_ids, admin_ra_filter).await?
     };
+    // A cross-shard link has a row on each shard; Rails reads one of them
     let mut ra_map: HashMap<i64, Vec<Value>> = HashMap::new();
     for (uid, ra_id) in links {
-        ra_map.entry(uid).or_default().push(ra_id.into());
+        let ids = ra_map.entry(uid).or_default();
+        let ra_id = Value::from(ra_id);
+        if !ids.contains(&ra_id) {
+            ids.push(ra_id);
+        }
     }
 
     let mut extra = HashMap::new();

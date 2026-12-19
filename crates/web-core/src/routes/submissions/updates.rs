@@ -15,6 +15,27 @@ pub async fn enqueue_submission_save_jobs(
     sub_ids: &[i64],
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
+    enqueue_save_jobs(pool, course_id, sub_ids, true, now).await
+}
+
+/// The save jobs of a second `Submission` save in the same request: Rails
+/// upserts the singletons again, which uses up job ids.
+pub async fn enqueue_repeat_submission_save_jobs(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    sub_ids: &[i64],
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    enqueue_save_jobs(pool, course_id, sub_ids, false, now).await
+}
+
+async fn enqueue_save_jobs(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    sub_ids: &[i64],
+    dedupe: bool,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
     use canvas_jobs::queue::OnConflict;
     use canvas_jobs::ruby::{
         PerformableMethod, RubyJob, RubyOptions, RubyValue, Sender, enqueue, shard_id_from_default,
@@ -47,7 +68,7 @@ pub async fn enqueue_submission_save_jobs(
         ..RubyOptions::default()
     };
     let clear_singleton = format!("course_clear_cache_{}_admins", to_gid(course_id));
-    if !canvas_db::submission_callbacks::enqueued_in_request(&clear_singleton) {
+    if !(dedupe && canvas_db::submission_callbacks::enqueued_in_request(&clear_singleton)) {
         enqueue(&mut tx, &clear_job, &clear_opts, now)
             .await
             .map_err(Fallback::after_write)?;
@@ -65,7 +86,7 @@ pub async fn enqueue_submission_save_jobs(
                 .sender(Sender::SelfObject),
         );
         let mod_singleton = format!("submission_context_module_action_{}", to_gid(sub_id));
-        if canvas_db::submission_callbacks::enqueued_in_request(&mod_singleton) {
+        if dedupe && canvas_db::submission_callbacks::enqueued_in_request(&mod_singleton) {
             continue;
         }
         let mod_opts = RubyOptions {
