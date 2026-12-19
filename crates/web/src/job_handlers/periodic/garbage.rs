@@ -160,10 +160,12 @@ async fn make_childless(
         {
             sqlx::query(
                 "UPDATE attachments SET workflow_state='deleted',file_state='deleted',root_attachment_id=NULL,
-                 deleted_at=COALESCE(deleted_at,$2),updated_at=$2 WHERE id=$1",
+                 deleted_at=COALESCE(deleted_at,$2),updated_at=$2,root_account_id=COALESCE(root_account_id,$3)
+                 WHERE id=$1",
             )
             .bind(child)
             .bind(now)
+            .bind(crate::job_handlers::job_root_account(env).await?)
             .execute(env.pool)
             .await?;
             // after_save ContentTag.update_for(child): Attachment tags keep
@@ -258,7 +260,8 @@ async fn copy_to_child(env: &Env<'_>, store: &Store, row: &AttachmentRow, child:
         "UPDATE attachments a SET root_attachment_id=NULL, filename=COALESCE($3,a.filename),
              size=CASE WHEN $6::text IS NULL THEN src.size ELSE COALESCE(a.size,$7) END, md5=COALESCE($6,src.md5),
              content_type=COALESCE(a.content_type,src.content_type),
-             instfs_uuid=COALESCE($4,a.instfs_uuid), workflow_state='processed', updated_at=$5
+             instfs_uuid=COALESCE($4,a.instfs_uuid), workflow_state='processed', updated_at=$5,
+             root_account_id=COALESCE(a.root_account_id,$8)
          FROM attachments src WHERE src.id=$1 AND a.id=$2
          RETURNING a.context_type, a.context_id, COALESCE(a.encoding IS NULL AND a.content_type LIKE '%text%'
            AND a.context_type<>'SisBatch',false)",
@@ -270,6 +273,7 @@ async fn copy_to_child(env: &Env<'_>, store: &Store, row: &AttachmentRow, child:
     .bind(now)
     .bind(stored.as_ref().map(|(md5, _)| md5.as_str()))
     .bind(stored.as_ref().map(|(_, size)| *size))
+    .bind(crate::job_handlers::job_root_account(env).await?)
     .fetch_one(env.pool)
     .await?;
     sqlx::query("UPDATE attachments SET root_attachment_id=$2 WHERE root_attachment_id=$1 AND id<>$2")

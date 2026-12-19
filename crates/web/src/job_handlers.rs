@@ -18,6 +18,16 @@ pub use statsd::init as init_statsd;
 
 static APP: std::sync::OnceLock<crate::AppState> = std::sync::OnceLock::new();
 
+/// `Attachment#set_root_account` (before_validation) for an attachment a
+/// job saves: a null `root_account_id` takes `Attachment.current_root_account`,
+/// which a job sets to `job.account`; delayed_jobs has no account, so
+/// `DefaultJobAccount` gives `Account.default`.
+pub(crate) async fn job_root_account(
+    env: &canvas_jobs::worker::Env<'_>,
+) -> Result<Option<i64>, canvas_jobs::worker::JobError> {
+    Ok(canvas_db::accounts::special(env.pool, "default").await?.map(|a| a.id))
+}
+
 pub fn app() -> &'static crate::AppState {
     APP.get().expect("job handlers registered during boot")
 }

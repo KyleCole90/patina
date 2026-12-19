@@ -28,8 +28,8 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         | "SupportHelpers::Tii::ShardFixer#monitor_and_fix"
         | "SupportHelpers::Tii::AssignmentFixer#monitor_and_fix"
         | "SupportHelpers::Tii::StuckInPendingFixer#monitor_and_fix"
-        | "SupportHelpers::Tii::ExpiredAccountFixer#monitor_and_fix"
-        | "SupportHelpers::Tii::LtiAttachmentFixer#monitor_and_fix" => tii_fixer(env, call).await,
+        | "SupportHelpers::Tii::ExpiredAccountFixer#monitor_and_fix" => tii_fixer(env, call).await,
+        "SupportHelpers::Tii::LtiAttachmentFixer#monitor_and_fix" => lti_attachment_fixer(env, call).await,
         _ => Err(JobError::new(format!("Unhandled support_fixer job: {}", call.tag))),
     }
 }
@@ -403,11 +403,55 @@ async fn tii_fixer(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
                 return Ok(());
             }
         }
-        "SupportHelpers::Tii::LtiAttachmentFixer#monitor_and_fix" => {
-            let _sub_id = ivar_i64(call, "submission");
-            let _att_id = ivar_i64(call, "attachment");
-        }
         _ => {}
     }
     Ok(())
+}
+
+/// `SupportHelpers::Fixer#monitor_and_fix` for `Tii::LtiAttachmentFixer`:
+/// `fix` (`Turnitin::AttachmentManager.update_attachment`), then `notify`
+/// "Success", or `notify` "Error" and re-raise.
+async fn lti_attachment_fixer(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
+    let start = env.now();
+    let (Some(submission), Some(attachment)) = (ivar_i64(call, "submission"), ivar_i64(call, "attachment")) else {
+        return Err(JobError::new("Invalid LtiAttachmentFixer"));
+    };
+    let result =
+        crate::job_handlers::grading::tii_outcome::update_attachment(env, submission, attachment).await;
+    let name = format!(
+        "TurnItIn LtiAttachmentFixer #{}",
+        ivar_i64(call, "job_id").map_or(String::new(), |id| id.to_string())
+    );
+    let elapsed = (env.now() - start).num_seconds();
+    let (status, body) = match &result {
+        // `TiiFixer#success_message`; `load_broken_objects` is `[@submission]`
+        Ok(()) => ("Success", format!("{name} fixed 1 submission in {elapsed} seconds!")),
+        Err(e) => (
+            "Error",
+            format!("{name} failed because {}<br/><br/>{}", e.message, e.backtrace.replace('\n', "<br/>")),
+        ),
+    };
+    notify(env, ivar(call, "email"), &format!("TurnItInFixer {status}"), &body).await;
+    result
+}
+
+/// `Fixer#notify`: `Mailer.create_message(Message.new(to:, subject:, body:)).deliver_now`,
+/// ignoring delivery failures.
+async fn notify(env: &Env<'_>, to: Option<&R>, subject: &str, body: &str) {
+    use canvas_web_core::routes::auth::otp_mail;
+    let to = match to {
+        Some(R::Str(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let Ok(Some(root)) = canvas_db::accounts::special(env.pool, "default").await else { return };
+    let ctx = canvas_web_core::ctx::Ctx::for_service(
+        crate::job_handlers::app(),
+        canvas_web_core::ctx::Clock::Frozen(env.now().and_utc()),
+        root,
+    );
+    let mail = otp_mail::Mail { to: to.clone(), subject: subject.into(), text: body.into(), html: None, auto_generated: false };
+    let text = otp_mail::render(&ctx, canvas_web_core::api::outgoing_mail::config(), &mail, None, None);
+    if let Err(e) = otp_mail::deliver_rendered(&to, &text).await {
+        tracing::warn!(error = ?e, "fixer notification not delivered");
+    }
 }

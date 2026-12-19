@@ -37,6 +37,11 @@ impl Client {
         let user = record(receiver, "user", "User")?;
         let assignment = record(receiver, "assignment", "Assignment")?;
         let tool = record(receiver, "tool", "ContextExternalTool")?;
+        Self::for_records(env, user, assignment, tool).await
+    }
+
+    /// `Turnitin::TiiClient.new(user, assignment, tool, _)`'s LTI params.
+    async fn for_records(env: &Env<'_>, user: i64, assignment: i64, tool: i64) -> Result<Self, JobError> {
         let pool = env.pool;
         let tool = lti_rows::find_external_tool(pool, tool)
             .await?
@@ -251,6 +256,143 @@ impl Client {
         }
         Ok(att.id)
     }
+}
+
+/// `OutcomesResponseTransformer#response` on a non-2xx status.
+fn invalid_response(res: &canvas_http::HttpFullResponse) -> JobError {
+    const KNOWN: [(&str, &str); 5] = [
+        ("api_login_failed", "API Login failed: \"oauth_signature\" incorrect credentials and/or signature calculation"),
+        ("api_product_inactive", "API product inactive or expired"),
+        ("oauth_consumer_key", "\"oauth_consumer_key\" value is missing or not valid."),
+        ("not_enabled", "This integration is not currently enabled. Contact your account administrator."),
+        ("not_found", "The requested Object Result could not be found."),
+    ];
+    let body = String::from_utf8_lossy(&res.body);
+    let name = KNOWN.iter().find(|(_, text)| body.contains(text)).map_or("unknown", |(name, _)| name);
+    // `body&.truncate(100).inspect`
+    let short: String = if body.chars().count() > 100 {
+        body.chars().take(97).chain("...".chars()).collect()
+    } else {
+        body.to_string()
+    };
+    JobError::raised(
+        "TurnitinApi::OutcomesResponseTransformer::InvalidResponse",
+        format!(
+            "TII returned {} code, content length={}, message {name}, body {}",
+            res.status,
+            res.body.len(),
+            canvas_web_core::api::raised::ruby_inspect_str(&short)
+        ),
+    )
+}
+
+/// `Turnitin::AttachmentManager.update_attachment(submission, attachment)`:
+/// download the original file again into the existing attachment.
+pub(in crate::job_handlers) async fn update_attachment(
+    env: &Env<'_>,
+    submission: i64,
+    attachment: i64,
+) -> Result<(), JobError> {
+    let pool = env.pool;
+    let (assignment, user, raw): (i64, i64, Option<String>) =
+        sqlx::query_as("SELECT assignment_id, user_id, turnitin_data FROM submissions WHERE id=$1")
+            .bind(submission)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(|| JobError::not_found("Submission"))?;
+    let (course, account): (i64, i64) = sqlx::query_as(
+        "SELECT c.id, c.account_id FROM courses c JOIN assignments a ON a.context_id=c.id AND a.context_type='Course' WHERE a.id=$1",
+    )
+    .bind(assignment)
+    .fetch_one(pool)
+    .await?;
+    // `assignment.external_tool_tag.content || Lti::ToolFinder.from_assignment(assignment)`
+    let tagged = match turnitin_rows::assignment_external_tool_tag(pool, assignment).await? {
+        Some(tag) if matches!(tag.content_type.as_deref(), None | Some("ContextExternalTool")) => match tag.content_id {
+            Some(id) => lti_rows::find_external_tool(pool, id).await?.map(|t| t.id),
+            None => None,
+        },
+        _ => None,
+    };
+    let tool = match tagged {
+        Some(id) => Some(id),
+        None => find_lti_tool(pool, course, account, assignment).await?,
+    };
+    let Some(tool) = tool else {
+        return Err(JobError::raised("NoMethodError", "undefined method 'consumer_key' for nil"));
+    };
+    let client = Client::for_records(env, user, assignment, tool).await?;
+    // `submission.turnitin_data[attachment.asset_string][:outcome_response]`
+    let data = match raw.as_deref() {
+        Some(s) if !s.is_empty() => yaml::decode(s).map_err(|e| JobError::new(e.ruby_message()))?,
+        _ => Y::Nil,
+    };
+    let entry = |v: &Y, key: &str| match v {
+        Y::Hash(rows) => rows
+            .iter()
+            .find(|(k, _)| matches!(k, Y::Str(s) | Y::Symbol(s) if s == key))
+            .map(|(_, v)| v.clone()),
+        _ => None,
+    };
+    let url = entry(&data, &format!("attachment_{attachment}"))
+        .and_then(|a| entry(&a, "outcome_response"))
+        .and_then(|o| entry(&o, "outcomes_tool_placement_url"));
+    let Some(Y::Str(url)) = url else {
+        return Err(JobError::raised("NoMethodError", "undefined method '[]' for nil"));
+    };
+    let res = client.post(env, &url).await?;
+    if !(200..300).contains(&res.status) {
+        return Err(invalid_response(&res));
+    }
+    let json: Value = serde_json::from_slice(&res.body).map_err(|_| invalid())?;
+    let launch = json["outcome_originalfile"]["launch_url"].as_str().ok_or_else(invalid)?;
+    let download = client.post(env, launch).await?;
+    let Some(disposition) = download.header("content-disposition") else {
+        return Err(JobError::raised(
+            "Turnitin::Errors::OriginalSubmissionUnavailableError",
+            format!("Turnitin::Errors::OriginalSubmissionUnavailableError, got {}", download.status),
+        ));
+    };
+    // `content_disposition.match(/filename=("?)(.+)\1/)[2].tr("/", "-")`
+    let name = disposition
+        .split_once("filename=")
+        .map(|(_, rest)| match rest.strip_prefix('"') {
+            Some(q) if q.len() > 1 && q.ends_with('"') => &q[..q.len() - 1],
+            _ => rest,
+        })
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| JobError::raised("NoMethodError", "undefined method '[]' for nil"))?
+        .replace('/', "-");
+    let mime = download.header("content-type").unwrap_or("application/octet-stream");
+    // `attachment.uploaded_data = ...; display_name = filename; user ||= user; save!`
+    let stored = file_store::replacement_filename(&file_store::sanitize_filename(&name), env.now());
+    let store = file_store::LocalStore::from_env(env.local).map_err(|e| JobError::new(e.0))?;
+    store.write(attachment, &stored, &download.body).map_err(|e| JobError::new(e.to_string()))?;
+    sqlx::query(
+        "UPDATE attachments SET filename=$2, display_name=$3, content_type=$4, size=$5, md5=$6,
+           user_id=COALESCE(user_id,$7), root_account_id=COALESCE(root_account_id,$8), updated_at=$9
+         WHERE id=$1",
+    )
+    .bind(attachment)
+    .bind(&stored)
+    .bind(&name)
+    .bind(mime)
+    .bind(download.body.len() as i64)
+    .bind(file_store::md5_hex(&download.body))
+    .bind(user)
+    .bind(crate::job_handlers::job_root_account(env).await?)
+    .bind(env.now())
+    .execute(pool)
+    .await?;
+    if mime.starts_with("text/") {
+        let shard = env.current_shard_id().await?;
+        let mut tx = pool.begin().await?;
+        file_store::enqueue_infer_encoding(&mut tx, attachment, shard, env.now())
+            .await
+            .map_err(|e| JobError::new(e.0))?;
+        tx.commit().await?;
+    }
+    Ok(())
 }
 
 fn result_error(msg: &str) -> Vec<(Y, Y)> {
@@ -546,11 +688,7 @@ pub(in crate::job_handlers) async fn perform(env: &Env<'_>, call: &Call) -> Resu
         .await?;
     let res = client.post(env, url).await?;
     if !(200..300).contains(&res.status) {
-        return Err(JobError::new(format!(
-            "TII returned {} code, content length={}",
-            res.status,
-            res.body.len()
-        )));
+        return Err(invalid_response(&res));
     }
     let data: Value = serde_json::from_slice(&res.body).map_err(|_| invalid())?;
     if call.method == "update_originality_data" {
