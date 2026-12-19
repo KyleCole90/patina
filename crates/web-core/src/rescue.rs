@@ -358,8 +358,11 @@ async fn error_page_content(req: &Req, shell: &Shell, f: &RequestFacts) -> Resul
         None => (None, Some(String::new())),
     };
     let form = crate::page::error_pages::error_form("500", &url, roles.as_deref(), email.as_deref());
+    // the template's leading ERB lines leave two newlines before the div
     Ok(format!(
-        r##"<div class="ic-Error-page">
+        r##"
+
+<div class="ic-Error-page">
   <img class="ic-Error-img" role="presentation" alt="" aria-hidden="true" src="/images/500_pageerror.svg">
   <h1>Page Error</h1>
   <p>Something broke unexpectedly.

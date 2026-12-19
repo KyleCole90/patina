@@ -590,8 +590,11 @@ async fn error_message_content(
         },
         None => esc(&tell_raw),
     };
+    // the template's leading ERB lines leave two newlines before the div
     Ok(format!(
-        r##"<div class="ic-Error-page">
+        r##"
+
+<div class="ic-Error-page">
   <img class="ic-Error-img" role="presentation" alt="" aria-hidden="true" src="/images/500_pageerror.svg">
   <h1>{heading}</h1>
   <p>{broke}
@@ -998,16 +1001,19 @@ fn html_request(req: &crate::page::Req, headers: &axum::http::HeaderMap) -> bool
     request_format(req).map_or(req.html_format || empty_accept, |f| f == "html")
 }
 
-/// `request.format.symbol` from the path's `(.:format)` suffix (`""` for an
-/// extension Rails has no type for); `None` without one, when the Accept
-/// header decides.
+/// `request.format.symbol` from `params[:format]`: the path's `(.:format)`
+/// suffix, else the query's `format` (`""` for a type Rails doesn't know);
+/// `None` without either, when the Accept header decides.
 fn request_format(req: &crate::page::Req) -> Option<&'static str> {
     // The web rubric assessment import routes default to :json.
     if req.path.ends_with("/rubric/assessments/imports") {
         return Some("json");
     }
     let last = req.path.rsplit('/').next()?;
-    last.split_once('.').map(|(_, ext)| crate::api::format::mime_symbol(ext))
+    match last.split_once('.') {
+        Some((_, ext)) => Some(crate::api::format::mime_symbol(ext)),
+        None => req.params.get("format").filter(|f| !f.is_empty()).map(crate::api::format::mime_symbol),
+    }
 }
 
 /// Where an action stood when it raised `RecordNotFound` or called
