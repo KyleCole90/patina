@@ -15,6 +15,8 @@ VIS = {
 }
 pq = "GetModulesStudentQuery"
 CASES = []
+# Rails reads enrollments and submissions unordered: give write cases one heap layout
+CLUSTER = ["enrollments", "submissions"]
 FIELDS = [
     "account { _id name }", "activityStream { summary { type count } }", "allowFinalGradeOverride",
     "applyGroupWeights", "assignmentGroups { _id name }", "assignmentGroupsConnection { nodes { _id name } }",
@@ -116,3 +118,88 @@ for label, f in LISTS:
     CASES.append((f"anon-public-{label}-content", {"operationName": pq, "query": doc, "variables": {"courseId": str(C)}},
                   {}, None, "w", FLAG + VIS["public"] + CONTENT))
 CASES.append(("outsider-public-files-relay", f'{{ course(id: "{rel("Course", C)}") {{ filesConnection {{ nodes {{ _id }} }} }} }}', {}, S["outsider_pid"], "w", VIS["public"]))
+
+# w32 graphql-course-fields: every Course field for every role in the course
+DESIGNER = (f"INSERT INTO enrollments (user_id, course_id, type, role_id, workflow_state, course_section_id, root_account_id,"
+            f" created_at, updated_at) VALUES ({S['outsider_pid']}, {C}, 'DesignerEnrollment', 6, 'active', {S['section']}, 1, now(), now());"
+            "INSERT INTO enrollment_states (enrollment_id, state, state_is_current, access_is_current, lock_version, updated_at,"
+            " root_account_id) SELECT id, 'active', true, true, 1, now(), 1 FROM enrollments WHERE type = 'DesignerEnrollment';")
+MEMBERS = [("teacher", S["teacher_pid"], ""), ("ta", S["ta_pid"], ""), ("student", S["student_pid"], ""),
+           ("observer", S["observer_pid"], ""), ("designer", S["outsider_pid"], DESIGNER), ("admin", S["admin_pid"], "")]
+for who, pid, extra in MEMBERS:
+    for f in FIELDS:
+        CASES.append((f"role-{who}-{fname(f)}", f'{{ course(id: "{C}") {{ _id {f} }} }}', {}, pid, "w", extra))
+
+# rights holders' content: files, an uploaded course image, a course with no
+# root outcome group, a grading period group, inherited settings, and fuller
+# selections of the fields a role's right opens
+FILES = ("INSERT INTO attachments (id, context_type, context_id, display_name, filename, content_type, file_state, workflow_state,"
+         " uuid, root_account_id, created_at, updated_at, size) VALUES"
+         f" (900, 'Course', {C}, 'w32 b.png', 'b.png', 'image/png', 'available', 'processed', 'w32uuidb', 1, now(), now(), 10),"
+         f" (901, 'Course', {C}, 'w32 a.txt', 'a.txt', 'text/plain', 'available', 'processed', 'w32uuida', 1, now(), now(), 10),"
+         f" (902, 'Course', {C}, 'w32 gone.txt', 'gone.txt', 'text/plain', 'deleted', 'processed', 'w32uuidc', 1, now(), now(), 10);")
+IMAGE = FILES + f"UPDATE courses SET settings = E'---\\n:image_id: \\'900\\'\\n' WHERE id = {C};"
+NOROOT = f"UPDATE learning_outcome_groups SET workflow_state = 'deleted' WHERE context_type = 'Course' AND context_id = {C};"
+GPG = ("INSERT INTO grading_period_groups (title, course_id, workflow_state, weighted, display_totals_for_all_grading_periods,"
+       f" created_at, updated_at, root_account_id) VALUES ('w32 periods', {C}, 'active', true, false, now(), now(), 1);")
+INHERIT = ("UPDATE accounts SET settings = E'---\\n:lock_all_announcements:\\n  :value: true\\n  :locked: true\\n"
+           ":usage_rights_required:\\n  :value: true\\n  :locked: false\\n:restrict_student_past_view:\\n  :value: true\\n"
+           ":enable_as_k5_account:\\n  :value: true\\n' WHERE id = 1;"
+           f"UPDATE courses SET settings = E'---\\n:usage_rights_required: false\\n:alt_name: w32 friendly\\n"
+           f":restrict_quantitative_data: \\'false\\'\\n:show_student_only_module_id: 1\\n:hide_final_grade: true\\n"
+           f":course_color: \\'#ff0000\\'\\n:image_url: http://example.com/x.png\\n' WHERE id = {C};")
+SETTINGS_ALL = ("settings { __typename allowFinalGradeOverride allowStudentDiscussionTopics allowStudentForumAttachments"
+                " allowStudentDiscussionEditing allowStudentDiscussionReporting allowStudentAnonymousDiscussionTopics"
+                " filterSpeedGraderByStudentGroup gradingStandardEnabled gradingStandardId gradePassbackSetting"
+                " allowStudentOrganizedGroups hideFinalGrades hideDistributionGraphs hideSectionsOnCourseUsersPage"
+                " lockAllAnnouncements usageRightsRequired restrictStudentPastView restrictStudentFutureView"
+                " restrictQuantitativeData showAnnouncementsOnHomePage homePageAnnouncementLimit syllabusCourseSummary"
+                " homeroomCourse imageUrl imageId bannerImageUrl bannerImageId courseColor friendlyName defaultDueTime"
+                " conditionalRelease showTeacherOnlyModuleId showStudentOnlyModuleId }")
+CARD_ALL = "dashboardCard { __typename shortName originalName longName courseCode assetString href isHomeroom published isFavorited }"
+RICH = [
+    ("files", "filesConnection { nodes { _id id displayName __typename } pageInfo { hasNextPage } }", FILES),
+    ("files-first", "filesConnection(first: 1) { edges { cursor node { _id displayName } } }", FILES),
+    ("image", "imageUrl", IMAGE),
+    ("noroot", "rootOutcomeGroup { _id title contextType contextId }", NOROOT),
+    ("gpg", "relevantGradingPeriodGroup { __typename _id id title weighted displayTotals }", GPG),
+    ("settings-all", SETTINGS_ALL, ""),
+    ("settings-inherit", SETTINGS_ALL, INHERIT),
+    ("card-all", CARD_ALL, ""),
+    ("card-k5", CARD_ALL, INHERIT + "INSERT INTO favorites (user_id, context_type, context_id, created_at, updated_at, root_account_id)"
+     " SELECT id, 'Course', 1, now(), now(), 1 FROM users ON CONFLICT DO NOTHING;"),
+    ("postpolicy", "postPolicy { __typename _id id postManually } assignmentPostPolicies(first: 2) { edges { cursor node { _id postManually } } pageInfo { hasNextPage endCursor } }", ""),
+    ("roster", "enrollmentsConnection { nodes { _id type state } } usersConnection(first: 2, after: \"MQ\") { nodes { _id name } pageInfo { hasPreviousPage } } usersConnectionCount", ""),
+    ("moderators", "availableModerators { edges { node { _id name } } } availableModeratorsCount", ""),
+    ("groups", "groupsConnection { nodes { __typename _id name } } groupSets { _id name } groupSetsConnection { nodes { _id name } }", ""),
+    ("stream", "activityStream { __typename summary { __typename type count unreadCount notificationCategory } }", ""),
+    ("stats", "submissionStatistics { __typename missingSubmissionsCount submissionsDueThisWeekCount }", ""),
+    ("alignment", "outcomeAlignmentStats { __typename totalOutcomes alignedOutcomes totalAlignments totalArtifacts alignedArtifacts artifactAlignments }",
+     "INSERT INTO feature_flags (context_type, context_id, feature, state, created_at, updated_at) VALUES ('Account', 1, 'improved_outcomes_management', 'on', now(), now());"),
+    ("submissions", "submissionsConnection { nodes { _id } pageInfo { hasNextPage } }", ""),
+]
+for who, pid, extra in MEMBERS + [("outsider", S["outsider_pid"], VIS["public"])]:
+    for label, f, pre in RICH:
+        CASES.append((f"rich-{who}-{label}", f'{{ course(id: "{C}") {{ _id {f} }} }}', {}, pid, "w", extra + pre))
+CASES.append(("rich-anon-image", {"operationName": pq, "query": f'{{ course(id: "{C}") {{ _id imageUrl }} }}', "variables": {"courseId": str(C)}},
+              {}, None, "w", FLAG + VIS["public"] + IMAGE))
+CASES.append(("rich-anon-noroot", {"operationName": pq, "query": f'{{ course(id: "{C}") {{ _id rootOutcomeGroup {{ _id title }} }} }}', "variables": {"courseId": str(C)}},
+              {}, None, "w", FLAG + VIS["public"] + NOROOT))
+
+# list arguments: enrollment and submission filters
+FILTERS = [
+    ("enr-states", "enrollmentsConnection(filter: {states: [active, deleted]}) { nodes { _id state } }",
+     f"UPDATE enrollments SET workflow_state = 'deleted' WHERE id = 3;"),
+    ("enr-types", "enrollmentsConnection(filter: {types: StudentEnrollment}) { nodes { _id type } }", ""),
+    ("enr-users", f'enrollmentsConnection(filter: {{userIds: ["{rel("User", S["student_id"])}", "{S["ta_id"]}"]}}) {{ nodes {{ _id }} }}', ""),
+    ("enr-associated", f'enrollmentsConnection(filter: {{associatedUserIds: ["{S["student_id"]}"], states: []}}) {{ nodes {{ _id type }} }}', ""),
+    ("enr-null", "enrollmentsConnection(filter: null) { nodes { _id } }", ""),
+    ("sub-states", "submissionsConnection(filter: {states: [unsubmitted, graded]}) { nodes { _id } }", ""),
+    ("sub-students", f'submissionsConnection(studentIds: ["{S["student2_id"]}", "{S["student_id"]}"]) {{ nodes {{ _id }} }}', ""),
+    ("sub-students-empty", "submissionsConnection(studentIds: [], filter: {}) { nodes { _id } }", ""),
+]
+for who, pid, extra in MEMBERS[:3] + [("outsider", S["outsider_pid"], VIS["public"])]:
+    for label, f, pre in FILTERS:
+        CASES.append((f"filter-{who}-{label}", f'{{ course(id: "{C}") {{ _id {f} }} }}', {}, pid, "w", extra + pre))
+CASES.append(("filter-teacher-enr-var", 'query Q($f: EnrollmentFilterInput) { course(id: "1") { enrollmentsConnection(filter: $f) { nodes { _id type } } } }',
+              {"f": {"types": ["TeacherEnrollment", "TaEnrollment"]}}, S["teacher_pid"], "w", ""))

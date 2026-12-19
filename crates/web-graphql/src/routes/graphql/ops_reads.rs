@@ -3149,51 +3149,57 @@ async fn get_course_alignment_stats(req: &GqlRequest) -> Outcome {
         data.insert("course".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));
     }
-    let stats = if !can_manage || !flag_on(req, course.root_account_id, "improved_outcomes_management").await? {
-        Value::Null
-    } else {
-        let external = external_alignments(req, course_id, course.root_account_id).await?;
-        let (to, ao, mut ta, tart, mut aart, mut artal, banks) =
-            rdb::course_alignment_stats(pool, course_id).await.map_err(db_err)?;
-        let mut quiz_ids = Vec::new();
-        let mut aligned = ao;
-        if !external.is_empty() {
-            let mut outcomes: HashSet<_> = rdb::course_aligned_outcome_ids(pool, course_id).await?
-                .into_iter().map(|(id, _)| id).collect();
-            for (id, list) in &external {
-                outcomes.insert(crate::api::paginate::ruby_to_i(id));
-                for alignment in list.iter().filter(|a| supported_alignment(a)) {
-                    if let Some(id) = alignment["associated_asset_id"].as_str() {
-                        quiz_ids.push(crate::api::paginate::ruby_to_i(id));
-                    }
-                }
-            }
-            aligned = outcomes.len() as i64;
-            ta += quiz_ids.len() as i64;
-            artal += quiz_ids.len() as i64;
-        }
-        if banks > 0 || !quiz_ids.is_empty() {
-            let (ind_total, merged_arts) =
-                rdb::course_indirect_alignment_stats(pool, course_id, &quiz_ids).await.map_err(db_err)?;
-            ta += ind_total;
-            aart = merged_arts;
-            artal += ind_total;
-        }
-        obj(
-            vec![
-                ("totalOutcomes", json!(to)),
-                ("alignedOutcomes", json!(aligned)),
-                ("totalAlignments", json!(ta)),
-                ("totalArtifacts", json!(tart)),
-                ("alignedArtifacts", json!(aart)),
-                ("artifactAlignments", json!(artal)),
-            ],
-            "CourseOutcomeAlignmentStats",
-        )
-    };
+    let stats = if can_manage { course_alignment_stats(req, course_id, course.root_account_id).await? } else { Value::Null };
     let mut data = Map::new();
     data.insert("course".into(), obj(vec![("outcomeAlignmentStats", stats)], "Course"));
     Ok(req.call.json(data_response(data)))
+}
+
+/// `CourseOutcomeAlignmentStatsLoader` for a viewer with `manage_outcomes`:
+/// `null` unless `improved_outcomes_management` is on.
+pub(super) async fn course_alignment_stats(req: &GqlRequest, course_id: i64, root_account_id: i64) -> Result<Value, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    if !flag_on(req, root_account_id, "improved_outcomes_management").await? {
+        return Ok(Value::Null);
+    }
+    let external = external_alignments(req, course_id, root_account_id).await?;
+    let (to, ao, mut ta, tart, mut aart, mut artal, banks) =
+        rdb::course_alignment_stats(pool, course_id).await.map_err(db_err)?;
+    let mut quiz_ids = Vec::new();
+    let mut aligned = ao;
+    if !external.is_empty() {
+        let mut outcomes: HashSet<_> = rdb::course_aligned_outcome_ids(pool, course_id).await?
+            .into_iter().map(|(id, _)| id).collect();
+        for (id, list) in &external {
+            outcomes.insert(crate::api::paginate::ruby_to_i(id));
+            for alignment in list.iter().filter(|a| supported_alignment(a)) {
+                if let Some(id) = alignment["associated_asset_id"].as_str() {
+                    quiz_ids.push(crate::api::paginate::ruby_to_i(id));
+                }
+            }
+        }
+        aligned = outcomes.len() as i64;
+        ta += quiz_ids.len() as i64;
+        artal += quiz_ids.len() as i64;
+    }
+    if banks > 0 || !quiz_ids.is_empty() {
+        let (ind_total, merged_arts) =
+            rdb::course_indirect_alignment_stats(pool, course_id, &quiz_ids).await.map_err(db_err)?;
+        ta += ind_total;
+        aart = merged_arts;
+        artal += ind_total;
+    }
+    Ok(obj(
+        vec![
+            ("totalOutcomes", json!(to)),
+            ("alignedOutcomes", json!(aligned)),
+            ("totalAlignments", json!(ta)),
+            ("totalArtifacts", json!(tart)),
+            ("alignedArtifacts", json!(aart)),
+            ("artifactAlignments", json!(artal)),
+        ],
+        "CourseOutcomeAlignmentStats",
+    ))
 }
 
 /// Two course rights of the current user.

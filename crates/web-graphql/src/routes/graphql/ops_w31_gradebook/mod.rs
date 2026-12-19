@@ -4,7 +4,7 @@
 //! (`docs/w31_gradebook.json`) and answered with the full data its
 //! selection names, cut to that selection with `exec::select`.
 
-mod dashboard;
+pub(super) mod dashboard;
 mod gradebook;
 mod people;
 mod scheme;

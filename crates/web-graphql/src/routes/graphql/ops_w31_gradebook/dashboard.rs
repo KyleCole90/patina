@@ -142,7 +142,7 @@ pub(super) async fn stream_summary(req: &GqlRequest, full: bool) -> Outcome {
 
 /// One course's stream item counts by type: the first category seen, the
 /// count, and the unread count; announcements split off discussion topics.
-async fn course_summary(pool: &canvas_db::PgPool, user_id: i64, course_id: i64) -> Result<Vec<Value>, Fallback> {
+pub(crate) async fn course_summary(pool: &canvas_db::PgPool, user_id: i64, course_id: i64) -> Result<Vec<Value>, Fallback> {
     let (rows, announcements) = ddb::stream_summary_counts(pool, user_id, Some(("Course", course_id)), None).await?;
     let mut full: Vec<((String, Option<String>, String), i64)> = Vec::new();
     for r in rows {

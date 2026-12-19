@@ -5,7 +5,7 @@ use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use canvas_core::yaml::{self, Value as YamlVal};
 use canvas_db::courses_rows as cdb;
-use canvas_db::courses_rows::AccountChainRow;
+use canvas_db::courses_rows::{AccountChainRow, CourseFull};
 use canvas_db::feature_flags::ContextRef;
 use canvas_flags::{Env, Target};
 use canvas_policy::enrollment_facts::GroupScope;
@@ -283,5 +283,264 @@ pub fn yaml_to_json(v: Option<&YamlVal>) -> Value {
             Value::Object(m)
         }
         Some(YamlVal::Binary(_)) | Some(YamlVal::Object { .. }) => Value::Null,
+    }
+}
+
+// ============================================================================
+// `Api::V1::Course#course_settings_json(course)`
+// ============================================================================
+
+pub async fn build_course_settings_json(call: &Call, course: &CourseFull) -> Result<Value, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let chain = cdb::account_chain(pool, course.account_id).await?;
+    let s = Settings::parse(course.settings.as_deref());
+
+    let final_grades_override_flag =
+        flag_enabled(call, ContextRef::Course(course.id), "final_grades_override").await?;
+    let allow_final_grade_override = final_grades_override_flag
+        && s.get("allow_final_grade_override")
+            .and_then(|v| v.as_str())
+            == Some("true");
+
+    let filter_sg_flag = flag_enabled(
+        call,
+        ContextRef::Account(course.root_account_id),
+        "filter_speed_grader_by_student_group",
+    )
+    .await?;
+    let filter_speed_grader_by_student_group =
+        filter_sg_flag && bool_setting(&s, "filter_speed_grader_by_student_group", false)?;
+
+    // `course.grading_standard_enabled?`: `!!grading_standard_id || account.grading_standard_enabled?`
+    let mut grading_standard_enabled = course.grading_standard_id.is_some();
+    if !grading_standard_enabled {
+        if let Some(gs_id) = chain.iter().find_map(|a| a.grading_standard_id) {
+            grading_standard_enabled = cdb::grading_standard_exists(pool, gs_id).await?;
+        }
+    }
+
+    let elementary_enabled = resolve_inherited_bool(&chain, "enable_as_k5_account", false)?.0;
+    let elementary_homeroom = course.homeroom_course && elementary_enabled;
+
+    let lock_all_announcements =
+        course_inherited_bool(&s, &chain, "lock_all_announcements", false)? || elementary_homeroom;
+    let usage_rights_required = course_inherited_bool(&s, &chain, "usage_rights_required", false)?;
+    let restrict_student_past_view =
+        course_inherited_bool(&s, &chain, "restrict_student_past_view", false)?;
+    let restrict_student_future_view =
+        course_inherited_bool(&s, &chain, "restrict_student_future_view", false)?;
+    let conditional_release = course_inherited_bool(&s, &chain, "conditional_release", false)?;
+
+    let default_due_time = course_inherited_str(&s, &chain, "default_due_time")?
+        .unwrap_or_else(|| "23:59:59".to_string());
+
+    let image_url = str_setting(&s, "image_url")?;
+    let image_id = str_or_int_setting(&s, "image_id")?;
+    let image = course_image(call, course.id, image_id.as_deref(), image_url.as_deref()).await?;
+
+    let banner_image_url = str_setting(&s, "banner_image_url")?;
+    let banner_image_id = str_or_int_setting(&s, "banner_image_id")?;
+    let banner_image = course_image(call, course.id, banner_image_id.as_deref(), banner_image_url.as_deref()).await?;
+
+    let course_color = str_setting(&s, "course_color")?;
+    let friendly_name = if elementary_enabled {
+        str_setting(&s, "alt_name")?
+    } else {
+        None
+    };
+
+    let default_discussion_settings = match course.settings.as_deref() {
+        None | Some("") => json!({}),
+        Some(raw_yaml) => {
+            if raw_yaml.contains("default_discussion_settings") {
+                let doc = crate::api::raised::yaml(raw_yaml)?;
+                match doc.get("default_discussion_settings") {
+                    None | Some(YamlVal::Nil) => json!({}),
+                    Some(v) => yaml_to_json(Some(v)),
+                }
+            } else {
+                json!({})
+            }
+        }
+    };
+
+    // Exact key order from `lib/api/v1/course.rb#course_settings_json`
+    let mut m = Map::new();
+    m.insert("allow_final_grade_override".into(), json!(allow_final_grade_override));
+    m.insert(
+        "allow_student_discussion_topics".into(),
+        json!(bool_setting(&s, "allow_student_discussion_topics", true)?),
+    );
+    m.insert(
+        "allow_student_forum_attachments".into(),
+        json!(bool_setting(&s, "allow_student_forum_attachments", true)?),
+    );
+    m.insert(
+        "allow_student_discussion_editing".into(),
+        json!(bool_setting(&s, "allow_student_discussion_editing", true)?),
+    );
+    m.insert(
+        "allow_student_discussion_reporting".into(),
+        json!(bool_setting(&s, "allow_student_discussion_reporting", true)?),
+    );
+    m.insert(
+        "allow_student_anonymous_discussion_topics".into(),
+        json!(bool_setting(&s, "allow_student_anonymous_discussion_topics", false)?),
+    );
+    m.insert(
+        "use_default_discussion_settings".into(),
+        json!(bool_setting(&s, "use_default_discussion_settings", false)?),
+    );
+    m.insert("default_discussion_settings".into(), default_discussion_settings);
+    m.insert(
+        "filter_speed_grader_by_student_group".into(),
+        json!(filter_speed_grader_by_student_group),
+    );
+    m.insert("grading_standard_enabled".into(), json!(grading_standard_enabled));
+    m.insert("grading_standard_id".into(), json!(course.grading_standard_id));
+    m.insert("grade_passback_setting".into(), json!(course.grade_passback_setting));
+    m.insert(
+        "allow_student_organized_groups".into(),
+        json!(course.allow_student_organized_groups.unwrap_or(false)),
+    );
+    m.insert("hide_final_grades".into(), json!(bool_setting(&s, "hide_final_grade", false)?));
+    m.insert(
+        "hide_distribution_graphs".into(),
+        json!(bool_setting(&s, "hide_distribution_graphs", false)?),
+    );
+    m.insert(
+        "hide_sections_on_course_users_page".into(),
+        json!(bool_setting(&s, "hide_sections_on_course_users_page", false)?),
+    );
+    m.insert("lock_all_announcements".into(), json!(lock_all_announcements));
+    m.insert("usage_rights_required".into(), json!(usage_rights_required));
+    m.insert("restrict_student_past_view".into(), json!(restrict_student_past_view));
+    m.insert("restrict_student_future_view".into(), json!(restrict_student_future_view));
+    m.insert(
+        "restrict_quantitative_data".into(),
+        json!(bool_setting(&s, "restrict_quantitative_data", false)?),
+    );
+    m.insert(
+        "show_announcements_on_home_page".into(),
+        json!(course.show_announcements_on_home_page.unwrap_or(false)),
+    );
+    m.insert("home_page_announcement_limit".into(), json!(course.home_page_announcement_limit));
+    m.insert(
+        "syllabus_course_summary".into(),
+        json!(bool_setting(&s, "syllabus_course_summary", true)?),
+    );
+    m.insert("homeroom_course".into(), json!(course.homeroom_course));
+    m.insert("image_url".into(), json!(image_url));
+    m.insert("image_id".into(), json!(image_id));
+    m.insert("image".into(), json!(image));
+    m.insert("banner_image_url".into(), json!(banner_image_url));
+    m.insert("banner_image_id".into(), json!(banner_image_id));
+    m.insert("banner_image".into(), json!(banner_image));
+    m.insert("course_color".into(), json!(course_color));
+    m.insert("friendly_name".into(), json!(friendly_name));
+    m.insert("default_due_time".into(), json!(default_due_time));
+    m.insert("conditional_release".into(), json!(conditional_release));
+    m.insert(
+        "default_student_gradebook_view".into(),
+        json!(bool_setting(&s, "default_student_gradebook_view", false)?),
+    );
+
+    Ok(Value::Object(m))
+}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+/// `Course#image` (and `#banner_image`): the course file's
+/// `public_download_url` when the id is set, else the url setting.
+pub async fn course_image(call: &Call, course_id: i64, id: Option<&str>, url: Option<&str>) -> Result<Option<String>, Fallback> {
+    let Some(raw) = id.filter(|v| !v.trim().is_empty()) else {
+        return Ok(url.map(str::to_string));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(aid) = crate::api::find::where_id(raw) else { return Ok(None) };
+    if !cdb::course_active_attachment_exists(pool, course_id, aid).await? {
+        return Ok(None);
+    }
+    let Some(att) = canvas_db::files_store::attachment_by_id(pool, aid).await? else { return Ok(None) };
+    Ok(Some(crate::routes::files::attachment_public_url(call, &att).await?))
+}
+
+fn yaml_scalar_to_string(v: &yaml_rust2::Yaml) -> Option<String> {
+    match v {
+        yaml_rust2::Yaml::Null => None,
+        yaml_rust2::Yaml::String(s) => (!s.is_empty()).then(|| s.clone()),
+        yaml_rust2::Yaml::Integer(n) => Some(n.to_string()),
+        yaml_rust2::Yaml::Real(s) => (!s.is_empty()).then(|| s.clone()),
+        yaml_rust2::Yaml::Boolean(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+pub fn str_setting(s: &Settings, key: &str) -> Result<Option<String>, Fallback> {
+    Ok(s.get(key).and_then(yaml_scalar_to_string))
+}
+
+pub fn str_or_int_setting(s: &Settings, key: &str) -> Result<Option<String>, Fallback> {
+    str_setting(s, key)
+}
+
+pub fn resolve_inherited_str(
+    chain: &[AccountChainRow],
+    key: &str,
+) -> Result<(Option<String>, bool), Fallback> {
+    let mut val: Option<String> = None;
+    let mut locked = false;
+    for acct in chain.iter().rev() {
+        let Some(raw) = acct.settings.as_deref() else {
+            continue;
+        };
+        if !raw.contains(key) {
+            continue;
+        }
+        let doc = crate::api::raised::yaml(raw)?;
+        let Some(entry) = doc.get(key) else {
+            continue;
+        };
+        if matches!(entry, YamlVal::Nil) || locked {
+            continue;
+        }
+        let raw_v = match entry {
+            YamlVal::Hash(_) | YamlVal::HashWithIndifferentAccess(_) => {
+                if let Some(l) = entry.get("locked") {
+                    locked = !matches!(l, YamlVal::Bool(false) | YamlVal::Nil);
+                }
+                entry.get("value")
+            }
+            other => Some(other),
+        };
+        if let Some(v) = raw_v {
+            match v {
+                YamlVal::Nil => {}
+                other => {
+                    let st = yaml_key_to_string(other);
+                    if !st.is_empty() {
+                        val = Some(st);
+                    }
+                }
+            }
+        }
+    }
+    Ok((val, locked))
+}
+
+pub fn course_inherited_str(
+    s: &Settings,
+    chain: &[AccountChainRow],
+    key: &str,
+) -> Result<Option<String>, Fallback> {
+    let (acct_val, locked) = resolve_inherited_str(chain, key)?;
+    if locked {
+        return Ok(acct_val);
+    }
+    match str_setting(s, key)? {
+        Some(v) => Ok(Some(v)),
+        None => Ok(acct_val),
     }
 }

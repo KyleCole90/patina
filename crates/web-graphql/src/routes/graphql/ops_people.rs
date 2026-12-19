@@ -523,22 +523,12 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
     // `section_visibilities` filters temporary enrollments to active-only, as Rails does.
     // `can_users_conn` (`read_roster || view_all_grades || manage_grades`) implies
     // `has_read_roster || has_roster_admin`, so `:restricted` is unreachable here.
-    let user_vis = grows::section_visibilities(pool, course.id, req.user_id)
-        .await
-        .map_err(db_err)?;
-    let vis_limited =
-        !user_vis.is_empty() && user_vis.iter().all(|v| v.limit_privileges_to_course_section);
-    let vis_sids: Vec<i64> = user_vis.iter().map(|v| v.course_section_id).collect();
-    let visibility = if vis_limited {
-        if perms.has_roster_admin {
-            gp::VisibilityFilter::Sections(&vis_sids)
-        } else {
-            gp::VisibilityFilter::SectionsLimited(&vis_sids)
-        }
-    } else if perms.has_roster_admin {
-        gp::VisibilityFilter::Full
-    } else {
-        gp::VisibilityFilter::Limited
+    let limits = section_limits(pool, course.id, req.user_id).await?;
+    let visibility = match (&limits, perms.has_roster_admin) {
+        (Some(sids), true) => gp::VisibilityFilter::Sections(sids),
+        (Some(sids), false) => gp::VisibilityFilter::SectionsLimited(sids),
+        (None, true) => gp::VisibilityFilter::Full,
+        (None, false) => gp::VisibilityFilter::Limited,
     };
 
     // GraphQLTuning.default_page_size = 20.
@@ -856,4 +846,18 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
     let mut data = Map::new();
     data.insert("course".into(), Value::Object(cobj));
     Ok(req.call.json(data_response(data)))
+}
+
+/// The sections a viewer's `section_visibilities_for` limits them to, when
+/// every one of their enrollments limits privileges to its section.
+/// `section_visibilities` keeps temporary enrollments only while active,
+/// as Rails does.
+pub(super) async fn section_limits(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<Vec<i64>>, Fallback> {
+    let vis = grows::section_visibilities(pool, course_id, user_id).await.map_err(db_err)?;
+    let limited = !vis.is_empty() && vis.iter().all(|v| v.limit_privileges_to_course_section);
+    Ok(limited.then(|| vis.iter().map(|v| v.course_section_id).collect()))
 }

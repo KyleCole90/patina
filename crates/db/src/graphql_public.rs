@@ -106,3 +106,164 @@ pub async fn has_course_stream_items(pool: &PgPool, user_id: i64, course_id: i64
     .fetch_one(pool)
     .await
 }
+
+// w32 graphql-course-fields: what the fields read for viewers who hold
+// the right each checks. Queries without `ORDER BY` mirror a Rails scope
+// without one, so Postgres returns both servers the same row order.
+
+/// `default_post_policy` (`id`, `post_manually`).
+pub async fn default_post_policy(pool: &PgPool, course_id: i64) -> Result<Option<(i64, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(post_manually, false) FROM post_policies
+         WHERE course_id = $1 AND assignment_id IS NULL LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `assignment_post_policies` (`id`, `post_manually`).
+pub async fn assignment_post_policies(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(post_manually, false) FROM post_policies
+         WHERE course_id = $1 AND assignment_id IS NOT NULL",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct EnrollmentRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub course_section_id: i64,
+    #[sqlx(rename = "type")]
+    pub kind: String,
+    pub workflow_state: String,
+    pub limit_privileges_to_course_section: bool,
+    pub associated_user_id: Option<i64>,
+}
+
+/// `all_enrollments`, deleted ones too.
+pub async fn all_enrollments(pool: &PgPool, course_id: i64) -> Result<Vec<EnrollmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, course_section_id, type, workflow_state,
+                COALESCE(limit_privileges_to_course_section, false) AS limit_privileges_to_course_section,
+                associated_user_id
+         FROM enrollments WHERE course_id = $1",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `participating_instructors.distinct`: users with an active teacher or
+/// TA enrollment (`id`, `name`).
+pub async fn participating_instructors(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT users.id, users.name FROM users
+         INNER JOIN enrollments ON users.id = enrollments.user_id
+         WHERE enrollments.course_id = $1 AND enrollments.type IN ('TaEnrollment', 'TeacherEnrollment')
+           AND enrollments.workflow_state = 'active'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `active_groups` (collaborative, not deleted) by group set then group,
+/// each by `best_unicode_collation_key(name), id` (`id`, `name`).
+pub async fn active_groups(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        r#"SELECT g.id, g.name FROM groups g
+           LEFT OUTER JOIN group_categories gc ON gc.id = g.group_category_id
+           WHERE g.context_type = 'Course' AND g.context_id = $1
+             AND g.workflow_state <> 'deleted' AND g.non_collaborative = false
+           ORDER BY gc.name COLLATE public."und-u-kn-true", gc.id, g.name COLLATE public."und-u-kn-true", g.id"#,
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `GroupCategory.where(context: course, role: nil).active`, collaborative
+/// or not (`id`, `name`).
+pub async fn group_sets(pool: &PgPool, course_id: i64, non_collaborative: Option<bool>) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name FROM group_categories
+         WHERE context_type = 'Course' AND context_id = $1 AND role IS NULL AND deleted_at IS NULL
+           AND ($2::bool IS NULL OR non_collaborative = $2)",
+    )
+    .bind(course_id)
+    .bind(non_collaborative)
+    .fetch_all(pool)
+    .await
+}
+
+/// `CourseType#submissions_connection`: active submissions of `users` to
+/// the course's published assignments in `states`. Rails plucks the
+/// assignment ids first and inlines them, so this does too.
+pub async fn course_submissions(
+    pool: &PgPool,
+    course_id: i64,
+    users: &[i64],
+    states: &[&str],
+) -> Result<Vec<i64>, sqlx::Error> {
+    let assignments: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM assignments WHERE type = 'Assignment' AND context_type = 'Course'
+           AND context_id = $1 AND workflow_state = 'published'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    if users.is_empty() || assignments.is_empty() {
+        return Ok(Vec::new());
+    }
+    // the statement Rails sends, literals inlined (states are enum values)
+    let list = |ids: &[i64]| ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+    let users = match users {
+        [one] => format!("= {one}"),
+        many => format!("IN ({})", list(many)),
+    };
+    let states: Vec<String> = states
+        .iter()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+        .map(|s| format!("'{s}'"))
+        .collect();
+    let states = match states.as_slice() {
+        [] => "IS NULL".to_owned(),
+        [one] => format!("= {one}"),
+        many => format!("IN ({})", many.join(", ")),
+    };
+    let sql = format!(
+        r#"SELECT "submissions".* FROM "public"."submissions" INNER JOIN "public"."assignments" ON "assignments"."id" = "submissions"."assignment_id" WHERE (submissions.workflow_state <> 'deleted') AND "submissions"."user_id" {users} AND "submissions"."assignment_id" IN ({}) AND "submissions"."workflow_state" {states}"#,
+        list(&assignments)
+    );
+    use sqlx::Row;
+    Ok(sqlx::query(&sql).fetch_all(pool).await?.iter().map(|r| r.get::<i64, _>("id")).collect())
+}
+
+/// `course.attachments.not_deleted.reorder(id: :asc)` (`id`, `display_name`).
+pub async fn course_attachments(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, display_name FROM attachments
+         WHERE context_type = 'Course' AND context_id = $1 AND file_state <> 'deleted'
+         ORDER BY id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether the user favorited the course.
+pub async fn course_favorited(pool: &PgPool, user_id: i64, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM favorites
+                        WHERE user_id = $1 AND context_type = 'Course' AND context_id = $2)",
+    )
+    .bind(user_id)
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}

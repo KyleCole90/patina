@@ -1,6 +1,8 @@
 """audit-b grading: individual gradebook reads, grade summary, speedgrader writes, post policies."""
 exec(open(__file__.replace("b_grading.py", "b_common.py")).read())
 CASES = []
+# Rails reads enrollments and submissions unordered: give write cases one heap layout
+CLUSTER = ["enrollments", "submissions"]
 C, A, SUB = str(S["course"]), str(S["assignment"]), str(S["submission"])
 s1 = str(S["student_id"])
 for n in ("GradebookEnrollmentsQuery", "GradebookSubmissionsQuery", "GradebookSectionsQuery", "GradebookOutcomesQuery",

@@ -1,12 +1,11 @@
-//! `Types::CourseType` fields below a readable `course` root, for viewers
-//! outside the course: anonymous viewers of a public course and signed-in
-//! non-members of a course public to them.
+//! `Types::CourseType` fields below a readable `course` root, for every
+//! viewer who can read it: anonymous viewers of a public course, signed-in
+//! outsiders of a course public to them, and members and admins.
 //!
-//! A field answers here when its answer reads the course and the viewer's
-//! rights only. A field that also reads the viewer's own enrollments or
-//! work is answered only where Rails' answer is fixed: the raise on a nil
-//! `current_user`, or a permission's `nil`. Everything else keeps the 500
-//! for unported fields.
+//! `supported` admits a selection when some viewer's answer to it is
+//! ported; `resolve` answers the 500 for unported fields where this
+//! viewer's answer to it is not (a node field `rendered` doesn't list on a
+//! non-empty list, say).
 
 use super::super::super::ops_modules;
 use super::{GqlRequest, Op, Sel, Value, applies, argument, helpers, objects, outcome_groups, settings, unported};
@@ -20,7 +19,6 @@ use serde_json::{Map, json};
 const PAGING: &[&str] = &["after", "before", "first", "last"];
 const MANAGE_ASSIGNMENTS: &[&str] = &["manage_assignments_add", "manage_assignments_edit", "manage_assignments_delete"];
 const MANAGE_GROUPS: &[&str] = &["manage_groups_add", "manage_groups_manage", "manage_groups_delete"];
-const MANAGE_TAGS: &[&str] = &["manage_tags_add", "manage_tags_manage", "manage_tags_delete"];
 const ROSTER: &[&str] = &["read_roster", "view_all_grades", "manage_grades"];
 const PERMISSIONS: &[(&str, &str)] = &[
     ("manageGrades", "manage_grades"),
@@ -38,6 +36,59 @@ const PROGRESSIONS: &[(&str, Option<&str>)] = &[
 ];
 const STATISTICS: &[&str] =
     &["submissionsDueThisWeekCount", "missingSubmissionsCount", "submittedSubmissionsCount", "submissionsDueCount"];
+/// The statistics `ops_extra::course_submission_counts` computes.
+const OWN_STATISTICS: &[&str] = &["missingSubmissionsCount", "submissionsDueThisWeekCount", "__typename"];
+const ALIGNMENT_STATS: &[&str] = &[
+    "totalOutcomes", "alignedOutcomes", "totalAlignments", "totalArtifacts", "alignedArtifacts", "artifactAlignments",
+    "__typename",
+];
+const STREAM_SUMMARY: &[&str] = &["type", "count", "unreadCount", "notificationCategory", "__typename"];
+/// `CourseDashboardCardType` fields answered from the course and viewer.
+const CARD: &[&str] = &[
+    "shortName", "originalName", "longName", "courseCode", "assetString", "href", "isHomeroom", "published", "isFavorited",
+    "__typename",
+];
+const GRADER_ADMIN: &[&str] =
+    &["read_as_admin", "view_all_grades", "manage_grades", "manage_students", "allow_course_admin_actions"];
+/// `Types::SubmissionStateType::DEFAULT_SUBMISSION_STATES`
+const SUBMISSION_STATES: &[&str] = &["submitted", "pending_review", "graded"];
+/// `CourseSettingsType` fields and the `course_settings_json` key of each
+/// (`None`: read from `settings` directly).
+const SETTINGS: &[(&str, Option<&str>)] = &[
+    ("allowFinalGradeOverride", Some("allow_final_grade_override")),
+    ("allowStudentDiscussionTopics", Some("allow_student_discussion_topics")),
+    ("allowStudentForumAttachments", Some("allow_student_forum_attachments")),
+    ("allowStudentDiscussionEditing", Some("allow_student_discussion_editing")),
+    ("allowStudentDiscussionReporting", Some("allow_student_discussion_reporting")),
+    ("allowStudentAnonymousDiscussionTopics", Some("allow_student_anonymous_discussion_topics")),
+    ("filterSpeedGraderByStudentGroup", Some("filter_speed_grader_by_student_group")),
+    ("gradingStandardEnabled", Some("grading_standard_enabled")),
+    ("gradingStandardId", Some("grading_standard_id")),
+    ("gradePassbackSetting", Some("grade_passback_setting")),
+    ("allowStudentOrganizedGroups", Some("allow_student_organized_groups")),
+    ("hideFinalGrades", Some("hide_final_grades")),
+    ("hideDistributionGraphs", Some("hide_distribution_graphs")),
+    ("hideSectionsOnCourseUsersPage", Some("hide_sections_on_course_users_page")),
+    ("lockAllAnnouncements", Some("lock_all_announcements")),
+    ("usageRightsRequired", Some("usage_rights_required")),
+    ("restrictStudentPastView", Some("restrict_student_past_view")),
+    ("restrictStudentFutureView", Some("restrict_student_future_view")),
+    ("restrictQuantitativeData", None),
+    ("showAnnouncementsOnHomePage", Some("show_announcements_on_home_page")),
+    ("homePageAnnouncementLimit", Some("home_page_announcement_limit")),
+    ("syllabusCourseSummary", Some("syllabus_course_summary")),
+    ("homeroomCourse", Some("homeroom_course")),
+    ("imageUrl", Some("image_url")),
+    ("imageId", Some("image_id")),
+    ("bannerImageUrl", Some("banner_image_url")),
+    ("bannerImageId", Some("banner_image_id")),
+    ("courseColor", Some("course_color")),
+    ("friendlyName", None),
+    ("defaultDueTime", Some("default_due_time")),
+    ("conditionalRelease", Some("conditional_release")),
+    ("showTeacherOnlyModuleId", None),
+    ("showStudentOnlyModuleId", None),
+];
 
 /// The node type of each connection field.
 fn connection_kind(name: &str) -> Option<&'static str> {
@@ -113,9 +164,92 @@ fn node_supported(kind: &str, f: &Sel) -> bool {
     }
 }
 
+/// Node fields this module renders on a non-empty list of `kind`, for the
+/// kinds `node_supported` admits whatever the selection (their lists are
+/// empty or `nil` for a viewer without the right).
+fn rendered(kind: &str, f: &Sel) -> bool {
+    if matches!(f.name.as_str(), "__typename" | "_id" | "id") {
+        return plain(f);
+    }
+    plain(f)
+        && match kind {
+            "User" | "Group" | "GroupSet" => f.name == "name",
+            "PostPolicy" => f.name == "postManually",
+            "Enrollment" => matches!(f.name.as_str(), "type" | "state"),
+            "File" => f.name == "displayName",
+            _ => false,
+        }
+}
+
+/// Whether every node of a connection selection is `rendered`.
+fn connection_rendered(kind: &str, f: &Sel) -> bool {
+    f.children.iter().all(|c| match c.name.as_str() {
+        "nodes" => c.children.iter().all(|n| rendered(kind, n)),
+        "edges" => c.children.iter().all(|e| e.name != "node" || e.children.iter().all(|n| rendered(kind, n))),
+        _ => true,
+    })
+}
+
+/// `select` of a fixed-key object whose fields all answer from `obj`, or
+/// the 500 for unported fields when one isn't in `known`.
+fn known_object(field: &Sel, known: &[&str], obj: &Value) -> Result<Value, Fallback> {
+    if !field.children.iter().all(|c| plain(c) && known.contains(&c.name.as_str())) {
+        return Err(unported(field));
+    }
+    Ok(settings::select(field, obj))
+}
+
+/// The non-paging arguments a connection answers here (`filter` keys are
+/// checked by [`filter`] when the field resolves).
+fn connection_args(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "Enrollment" => &["filter"],
+        "Submission" => &["filter", "studentIds"],
+        _ => &[],
+    }
+}
+
+/// A connection's `filter` argument as JSON, with only `keys`. `None`
+/// when absent or `null`; the 500 for unported fields when it holds
+/// anything else or a nested variable.
+fn filter(req: &GqlRequest, op: &Op, field: &Sel, keys: &[&str]) -> Result<Option<Map<String, Value>>, Fallback> {
+    let Some((_, v)) = field.args.iter().find(|(k, _)| k == "filter") else {
+        return Ok(None);
+    };
+    match argument(req, op, v) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(m)) if m.keys().all(|k| keys.contains(&k.as_str())) => Ok(Some(m)),
+        _ => Err(unported(field)),
+    }
+}
+
+/// A list input value: GraphQL coerces a single value to a one-item list.
+/// `None` for absent or `null`.
+fn strings(v: Option<&Value>, field: &Sel) -> Result<Option<Vec<String>>, Fallback> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(vec![s.clone()])),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| x.as_str().map(str::to_owned).ok_or_else(|| unported(field)))
+            .collect::<Result<_, _>>()
+            .map(Some),
+        _ => Err(unported(field)),
+    }
+}
+
+/// `relay_or_legacy_ids_prepare_func(kind)` over a list input value.
+fn id_list(v: Option<&Value>, kind: &str, field: &Sel) -> Result<Option<Vec<i64>>, Fallback> {
+    let Some(raw) = strings(v, field)? else {
+        return Ok(None);
+    };
+    // a bad id is a `GraphQL::ExecutionError` Rails reports in `errors`
+    raw.iter().map(|r| helpers::parse_relay_or_legacy_id(r, kind).map_err(|_| unported(field))).collect::<Result<_, _>>().map(Some)
+}
+
 fn connection_supported(kind: &str, f: &Sel) -> bool {
     f.sub
-        && f.args.iter().all(|(k, _)| PAGING.contains(&k.as_str()))
+        && f.args.iter().all(|(k, _)| PAGING.contains(&k.as_str()) || connection_args(kind).contains(&k.as_str()))
         && f.children.iter().all(|c| {
             c.args.is_empty()
                 && match c.name.as_str() {
@@ -151,9 +285,13 @@ pub(super) fn supported(f: &Sel, anonymous: bool) -> bool {
         // Rails raises before it reads anything else
         return f.args.iter().all(|(k, _)| PAGING.contains(&k.as_str()));
     }
-    // what Rails answers a signed-in viewer here reads their own data
     if name == "dashboardCard" {
-        return false;
+        return f.sub && f.args.is_empty() && f.children.iter().all(|c| plain(c) && CARD.contains(&c.name.as_str()));
+    }
+    if name == "settings" {
+        return f.sub
+            && f.args.is_empty()
+            && f.children.iter().all(|c| plain(c) && (c.name == "__typename" || SETTINGS.iter().any(|(k, _)| *k == c.name)));
     }
     if name == "moduleProgressionStatistics" {
         return f.sub
@@ -349,10 +487,172 @@ fn ids(rows: impl IntoIterator<Item = i64>) -> Vec<(i64, Value)> {
     rows.into_iter().map(|id| (id, Value::Null)).collect()
 }
 
-/// `next nil unless course.grants_any_right?(current_user, ...)`: the
-/// answer with the right reads more than this module ports.
-async fn gated(req: &GqlRequest, course: &Course, field: &Sel, rights: &[&str]) -> Result<Value, Fallback> {
-    if course.any(req, rights).await? { Err(unported(field)) } else { Ok(Value::Null) }
+/// Which of `users` hold `right` in the course.
+async fn users_granted(req: &GqlRequest, course_id: i64, users: &[i64], right: &str) -> Result<Vec<bool>, Fallback> {
+    use canvas_policy::ids::{CourseId, UserId};
+    let pool = req.call.ctx.app.db.default_pool();
+    let scope = canvas_policy::enrollment_facts::GroupScope {
+        users: users.iter().map(|u| UserId(*u)).collect(),
+        courses: vec![CourseId(course_id)],
+        ..Default::default()
+    };
+    let facts = canvas_policy::enrollment_facts::load_groups(pool, &scope).await.map_err(db_err)?;
+    let env = crate::routes::graphql::flag_env(&req.call).await?;
+    let mut flags = crate::policy_flags::PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    flags
+        .settle(&env, |f| {
+            let p = canvas_policy::Policy::new(&facts, f, now);
+            match facts.courses.get(&CourseId(course_id)) {
+                Some(c) => users.iter().map(|u| p.grants(c, Some(UserId(*u)), right)).collect(),
+                None => vec![false; users.len()],
+            }
+        })
+        .await
+        .map_err(db_err)
+}
+
+/// A connection of nodes with `name` attributes.
+fn named(rows: Vec<(i64, Option<String>)>) -> Vec<(i64, Value)> {
+    rows.into_iter().map(|(id, name)| (id, json!({"name": name}))).collect()
+}
+
+/// A rights holder's connection: the 500 for unported fields when a node
+/// field isn't `rendered`.
+async fn listed(req: &GqlRequest, op: &Op, kind: &str, items: Vec<(i64, Value)>, field: &Sel) -> Result<Value, Fallback> {
+    if !items.is_empty() && !connection_rendered(kind, field) {
+        return Err(unported(field));
+    }
+    connection(req, op, kind, items, field).await
+}
+
+/// `apply_enrollment_visibility` for the viewer.
+async fn visibility(req: &GqlRequest, course: &Course) -> Result<helpers::EnrollmentVisibility, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let read_roster = course.any(req, &["read_roster"]).await?;
+    let admin = course.any(req, GRADER_ADMIN).await?;
+    helpers::EnrollmentVisibility::load(pool, course.row.id, req.viewer_id().unwrap_or_default(), read_roster, admin).await
+}
+
+/// `UserSearch.scope_for(course, current_user, include_inactive_enrollments:
+/// true)`, by `sortable_name`.
+async fn course_users(req: &GqlRequest, course: &Course) -> Result<Vec<(i64, Option<String>)>, Fallback> {
+    use canvas_db::graphql_people as gp;
+    let pool = req.call.ctx.app.db.default_pool();
+    let admin = course.any(req, GRADER_ADMIN).await?;
+    let limits = super::super::super::ops_people::section_limits(pool, course.row.id, req.viewer_id().unwrap_or_default()).await?;
+    let visibility = match (&limits, admin) {
+        (Some(sids), true) => gp::VisibilityFilter::Sections(sids),
+        (Some(sids), false) => gp::VisibilityFilter::SectionsLimited(sids),
+        (None, true) => gp::VisibilityFilter::Full,
+        (None, false) => gp::VisibilityFilter::Limited,
+    };
+    let query = gp::CourseUsersQuery {
+        course_id: course.row.id,
+        root_account_id: course.row.root_account_id,
+        visibility,
+        role_ids: None,
+        search_term: None,
+        search_id: None,
+        include_login_search: false,
+        include_sis_search: false,
+        include_email_search: false,
+        sort_field: "",
+        sort_desc: false,
+        limit: i64::from(i32::MAX),
+    };
+    Ok(gp::query_course_people_users(pool, &query).await.map_err(db_err)?.into_iter().map(|u| (u.id, u.name)).collect())
+}
+
+/// `CourseSettingsType`: `course_settings_json`'s answer, plus the
+/// settings it doesn't carry.
+async fn course_settings(req: &GqlRequest, id: i64, field: &Sel) -> Result<Value, Fallback> {
+    use canvas_web_core::routes::courses::settings as cs;
+    use yaml_rust2::Yaml as Y;
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(full) = canvas_db::courses_rows::course_by_id(pool, id).await? else {
+        return Ok(Value::Null);
+    };
+    let json = cs::build_course_settings_json(&req.call, &full).await?;
+    let raw = canvas_policy::facts::Settings::parse(full.settings.as_deref());
+    // `ID` fields answer a string; `Boolean` fields Ruby truthiness
+    let id_of = |v: &Value| match v {
+        Value::Number(n) => json!(n.to_string()),
+        Value::String(s) => json!(s),
+        _ => Value::Null,
+    };
+    let mut out = Map::new();
+    for c in &field.children {
+        let v = match SETTINGS.iter().find(|(k, _)| *k == c.name) {
+            None => json!("CourseSettings"),
+            Some((name, Some(key))) => match (*name, &json[*key]) {
+                ("gradingStandardId" | "imageId" | "bannerImageId", v) => id_of(v),
+                (_, v) => v.clone(),
+            },
+            Some((name, None)) => match *name {
+                "friendlyName" => json!(cs::str_setting(&raw, "alt_name")?),
+                // `"true"`/`"false"` strings answer booleans, anything else as stored
+                "restrictQuantitativeData" => match raw.get("restrict_quantitative_data") {
+                    None | Some(Y::Null) => json!(false),
+                    Some(Y::Boolean(b)) => json!(b),
+                    Some(Y::String(s)) if s == "true" => json!(true),
+                    Some(Y::String(s)) if s == "false" => json!(false),
+                    Some(_) => return Err(unported(field)),
+                },
+                key => {
+                    let key = if key == "showTeacherOnlyModuleId" { "show_teacher_only_module_id" } else { "show_student_only_module_id" };
+                    match raw.get(key) {
+                        None | Some(Y::Null) => Value::Null,
+                        Some(Y::Integer(n)) => json!(n.to_string()),
+                        Some(Y::String(s)) => json!(s),
+                        Some(_) => return Err(unported(field)),
+                    }
+                }
+            },
+        };
+        out.insert(c.key.clone(), v);
+    }
+    Ok(Value::Object(out))
+}
+
+/// `CourseDashboardCardType`'s fields that read the course and viewer.
+async fn dashboard_card(req: &GqlRequest, id: i64, field: &Sel) -> Result<Value, Fallback> {
+    use canvas_web_core::routes::courses::settings as cs;
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(full) = canvas_db::courses_rows::course_by_id(pool, id).await? else {
+        return Ok(Value::Null);
+    };
+    let user = req.viewer_id().unwrap_or_default();
+    let raw = canvas_policy::facts::Settings::parse(full.settings.as_deref());
+    // `nickname_for`: `friendly_name` (elementary accounts' `alt_name`),
+    // else the viewer's nickname, else the name
+    let chain = canvas_db::courses_rows::account_chain(pool, full.account_id).await?;
+    let friendly = if cs::resolve_inherited_bool(&chain, "enable_as_k5_account", false)?.0 {
+        cs::str_setting(&raw, "alt_name")?
+    } else {
+        None
+    };
+    let short_name = match friendly {
+        Some(name) => Some(name),
+        None => canvas_db::courses_rows::course_nickname_for_user(pool, user, id).await.map_err(db_err)?.or(full.name.clone()),
+    };
+    let mut out = Map::new();
+    for c in &field.children {
+        let v = match c.name.as_str() {
+            "shortName" => json!(short_name),
+            "originalName" => json!(full.name),
+            "longName" => json!(format!("{} - {}", full.name.as_deref().unwrap_or(""), full.course_code.as_deref().unwrap_or(""))),
+            "courseCode" => json!(full.course_code),
+            "assetString" => json!(format!("course_{id}")),
+            "href" => json!(format!("/courses/{id}")),
+            "isHomeroom" => json!(full.homeroom_course),
+            "published" => json!(matches!(full.workflow_state.as_str(), "available" | "completed")),
+            "isFavorited" => json!(db::course_favorited(pool, user, id).await.map_err(db_err)?),
+            _ => json!("CourseDashboardCard"),
+        };
+        out.insert(c.key.clone(), v);
+    }
+    Ok(Value::Object(out))
 }
 
 /// `files_scope` for a viewer without `read_as_admin` filters on
@@ -404,52 +704,195 @@ pub(super) async fn resolve(
         }
         "activityStream" => {
             // signed in: `nil_user_method` raised for an anonymous viewer
-            if db::has_course_stream_items(pool, req.viewer_id().unwrap_or_default(), id).await.map_err(db_err)? {
-                return Err(unported(field));
-            }
+            let user = req.viewer_id().unwrap_or_default();
+            let summary = if db::has_course_stream_items(pool, user, id).await.map_err(db_err)? {
+                let summary = field.children.iter().filter(|c| c.name == "summary");
+                if !summary.clone().all(|c| c.children.iter().all(|s| plain(s) && STREAM_SUMMARY.contains(&s.name.as_str()))) {
+                    return Err(unported(field));
+                }
+                super::super::super::ops_w31_gradebook::dashboard::course_summary(pool, user, id).await?
+            } else {
+                Vec::new()
+            };
             let mut out = Map::new();
             for c in &field.children {
-                let v = if c.name == "summary" { json!([]) } else { json!("ActivityStream") };
+                let v = if c.name == "summary" {
+                    Value::Array(summary.iter().map(|s| settings::select(c, s)).collect())
+                } else {
+                    json!("ActivityStream")
+                };
                 out.insert(c.key.clone(), v);
             }
             Ok(Value::Object(out))
         }
-        "postPolicy" | "assignmentPostPolicies" => gated(req, course, field, &["manage_grades"]).await,
-        "outcomeAlignmentStats" => gated(req, course, field, &["manage_outcomes"]).await,
-        "availableModerators" | "availableModeratorsCount" => gated(req, course, field, MANAGE_ASSIGNMENTS).await,
-        "enrollmentsConnection" | "usersConnection" | "usersConnectionCount" => gated(req, course, field, ROSTER).await,
-        "groupsConnection" => gated(req, course, field, &["read_roster"]).await,
-        "relevantGradingPeriodGroup" => {
-            match canvas_db::graphql_grading::course_relevant_grading_period_group(pool, id).await.map_err(db_err)? {
+        "postPolicy" => {
+            if !course.any(req, &["manage_grades"]).await? {
+                return Ok(Value::Null);
+            }
+            match db::default_post_policy(pool, id).await.map_err(db_err)? {
                 None => Ok(Value::Null),
+                Some((pid, manual)) if field.children.iter().all(|c| rendered("PostPolicy", c)) => {
+                    Ok(node("PostPolicy", pid, &json!({"postManually": manual}), field))
+                }
                 Some(_) => Err(unported(field)),
             }
         }
+        "assignmentPostPolicies" => {
+            if !course.any(req, &["manage_grades"]).await? {
+                return Ok(Value::Null);
+            }
+            let rows = db::assignment_post_policies(pool, id).await.map_err(db_err)?;
+            let items = rows.into_iter().map(|(pid, manual)| (pid, json!({"postManually": manual}))).collect();
+            listed(req, op, "PostPolicy", items, field).await
+        }
+        "outcomeAlignmentStats" => {
+            if !course.any(req, &["manage_outcomes"]).await? {
+                return Ok(Value::Null);
+            }
+            match super::super::super::ops_reads::course_alignment_stats(req, id, course.row.root_account_id).await? {
+                Value::Null => Ok(Value::Null),
+                stats => known_object(field, ALIGNMENT_STATS, &stats),
+            }
+        }
+        "availableModerators" | "availableModeratorsCount" => {
+            if !course.any(req, MANAGE_ASSIGNMENTS).await? {
+                return Ok(Value::Null);
+            }
+            // `participating_instructors.distinct.select { |u| grants_right?(u, :select_final_grade) }`
+            let instructors = db::participating_instructors(pool, id).await.map_err(db_err)?;
+            let ids: Vec<i64> = instructors.iter().map(|(u, _)| *u).collect();
+            let granted = users_granted(req, id, &ids, "select_final_grade").await?;
+            let moderators: Vec<_> = instructors.into_iter().zip(granted).filter(|(_, g)| *g).map(|(u, _)| u).collect();
+            if name == "availableModeratorsCount" {
+                return Ok(json!(moderators.len()));
+            }
+            listed(req, op, "User", named(moderators), field).await
+        }
+        "enrollmentsConnection" => {
+            if !course.any(req, ROSTER).await? {
+                return Ok(Value::Null);
+            }
+            // `filter: null` replaces the `{}` default: `filter[:states]` raises
+            if field.args.iter().any(|(k, v)| k == "filter" && matches!(argument(req, op, v), Some(Value::Null))) {
+                return Err(Fallback::nil_method("[]"));
+            }
+            // `filter[:states].present? ? where(workflow_state: states) : active`
+            let f = filter(req, op, field, &["states", "types", "userIds", "associatedUserIds"])?.unwrap_or_default();
+            let states = strings(f.get("states"), field)?.filter(|s| !s.is_empty());
+            let types = strings(f.get("types"), field)?.filter(|s| !s.is_empty());
+            let users = id_list(f.get("userIds"), "User", field)?.filter(|s| !s.is_empty());
+            let associated = id_list(f.get("associatedUserIds"), "User", field)?.filter(|s| !s.is_empty());
+            let vis = visibility(req, course).await?;
+            let rows = db::all_enrollments(pool, id).await.map_err(db_err)?;
+            let items = rows
+                .into_iter()
+                .filter(|e| vis.admits(e.course_section_id, &e.kind, e.limit_privileges_to_course_section, e.user_id))
+                .filter(|e| match &states {
+                    Some(states) => states.contains(&e.workflow_state),
+                    None => e.workflow_state != "deleted",
+                })
+                .filter(|e| associated.as_ref().is_none_or(|a| e.associated_user_id.is_some_and(|u| a.contains(&u))))
+                .filter(|e| users.as_ref().is_none_or(|u| u.contains(&e.user_id)))
+                .filter(|e| types.as_ref().is_none_or(|t| t.contains(&e.kind)))
+                .map(|e| (e.id, json!({"type": e.kind, "state": e.workflow_state})))
+                .collect();
+            listed(req, op, "Enrollment", items, field).await
+        }
+        "usersConnection" | "usersConnectionCount" => {
+            if !course.any(req, ROSTER).await? {
+                return Ok(Value::Null);
+            }
+            let users = course_users(req, course).await?;
+            if name == "usersConnectionCount" {
+                return Ok(json!(users.len()));
+            }
+            listed(req, op, "User", named(users), field).await
+        }
+        "groupsConnection" => {
+            if !course.any(req, &["read_roster"]).await? {
+                return Ok(Value::Null);
+            }
+            let groups = db::active_groups(pool, id).await.map_err(db_err)?;
+            listed(req, op, "Group", named(groups), field).await
+        }
+        "relevantGradingPeriodGroup" => {
+            match canvas_db::graphql_grading::course_relevant_grading_period_group(pool, id).await.map_err(db_err)? {
+                None => Ok(Value::Null),
+                Some(g) => {
+                    let known = ["_id", "id", "__typename", "title", "weighted", "displayTotals"];
+                    if !field.children.iter().all(|c| plain(c) && known.contains(&c.name.as_str())) {
+                        return Err(unported(field));
+                    }
+                    let attrs = json!({"title": g.title, "weighted": g.weighted, "displayTotals": g.display_totals_for_all_grading_periods});
+                    Ok(node("GradingPeriodGroup", g.id, &attrs, field))
+                }
+            }
+        }
         "groupSets" | "groupSetsConnection" => {
-            // `get_group_sets`: `[]` unless the viewer manages groups or tags
-            if course.any(req, MANAGE_GROUPS).await? || course.any(req, MANAGE_TAGS).await? {
-                return Err(unported(field));
-            }
+            // `get_group_sets`: `[]` unless the viewer manages groups, then the
+            // collaborative sets (`include_non_collaborative` isn't ported)
+            let sets = if course.any(req, MANAGE_GROUPS).await? {
+                named(db::group_sets(pool, id, Some(false)).await.map_err(db_err)?)
+            } else {
+                Vec::new()
+            };
             if name == "groupSets" {
-                return Ok(json!([]));
+                if !sets.is_empty() && !field.children.iter().all(|c| rendered("GroupSet", c)) {
+                    return Err(unported(field));
+                }
+                return Ok(Value::Array(sets.iter().map(|(gid, attrs)| node("GroupSet", *gid, attrs, field)).collect()));
             }
-            connection(req, op, "GroupSet", Vec::new(), field).await
+            listed(req, op, "GroupSet", sets, field).await
         }
         "submissionsConnection" => {
-            // no right to any user's grades: `allowed_user_ids` is `[]`
-            if course.any(req, &["manage_grades", "view_all_grades", "read_grades"]).await? {
-                return Err(unported(field));
+            // `filter` beyond `states` (sections, dates, peer reviews) isn't ported
+            let f = filter(req, op, field, &["states"])?.unwrap_or_default();
+            let states = match strings(f.get("states"), field)? {
+                Some(states) => states,
+                None => SUBMISSION_STATES.iter().map(|s| s.to_string()).collect(),
+            };
+            let students = match field.args.iter().find(|(k, _)| k == "studentIds") {
+                Some((_, v)) => id_list(argument(req, op, v).as_ref(), "User", field)?,
+                None => None,
+            };
+            let mut users = if course.any(req, &["manage_grades", "view_all_grades"]).await? {
+                // `CourseVisibleStudentUserIdsLoader`
+                visibility(req, course).await?.visible_student_user_ids(pool, id).await?
+            } else if course.any(req, &["read_grades"]).await? {
+                req.viewer_id().into_iter().collect()
+            } else {
+                Vec::new()
+            };
+            // `allowed_user_ids &= student_ids` when present
+            if let Some(students) = students.filter(|s| !s.is_empty()) {
+                let mut seen = std::collections::HashSet::new();
+                users.retain(|u| students.contains(u) && seen.insert(*u));
             }
-            connection(req, op, "Submission", Vec::new(), field).await
+            let states: Vec<&str> = states.iter().map(String::as_str).collect();
+            let rows = if users.is_empty() {
+                Vec::new()
+            } else {
+                db::course_submissions(pool, id, &users, &states).await.map_err(db_err)?
+            };
+            listed(req, op, "Submission", ids(rows), field).await
         }
         "submissionStatistics" => {
-            // `CourseSubmissionDataLoader` and `ObservedStudentsLoader` find
-            // nothing for this viewer: every count is 0
             if let Some(user) = req.viewer_id()
                 && db::viewer_has_course_work(pool, user, id).await.map_err(db_err)?
             {
-                return Err(unported(field));
+                if !field.children.iter().all(|c| plain(c) && OWN_STATISTICS.contains(&c.name.as_str())) {
+                    return Err(unported(field));
+                }
+                let (missing, due) =
+                    super::super::super::ops_extra::course_submission_counts(req, id, course.row.root_account_id).await?;
+                return Ok(settings::select(
+                    field,
+                    &json!({"__typename": "SubmissionStatistics", "missingSubmissionsCount": missing,
+                        "submissionsDueThisWeekCount": due}),
+                ));
             }
+            // `CourseSubmissionDataLoader` and `ObservedStudentsLoader` find
+            // nothing for this viewer: every count is 0
             Ok(settings::select(
                 field,
                 &json!({"__typename": "SubmissionStatistics", "submissionsDueThisWeekCount": 0,
@@ -555,11 +998,23 @@ pub(super) async fn resolve(
             Ok(Value::Object(out))
         }
         "rootOutcomeGroup" => {
-            match canvas_db::graphql_grading::find_course_root_outcome_group_id(pool, id).await.map_err(db_err)? {
-                Some(group) => outcome_groups::resolve(req, op, group, field, errors).await,
-                // `root_outcome_group` creates the missing root group
-                None => Err(unported(field)),
-            }
+            let group = match canvas_db::graphql_grading::find_course_root_outcome_group_id(pool, id).await.map_err(db_err)? {
+                Some(group) => group,
+                // `root_outcome_group` is `find_or_create_root(course, true)`;
+                // a rerun after a later fallback finds the group
+                None => {
+                    let name = course.row.name.clone().unwrap_or_else(|| "ROOT".into());
+                    super::super::super::ops_inbox_outcomes::find_or_create_root_outcome_group(
+                        req,
+                        Some(("Course", id)),
+                        &name,
+                        course.row.root_account_id,
+                    )
+                    .await?
+                    .id
+                }
+            };
+            outcome_groups::resolve(req, op, group, field, errors).await
         }
         "assignmentGroups" | "assignmentGroupsConnection" => {
             let rows = canvas_db::graphql_rows::gradebook_assignment_groups(pool, id).await.map_err(db_err)?;
@@ -649,11 +1104,19 @@ pub(super) async fn resolve(
             if let Some(url) = setting("image_url") {
                 return Ok(json!(url));
             }
-            // an uploaded image answers a signed download URL
-            if setting("image_id").is_some() {
+            // `Attachment.active` by id: its `public_download_url`
+            let Some(raw) = setting("image_id") else {
+                return Ok(Value::Null);
+            };
+            let Ok(aid) = raw.trim().parse::<i64>() else {
                 return Err(unported(field));
+            };
+            match canvas_db::files_store::attachment_by_id(pool, aid).await? {
+                Some(att) if att.file_state.as_deref() == Some("available") => {
+                    Ok(json!(crate::routes::files::attachment_public_url(&req.call, &att).await?))
+                }
+                _ => Ok(Value::Null),
             }
-            Ok(Value::Null)
         }
         "courseNickname" => {
             // signed in: `nil_user_method` raised for an anonymous viewer
@@ -661,11 +1124,15 @@ pub(super) async fn resolve(
             Ok(json!(canvas_db::courses_rows::course_nickname_for_user(pool, user, id).await.map_err(db_err)?))
         }
         "filesConnection" => {
-            if course.any(req, &["read_as_admin"]).await? {
-                return Err(unported(field));
+            if !course.any(req, &["read_as_admin"]).await? {
+                return Err(files_visibility_error(id));
             }
-            Err(files_visibility_error(id))
+            let rows = db::course_attachments(pool, id).await.map_err(db_err)?;
+            let items = rows.into_iter().map(|(aid, name)| (aid, json!({"displayName": name}))).collect();
+            listed(req, op, "File", items, field).await
         }
+        "settings" => course_settings(req, id, field).await,
+        "dashboardCard" => dashboard_card(req, id, field).await,
         "pagesConnection" => {
             let rows = ops_modules::course_pages(req, &course.row, &course.facts, None).await?;
             let items = rows

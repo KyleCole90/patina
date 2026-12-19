@@ -326,22 +326,14 @@ fn sub_is_missing(s: &gdb::StudentSubmissionStatRow, now: chrono::NaiveDateTime)
     sub_expects_submission(s)
 }
 
-async fn get_course_student(req: &GqlRequest) -> Outcome {
-    let Some(raw_id) = var_id(&req.variables, "courseId") else {
-        return super::variables::required_variable(req, "courseId");
-    };
-    let Some(course_id) = parse_legacy_id(&raw_id) else {
-        return null_field(req, "legacyNode");
-    };
-    let Some((course, _facts)) = load_readable_course(req, course_id).await? else {
-        return null_field(req, "legacyNode");
-    };
-
+/// `SubmissionStatisticsType`'s `missingSubmissionsCount` and
+/// `submissionsDueThisWeekCount` for the viewer (or the observed student
+/// the cookie selects).
+pub(super) async fn course_submission_counts(req: &GqlRequest, course_id: i64, root_account_id: i64) -> Result<(i64, i64), Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
     let end_date = now + TimeDelta::days(7);
-
-    let (missing_count, due_this_week_count): (i64, i64) = match req.viewer_id() {
+    Ok(match req.viewer_id() {
         None => (0, 0),
         Some(viewer_id) => {
             // `CourseType#submission_statistics`: if observer has observed students,
@@ -352,7 +344,7 @@ async fn get_course_student(req: &GqlRequest) -> Outcome {
             let observed = canvas_db::graphql_dashboard::observed_students_in_courses(
                 pool,
                 viewer_id,
-                &[course.id],
+                &[course_id],
             )
             .await
             .map_err(super::raised::db_err)?;
@@ -367,24 +359,24 @@ async fn get_course_student(req: &GqlRequest) -> Outcome {
                 Some(viewer_id)
             };
             let subs = match target_uid {
-                Some(uid) => gdb::student_course_submissions_for_stats(pool, course.id, uid)
+                Some(uid) => gdb::student_course_submissions_for_stats(pool, course_id, uid)
                     .await
                     .map_err(super::raised::db_err)?,
                 None => Vec::new(),
             };
             let current_period: Option<i64> =
-                if gdb::course_has_grading_periods(pool, course.id, course.root_account_id)
+                if gdb::course_has_grading_periods(pool, course_id, root_account_id)
                     .await
                     .map_err(super::raised::db_err)?
                 {
                     canvas_db::dashboard_rows::current_grading_period_ids_for_courses(
                         pool,
-                        &[course.id],
+                        &[course_id],
                         now,
                     )
                     .await
                     .map_err(super::raised::db_err)?
-                    .get(&course.id)
+                    .get(&course_id)
                     .copied()
                     .flatten()
                 } else {
@@ -414,7 +406,21 @@ async fn get_course_student(req: &GqlRequest) -> Outcome {
             }
             (missing_count, due_this_week_count)
         }
+    })
+}
+
+async fn get_course_student(req: &GqlRequest) -> Outcome {
+    let Some(raw_id) = var_id(&req.variables, "courseId") else {
+        return super::variables::required_variable(req, "courseId");
     };
+    let Some(course_id) = parse_legacy_id(&raw_id) else {
+        return null_field(req, "legacyNode");
+    };
+    let Some((course, _facts)) = load_readable_course(req, course_id).await? else {
+        return null_field(req, "legacyNode");
+    };
+
+    let (missing_count, due_this_week_count) = course_submission_counts(req, course.id, course.root_account_id).await?;
 
     let mut stats = Map::new();
     stats.insert(
