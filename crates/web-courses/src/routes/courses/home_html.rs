@@ -3210,7 +3210,7 @@ struct ClassicEmptyModulesArgs<'a> {
 }
 
 #[allow(dead_code)]
-const MODULES_KEYBOARD_NAV_HTML: &str = r#"<ul class="navigation_list" tabindex="-1">
+const MODULES_KEYBOARD_NAV_HTML: &str = r#"  <ul class="navigation_list" tabindex="-1">
     <li>
       <span class="keycode">Up</span>
       <span class="colon">:</span>

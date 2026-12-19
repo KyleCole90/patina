@@ -803,20 +803,22 @@ pub async fn submissions_for_students(
     workflow_state: Option<&str>,
     submitted_since: Option<NaiveDateTime>,
     graded_since: Option<NaiveDateTime>,
-    // `(by graded_at, descending)`; None: grouped mode's unordered scope (heap order)
+    // `(by graded_at, descending)`; None: grouped mode's unordered scope
     order: Option<(bool, bool)>,
 ) -> Result<Vec<FlatSubmissionRef>, sqlx::Error> {
     if assignment_ids.is_empty() || user_ids.is_empty() {
         return Ok(vec![]);
     }
     let login = crate::default_shard_id(pool).await?;
+    let Some(order) = order else {
+        return grouped_submissions_for_students(pool, login, assignment_ids, user_ids, workflow_state, submitted_since, graded_since).await;
+    };
     let id = crate::shards::stored_key_sql("id", login, course_id);
     let order = match order {
-        Some((true, true)) => format!("ORDER BY graded_at DESC NULLS LAST, {id} ASC"),
-        Some((true, false)) => format!("ORDER BY graded_at ASC, {id} ASC"),
-        Some((false, true)) => format!("ORDER BY {id} DESC NULLS LAST"),
-        Some((false, false)) => format!("ORDER BY {id} ASC"),
-        None => String::new(),
+        (true, true) => format!("ORDER BY graded_at DESC NULLS LAST, {id} ASC"),
+        (true, false) => format!("ORDER BY graded_at ASC, {id} ASC"),
+        (false, true) => format!("ORDER BY {id} DESC NULLS LAST"),
+        (false, false) => format!("ORDER BY {id} ASC"),
     };
     let sql = format!(
         "SELECT id, assignment_id, user_id, graded_at
@@ -839,6 +841,44 @@ pub async fn submissions_for_students(
         .bind(graded_since)
         .fetch_all(pool)
         .await
+}
+
+/// Grouped `for_students`' `Submission.active.where(user_id:, assignment_id:)`
+/// has no ORDER BY, so its order is the plan's: this sends Rails' exact
+/// statement (ids inlined in the caller's order, unprepared).
+async fn grouped_submissions_for_students(
+    pool: &PgPool,
+    login: i64,
+    assignment_ids: &[i64],
+    user_ids: &[i64],
+    workflow_state: Option<&str>,
+    submitted_since: Option<NaiveDateTime>,
+    graded_since: Option<NaiveDateTime>,
+) -> Result<Vec<FlatSubmissionRef>, sqlx::Error> {
+    let list = |ids: &[i64]| ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+    // ActiveRecord's `quoted_date`
+    let date = |t: NaiveDateTime| {
+        let micros = t.and_utc().timestamp_subsec_micros();
+        let base = t.format("%Y-%m-%d %H:%M:%S");
+        if micros == 0 { format!("'{base}'") } else { format!("'{base}.{micros:06}'") }
+    };
+    let table = if login == 0 { "\"public\".\"submissions\"" } else { "\"submissions\"" };
+    let mut sql = format!(
+        "SELECT \"submissions\".* FROM {table} WHERE (submissions.workflow_state <> 'deleted') \
+         AND \"submissions\".\"user_id\" IN ({}) AND \"submissions\".\"assignment_id\" IN ({})",
+        list(user_ids),
+        list(assignment_ids)
+    );
+    if let Some(t) = submitted_since {
+        sql.push_str(&format!(" AND (submitted_at>{})", date(t)));
+    }
+    if let Some(t) = graded_since {
+        sql.push_str(&format!(" AND (graded_at>{})", date(t)));
+    }
+    if let Some(ws) = workflow_state {
+        sql.push_str(&format!(" AND \"submissions\".\"workflow_state\" = '{}'", ws.replace('\'', "''")));
+    }
+    sqlx::query_as(&sql).persistent(false).fetch_all(pool).await
 }
 
 /// Gradeable students' submissions for `submissions_api#gradeable_students`.

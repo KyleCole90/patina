@@ -100,12 +100,10 @@
               {%- for c in crumbs %}<li{% if c.id %} id="{{ c.id }}"{% endif %}{% if loop.last %} aria-current="page"{% endif %}>{% if c.url %}<a href="{{ c.url }}"><span class="ellipsible">{{ c.name }}</span></a>{% else %}<span class="ellipsible">{{ c.name }}</span>{% endif %}</li>{% endfor %}</ol></nav>
 {%- endif %}
           </div>
-{%- if k5_subject_name %}
-          <span class="k5-heading-course-name">{{ k5_subject_name }}</span>
-{%- elif horizon_units_name %}
-          <span class="horizon-heading-course-name">{{ horizon_units_name }}</span>
-{%- endif %}
 
+{% if k5_subject_name %}            <span class="k5-heading-course-name">{{ k5_subject_name }}</span>
+{% elif horizon_units_name %}            <span class="horizon-heading-course-name">{{ horizon_units_name }}</span>
+{% endif %}
           <div id="nutrition_facts_container"></div>
           <div class="right-of-crumbs right-of-crumbs-no-reverse">
 {%- if observer_picker %}
@@ -156,10 +154,10 @@
           >
           <div id="sticky-container" class="ic-sticky-frame">
 {%- if group_switch %}
-            <span id="group-switch-mount-point"></span>
+              <span id="group-switch-mount-point"></span>
 {%- endif %}
 {%- if term_subtitle %}
-            <span id="section-tabs-header-subtitle" class="ellipsis">{{ term_subtitle }}</span>
+              <span id="section-tabs-header-subtitle" class="ellipsis">{{ term_subtitle }}</span>
 {%- endif %}
             <nav role="navigation" aria-label="{{ nav_name }}"><ul id="section-tabs">
             {%- for t in tabs %}{{ t }}{% endfor -%}
@@ -182,6 +180,7 @@
       </div>
     </div>
 {%- if show_footer and not content_only %}
+      
 <footer role="contentinfo" id="footer" class="ic-app-footer">
   <a href="http://www.instructure.com" class="footer-logo ic-app-footer__logo-link">
     <span class="screenreader-only">
@@ -192,9 +191,10 @@
 {%- if opensource_linkback %}
       <a href="http://instructure.com">{{ t("Open Source LMS", key="shared.canvas_footer.open_source_learning_management_system") }}</a>
 {%- endif %}
+    
   </div>
 </footer>
-{%- endif %}
+{% endif %}
   </div>
 
 

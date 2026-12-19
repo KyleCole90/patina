@@ -32,8 +32,7 @@ pub async fn admin_merge(
     Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
-    let headers = req.headers().clone();
-    crate::routes::auth::login_redirect::serve_user(app, req, move |r| admin_merge_page(r, user_id, headers)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |r| admin_merge_page(r, user_id)).await
 }
 
 pub async fn grades(State(app): State<AppState>, req: Request) -> Response {
@@ -138,7 +137,7 @@ async fn content_shares_page(mut req: Req, headers: axum::http::HeaderMap) -> Re
     page::render(&req, &shell, page).await
 }
 
-async fn admin_merge_page(mut req: Req, user_id_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+async fn admin_merge_page(mut req: Req, user_id_raw: String) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let target_id = super::find_id(&user_id_raw)?;
@@ -192,7 +191,19 @@ async fn admin_merge_page(mut req: Req, user_id_raw: String, headers: axum::http
         })
         .await?;
     if !can_merge {
-        return crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await;
+        // `authorized_action` refuses before the action sets `@context`
+        if let Some(slot) = &req.ctx.page_view {
+            slot.no_context();
+        }
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { no_context: true, ..Default::default() }));
+    }
+    if !req.html_format {
+        // `render html:` with `layout: true` finds no JSON layout; not ported
+        return Err(Fallback::UNKNOWN_FORMAT);
+    }
+    // `@context = @domain_root_account`
+    if let Some(slot) = &req.ctx.page_view {
+        slot.set_context("Account", root_id);
     }
 
     let mut options: Vec<(i64, String)> = Vec::new();

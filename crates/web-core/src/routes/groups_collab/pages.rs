@@ -540,7 +540,7 @@ pub async fn unauthorized_page_body(
         String::new()
     };
     let content = format!(
-        "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/{img}.svg\">\n{heading}{message}\n{banner}</div>"
+        "\n<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/{img}.svg\">\n{heading}{message}\n{banner}</div>\n"
     );
 
     // `store_location`; rendering sweeps the incoming flash

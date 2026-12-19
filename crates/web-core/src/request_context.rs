@@ -149,7 +149,11 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     let halted = matches!(crate::session_sync::Filters::of(&res), Some(crate::session_sync::Filters::Halted));
     // a page renders its own CSP (or none when `@embeddable`); a redirect
     // the action issued gets the after_action's
-    let csp = !halted && (api || res.status().is_redirection());
+    // so does a layoutless response from an action that ran (a JSON
+    // `render_unauthorized_action`)
+    let ran = matches!(crate::session_sync::Filters::of(&res), Some(crate::session_sync::Filters::Ran));
+    let layout = res.extensions().get::<crate::page::LayoutRendered>().is_some();
+    let csp = !halted && (api || res.status().is_redirection() || (ran && !layout));
     let hs = res.headers_mut();
     if controller || routing_error {
         controller_headers(hs, Some(csp_host.as_str()).filter(|_| csp));

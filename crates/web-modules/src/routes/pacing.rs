@@ -193,8 +193,9 @@ context_pace_handlers! {
 }
 
 async fn html_index(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
-    let headers = req.headers().clone();
-    page::serve(app, req, move |req| index_page::course_pacing_page(req, course, headers)).await
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
+    page::serve(app, req, move |req| index_page::course_pacing_page(req, course, parts)).await
 }
 
 async fn pace_contexts_index(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
@@ -387,6 +388,15 @@ fn load_context_not_found(call: &Call) -> axum::response::Response {
     call.error(ApiError::NotFound)
 }
 
+/// `@context = Enrollment.find(..)` / `CourseSection.find(..)`: the error
+/// report's and the meta header's context.
+pub(crate) fn note_context(ctx: &crate::ctx::Ctx, class: &str, id: i64) {
+    crate::after_write::note_context(class, id);
+    if let Some(slot) = &ctx.page_view {
+        slot.own_context(class, id);
+    }
+}
+
 /// `load_context` and `load_course`.
 pub(crate) async fn load_context(call: &Call, raw_course: &str) -> Result<Result<(CourseRow, PaceContext), Response>, Fallback> {
     let given = |k: &str| call.params.value(k).filter(|v| !matches!(v, Param::Null | Param::Bool(false)));
@@ -424,7 +434,7 @@ pub(crate) async fn load_context(call: &Call, raw_course: &str) -> Result<Result
             None => None,
         };
         let Some(e) = e else { return Ok(Err(load_context_not_found(call))) };
-        crate::after_write::note_context(&e.kind, e.id);
+        note_context(&call.ctx, &e.kind, e.id);
         (e.course_id, PaceContext::Enrollment { kind: e.kind, user_id: e.user_id })
     } else if let Some(v) = given("course_section_id") {
         if let Param::List(list) = v {
@@ -447,7 +457,7 @@ pub(crate) async fn load_context(call: &Call, raw_course: &str) -> Result<Result
             None => None,
         };
         let Some(sec) = sec else { return Ok(Err(load_context_not_found(call))) };
-        crate::after_write::note_context("CourseSection", sec.id);
+        note_context(&call.ctx, "CourseSection", sec.id);
         (sec.course_id, PaceContext::Section(sec.id))
     } else {
         return Ok(find_course(call, raw_course).await?.map(|c| (c, PaceContext::Course)));
@@ -899,6 +909,9 @@ async fn new_action(call: Call, raw_course: String) -> Outcome {
         let Some(enr) = db::find_enrollment(pool, eid).await? else {
             return Ok(load_context_not_found(&call));
         };
+        // `load_context`: `@context` is the enrollment, `require_context` skipped
+        call.ctx.skip_context_enrollment();
+        note_context(&call.ctx, &enr.kind, enr.id);
         let Some(course) = db::find_course(pool, enr.course_id).await? else {
             return Ok(load_context_not_found(&call));
         };
@@ -911,6 +924,8 @@ async fn new_action(call: Call, raw_course: String) -> Outcome {
         let Some(sec) = db::find_section(pool, sid).await? else {
             return Ok(load_context_not_found(&call));
         };
+        call.ctx.skip_context_enrollment();
+        note_context(&call.ctx, "CourseSection", sec.id);
         let Some(course) = db::find_course(pool, sec.course_id).await? else {
             return Ok(load_context_not_found(&call));
         };

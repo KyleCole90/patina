@@ -2100,7 +2100,7 @@ pub fn render_item_menu_tools(
     }
 }
 
-pub const MODULES_KEYBOARD_NAV_HTML: &str = r#"<ul class="navigation_list" tabindex="-1">
+pub const MODULES_KEYBOARD_NAV_HTML: &str = r#"  <ul class="navigation_list" tabindex="-1">
     <li>
       <span class="keycode">⟦⟧Up⟦/⟧</span>
       <span class="colon">:</span>

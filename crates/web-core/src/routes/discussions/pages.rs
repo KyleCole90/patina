@@ -148,7 +148,7 @@ pub async fn render_course_unauthorized(
     let content = if let Some(msg) = unavailable {
         let heading = crate::i18n::t(l, "shared.unauthorized.headings.unpublished", "Not Yet Available", &[]);
         format!(
-            "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_unpublished.svg\">\n      <h1>{}</h1>\n      <p>{}</p>\n</div>",
+            "\n<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_unpublished.svg\">\n      <h1>{}</h1>\n      <p>{}</p>\n</div>\n",
             page::nav::esc(&heading),
             page::nav::esc(&msg),
         )
@@ -178,7 +178,7 @@ pub async fn render_course_unauthorized(
             &[],
         ));
         format!(
-            "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n{heading}\n      <p>\n{pub_line}        {no_access}\n      </p>\n{banner}</div>"
+            "\n<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n{heading}\n      <p>\n{pub_line}        {no_access}\n      </p>\n{banner}</div>\n"
         )
     };
 

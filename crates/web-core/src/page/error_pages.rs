@@ -549,14 +549,70 @@ pub async fn streaming_failure(
     parts: Parts,
     second_message: &str,
 ) -> Result<Response, Fallback> {
+    rescue_page_raised(ctx, parts, "ActionView::Template::Error", second_message).await
+}
+
+/// The action raised (noted with [`Fallback::raised`]) and its 500 page
+/// raised `class` too: the action's report, a second one without a user
+/// (`second_message` ends in "caused by" the first), and an empty 500.
+pub async fn rescue_page_raised(
+    ctx: &crate::ctx::Ctx,
+    parts: Parts,
+    class: &str,
+    second_message: &str,
+) -> Result<Response, Fallback> {
     let mut response = raised(&ctx.app, parts.clone(), Body::empty(), false).await;
     crate::api::error_report::capture(
-        ctx, &parts, "ActionView::Template::Error", second_message, vec![], None,
+        ctx, &parts, class, second_message, vec![], None,
     ).await.map_err(Fallback::after_write)?;
     *response.body_mut() = Body::empty();
     response.headers_mut().remove(header::CONTENT_LENGTH);
     response.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/html"));
     Ok(response)
+}
+
+/// `not_found`'s 404 page raised `class`: one report without a user
+/// ("... caused by Not Found") and an empty 404, with the rescue's
+/// `set_response_headers` CSP.
+pub async fn not_found_page_raised(
+    ctx: &crate::ctx::Ctx,
+    parts: &Parts,
+    default_host: &str,
+    class: &str,
+    message: &str,
+) -> Result<Response, Fallback> {
+    crate::api::error_report::capture(ctx, parts, class, &format!("{message} caused by Not Found"), vec![], None)
+        .await
+        .map_err(Fallback::after_write)?;
+    let mut res = Response::new(Body::empty());
+    *res.status_mut() = StatusCode::NOT_FOUND;
+    res.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/html"));
+    res.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
+    Ok(crate::page::frame_ancestors(res, default_host))
+}
+
+/// The `UrlGenerationError` a page with a `CourseSection` `@context`
+/// raises: the layout's context crumb passes the section as the course to
+/// `course_section_url` and leaves out its id.
+pub async fn section_url_error(pool: &canvas_db::PgPool, id: i64) -> Result<String, Fallback> {
+    let raw = canvas_db::groups_collab_store::section_route_attributes(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let attrs: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&raw).map_err(crate::api::raised::db_err)?;
+    let fields = attrs
+        .iter()
+        .map(|(k, v)| {
+            let value = match v {
+                serde_json::Value::Null => "nil".to_string(),
+                serde_json::Value::String(s) => crate::api::params::ruby_str_inspect(s),
+                _ => v.to_string(),
+            };
+            format!("{k}: {value}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(format!(
+        r#"No route matches {{action: "show", controller: "sections", course_id: #<CourseSection {fields}>}}, missing required keys: [:id]"#
+    ))
 }
 
 /// `shared/errors/400_message` (`bad_request`) or `500_message`.
@@ -1642,6 +1698,11 @@ pub async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'static str)
                         )
                     };
                     finish_layoutless_session(&req, &headers);
+                    // `respond_to` picked the format from the Accept header
+                    let mut response = response;
+                    if crate::page::page_suffix(&req.path).is_none() && !req.params.has("format") {
+                        response.headers_mut().insert(header::VARY, axum::http::HeaderValue::from_static("Accept"));
+                    }
                     response
                 }
             }

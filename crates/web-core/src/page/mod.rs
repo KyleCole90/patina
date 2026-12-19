@@ -673,6 +673,9 @@ fn answers_json_itself(path: &str) -> bool {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     matches!(segs.as_slice(), ["media_attachments", _, "immersive_view"] | ["help_links"] | ["accounts", _, "sub_accounts" | "sub_accounts.json"])
         || matches!(segs.as_slice(), ["xsd", _])
+        // `users#admin_merge` refuses through `render_unauthorized_action`
+        // (`render_json_unauthorized` for JSON)
+        || matches!(segs.as_slice(), ["users", _, "admin_merge"])
         || matches!(segs.as_slice(), ["assignments"] | ["assignments", _])
         || matches!(segs.as_slice(), ["courses", id] if matches!(id.split_once('.'), Some((cid, "json" | "xml")) if cid.parse::<i64>().is_ok()))
         || matches!(segs.as_slice(), ["courses", _, "search" | "assignments"])

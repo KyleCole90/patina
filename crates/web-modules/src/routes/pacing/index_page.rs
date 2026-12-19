@@ -32,11 +32,15 @@ use crate::policy_flags::PolicyFlags;
 pub async fn course_pacing_page(
     mut req: Req,
     raw_course: String,
-    headers: axum::http::HeaderMap,
+    parts: axum::http::request::Parts,
 ) -> Result<Response, Fallback> {
     req.ctx.localized = true;
+    let headers = parts.headers.clone();
     // require_user (a logged-out viewer falls back here), then require_context
     let shell = Shell::load(&req).await?;
+    if let Some(res) = context_param_page(&req, &shell, &parts).await? {
+        return Ok(res);
+    }
     let course_id = match crate::routes::courses::page_course_id(&req, &raw_course, &headers, None).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
@@ -580,4 +584,88 @@ async fn master_course_data(
         }
     }
     Ok(Value::Object(hash))
+}
+
+/// `load_context` with an `enrollment_id` or `course_section_id`: `@context`
+/// is that row, which the index page can't take.
+/// - an enrollment has no `account`, so `load_calendar_event_blackout_dates`
+///   raises, and the 500 page raises again on `@context.name`;
+/// - a section's crumb raises `UrlGenerationError` in any layout: the 404
+///   of an unpaced course, or the 500 after `index` calls
+///   `@context.context_module_tags`. Only the 401 page renders.
+async fn context_param_page(
+    req: &Req,
+    shell: &Shell,
+    parts: &axum::http::request::Parts,
+) -> Result<Option<Response>, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let raw_enrollment = req.params.get("enrollment_id").map(str::to_string);
+    let raw_section = req.params.get("course_section_id").map(str::to_string);
+    let not_found = || {
+        if let Some(slot) = &req.ctx.page_view {
+            slot.no_context();
+        }
+        Fallback::not_found_at(crate::page::error_pages::ErrorAt { no_context: true, ..Default::default() })
+    };
+    let xhr = page::error_pages::is_xhr(&parts.headers);
+    if raw_enrollment.is_some() || raw_section.is_some() {
+        // `load_context` skips `require_context`: no `@context_enrollment`
+        req.ctx.skip_context_enrollment();
+    }
+    if let Some(raw) = raw_enrollment {
+        let found = match crate::api::find::find_id(&raw)? {
+            Some(id) => db::find_enrollment(pool, id).await?,
+            None => None,
+        };
+        let Some(e) = found else { return Err(not_found()) };
+        super::note_context(&req.ctx, &e.kind, e.id);
+        let first = format!("undefined method 'account' for an instance of {}", e.kind);
+        let err = Fallback::raised("NoMethodError", first.clone());
+        if xhr {
+            return Err(err);
+        }
+        let second = format!("undefined method 'name' for an instance of {} caused by {first}", e.kind);
+        return page::error_pages::rescue_page_raised(&req.ctx, parts.clone(), "NoMethodError", &second).await.map(Some);
+    }
+    let Some(raw) = raw_section else { return Ok(None) };
+    let found = match crate::api::find::find_id(&raw)? {
+        Some(id) => db::find_section(pool, id).await?,
+        None => None,
+    };
+    let Some(sec) = found else { return Err(not_found()) };
+    let course = db::find_course(pool, sec.course_id).await?.ok_or_else(|| Fallback::nil_method("enable_course_paces"))?;
+    let ctx = CourseShell::load(req, shell, course.id, GRANULAR_MANAGE_COURSE_CONTENT).await?;
+    req.ctx.skip_context_enrollment();
+    super::note_context(&req.ctx, "CourseSection", sec.id);
+    let url_error = page::error_pages::section_url_error(pool, sec.id).await?;
+    if !Settings::parse(course.settings.as_deref()).truthy("enable_course_paces") {
+        // `require_feature_flag`'s `not_found`
+        return page::error_pages::not_found_page_raised(&req.ctx, parts, &shell.default_host, "ActionController::UrlGenerationError", &url_error)
+            .await
+            .map(Some);
+    }
+    if !GRANULAR_MANAGE_COURSE_CONTENT.iter().any(|r| ctx.can(r)) {
+        let id = sec.id;
+        // `@context` is set: the page has the no-access paragraph
+        let wrap = Box::new(move |p| Page {
+            js_env_from_view: true,
+            context_asset: Some(format!("course_section_{id}")),
+            context_in_env: true,
+            ..p
+        });
+        return crate::routes::groups_collab::pages::unauthorized_page_body(
+            req, shell, &parts.headers, wrap, None, None, false, true, None, false,
+        )
+        .await
+        .map(Some);
+    }
+    let first = "undefined method 'context_module_tags' for an instance of CourseSection".to_string();
+    let err = Fallback::raised("NoMethodError", first.clone());
+    if xhr {
+        return Err(err);
+    }
+    let second = format!("{url_error} caused by {first}");
+    page::error_pages::rescue_page_raised(&req.ctx, parts.clone(), "ActionController::UrlGenerationError", &second)
+        .await
+        .map(Some)
 }

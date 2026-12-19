@@ -38,10 +38,14 @@ struct Inner {
     request_id: String,
     started: Instant,
     user: Option<User>,
-    /// `@context`, when it is one of `PageView::CONTEXT_TYPES`.
+    /// `@context`: one of `PageView::CONTEXT_TYPES`, or a section or
+    /// enrollment, which only the meta header shows.
     context: Option<(&'static str, i64)>,
     /// A before_action raised before `get_context` set `@context`.
     no_context: bool,
+    /// The action loaded `@context` itself ([`Slot::own_context`]); nothing
+    /// replaces it.
+    own_context: bool,
     /// `disable_page_views`.
     disabled: bool,
     /// `params[:page_view_token]` and `params[:interaction_seconds]`.
@@ -69,6 +73,11 @@ pub struct User {
     pub created_at: DateTime<Utc>,
 }
 
+/// `PageView::CONTEXT_TYPES`.
+fn page_view_type(c: &(&'static str, i64)) -> bool {
+    matches!(c.0, "Course" | "Account" | "Group" | "User" | "UserProfile")
+}
+
 impl Slot {
     fn new(request_id: String) -> Slot {
         Slot(Arc::new(Mutex::new(Inner {
@@ -77,6 +86,7 @@ impl Slot {
             user: None,
             context: None,
             no_context: false,
+            own_context: false,
             disabled: false,
             interaction: None,
             put_override: false,
@@ -95,7 +105,9 @@ impl Slot {
         self.with(|s| s.user = Some(user));
     }
 
-    /// `@context`; only the types a page view keeps are stored.
+    /// `@context`. A page view keeps only `PageView::CONTEXT_TYPES`; a
+    /// section or enrollment (`course_paces#load_context`) reaches only the
+    /// meta header's `t=`/`i=`.
     pub fn set_context(&self, context_type: &str, id: i64) {
         let t = match context_type {
             "Course" => "Course",
@@ -103,13 +115,27 @@ impl Slot {
             "Group" => "Group",
             "User" => "User",
             "UserProfile" => "UserProfile",
+            "CourseSection" => "CourseSection",
+            "StudentEnrollment" => "StudentEnrollment",
+            "TeacherEnrollment" => "TeacherEnrollment",
+            "TaEnrollment" => "TaEnrollment",
+            "DesignerEnrollment" => "DesignerEnrollment",
+            "ObserverEnrollment" => "ObserverEnrollment",
+            "StudentViewEnrollment" => "StudentViewEnrollment",
             _ => return,
         };
         self.with(|s| {
-            if !s.no_context {
+            if !s.no_context && !s.own_context {
                 s.context = Some((t, id));
             }
         });
+    }
+
+    /// `@context` a before_action loaded from a param (`course_paces`'
+    /// enrollment or section): the course loaded after it doesn't replace it.
+    pub fn own_context(&self, context_type: &str, id: i64) {
+        self.set_context(context_type, id);
+        self.with(|s| s.own_context = s.context.is_some());
     }
 
     /// A before_action raised (a 404) before `get_context` ran, so
@@ -208,6 +234,7 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         user: s.user.take(),
         context: s.context,
         no_context: s.no_context,
+        own_context: s.own_context,
         disabled: s.disabled,
         interaction: s.interaction.take(),
         put_override: s.put_override,
@@ -271,7 +298,7 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
 
     // `add_interaction_seconds`
     if let Some((tok, secs)) = st.interaction.filter(|_| (xhr || method == Method::PUT) && u.config.enabled) {
-        if let Some(up) = interaction_update(pool, &u, &tok, &secs, &jwt_key, st.context, now).await {
+        if let Some(up) = interaction_update(pool, &u, &tok, &secs, &jwt_key, st.context.filter(page_view_type), now).await {
             let created = iso8601_2(up.created_at);
             if up.saved {
                 let t = token(&up.request_id, up.user_global_id, up.created_at, &jwt_key);
@@ -324,7 +351,7 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
             Some(Context::Profile(user_id)) => page_views::user_profile_id(pool, user_id).await.ok().map(|id| ("UserProfile", id)),
             Some(Context::Row(t, id)) => Some((t, id)),
             None => match st.context {
-                Some(c) => Some(c),
+                Some(c) => Some(c).filter(page_view_type),
                 None if st.no_context => None,
                 None => route_context(pool, method.as_str(), &path, Some(&u), res.status())
                     .await

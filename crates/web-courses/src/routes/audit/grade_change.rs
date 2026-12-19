@@ -635,16 +635,12 @@ async fn render_events(
         .collect();
     let existing_courses = audit_rows::existing_course_ids(pool, &course_ids).await?;
 
-    let mut user_id_set = BTreeSet::new();
-    for ((e, _), student) in paired.iter().zip(&redacted_students) {
-        if let Some(g) = e.grader_id {
-            user_id_set.insert(g);
-        }
-        if let Some(s) = *student {
-            user_id_set.insert(s);
-        }
-    }
-    let user_ids: Vec<i64> = user_id_set.into_iter().collect();
+    // `events.filter_map(&:grader_id).concat(events.filter_map(&:student_id))`
+    let user_ids: Vec<i64> = paired
+        .iter()
+        .filter_map(|(e, _)| e.grader_id)
+        .chain(redacted_students.iter().flatten().copied())
+        .collect();
     let existing_users = audit_rows::heap_ordered_ids(pool, "users", &user_ids).await?;
 
     let req_ids: Vec<String> = paired
@@ -716,7 +712,9 @@ async fn render_events(
         // `assignment_json`'s `api_user_content(description, ...)`
         crate::user_content::prerender_assignments(call, &mut arows, me).await;
 
-        let existing_assignments: Vec<i64> = audit_rows::heap_ordered_ids(pool, "assignments", &assignment_ids)
+        // `events.filter_map(&:assignment_id)`, in event order
+        let event_assignment_ids: Vec<i64> = paired.iter().filter_map(|(e, _)| e.assignment_id).collect();
+        let existing_assignments: Vec<i64> = audit_rows::heap_ordered_ids(pool, "assignments", &event_assignment_ids)
             .await?
             .into_iter()
             .filter(|id| arows.assignments.contains_key(id))

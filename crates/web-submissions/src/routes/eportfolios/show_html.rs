@@ -545,7 +545,7 @@ async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
         env,
         crumbs,
         content,
-        left_side: Some("<div id='section_list_mount'></div>".into()),
+        left_side: Some("  <div id='section_list_mount'></div>\n".into()),
         right_side: Some(right_side(&v, &csrf, l)),
         wizard_box: Some(wizard_box(v.owner_view, ep.id, &delete_png, l)),
         head_extra,
@@ -1101,197 +1101,190 @@ fn wizard_box(owner_view: bool, ep_id: i64, delete_png: &str, l: &str) -> String
         }
         out
     };
-    let mut s = String::from("<div class=\"wizard_options\" >\n");
+    // `t` strips the heredoc default; the template's indentation stays
+    let tr = |key: &str, def: &str, subs: &[(&str, &str)]| t_html(key, def, subs).trim().to_string();
+    let t = |key: &str, def: &str| h(&crate::i18n::t(l, key, def, &[]));
+    let mut s = String::from("  <div class=\"wizard_options\" >\n");
     if owner_view {
-        let hdr = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.getting_started", "Getting Started", &[]));
-        s += &format!("<h3>{hdr}</h3>\n");
+        s += &format!("      <h3>{}</h3>\n", t("eportfolios.wizard_box.headers.getting_started", "Getting Started"));
     } else {
-        let hdr = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.instructions", "Using an ePortfolio", &[]));
-        s += &format!("<h3>{hdr}</h3>\n");
+        s += &format!("      <h3>{}</h3>\n", t("eportfolios.wizard_box.headers.instructions", "Using an ePortfolio"));
     }
-    s += "<ul class=\"wizard_options_list\">\n";
-    let h_intro = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.introduction", "Introduction", &[]));
-    let intro_body = t_html(
+    let intro = tr(
         "eportfolios.wizard_box.introduction.body",
         "            ePortfolios are a place to demonstrate your work. They are made of\n            sections and pages. The list of sections are along the left side of\n            the window (%{showme1}). Each section can have multiple pages,\n            shown on the right side of the window (%{showme2}).\n",
         &[("showme1", &show_me("sections_list_hover")), ("showme2", &show_me("pages_list_hover"))],
     );
-    let h_secs = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.sections", "Portfolio Sections", &[]));
-    let secs_b1 = t_html(
+    let secs_b1 = tr(
         "eportfolios.wizard_box.sections.body1",
         "              Sections are listed along the left side of the window\n              (%{showme1}). Each section can have multiple pages inside of it.\n              To organize or edit a section, click the %{manage_sections}.\n",
         &[("showme1", &show_me("sections_list_hover")), ("manage_sections", "<i class=\"icon-more\"></i>")],
     );
-    let secs_b2 = h(&crate::i18n::t(
-        l,
-        "eportfolios.wizard_box.sections.body2",
-        "              You can rename any section by clicking \"Rename\", rearrange sections by clicking \"Move To...\",\n              or delete sections by clicking \"Delete\" in the popup menu.\n",
-        &[],
-    ));
-    let h_pages = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.pages", "Section Pages", &[]));
-    let pages_b1 = t_html(
+    let rename = "              You can rename any section by clicking \"Rename\", rearrange sections by clicking \"Move To...\",\n              or delete sections by clicking \"Delete\" in the popup menu.\n";
+    let secs_b2 = tr("eportfolios.wizard_box.sections.body2", rename, &[]);
+    let pages_b1 = tr(
         "eportfolios.wizard_box.pages.body1",
         "              Sections have multiple pages. You can see the list of pages for\n              the current section on the right side of the window (%{showme1}).\n              To organize or edit a page, click the %{manage_pages}.\n",
         &[("showme1", &show_me("pages_list_hover")), ("manage_pages", "<i class=\"icon-more\"></i>")],
     );
-    let pages_b2 = h(&crate::i18n::t(
-        l,
-        "eportfolios.wizard_box.pages.body2",
-        "              You can rename any section by clicking \"Rename\", rearrange sections by clicking \"Move To...\",\n              or delete sections by clicking \"Delete\" in the popup menu.\n",
-        &[],
-    ));
-    let secs_b1 = secs_b1.trim();
-    let secs_b2 = secs_b2.trim();
-    let pages_b1 = pages_b1.trim();
-    let pages_b2 = pages_b2.trim();
+    let pages_b2 = tr("eportfolios.wizard_box.pages.body2", rename, &[]);
     s += &format!(
-        "<li class=\"option information_step\">
-  <a href=\"#\" class=\"header icon-info\">{h_intro}</a>
-  <div class=\"details\" style=\"display: none;\">
-    {intro_body}
-  </div>
-</li>
-<li class=\"option content_step portfolio_step\">
-  <a href=\"#\" class=\"header icon-document\">{h_secs}</a>
-  <div class=\"details\" style=\"display: none;\">
-    <div style=\"font-size: 0.8em;\">
-      <p>{secs_b1}</p>
-      <p>{secs_b2}</p>
-    </div>
-  </div>
-</li>
-<li class=\"option content_step section_step\">
-  <a href=\"#\" class=\"header icon-document\">{h_pages}</a>
-  <div class=\"details\" style=\"display: none;\">
-    <div style=\"font-size: 0.8em;\">
-      <p>{pages_b1}</p>
-      <p>{pages_b2}</p>
-    </div>
-  </div>
-</li>\n"
+        r##"    <ul class="wizard_options_list">
+      <li class="option information_step">
+        <a href="#" class="header icon-info">{h_intro}</a>
+        <div class="details" style="display: none;">
+          {intro}
+        </div>
+      </li>
+      <li class="option content_step portfolio_step">
+        <a href="#" class="header icon-document">{h_secs}</a>
+        <div class="details" style="display: none;">
+          <div style="font-size: 0.8em;">
+            <p>{secs_b1}</p>
+            <p>{secs_b2}</p>
+          </div>
+        </div>
+      </li>
+      <li class="option content_step section_step">
+        <a href="#" class="header icon-document">{h_pages}</a>
+        <div class="details" style="display: none;">
+          <div style="font-size: 0.8em;">
+            <p>{pages_b1}</p>
+
+            <p>{pages_b2}</p>
+          </div>
+        </div>
+      </li>
+"##,
+        h_intro = t("eportfolios.wizard_box.headers.introduction", "Introduction"),
+        h_secs = t("eportfolios.wizard_box.headers.sections", "Portfolio Sections"),
+        h_pages = t("eportfolios.wizard_box.headers.pages", "Section Pages"),
     );
     if !owner_view {
-        let h_pc = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.page_content", "Page Content", &[]));
-        let edit_txt = edit_link_text(l);
         let del_alt = h(&crate::i18n::t_inferred(l, "Delete", &[]));
         let del_icon = format!("<img alt=\"{del_alt}\" src=\"{delete_png}\" />");
-        let pc_b1 = t_html(
+        let pc_b1 = tr(
             "eportfolios.wizard_box.page_content.body1",
             "              The content you see on a page is the same content any visitors\n              will see. To edit this content, click the \"%{edit_link_text}\"\n              link (%{showme}) and the page will change to editing mode.\n",
-            &[("edit_link_text", &edit_txt), ("showme", &show_me("edit_content_hover"))],
+            &[("edit_link_text", &edit_link_text(l)), ("showme", &show_me("edit_content_hover"))],
         );
-        let pc_b2 = t_html(
+        let pc_b2 = tr(
             "eportfolios.wizard_box.page_content.body2",
             "                Now you're editing! Rename the page or change commenting\n                options (%{showme1}) if you like. You can save, preview or\n                cancel your changes at any time by clicking the button on the\n                right side (%{showme2}).\n",
             &[("showme1", &show_me("page_settings_hover")), ("showme2", &show_me("page_buttons_hover"))],
         );
-        let pc_b3 = t_html(
+        let pc_b3 = tr(
             "eportfolios.wizard_box.page_content.body3",
             "                Content is divided into subsections, which each have a dotted\n                border. You can delete or edit the contents of a subsection by\n                clicking the %{edit_icon} or %{delete_icon} icons at the top\n                right corner of the subsection.\n",
             &[("edit_icon", "<i class=\"icon-edit\"></i>"), ("delete_icon", &del_icon)],
         );
-        let pc_b4 = t_html(
+        let pc_b4 = tr(
             "eportfolios.wizard_box.page_content.body4",
             "                To add new subsections, find and click the type of content you\n                want to add in the options list on the right side of the page\n                (%{showme}).\n",
             &[("showme", &show_me("page_add_subsection_hover"))],
         );
-        let pc_b2 = pc_b2.trim();
-        let pc_b3 = pc_b3.trim();
-        let pc_b4 = pc_b4.trim();
+        let h_pc = t("eportfolios.wizard_box.headers.page_content", "Page Content");
         s += &format!(
-            "<li class=\"option edit_step\">
-  <a href=\"#\" class=\"header\">{h_pc}</a>
-  <div class=\"details\" style=\"display: none;\">
-    {pc_b1}
-  </div>
-</li>
-<li class=\"option editing_mode\" style=\"display: none;\">
-  <a href=\"#\" class=\"header\">{h_pc}</a>
-  <div class=\"details\" style=\"display: none;\">
-    <div style=\"font-size: 0.8em;\">
-      <p>{pc_b2}</p>
-      <p>{pc_b3}</p>
-      <p>{pc_b4}</p>
-    </div>
-  </div>
-</li>\n"
+            r##"        <li class="option edit_step">
+          <a href="#" class="header">{h_pc}</a>
+          <div class="details" style="display: none;">
+            {pc_b1}
+          </div>
+        </li>
+        <li class="option editing_mode" style="display: none;">
+          <a href="#" class="header">{h_pc}</a>
+          <div class="details" style="display: none;">
+            <div style="font-size: 0.8em;">
+              <p>{pc_b2}</p>
+
+              <p>{pc_b3}</p>
+
+              <p>{pc_b4}</p>
+            </div>
+          </div>
+        </li>
+"##
         );
     } else {
-        let h_subs = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.submissions", "Adding Submissions", &[]));
-        let subs_b1 = t_html(
+        let subs_b1 = tr(
             "eportfolios.wizard_box.submissions.body1",
             "              You may have noticed at the bottom of this page is a list of\n              recent submissions from your classes (%{showme}). You can quickly\n              add submissions to new pages in your portfolio from this page.\n              Just click the submission you want to add and a simple dialog\n              will pop up.\n",
             &[("showme", &show_me("recent_submissions_hover"))],
         );
-        let subs_b2 = h(&crate::i18n::t(
-            l,
+        let subs_b2 = tr(
             "eportfolios.wizard_box.submissions.body2",
             "              Great! Now to finish adding the submission, you need to choose\n              which section you'd like to add it to and give the page a name.\n              After you click \"Add Page\" you'll be taken to the new page so you\n              can edit it in more detail if you like.\n",
             &[],
-        ));
+        );
+        let h_subs = t("eportfolios.wizard_box.headers.submissions", "Adding Submissions");
         s += &format!(
-            "<li class=\"option add_step adding_submissions\">
-  <a href=\"#\" class=\"header icon-add\">{h_subs}</a>
-  <div class=\"details\" style=\"display: none;\">
-    {subs_b1}
-  </div>
-</li>
-<li class=\"option adding_submissions_dialog\" style=\"display: none;\">
-  <a href=\"#\" class=\"header icon-add\">{h_subs}</a>
-  <div class=\"details\" style=\"display: none;\">
-    {subs_b2}
-  </div>
-</li>\n"
+            r##"        <li class="option add_step adding_submissions">
+          <a href="#" class="header icon-add">{h_subs}</a>
+          <div class="details" style="display: none;">
+            {subs_b1}
+          </div>
+        </li>
+        <li class="option adding_submissions_dialog" style="display: none;">
+          <a href="#" class="header icon-add">{h_subs}</a>
+          <div class="details" style="display: none;">
+            {subs_b2}
+          </div>
+        </li>
+"##
         );
     }
-    let h_settings = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.settings", "ePortfolio Settings", &[]));
-    let settings_body = t_html(
+    let settings_body = tr(
         "eportfolios.wizard_box.settings.body",
         "            To change the settings for your ePortfolio, click the \"ePortfolio\n            Settings\" link (%{showme}). You can rename the portfolio and also\n            change whether it is public or private. Private portfolios are only\n            visible to those to whom you grant access.\n",
         &[("showme", &show_me("eportfolio_settings_hover"))],
     );
     s += &format!(
-        "<li class=\"option edit_step\">
-  <a href=\"#\" class=\"header icon-settings\">{h_settings}</a>
-  <div class=\"details\" style=\"display: none;\">
-    {settings_body}
-  </div>
-</li>\n"
+        r##"      <li class="option edit_step">
+        <a href="#" class="header icon-settings">{h_settings}</a>
+        <div class="details" style="display: none;">
+          {settings_body}
+        </div>
+      </li>
+"##,
+        h_settings = t("eportfolios.wizard_box.headers.settings", "ePortfolio Settings"),
     );
     if owner_view {
-        let h_finish = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.finish", "Let's Do It", &[]));
-        let help_txt = help_link_text(l);
-        let finish_body = t_html(
+        let finish_body = tr(
             "eportfolios.wizard_box.finish.body",
             "              Ready to get started? You can always get back to this wizard from\n              any page by clicking the \"%{help_link_text}\" link you'll\n              see there.\n",
-            &[("help_link_text", &help_txt)],
+            &[("help_link_text", &help_link_text(l))],
         );
-        let view_port = h(&crate::i18n::t(l, "eportfolios.wizard_box.links.portfolio", "View the Portfolio", &[]));
         s += &format!(
-            "<li class=\"option publish_step\">
-  <a href=\"#\" class=\"header icon-arrow-right\">{h_finish}</a>
-  <div class=\"details\" style=\"display: none;\">
-    {finish_body}
-    <div style=\"text-align: center; font-size: 1.2em;\">
-      <b><a href=\"/eportfolios/{ep_id}?view=preview\">{view_port}</a></b>
-    </div>
-  </div>
-</li>\n"
+            r##"        <li class="option publish_step">
+          <a href="#" class="header icon-arrow-right">{h_finish}</a>
+          <div class="details" style="display: none;">
+            {finish_body}
+            <div style="text-align: center; font-size: 1.2em;">
+              <b><a href="/eportfolios/{ep_id}?view=preview">
+                {view_port}
+              </a></b>
+            </div>
+          </div>
+        </li>
+"##,
+            h_finish = t("eportfolios.wizard_box.headers.finish", "Let's Do It"),
+            view_port = t("eportfolios.wizard_box.links.portfolio", "View the Portfolio"),
         );
     }
-    let step_lbl = h(&crate::i18n::t(l, "step", "Step", &[]));
     s + &format!(
-        "</ul>
-</div>
-<div class=\"wizard_details\">
-  <div>
-    <h3 class=\"header\" style=\"display: none;\">{step_lbl}</h3>
-    <div style=\"text-align: center; font-size: 1.5em; margin-top: 5px;\">
-      <a class=\"link\">&nbsp;</a>
+        r##"    </ul>
+  </div>
+  <div class="wizard_details">
+    <div>
+      <h3 class="header" style="display: none;">{step}</h3>
+      <div style="text-align: center; font-size: 1.5em; margin-top: 5px;">
+        <a class="link">&nbsp;</a>
+      </div>
     </div>
   </div>
-</div>
-<div class=\"clear\"></div>\n"
+  <div class="clear"></div>
+"##,
+        step = t("step", "Step"),
     )
 }
 

@@ -6,7 +6,7 @@
 //! `courses`).
 
 use chrono::NaiveDateTime;
-use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
+use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Row};
 
 use crate::serializer_rows::Visibility;
 
@@ -712,26 +712,38 @@ pub async fn existing_course_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>,
         .await
 }
 
-/// `Model.where(id: ids).to_a` with no ORDER BY: Switchman queries each
-/// shard in first-seen order and each returns its rows in heap order.
+/// `Model.where(id: ids).to_a` with no ORDER BY. The order is whatever plan
+/// Postgres picks, so this sends Rails' exact statement (`"t".*`, the ids
+/// inlined in the caller's order, unprepared): the same SQL on the same
+/// table gets the same plan. Switchman queries each shard in first-seen
+/// order.
 pub async fn heap_ordered_ids(pool: &PgPool, table: &'static str, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
-    let sql = format!("SELECT id FROM {table} WHERE id = ANY($1)");
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let sql = |schema: &str, ids: &[i64]| {
+        let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+        format!("SELECT \"{table}\".* FROM {schema}\"{table}\" WHERE \"{table}\".\"id\" IN ({list})")
+    };
+    let ids_of = |rows: Vec<sqlx::postgres::PgRow>| -> Result<Vec<i64>, sqlx::Error> {
+        rows.iter().map(|r| r.try_get::<i64, _>("id")).collect()
+    };
     let login = crate::shards::default_shard_id(pool).await?;
+    if login == 0 {
+        let rows = sqlx::query(&sql("\"public\".", ids)).persistent(false).fetch_all(pool).await?;
+        return ids_of(rows);
+    }
     let mut out = Vec::new();
     for (shard, group) in crate::shards::group_by_shard(ids) {
-        if login == 0 {
-            out.extend(sqlx::query_scalar::<_, i64>(&sql).bind(&group).fetch_all(pool).await?);
-            continue;
-        }
         // the shard's own table, not the cross-shard view, keeps its heap order
         if shard == 0 || shard == login {
             let mut tx = crate::shards::read_on(pool, Some(login)).await?;
-            out.extend(sqlx::query_scalar::<_, i64>(&sql).bind(&group).fetch_all(&mut *tx).await?);
+            out.extend(ids_of(sqlx::query(&sql("", &group)).persistent(false).fetch_all(&mut *tx).await?)?);
             continue;
         }
         let locals: Vec<i64> = group.iter().map(|&id| canvas_core::id::GlobalId(id).local()).collect();
         let mut tx = crate::shards::read_on(pool, Some(shard)).await?;
-        let found: Vec<i64> = sqlx::query_scalar(&sql).bind(&locals).fetch_all(&mut *tx).await?;
+        let found = ids_of(sqlx::query(&sql("", &locals)).persistent(false).fetch_all(&mut *tx).await?)?;
         out.extend(found.into_iter().map(|id| crate::shards::global_id(shard, id)));
     }
     Ok(out)

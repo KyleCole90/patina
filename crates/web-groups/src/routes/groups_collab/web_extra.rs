@@ -543,19 +543,7 @@ async fn section_new_page(
             }),
         ).await;
     }
-    let raw = gdb::section_route_attributes(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
-    let attrs: Map<String, Value> = serde_json::from_str(&raw).map_err(crate::api::raised::db_err)?;
-    let fields = attrs.iter().map(|(k, v)| {
-        let value = match v {
-            Value::Null => "nil".to_string(),
-            Value::String(s) => crate::api::params::ruby_str_inspect(s),
-            _ => v.to_string(),
-        };
-        format!("{k}: {value}")
-    }).collect::<Vec<_>>().join(", ");
-    let message = format!(
-        r#"No route matches {{action: "show", controller: "sections", course_id: #<CourseSection {fields}>}}, missing required keys: [:id]"#
-    );
+    let message = page::error_pages::section_url_error(pool, id).await?;
     crate::after_write::note_context("CourseSection", id);
     let err = Fallback::raised("ActionController::UrlGenerationError", message.clone());
     if page::error_pages::is_xhr(&parts.headers) {
