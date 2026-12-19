@@ -535,7 +535,8 @@ async fn test_error(State(app): State<AppState>, req: Request) -> Response {
         let layout = error_pages::context_layout(&r, &shell, &headers, at).await?;
         let Some(code) = status else {
             // The explicit template (no exception) keeps cache_buster and crumbs.
-            if !r.html_format {
+            let format = r.params.get("format").filter(|f| !f.is_empty());
+        if !r.html_format || format.is_some_and(|f| f != "html") {
                 return error_pages::render_missing_template_at(&mut r, &headers, at).await;
             }
             let mut page = Page { js_env_from_view: true, ..Default::default() };
@@ -556,14 +557,58 @@ async fn test_error(State(app): State<AppState>, req: Request) -> Response {
     .await
 }
 
-/// InfoController explicitly renders a styleguide layout, but this checkout
-/// has no styleguide template. MissingTemplate is an expected exception.
+/// `render layout: "layouts/styleguide"` of `info/styleguide.html.erb`,
+/// which `rake css:styleguide` generates. Without it Rails raises
+/// MissingTemplate, an expected exception.
 async fn styleguide(State(app): State<AppState>, req: Request) -> Response {
+    let view = std::fs::read_to_string(canvas_root().join("app/views/info/styleguide.html.erb")).ok();
     let (parts, _) = req.into_parts();
+    let Some(view) = view else {
+        let headers = parts.headers.clone();
+        return page::serve_error_page(app, parts, axum::body::Bytes::new(), move |mut r| async move {
+            r.ctx.localized = true;
+            error_pages::render_missing_template_at(&mut r, &headers, Default::default()).await
+        })
+        .await;
+    };
     let headers = parts.headers.clone();
-    page::serve_error_page(app, parts, axum::body::Bytes::new(), move |mut r| async move {
-        r.ctx.localized = true;
-        error_pages::render_missing_template_at(&mut r, &headers, Default::default()).await
+    page::serve(app, Request::from_parts(parts, axum::body::Body::empty()), move |mut r| async move {
+        // the view is HTML only: other formats raise MissingTemplate
+        let format = r.params.get("format").filter(|f| !f.is_empty());
+        if !r.html_format || format.is_some_and(|f| f != "html") {
+            r.ctx.localized = true;
+            return error_pages::render_missing_template_at(&mut r, &headers, Default::default()).await;
+        }
+        let (css_bundles, content) = styleguide_view(&view).ok_or(Fallback::TEMPLATE_ERROR)?;
+        let shell = error_pages::load_shell(&r).await?;
+        // the action never calls js_env
+        let p = Page { styleguide: true, css_bundles, content, js_env_from_view: true, ..Default::default() };
+        page::render(&r, &shell, p).await
     })
     .await
+}
+
+/// The generated view's ERB: Erubi drops each `<% css_bundle :a, :b %>`
+/// line, which adds the bundles. The generator writes no other ERB, so any
+/// other tag is a template error.
+fn styleguide_view(view: &str) -> Option<(Vec<&'static str>, String)> {
+    let mut bundles = vec![];
+    let mut content = String::with_capacity(view.len());
+    for line in view.split_inclusive('\n') {
+        if let Some(args) = line.trim().strip_prefix("<% css_bundle ").and_then(|l| l.strip_suffix(" %>")) {
+            for arg in args.split(',') {
+                bundles.push(match arg.trim() {
+                    ":common" => "common",
+                    ":styleguide" => "styleguide",
+                    _ => return None,
+                });
+            }
+            continue;
+        }
+        if line.contains("<%") {
+            return None;
+        }
+        content.push_str(line);
+    }
+    Some((bundles, content))
 }

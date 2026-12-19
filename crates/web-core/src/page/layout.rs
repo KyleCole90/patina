@@ -44,6 +44,8 @@ fn templates() -> &'static Environment<'static> {
             .expect("mobile_embed template");
         e.add_template("bare.html", include_str!("templates/bare.html"))
             .expect("bare template");
+        e.add_template("styleguide.html", include_str!("templates/styleguide.html"))
+            .expect("styleguide template");
         e.add_template("static_notices.html", include_str!("templates/static_notices.html"))
             .expect("static notices template");
         e.add_template("nav_header.html", include_str!("templates/nav_header.html"))
@@ -396,7 +398,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     }
     // the bare layout is the borderless one inside `<body class="bare-layout">`
     let bare = page.bare;
-    page.borderless_lti |= bare;
+    // the styleguide layout has no navigation either, but shows the notices
+    let styleguide = page.styleguide;
+    page.borderless_lti |= bare || styleguide;
     // only the application layout sets badge counts
     let badge_write = page.context.as_mut().and_then(|c| c.course.as_mut()).and_then(|c| c.badge_write.take());
     let badge_write = badge_write.filter(|_| !page.borderless_lti && !page.mobile_embed && !page.in_rce_lti);
@@ -910,7 +914,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     };
     // `shared/_static_notices`: `show_bouncing_channel_message?`
     // (the bare and borderless layouts render no static notices)
-    let bouncing_notice = shell.prefs.truthy("show_bouncing_channel_message") && !page.borderless_lti;
+    let bouncing_notice = shell.prefs.truthy("show_bouncing_channel_message") && (!page.borderless_lti || styleguide);
     // `microfrontend_overrides`: the session's, while the Setting allows them
     let session_overrides = req.ctx.session.as_ref().map_or(&[][..], |s| &s.microfrontend_overrides[..]);
     let microfrontend_overrides: Vec<[&str; 2]> = if session_overrides.is_empty()
@@ -923,7 +927,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     } else {
         session_overrides.iter().map(|(a, u)| [a.as_str(), u.as_str()]).collect()
     };
-    let template_name = if bare {
+    let template_name = if styleguide {
+        "styleguide.html"
+    } else if bare {
         "bare.html"
     } else if page.in_rce_lti {
         "in_rce_lti.html"

@@ -268,6 +268,9 @@ pub struct Page {
     /// this tag replaces the bare layout's `<body>`, and the layout's
     /// `react-router-portals` div is left out.
     pub bare_body: Option<String>,
+    /// `layout: "layouts/styleguide"`: `_head`, `<body class="Sg-only">`,
+    /// the static and flash notices, the content in `#main`, `_foot`.
+    pub styleguide: bool,
 }
 
 /// Run a page handler and render any controller exception.

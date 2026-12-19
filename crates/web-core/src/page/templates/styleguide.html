@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html dir="{{ dir }}" lang="{{ locale }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="{{ theme_color }}">
+{%- if not allow_robot_indexing %}
+  <meta name="robots" content="noindex,nofollow" />
+{%- endif %}
+  <title>{{ title }}</title>
+
+{%- for f in font_preloads %}
+  <link rel="preload" href="{{ f }}" as="font" type="font/woff2" crossorigin="anonymous">
+{%- endfor %}
+  <link rel="stylesheet" href="{{ fonts_css }}" media="screen" />
+  <link rel="stylesheet" href="{{ brand_css }}" media="all" />
+{%- if head_js_env %}
+  <script type="text/javascript">
+    window.CANVAS_COOKIE_CONSENT_STATE = {{ pre_cookie_consent }};
+  </script>
+{%- endif %}
+  
+  {% for c in css_bundles %}<link rel="stylesheet" href="{{ c }}" media="screen" />{% endfor %}
+  <link rel="apple-touch-icon" href="{{ apple_touch_icon }}" />
+  <link rel="icon" type="image/x-icon" href="{{ favicon }}" />
+  {{ head_extra }}
+{%- if global_includes and account_css %}
+{%- for url in account_css %}
+  <link rel="stylesheet" href="{{ url }}" media="all" />
+{%- endfor %}
+{%- endif %}
+  <script>if (navigator.userAgent.match(/(MSIE|Trident\/)/)) location.replace('/ie-is-not-supported.html')</script>
+  <script>
+    INST = {{ inst }};
+    ENV = {{ env }};
+    BRANDABLE_CSS_HANDLEBARS_INDEX = {{ handlebars_index }}
+      REMOTES = {{ remotes }};
+  </script>
+  {% for s in head_scripts %}<script src="{{ s }}" defer="defer"></script>{% endfor %}
+  {% for s in entries %}<script src="{{ s }}" crossorigin="anonymous" defer="defer"></script>{% endfor %}
+{%- for p in preloads %}
+<link rel="preload" href="{{ p }}" as="script" type="text/javascript">
+{%- endfor %}
+{%- if bundles %}
+<script>
+//<![CDATA[
+{% for b in bundles %}({{ b.container }} || ({{ b.container }} = [])).push('{{ b.name }}');
+{% endfor %}//]]>
+</script>
+{%- endif %}
+  {{ prefetches }}
+{%- if include_recaptcha %}
+  <script src="https://www.google.com/recaptcha/api.js?render=explicit&hl={{ locale }}" async></script>
+{%- endif %}
+</head>
+
+<body class="Sg-only">
+  
+{% include "static_notices.html" %}
+
+
+
+  
+<div id="flash_message_holder"></div>
+<div id="flash_screenreader_holder"></div>
+
+
+  <div id="application">
+    <div id="main" class="Sg-only">
+    {{ content }}
+    </div>
+    
+{% if forwarding_frame %}
+  <iframe src="{{ forwarding_url }}" name="post_message_forwarding" title="post_message_forwarding" id="post_message_forwarding" sandbox="allow-scripts allow-same-origin" style="display:none;"></iframe>
+{%- endif %}
+{%- if head_js_env %}
+  <script>
+    Object.assign(
+      ENV,
+      {}
+    )
+  </script>
+{%- endif %}
+{%- for p in foot_preloads %}
+<link rel="preload" href="{{ p }}" as="script" type="text/javascript">
+{%- endfor %}
+{%- if foot_bundles %}
+<script>
+//<![CDATA[
+{% for b in foot_bundles %}(window.bundles || (window.bundles = [])).push('{{ b }}');
+{% endfor %}//]]>
+</script>
+{%- endif %}
+{%- if include_js %}
+{% for url in account_js %}<script src="{{ url }}" defer="defer"></script>{% endfor %}
+{%- endif %}
+
+
+
+
+
+
+
+  </div> <!-- #application -- this is important to keep since it kicks off some of our js examples -->
+</body>
+</html>
