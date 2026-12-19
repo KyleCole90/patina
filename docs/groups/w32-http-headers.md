@@ -152,3 +152,26 @@ drops `Shard.default`. The safe-domain file verifier now writes
   covers it.
 - `users#admin_merge` 401 page view (brief item 1) has no replay case.
   The halted/ran rule covers it, but no gate ran it.
+
+## Extra item: MissingTemplate 500 page (from W32 styleguide)
+
+`25c579326f0`. `/styleguide?format=json` and `/styleguide.json` had
+3 lines that differed from Rails:
+
+- The cookie consent script and `Object.assign(ENV, {})`: Rails'
+  `request.format` reads `?format=json` as well as the path suffix,
+  so its `js_env` stayed off. The error pages' `request_format` now
+  falls back to the query's `format` param.
+- The indented error div: `400_message` and `500_message` leave
+  `"\n\n"` before the div. Both copies of the content now start with
+  it (`error_message_content` and `rescue.rs`).
+
+Gates:
+
+- Byte-identical to Rails for teacher, ta, student and admin on both
+  URLs.
+- API replay: 1386 / 13 / 20. All 20 are the grade_change order flake
+  listed under "Left".
+- HTML harness: 87/87.
+- Gate 2 (rust mode, the same 7 spec files): 87/87.
+- Gate 4: a mutant without either fix brought back all 3 lines.
