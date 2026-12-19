@@ -342,3 +342,22 @@ pub(super) async fn context_info_xml(env: &Env<'_>, course_id: i64, course_name:
     x.close();
     Ok(x.finish())
 }
+
+/// `Course#conditional_release?`: the course setting, unless an account up
+/// the chain locks it (`inherited: true`, default false).
+pub(super) async fn conditional_release(pool: &sqlx::PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    let Some((account_id, raw)): Option<(i64, Option<String>)> =
+        sqlx::query_as("SELECT account_id, settings FROM courses WHERE id=$1")
+            .bind(course_id)
+            .fetch_optional(pool)
+            .await?
+    else {
+        return Ok(false);
+    };
+    let chain = account_chain(pool, account_id).await?;
+    let (acct, locked) = inherited(&chain, "conditional_release");
+    let entries = settings::yaml_hash_entries(raw.as_deref());
+    let own = settings::hash_get(&entries, "conditional_release").filter(|v| !matches!(v, R::Nil)).cloned();
+    let v = if locked { acct } else { own.or(acct) };
+    Ok(v.is_some_and(|v| !matches!(v, R::Nil | R::Bool(false))))
+}

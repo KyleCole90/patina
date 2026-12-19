@@ -1349,6 +1349,47 @@ fn xml_full(out: &mut String, indent: usize, name: &str, val: &str) {
     let _ = writeln!(out, "<{name}>{}</{name}>", super::bx::text(val));
 }
 
+/// `WikiResources#map_assignment_overrides`: the active Noop overrides as
+/// JSON, blank when there are none. Rails writes every overridden date
+/// under the one key "field", so the last overridden one wins.
+async fn page_assignment_overrides(pool: &PgPool, assignment_id: i64) -> Result<String, JobError> {
+    let rows = sqlx::query(
+        "SELECT set_type, set_id, title, due_at, due_at_overridden, unlock_at, unlock_at_overridden,
+                lock_at, lock_at_overridden
+         FROM assignment_overrides
+         WHERE assignment_id=$1 AND workflow_state='active' AND set_type='Noop' AND quiz_id IS NULL
+         ORDER BY id",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await?;
+    if rows.is_empty() {
+        return Ok(String::new());
+    }
+    let list: Vec<Value> = rows
+        .iter()
+        .map(|o| {
+            let mut m = serde_json::Map::new();
+            m.insert("set_type".into(), json!(o.get::<Option<String>, _>("set_type")));
+            m.insert("set_id".into(), json!(o.get::<Option<i64>, _>("set_id")));
+            m.insert("title".into(), json!(o.get::<Option<String>, _>("title")));
+            for f in ["due_at", "unlock_at", "lock_at"] {
+                if o.get::<Option<bool>, _>(format!("{f}_overridden").as_str()).unwrap_or(false) {
+                    let v = o.get::<Option<NaiveDateTime>, _>(f);
+                    m.insert("field".into(), json!(v.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())));
+                }
+            }
+            Value::Object(m)
+        })
+        .collect();
+    // ActiveSupport escapes these in JSON
+    Ok(Value::Array(list)
+        .to_string()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026"))
+}
+
 fn html_page(body: &str, title: &str, meta: &[(&str, String)]) -> String {
     let mut out = String::new();
     out.push_str("<html>\n<head>\n<meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"/>\n");
@@ -2722,6 +2763,18 @@ async fn export_course(
                 ("workflow_state", ws),
                 ("front_page", if is_front { "true".into() } else { String::new() }),
             ];
+            // `page.for_assignment?`: the page's assignment rides in its meta
+            if let Some(&idx) = p.get::<Option<i64>, _>("assignment_id").and_then(|aid| asgn_idx_by_id.get(&aid)) {
+                let a = &all_asgns[idx];
+                let aid: i64 = a.get("id");
+                if a.get::<Option<String>, _>("submission_types").is_some_and(|s| s.contains("wiki_page")) {
+                    meta.push(("assignment_identifier", link_ctx.assignment_mig_ids[&aid].clone()));
+                    if a.get::<Option<bool>, _>("only_visible_to_overrides").unwrap_or(false) {
+                        meta.push(("only_visible_to_overrides", "true".into()));
+                    }
+                    meta.push(("assignment_overrides", page_assignment_overrides(env.pool, aid).await?));
+                }
+            }
             if let Some(td) = p.get::<Option<NaiveDateTime>, _>("todo_date") {
                 meta.push(("todo_date", td.format("%Y-%m-%d %H:%M:%S UTC").to_string()));
             }
@@ -2962,9 +3015,15 @@ async fn export_course(
             let _ = &title;
             let mut topic_assignment = None;
             let mut topic_subs = None;
+            // `@course.discussion_checkpoints_enabled?` asks the course's account
+            // (the flag applies to accounts, so a course target is always off)
+            let course_account_id: i64 = sqlx::query_scalar("SELECT account_id FROM courses WHERE id=$1")
+                .bind(course_id)
+                .fetch_one(env.pool)
+                .await?;
             let checkpoints = super::blueprint::feature_enabled(
                 env,
-                canvas_db::feature_flags::ContextRef::Course(course_id),
+                canvas_db::feature_flags::ContextRef::Account(course_account_id),
                 root_account_id,
                 "discussion_checkpoints",
             )

@@ -1699,6 +1699,15 @@ async fn run_import_content_inner(
 
     let context_type = cm.context_type.as_deref().unwrap_or("Course");
     let mut state = ImportState::new(cm, settings, now);
+    state.wiki_page_no_group = super::blueprint::site_admin_feature_enabled(
+        env,
+        state.root_account_id,
+        "wiki_page_mastery_path_no_assignment_group",
+    )
+    .await?;
+    state.conditional_release = context_type == "Course"
+        && (data.get("course").and_then(|c| c.get("conditional_release")).and_then(V::as_bool) == Some(true)
+            || super::cc_course::conditional_release(env.pool, cm.context_id).await?);
     for (class, id) in copied.imported {
         state.record_imported(class, id);
     }
@@ -2041,6 +2050,11 @@ struct ImportState {
     #[allow(dead_code)]
     for_master_course: bool,
     master_ctx: Option<super::blueprint::MasterImportContext>,
+    /// `wiki_page_mastery_path_no_assignment_group` (site admin)
+    wiki_page_no_group: bool,
+    /// `context.conditional_release?`, after the importer copies the
+    /// package's `course.conditional_release` onto the course
+    conditional_release: bool,
     copy_options: V,
     explicit_copy_options: Option<V>,
     date_shift: Option<DateShiftOptions>,
@@ -2159,6 +2173,8 @@ impl ImportState {
             canvas_import,
             for_master_course: cm.child_subscription_id.is_some(),
             master_ctx: None,
+            wiki_page_no_group: false,
+            conditional_release: false,
             copy_options,
             explicit_copy_options,
             date_shift,
@@ -5735,6 +5751,25 @@ async fn import_wiki_pages(
         let unlock_at = state.shift(parse_ts(w.get("unlock_at").and_then(V::as_str)));
         let front_page = w.get("front_page").and_then(V::as_bool).unwrap_or(false);
 
+        // A Mastery Paths page brings its assignment along
+        // (`item.assignment = AssignmentImporter.import_from_migration(...)`).
+        let mut page_assignment = None;
+        if let Some(a) = w.get("assignment").filter(|a| a.as_object().is_some_and(|m| !m.is_empty())) {
+            if let (true, Some(a_mig)) = (state.conditional_release, a.get("migration_id").and_then(V::as_str)) {
+                let mut a = a.clone();
+                if a.get("title").is_none_or(V::is_null) {
+                    a["title"] = json!(title);
+                }
+                // `description = ""` before the converted parts are appended
+                if a.get("description").is_none_or(V::is_null) {
+                    a["description"] = json!("");
+                }
+                state.select_object("assignments", a_mig);
+                import_assignments(pool, state, &json!({ "assignments": [a] })).await?;
+                page_assignment = state.assignments.get(a_mig).copied();
+            }
+        }
+
         let existing: Option<(i64, String)> = sqlx::query_as(
             "SELECT id, url FROM wiki_pages
              WHERE wiki_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
@@ -5893,6 +5928,17 @@ async fn import_wiki_pages(
             (page.id, candidate)
         };
 
+        if let Some(aid) = page_assignment {
+            // `Submittable#default_submission_values`: old_assignment_id follows
+            sqlx::query(
+                "UPDATE wiki_pages SET assignment_id=$2, old_assignment_id=$2
+                 WHERE id=$1 AND (assignment_id IS DISTINCT FROM $2 OR old_assignment_id IS DISTINCT FROM $2)",
+            )
+            .bind(page_id)
+            .bind(aid)
+            .execute(pool)
+            .await?;
+        }
         if front_page {
             sqlx::query(
                 "UPDATE wikis SET front_page_url=$2, has_no_front_page=false, updated_at=$3 WHERE id=$1",
@@ -5985,21 +6031,25 @@ async fn import_assignments(
                 .await?;
             }
         }
-        let ag_id = ag_id_opt.unwrap_or(default_ag_id);
-        let gs_id = a
-            .get("grading_standard_migration_id")
-            .and_then(V::as_str)
-            .and_then(|m| state.grading_standards.get(m).copied());
         let sub_types = a
             .get("submission_types")
             .or_else(|| a.get("submission_format"))
             .and_then(V::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("none");
-        let grading_type = a
-            .get("grading_type")
+        // `skip_assignment_group_for_wiki_page?`
+        let ag_id = (!(sub_types == "wiki_page" && state.wiki_page_no_group && state.conditional_release))
+            .then(|| ag_id_opt.unwrap_or(default_ag_id));
+        let gs_id = a
+            .get("grading_standard_migration_id")
             .and_then(V::as_str)
-            .unwrap_or("points");
+            .and_then(|m| state.grading_standards.get(m).copied());
+        // `self.grading_type = "not_graded" if submission_types == "wiki_page"`
+        let grading_type = if sub_types == "wiki_page" {
+            "not_graded"
+        } else {
+            a.get("grading_type").and_then(V::as_str).unwrap_or("points")
+        };
         let wf = match a.get("workflow_state").and_then(V::as_str) {
             Some("active") | None => "published",
             Some(s) => s,
@@ -6060,7 +6110,7 @@ async fn import_assignments(
                 let mut changed = Vec::new();
                 if c_title.as_deref() != Some(final_title.as_str()) { changed.push("title"); }
                 if c_desc.as_deref().unwrap_or("") != final_desc.as_deref().unwrap_or("") { changed.push("description"); }
-                if c_ag != Some(u_ag_id) { changed.push("assignment_group_id"); }
+                if c_ag != u_ag_id { changed.push("assignment_group_id"); }
                 if c_pts != u_pts { changed.push("points_possible"); }
                 if c_gt.as_deref() != Some(u_gt.as_str()) { changed.push("grading_type"); }
                 if c_st.as_deref() != Some(u_sub_types.as_str()) { changed.push("submission_types"); }
@@ -6084,7 +6134,7 @@ async fn import_assignments(
                     .await?;
                 if prot.contains("title") { final_title = c_title.unwrap_or_default(); }
                 if prot.contains("description") { final_desc = c_desc; }
-                if prot.contains("assignment_group_id") { u_ag_id = c_ag.unwrap_or(u_ag_id); }
+                if prot.contains("assignment_group_id") { u_ag_id = c_ag.or(u_ag_id); }
                 if prot.contains("points_possible") { u_pts = c_pts; }
                 if prot.contains("grading_type") { u_gt = c_gt.unwrap_or(u_gt); }
                 if prot.contains("submission_types") { u_sub_types = c_st.unwrap_or(u_sub_types); }

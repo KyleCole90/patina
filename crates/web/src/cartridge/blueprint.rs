@@ -181,7 +181,7 @@ pub(super) async fn feature_enabled(
     }
 }
 
-async fn site_admin_feature_enabled(
+pub(super) async fn site_admin_feature_enabled(
     env: &Env<'_>,
     root_account_id: i64,
     feature: &str,
