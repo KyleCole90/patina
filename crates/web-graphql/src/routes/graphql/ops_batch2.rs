@@ -405,6 +405,26 @@ const DOC_GET_COURSE_USER_APOLLO: &str = r#"
   }
 "#;
 
+/// Not a UI document: `course(id:)` users and each user's enrollments in
+/// any course (`UserType#enrollments` without `courseId`). Ad hoc documents
+/// over these fields project onto it.
+const DOC_COURSE_USERS_ENROLLMENTS: &str = r#"
+  query CourseUsersEnrollmentsQuery($courseId: ID!) {
+    course(id: $courseId) {
+      usersConnection {
+        nodes {
+          _id
+          id
+          name
+          enrollments {
+            _id
+          }
+        }
+      }
+    }
+  }
+"#;
+
 struct Batch2Hashes {
     get_course_plain: String,
     get_course_apollo: String,
@@ -414,6 +434,7 @@ struct Batch2Hashes {
     get_discussion_entry_count_apollo: String,
     get_course_user_plain: String,
     get_course_user_apollo: String,
+    course_users_enrollments: String,
 }
 
 /// Registers this module's documents with `doc::doc_hash`.
@@ -432,6 +453,7 @@ fn hashes() -> &'static Batch2Hashes {
         get_discussion_entry_count_apollo: doc_hash(DOC_GET_DISCUSSION_ENTRY_COUNT_APOLLO),
         get_course_user_plain: doc_hash(DOC_GET_COURSE_USER_PLAIN),
         get_course_user_apollo: doc_hash(DOC_GET_COURSE_USER_APOLLO),
+        course_users_enrollments: doc_hash(DOC_COURSE_USERS_ENROLLMENTS),
     })
 }
 
@@ -469,6 +491,9 @@ pub(super) fn lookup(req: super::Operation) -> Option<super::Resolver> {
     }
     if req.doc_hash == h.get_course_user_apollo && (op.is_empty() || op == "GetCourseUserQuery") {
         return Some(resolver!(get_course_user, true));
+    }
+    if req.doc_hash == h.course_users_enrollments && (op.is_empty() || op == "CourseUsersEnrollmentsQuery") {
+        return Some(resolver!(course_users_enrollments));
     }
     None
 }
@@ -1527,12 +1552,41 @@ async fn get_course_user(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(course_id) = parse_legacy_id(&raw_id) else {
         return null_field(req, "legacyNode");
     };
+    course_users(req, course_id, CourseRoot::LegacyNode { with_typename }).await
+}
+
+/// `CourseUsersEnrollmentsQuery`.
+async fn course_users_enrollments(req: &GqlRequest) -> Outcome {
+    let Some(raw_id) = var_id(&req.variables, "courseId") else {
+        return super::variables::required_variable(req, "courseId");
+    };
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
+        Ok(id) => id,
+        Err(answer) => return answer,
+    };
+    course_users(req, course_id, CourseRoot::Course).await
+}
+
+/// The course root a users document reads through.
+#[derive(Clone, Copy)]
+enum CourseRoot {
+    /// `legacyNode(_id:, type: Course)` selecting `_id id name usersConnection`.
+    LegacyNode { with_typename: bool },
+    /// `course(id:)` selecting `usersConnection`, each user's `enrollments`.
+    Course,
+}
+
+async fn course_users(req: &GqlRequest, course_id: i64, root: CourseRoot) -> Outcome {
+    let (key, with_typename) = match root {
+        CourseRoot::LegacyNode { with_typename } => ("legacyNode", with_typename),
+        CourseRoot::Course => ("course", false),
+    };
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
         .await
         .map_err(super::raised::db_err)?
     else {
-        return null_field(req, "legacyNode");
+        return null_field(req, key);
     };
     let scope = GroupScope {
         users: vec![UserId(req.user_id)],
@@ -1572,7 +1626,7 @@ async fn get_course_user(req: &GqlRequest, with_typename: bool) -> Outcome {
         .await
         .map_err(super::raised::db_err)?;
     if !can_read {
-        return null_field(req, "legacyNode");
+        return null_field(req, key);
     }
 
     let users_conn = if can_read_roster {
@@ -1590,6 +1644,13 @@ async fn get_course_user(req: &GqlRequest, with_typename: bool) -> Outcome {
             }
         }
         let page = paginate_connection(&rows, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
+        let mut enrollments = match root {
+            CourseRoot::Course if req.selects_field("enrollments") => {
+                let ids: Vec<i64> = page.edges.iter().map(|(_, u)| u.id).collect();
+                visible_enrollments(req, &ids).await?
+            }
+            _ => HashMap::new(),
+        };
         let nodes: Vec<Value> = page
             .edges
             .into_iter()
@@ -1603,6 +1664,10 @@ async fn get_course_user(req: &GqlRequest, with_typename: bool) -> Outcome {
                 );
                 if with_typename {
                     m.insert("__typename".into(), Value::String("User".into()));
+                }
+                if matches!(root, CourseRoot::Course) {
+                    let ids = enrollments.remove(&u.id).unwrap_or_default();
+                    m.insert("enrollments".into(), ids.into_iter().map(|id| json!({"_id": id.to_string()})).collect());
                 }
                 Value::Object(m)
             })
@@ -1618,18 +1683,64 @@ async fn get_course_user(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
 
     let mut node = Map::new();
-    node.insert("_id".into(), Value::String(course.id.to_string()));
-    node.insert("id".into(), Value::String(encode_relay_id("Course", course.id)));
-    node.insert(
-        "name".into(),
-        course.name.map(Value::String).unwrap_or(Value::Null),
-    );
+    if matches!(root, CourseRoot::LegacyNode { .. }) {
+        node.insert("_id".into(), Value::String(course.id.to_string()));
+        node.insert("id".into(), Value::String(encode_relay_id("Course", course.id)));
+        node.insert(
+            "name".into(),
+            course.name.map(Value::String).unwrap_or(Value::Null),
+        );
+    }
     node.insert("usersConnection".into(), users_conn);
     if with_typename {
         node.insert("__typename".into(), Value::String("Course".into()));
     }
 
     let mut data = Map::new();
-    data.insert("legacyNode".into(), Value::Object(node));
+    data.insert(key.into(), Value::Object(node));
     Ok(req.call.json(data_response(data)))
+}
+
+/// `UserType#enrollments` with no arguments, per user: every enrollment
+/// the loader finds that is the viewer's own or that the viewer can read.
+async fn visible_enrollments(req: &GqlRequest, user_ids: &[i64]) -> Result<HashMap<i64, Vec<i64>>, crate::api::Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let rows = canvas_db::graphql_people::user_enrollments_any_course(pool, user_ids)
+        .await
+        .map_err(super::raised::db_err)?;
+    let viewer = req.viewer_id().map(UserId);
+    let mut courses: Vec<CourseId> = rows.iter().map(|r| CourseId(r.2)).collect();
+    courses.sort_by_key(|c| c.0);
+    courses.dedup();
+    let mut users: Vec<UserId> = user_ids.iter().copied().map(UserId).collect();
+    users.extend(viewer);
+    let scope = GroupScope {
+        users,
+        courses,
+        enrollments: rows.iter().map(|r| r.1).collect(),
+        ..Default::default()
+    };
+    let facts = load_groups(pool, &scope).await.map_err(super::raised::db_err)?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    let readable: Vec<bool> = flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            rows.iter()
+                .map(|(user, id, _)| {
+                    viewer == Some(UserId(*user))
+                        || facts.group_facts.enrollments.get(id).is_some_and(|e| p.grants(e, viewer, "read"))
+                })
+                .collect()
+        })
+        .await
+        .map_err(super::raised::db_err)?;
+    let mut out: HashMap<i64, Vec<i64>> = HashMap::new();
+    for ((user, id, _), ok) in rows.iter().zip(readable) {
+        if ok {
+            out.entry(*user).or_default().push(*id);
+        }
+    }
+    Ok(out)
 }

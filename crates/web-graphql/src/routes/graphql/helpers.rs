@@ -226,7 +226,7 @@ pub(super) async fn membership_visible(req: &super::GqlRequest, kind: &str, id: 
     let mut perm = crate::routes::accounts::Perm::load(&req.call, &scope).await?;
     perm.ask(|p| {
         let groups = &p.facts.group_facts;
-        let user = Some(viewer);
+        let user = req.viewer_id().map(UserId);
         match kind {
             "Account" => p.facts.accounts.get(&AccountId(id)).map(|a| p.grants(a, user, "read")),
             "Group" => groups.groups.get(&id).map(|g| p.grants(g, user, "read")),

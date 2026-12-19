@@ -36,6 +36,43 @@ struct Root<'a> {
     field: &'a Sel,
     kind: String,
     id: String,
+    /// Every child resolves here. Only an anonymous root is planned
+    /// without that: it answers null without reading a field unless the
+    /// object is visible ([`unported`]).
+    complete: bool,
+}
+
+/// What an anonymous viewer can be shown at a root is audited per loader
+/// (`GraphQLNodeLoader` with no `current_user`). Other loaders still go to
+/// the 500 for unported fields.
+const ANONYMOUS_KINDS: &[&str] = &[
+    "Course", "CourseBySis", "Account", "AccountBySis", "User", "Assignment", "AssignmentGroup",
+    "AssignmentGroupBySis", "Term", "TermBySis", "Section", "Group", "InternalSetting",
+    "InternalSettingByName",
+];
+
+/// Scalars a root resolves without reading the viewer.
+fn anonymous_supported(kind: &str, field: &Sel) -> bool {
+    !field.sub
+        && field.args.is_empty()
+        && match field.name.as_str() {
+            "id" | "_id" | "__typename" => true,
+            "name" => matches!(kind, "Account" | "User" | "Course" | "InternalSetting"),
+            "value" | "secret" | "createdAt" | "updatedAt" => kind == "InternalSetting",
+            "shortName" | "pronouns" => kind == "User",
+            "state" | "courseCode" | "assetString" => kind == "Course",
+            "workflowState" => kind == "Account",
+            _ => false,
+        }
+}
+
+/// A visible anonymous root selecting a field this executor doesn't resolve.
+fn unported(field: &Sel) -> Fallback {
+    // write-safety: only visibility reads ran
+    Fallback::raised(
+        "NotImplementedError",
+        format!("GraphQL document outside the ported fields: anonymous {}", field.name),
+    )
 }
 
 fn argument(req: &GqlRequest, op: &Op, value: &GValue) -> Option<Value> {
@@ -70,9 +107,12 @@ fn supported(kind: &str, field: &Sel) -> bool {
     }
 }
 
-fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<Root<'a>> {
+fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel, anonymous: bool) -> Option<Root<'a>> {
+    if anonymous && field.name == "auditLogs" {
+        return None;
+    }
     if field.name == "auditLogs" && audit::supported(field) {
-        return Some(Root { field, kind: "AuditLogs".into(), id: String::new() });
+        return Some(Root { field, kind: "AuditLogs".into(), id: String::new(), complete: true });
     }
     if field.name == "internalSettings"
         && field.args.is_empty()
@@ -86,6 +126,7 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<
             field,
             kind: "InternalSetting".into(),
             id: String::new(),
+            complete: true,
         });
     }
     if field.name == "internalSetting"
@@ -136,6 +177,7 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<
             field,
             kind: loader.into(),
             id,
+            complete: true,
         });
     }
     if field.name == "myInboxSettings"
@@ -165,6 +207,7 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<
             field,
             kind: "InboxSettings".into(),
             id: String::new(),
+            complete: true,
         });
     }
     // `QueryType#course` and its siblings raise unless exactly one of
@@ -174,7 +217,7 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<
         && field.args.iter().all(|(k, _)| k == "id" || k == "sisId")
         && field.args.iter().filter(|(_, v)| !null_argument(op, vars, v)).count() != 1
     {
-        return Some(Root { field, kind: String::new(), id: String::new() });
+        return Some(Root { field, kind: String::new(), id: String::new(), complete: true });
     }
     let (kind, arg) = match (field.name.as_str(), field.args.as_slice()) {
         (name, [(k, v)]) if k == "id" || k == "sisId" => {
@@ -248,17 +291,26 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<
     if !field.sub || !helpers::NODE_LOADER_TYPES.contains(&loader.as_str()) {
         return None;
     }
+    if anonymous && !ANONYMOUS_KINDS.contains(&loader.as_str()) {
+        return None;
+    }
     let kind = match loader.as_str() {
         "SubAssignment" => "Assignment",
         "InternalSettingByName" => "InternalSetting",
         _ => loader.strip_suffix("BySis").unwrap_or(&loader),
     };
     let mut keys = HashMap::new();
+    let mut complete = true;
     for f in &field.children {
         if !applies(f, kind) {
             continue;
         }
-        if !supported(kind, f) || keys.insert(&f.key, &f.name).is_some_and(|n| n != &f.name) {
+        if keys.insert(&f.key, &f.name).is_some_and(|n| n != &f.name) {
+            return None;
+        }
+        if anonymous {
+            complete &= anonymous_supported(kind, f);
+        } else if !supported(kind, f) {
             return None;
         }
     }
@@ -266,6 +318,7 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<
         field,
         kind: loader,
         id,
+        complete,
     })
 }
 
@@ -295,7 +348,7 @@ async fn resolve(
     root: Root<'_>,
     errors: &mut Vec<Value>,
 ) -> Result<Value, Fallback> {
-    let Root { field, kind, id } = root;
+    let Root { field, kind, id, complete } = root;
     if kind == "AuditLogs" {
         return audit::resolve(req, op, field, errors).await;
     }
@@ -309,6 +362,10 @@ async fn resolve(
         return Ok(Value::Null);
     }
     if kind == "InboxSettings" {
+        // `my_inbox_settings`: `... if context[:current_user]`
+        if !req.authenticated {
+            return Ok(Value::Null);
+        }
         let zone = crate::time_parse::request_zone(&req.call.ctx).await?;
         let Some(row) =
             super::super::node_context::preferences(req, &req.user_id.to_string()).await?
@@ -354,11 +411,17 @@ async fn resolve(
             if row.is_null() {
                 return Ok(Value::Null);
             }
+            if !complete {
+                return Err(unported(field));
+            }
             row
         }
         "User" => {
             if !ops_reads::legacy_user_visible(req, id).await? {
                 return Ok(Value::Null);
+            }
+            if !complete {
+                return Err(unported(field));
             }
             let Some(user) = canvas_db::users::profile(pool, id).await.map_err(db_err)? else {
                 return Ok(Value::Null);
@@ -368,6 +431,9 @@ async fn resolve(
         "Account" => {
             if !helpers::membership_visible(req, kind, id).await? {
                 return Ok(Value::Null);
+            }
+            if !complete {
+                return Err(unported(field));
             }
             let Some(row) = canvas_db::accounts_rows::find_account(pool, id)
                 .await
@@ -383,6 +449,9 @@ async fn resolve(
                 .0
             {
                 return Ok(Value::Null);
+            }
+            if !complete {
+                return Err(unported(field));
             }
             let Some(row) = canvas_db::graphql_rows::find_course(pool, id)
                 .await
@@ -411,6 +480,9 @@ async fn resolve(
             let node = helpers::other_node(req, kind, id, false).await?;
             if node.is_null() {
                 return Ok(Value::Null);
+            }
+            if !complete {
+                return Err(unported(field));
             }
             if kind == "LearningOutcomeGroup" {
                 return outcome_groups::resolve(req, op, id, field, errors).await;
@@ -466,7 +538,21 @@ async fn resolve(
 enum Read<'a> {
     Direct(Root<'a>),
     Meta(&'a str),
+    /// A root that answers the same for every anonymous viewer.
+    Fixed(&'a str, Value),
     Project(super::super::Projection),
+}
+
+/// `QueryType` roots that return before reading anything when there is
+/// no `current_user`.
+fn anonymous_fixed(field: &Sel) -> Option<Value> {
+    match field.name.as_str() {
+        // `current_user&.cached_currentish_enrollments`
+        "allCourses" => Some(Value::Null),
+        // `return [] unless context[:current_user]`
+        "accountNotifications" | "enrollmentInvitations" => Some(json!([])),
+        _ => None,
+    }
 }
 
 fn project_root(
@@ -522,6 +608,10 @@ pub(in super::super) async fn execute(
     if op.aliases > limits.aliases || op.directives > limits.directives || op.root.is_empty() {
         return None;
     }
+    let anonymous = !req.authenticated;
+    if anonymous && op.mutation {
+        return None;
+    }
     if op.mutation {
         if let Some(result) = settings::execute(req, &op).await {
             return Some(result);
@@ -540,7 +630,9 @@ pub(in super::super) async fn execute(
         roots.push(if field.name.starts_with("__") {
             meta_fields.push(field.clone());
             Read::Meta(&field.key)
-        } else if let Some(root) = prepare(&op, &req.variables, field) {
+        } else if let Some(value) = anonymous.then(|| anonymous_fixed(field)).flatten() {
+            Read::Fixed(&field.key, value)
+        } else if let Some(root) = prepare(&op, &req.variables, field, anonymous) {
             Read::Direct(root)
         } else if op.root.len() > 1 {
             let plan = project_root(
@@ -558,7 +650,7 @@ pub(in super::super) async fn execute(
     // An argument error root answers whatever it selects, so the document
     // must pass static validation first (graphql-ruby validates before
     // any resolver runs).
-    if roots.iter().any(|r| matches!(r, Read::Direct(root) if root.kind.is_empty()))
+    if (anonymous || roots.iter().any(|r| matches!(r, Read::Direct(root) if root.kind.is_empty())))
         && super::super::validate::errors(&req.raw_query, None, Some(&req.variables), super::super::validate::Tuning::DEFAULT)
             .is_some()
     {
@@ -582,6 +674,9 @@ pub(in super::super) async fn execute(
                     }
                     Read::Meta(key) => {
                         data.insert(key.to_owned(), metadata[key].clone());
+                    }
+                    Read::Fixed(key, value) => {
+                        data.insert(key.to_owned(), value);
                     }
                     Read::Project(plan) => {
                         let answer = match super::super::projected_answer(req, plan).await? {

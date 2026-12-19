@@ -247,6 +247,15 @@ impl GqlRequest {
     }
 }
 
+const PERSISTED: &[&str] = &[
+    "GetCourseStudentQuery",
+    "GetModulesStudentQuery",
+    "GetModulesQuery",
+    "GetModuleItemsQuery",
+    "GetModuleItemsStudentQuery",
+    "GetModuleItemTitlesQuery",
+];
+
 /// Static persisted queries from `ui/shared/graphql/persistedQueries/manifest.json`.
 /// All entries have `anonymous_access_allowed: true`.
 fn persisted_query(op_name: &str) -> Option<&'static str> {
@@ -613,12 +622,15 @@ async fn rewrite_cursors(out: Outcome, doc: &str, vars: &Map<String, Value>) -> 
 /// Only a dispatcher miss can select another resolver. In particular a
 /// resolver error, even one raised after writes, cannot trigger a retry.
 async fn run_projection(mut gql: GqlRequest) -> Outcome {
+    // An anonymous ad hoc query runs with no user: only the persisted
+    // documents' resolvers answer for that viewer.
     let candidates = if gql.authenticated {
         doc::known_docs()
     } else {
-        persisted_query(&gql.op_name)
+        PERSISTED
+            .iter()
+            .filter_map(|op| persisted_query(op))
             .map(|text| (doc::request_hash(text), text.to_owned()))
-            .into_iter()
             .collect()
     };
     let overridden = canvas_db::graphql_tuning::graphql_tuning_overridden(gql.call.ctx.app.db.default_pool())
@@ -638,7 +650,7 @@ async fn run_projection(mut gql: GqlRequest) -> Outcome {
     }
     let Some(plan) = exec::plan(&gql.raw_query, &gql.op_name, &gql.variables, &candidates, limits)
         .and_then(|plan| Projection::new(plan, gql.authenticated)) else {
-        if gql.authenticated && let Some(limits) = limits
+        if let Some(limits) = limits
             && let Some(outcome) = exec::roots::execute(&mut gql, limits, &candidates).await
         {
             return outcome;

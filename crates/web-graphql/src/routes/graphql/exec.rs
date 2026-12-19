@@ -436,6 +436,8 @@ fn flatten_op(doc: &ExecutableDocument, op_name: Option<&str>, vars: &Map<String
 enum Src {
     Key(String),
     Const(String),
+    /// The object itself: an edge's `node`, read from `nodes`.
+    Whole,
 }
 
 enum Test {
@@ -443,6 +445,9 @@ enum Test {
     Typename(String, HashSet<String>),
     /// `obj` has `key`, which only a fragment on the condition selects.
     Has(String),
+    /// `obj[key]` is this type name: `key` is an aliased `__typename`
+    /// that only fragments on object types select (`type: __typename`).
+    Is(String, String),
 }
 
 impl Test {
@@ -450,6 +455,7 @@ impl Test {
         match self {
             Test::Typename(k, set) => Test::Typename(k.clone(), set.clone()),
             Test::Has(k) => Test::Has(k.clone()),
+            Test::Is(k, t) => Test::Is(k.clone(), t.clone()),
         }
     }
 }
@@ -459,8 +465,10 @@ struct Group {
     pos: Pos,
     nullable: Vec<bool>,
     /// One per set of fragments the key sits in: the first whose tests hold
-    /// gives the value; none holding leaves the key out.
-    alts: Vec<(Vec<Test>, Src)>,
+    /// gives the value; none holding leaves the key out. The `usize` is
+    /// the first incoming selection of the key in those fragments: an
+    /// object's keys follow the fields that apply to it, in document order.
+    alts: Vec<(Vec<Test>, Src, usize)>,
     children: Option<Vec<Group>>,
     /// A connection the incoming document pages with its own `first`.
     page: Option<Page>,
@@ -539,20 +547,51 @@ fn compile(
     }
     let typename_key =
         known.iter().find(|k| k.name == "__typename" && k.conds.is_empty()).map(|k| k.key.clone());
+    // `type: __typename` in each fragment: the object types it names
+    let alias_typename = known
+        .iter()
+        .find(|k| {
+            k.name == "__typename"
+                && known.iter().filter(|o| o.key == k.key).all(|o| o.name == "__typename" && o.conds.len() == 1)
+        })
+        .map(|k| k.key.clone());
+    let alias_names = |c: &str| {
+        alias_typename.as_ref().filter(|a| {
+            schema().get(c).is_some_and(|t| t.object)
+                && known.iter().any(|o| &o.key == *a && o.conds.len() == 1 && o.conds[0] == c)
+        })
+    };
     let mut out = Vec::new();
     for key in order {
         let g = &groups[key];
         let first = g[0];
-        // Same key twice must be the same field. A field with a selection set
-        // must also sit in the same fragments each time.
+        // Same key twice must be the same field, unless each sits in a
+        // fragment on its own object type (`title` and `title: displayName`),
+        // where at most one applies. A field with a selection set must sit
+        // in one set of fragments, or select the same fields in each.
         let mut cond_sets: Vec<&Vec<String>> = Vec::new();
         for s in g {
             if !cond_sets.contains(&&s.conds) {
                 cond_sets.push(&s.conds);
             }
         }
-        if g.iter().any(|s| s.name != first.name || s.args != first.args || s.sub != first.sub)
-            || (first.sub && cond_sets.len() > 1)
+        let differs = |a: &Sel, b: &Sel| a.name != b.name || a.args != b.args || a.sub != b.sub;
+        let exclusive = || {
+            let mut objects = Vec::new();
+            cond_sets.iter().all(|conds| {
+                let mut own = conds.iter().filter(|c| schema().get(*c).is_some_and(|t| t.object));
+                match (own.next(), own.next()) {
+                    (Some(o), None) if !objects.contains(&o) => {
+                        objects.push(o);
+                        true
+                    }
+                    _ => false,
+                }
+            })
+        };
+        if g.iter().any(|s| g.iter().any(|t| s.conds == t.conds && differs(s, t)))
+            || (g.iter().any(|s| differs(s, first)) && (first.sub || !exclusive()))
+            || (first.sub && cond_sets.len() > 1 && !g.iter().all(|s| same_selection(&s.children, &first.children)))
         {
             return no(|| format!("response key {key} selects different fields"));
         }
@@ -560,6 +599,8 @@ fn compile(
         let mut children = None;
         let mut page = None;
         for conds in cond_sets {
+            let first = *g.iter().find(|s| &s.conds == conds)?;
+            let ord = inc.iter().position(|s| s.key == key && &s.conds == conds)?;
             let mut tests = Vec::new();
             for c in conds {
                 if let Some(tk) = &typename_key {
@@ -571,7 +612,13 @@ fn compile(
                         && &w.conds[0] == c
                         && known.iter().filter(|o| o.key == w.key).all(|o| o.conds == w.conds)
                 });
-                let Some(w) = w else { return no(|| format!("can't tell `... on {c}` apart at {key}")) };
+                let Some(w) = w else {
+                    if let Some(a) = alias_names(c) {
+                        tests.push(Test::Is(a.clone(), c.clone()));
+                        continue;
+                    }
+                    return no(|| format!("can't tell `... on {c}` apart at {key}"));
+                };
                 tests.push(Test::Has(w.key.clone()));
             }
             let scope = &g.iter().find(|s| &s.conds == conds)?.scope;
@@ -599,7 +646,18 @@ fn compile(
                             seen.push(x);
                             let mut t: Vec<Test> = tests.iter().map(Test::copy).collect();
                             t.push(Test::Has(w.key.clone()));
-                            alts.push((t, Src::Const(x.clone())));
+                            alts.push((t, Src::Const(x.clone()), ord));
+                        }
+                        for x in &possible.iter().collect::<Vec<_>>() {
+                            if seen.contains(x) {
+                                continue;
+                            }
+                            if let Some(a) = alias_names(x) {
+                                seen.push(*x);
+                                let mut t: Vec<Test> = tests.iter().map(Test::copy).collect();
+                                t.push(Test::Is(a.clone(), (*x).clone()));
+                                alts.push((t, Src::Const((*x).clone()), ord));
+                            }
                         }
                         if seen.is_empty() {
                             return no(|| format!("__typename of abstract {scope}"));
@@ -639,6 +697,11 @@ fn compile(
                     }
                 }
                 let Some(k) = k else {
+                    if let Some((nodes, wrapped)) = edges_from_nodes(g, known, conds, locs, paging) {
+                        children = Some(wrapped);
+                        alts.push((tests, Src::Key(nodes), ord));
+                        continue;
+                    }
                     return no(|| format!("known document has no {}{:?} at {key}", first.name, first.args));
                 };
                 for s in g.iter().filter(|s| &s.conds == conds) {
@@ -652,13 +715,73 @@ fn compile(
                 }
                 Src::Key(k.key.clone())
             };
-            alts.push((tests, src));
+            alts.push((tests, src, ord));
         }
         let nullable = schema().get(&first.scope)?.nullable.get(&first.name)
             .cloned().unwrap_or_else(|| vec![first.name == "__type"]);
         out.push(Group { key: key.to_string(), pos:first.pos, nullable, alts, children, page });
     }
     Some(out)
+}
+
+/// The same fields, arguments and fragments, in the same order.
+fn same_selection(a: &[Sel], b: &[Sel]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.key == y.key
+                && x.name == y.name
+                && x.args == y.args
+                && x.conds == y.conds
+                && x.sub == y.sub
+                && same_selection(&x.children, &y.children)
+        })
+}
+
+/// `edges { node { ... } }` on a connection the known document reads only
+/// as `nodes { ... }`: each edge is `{node: <element>}`, in `nodes` order.
+/// Returns the known `nodes` key and the edge's groups.
+fn edges_from_nodes(
+    g: &[&Sel],
+    known: &[Sel],
+    conds: &[String],
+    locs: &mut HashMap<(usize, usize), (usize, usize)>,
+    paging: Option<&Map<String, Value>>,
+) -> Option<(String, Vec<Group>)> {
+    let first = g[0];
+    if first.name != "edges" || !first.args.is_empty() || !first.sub || !first.scope.ends_with("Connection") {
+        return None;
+    }
+    let inc: Vec<&Sel> = g.iter().flat_map(|s| &s.children).collect();
+    if !inc.iter().all(|c| c.name == "node" && c.args.is_empty() && c.conds.is_empty() && c.sub) {
+        return None;
+    }
+    let nodes = known.iter().find(|k| {
+        k.name == "nodes" && k.args.is_empty() && k.sub && k.conds.iter().all(|c| conds.contains(c))
+    })?;
+    let known_children: Vec<Sel> =
+        known.iter().filter(|o| o.key == nodes.key).flat_map(|o| o.children.iter().cloned()).collect();
+    let edge = field_type(&first.scope, "edges")?;
+    let nullable = schema().get(&edge)?.nullable.get("node").cloned()?;
+    let mut keys: Vec<&str> = Vec::new();
+    for c in &inc {
+        if !keys.contains(&c.key.as_str()) {
+            keys.push(&c.key);
+        }
+    }
+    let mut out = Vec::new();
+    for (ord, key) in keys.into_iter().enumerate() {
+        let same: Vec<&&Sel> = inc.iter().filter(|c| c.key == key).collect();
+        let children: Vec<Sel> = same.iter().flat_map(|c| c.children.iter().cloned()).collect();
+        out.push(Group {
+            key: key.to_string(),
+            pos: same[0].pos,
+            nullable: nullable.clone(),
+            alts: vec![(Vec::new(), Src::Whole, ord)],
+            children: Some(compile(&children, &known_children, locs, paging)?),
+            page: None,
+        });
+    }
+    Some((nodes.key.clone(), out))
 }
 
 /// Plans `incoming` against each `(hash, text)` known document; the first
@@ -714,9 +837,14 @@ fn plan_fields(
     let mut needed = HashSet::new();
     names(&inc.root, &mut needed);
     needed.remove("__typename");
+    let mut selected = needed.clone();
+    if selected.contains("edges") {
+        selected.insert("nodes".into());
+    }
     for (_, hash, text) in cands {
         // A known document must at least spell every field the incoming one selects.
-        if !needed.iter().all(|n| text.contains(n.as_str())) {
+        // (`edges` may be read from `nodes`: [`edges_from_nodes`])
+        if !needed.iter().all(|n| text.contains(n.as_str()) || (n == "edges" && text.contains("nodes"))) {
             continue;
         }
         let Some(kdoc) = parsed(text) else { continue };
@@ -745,7 +873,7 @@ fn plan_fields(
                 known_text: text.clone(),
                 known_hash: hash.clone(),
                 mutation: inc.mutation,
-                selected: needed,
+                selected,
                 root: p.0,
                 locs: p.1,
             });
@@ -907,14 +1035,33 @@ fn bind_root(
             nested_vars(&s.children, out);
         }
     }
+    // A page size of the request's own (`first: $n`) stays declared:
+    // [`plan_one`] lets it through and `compile` cuts to it.
+    let page_vars: Vec<String> = inc
+        .vars
+        .iter()
+        .filter(|(n, (ty, _, _))| {
+            paging.is_some()
+                && matches!(ty.as_str(), "Int" | "Int!")
+                && !consumed.contains(n.as_str())
+                && !known.vars.contains_key(n.as_str())
+                && only_first(&inc.root, n)
+        })
+        .map(|(n, _)| n.clone())
+        .collect();
     let mut nested = HashSet::new();
     nested_vars(&requested.children, &mut nested);
-    if !nested.is_empty() || consumed.len() != inc.vars.len() {
+    nested.retain(|n| !page_vars.contains(n));
+    if !nested.is_empty() || consumed.len() + page_vars.len() != inc.vars.len() {
         return None;
     }
     nested_vars(&target.children, &mut nested);
     if nested.iter().any(|name| declarations.contains_key(name)) {
         return None;
+    }
+    for n in page_vars {
+        let decl = inc.vars[&n].clone();
+        declarations.insert(n, decl);
     }
     adjusted.vars = declarations;
     adjusted.root[0].args = target.args.clone();
@@ -977,27 +1124,32 @@ fn holds(t: &Test, obj: &Map<String, Value>) -> Result<bool, Miss> {
             Ok(set.contains(tn))
         }
         Test::Has(k) => Ok(obj.contains_key(k)),
+        Test::Is(k, t) => Ok(obj.get(k).and_then(Value::as_str) == Some(t.as_str())),
     }
 }
 
 fn project_obj(groups: &[Group], obj: &Map<String, Value>) -> Result<Map<String, Value>, Miss> {
-    let mut out = Map::new();
+    let mut out = Vec::new();
     for g in groups {
         let mut src = None;
-        for (tests, s) in &g.alts {
+        for (tests, s, ord) in &g.alts {
             let mut ok = true;
             for t in tests {
                 ok &= holds(t, obj)?;
             }
             if ok {
-                src = Some(s);
+                src = Some((s, *ord));
                 break;
             }
         }
+        let Some((src, ord)) = src else { continue };
         let v = match src {
-            None => continue,
-            Some(Src::Const(s)) => Value::String(s.clone()),
-            Some(Src::Key(k)) => {
+            Src::Const(s) => Value::String(s.clone()),
+            Src::Whole => match &g.children {
+                Some(ch) => Value::Object(project_obj(ch, obj)?),
+                None => return Err(Miss("whole object without a selection")),
+            },
+            Src::Key(k) => {
                 let v = obj.get(k).ok_or(Miss("missing key"))?;
                 let cut;
                 let v = match &g.page {
@@ -1013,9 +1165,10 @@ fn project_obj(groups: &[Group], obj: &Map<String, Value>) -> Result<Map<String,
                 }
             }
         };
-        out.insert(g.key.clone(), v);
+        out.push((ord, g.key.clone(), v));
     }
-    Ok(out)
+    out.sort_by_key(|(ord, _, _)| *ord);
+    Ok(out.into_iter().map(|(_, k, v)| (k, v)).collect())
 }
 
 impl Page {
@@ -1064,13 +1217,15 @@ fn error_targets(
     };
     let key = key.as_str().ok_or(Miss("error path"))?;
     for group in groups {
-        if !group.alts.iter().any(|(_, src)| matches!(src, Src::Key(k) if k == key)) {
+        // an edge's `node` is the element itself: no key in the known path
+        let whole = group.alts.iter().any(|(_, src, _)| matches!(src, Src::Whole));
+        if !whole && !group.alts.iter().any(|(_, src, _)| matches!(src, Src::Key(k) if k == key)) {
             continue;
         }
         let mut target = current.clone();
         target.pos = Some(group.pos);
         target.path.push(Value::String(group.key.clone()));
-        let mut tail = rest;
+        let mut tail = if whole { path } else { rest };
         // Each list index has its own nullability inside the field.
         for (depth, nullable) in group.nullable.iter().enumerate() {
             if depth > 0 {

@@ -49,6 +49,7 @@ pub(super) async fn visible(req: &GqlRequest, kind: &str, id: i64) -> Result<boo
         return Ok(row.owner == Some(req.user_id));
     }
     let me = UserId(req.user_id);
+    let viewer = req.viewer_id().map(UserId);
     let mut scope = GroupScope {
         users: vec![me],
         ..Default::default()
@@ -70,29 +71,29 @@ pub(super) async fn visible(req: &GqlRequest, kind: &str, id: i64) -> Result<boo
                 .facts
                 .courses
                 .get(&CourseId(cid))
-                .is_some_and(|c| p.grants(c, Some(me), right)),
+                .is_some_and(|c| p.grants(c, viewer, right)),
             Some(("Account", aid)) => p
                 .facts
                 .accounts
                 .get(&AccountId(aid))
-                .is_some_and(|a| p.grants(a, Some(me), right)),
+                .is_some_and(|a| p.grants(a, viewer, right)),
             Some(("Group", gid)) => p
                 .facts
                 .group_facts
                 .groups
                 .get(&gid)
-                .is_some_and(|g| p.grants(g, Some(me), right)),
+                .is_some_and(|g| p.grants(g, viewer, right)),
             Some(("User", uid)) => p
                 .facts
                 .users
                 .get(&UserId(uid))
-                .is_some_and(|u| p.grants(u, Some(me), right)),
+                .is_some_and(|u| p.grants(u, viewer, right)),
             _ => false,
         };
         match kind {
             "LearningOutcome" if context.is_none() => p.grants(
                 p.account(p.facts.site_admin),
-                Some(me),
+                viewer,
                 "read_global_outcomes",
             ),
             "LearningOutcome" => grants("read_outcomes"),
@@ -368,6 +369,7 @@ pub(super) async fn module_item(req: &GqlRequest, id: i64) -> Result<bool, Fallb
 
 pub(super) async fn setting_access(req: &GqlRequest) -> Result<bool, Fallback> {
     let me = UserId(req.user_id);
+    let viewer = req.viewer_id().map(UserId);
     let mut perm = Perm::load(
         &req.call,
         &GroupScope {
@@ -379,7 +381,7 @@ pub(super) async fn setting_access(req: &GqlRequest) -> Result<bool, Fallback> {
     perm.ask(|p| {
         p.grants(
             p.account(p.facts.site_admin),
-            Some(me),
+            viewer,
             "manage_internal_settings",
         )
     })

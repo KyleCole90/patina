@@ -1942,6 +1942,7 @@ pub(super) async fn assignment_can_read(
     }
     let pool = req.call.ctx.app.db.default_pool();
     let me = UserId(req.user_id);
+    let viewer = req.viewer_id().map(UserId);
     let scope = GroupScope {
         users: vec![me],
         courses: vec![CourseId(a.context_id)],
@@ -1966,12 +1967,12 @@ pub(super) async fn assignment_can_read(
             let read_as_admin = facts
                 .courses
                 .get(&CourseId(a.context_id))
-                .is_some_and(|c| p.grants(c, Some(me), "read_as_admin"));
+                .is_some_and(|c| p.grants(c, viewer, "read_as_admin"));
             let can_read = facts
                 .coursework
                 .assignments
                 .get(&a.id)
-                .is_some_and(|af| p.grants(af, Some(me), "read"));
+                .is_some_and(|af| p.grants(af, viewer, "read"));
             (can_read, read_as_admin)
         })
         .await
@@ -3199,6 +3200,7 @@ async fn get_course_alignment_stats(req: &GqlRequest) -> Outcome {
 pub(super) async fn course_rights_pair(req: &GqlRequest, course_id: i64, r1: &str, r2: &str) -> Result<(bool, bool), Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let me = UserId(req.user_id);
+    let viewer = req.viewer_id().map(UserId);
     let scope = GroupScope { users: vec![me], courses: vec![CourseId(course_id)], ..Default::default() };
     let facts = load_groups(pool, &scope)
         .await
@@ -3210,7 +3212,7 @@ pub(super) async fn course_rights_pair(req: &GqlRequest, course_id: i64, r1: &st
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             match facts.courses.get(&CourseId(course_id)) {
-                Some(c) => (p.grants(c, Some(me), r1), p.grants(c, Some(me), r2)),
+                Some(c) => (p.grants(c, viewer, r1), p.grants(c, viewer, r2)),
                 None => (false, false),
             }
         })
@@ -3511,6 +3513,10 @@ fn alignment_details(a: &rdb::OutcomeAlignmentRow, external: &[(String, Vec<Valu
 
 /// True when `legacyNode(_id: target_id, type: User)` is visible to `req.user_id`.
 pub(super) async fn legacy_user_visible(req: &GqlRequest, target_id: i64) -> Result<bool, Fallback> {
+    // `GraphQLNodeLoader`: `return nil unless user && ctx[:current_user]`
+    if !req.authenticated {
+        return Ok(false);
+    }
     let pool = req.call.ctx.app.db.default_pool();
     let me = req.user_id;
     if !canvas_db::graphql_dashboard::user_exists(pool, target_id).await.map_err(db_err)? {

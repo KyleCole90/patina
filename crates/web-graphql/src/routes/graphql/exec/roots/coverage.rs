@@ -37,7 +37,7 @@ fn route(raw: &str, op_name: &str, vars: &Map<String, Value>) -> Result<&'static
     }
     let mut missing = Vec::new();
     for field in &op.root {
-        if field.name.starts_with("__") || prepare(&op, vars, field).is_some() {
+        if field.name.starts_with("__") || prepare(&op, vars, field, false).is_some() {
             continue;
         }
         if op.root.len() > 1 && project_root(&op, field, vars, &candidates, limits).is_some() {

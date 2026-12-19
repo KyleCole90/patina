@@ -500,3 +500,29 @@ pub async fn users_in_pseudonym_order(
     let sql = format!("SELECT users.id{select} FROM users WHERE users.id = ANY($1) ORDER BY {order}");
     sqlx::query_scalar(&sql).bind(users).fetch_all(pool).await
 }
+
+/// `UserType#enrollments` without `courseId`: `UserCourseEnrollmentLoader`
+/// with no course ids, its default `exclude_pending_enrollments`, and no
+/// order (one query for all users; each user keeps the rows' order).
+/// Returns `(user_id, enrollment_id, course_id)`.
+pub async fn user_enrollments_any_course(
+    pool: &PgPool,
+    user_ids: &[i64],
+) -> Result<Vec<(i64, i64, i64)>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT enrollments.user_id, enrollments.id, enrollments.course_id \
+         FROM enrollments \
+         INNER JOIN courses ON courses.id = enrollments.course_id \
+         INNER JOIN enrollment_states ON enrollment_states.enrollment_id = enrollments.id \
+         WHERE enrollments.workflow_state <> 'deleted' \
+           AND courses.workflow_state <> 'deleted' \
+           AND enrollment_states.state NOT IN ('pending_active', 'pending_invited', 'creation_pending') \
+           AND enrollments.user_id = ANY($1)",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
