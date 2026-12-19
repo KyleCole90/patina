@@ -109,18 +109,17 @@ where
     )
     .await?;
     let result = import(env, &mut cm, pid, download).await;
-    let (state, event) = if let Err(error) = &result {
-        migration_error(env, call, *id, error).await?;
-        ("failed", Event::Fail)
-    } else {
-        cm.progress = Some(100.);
-        ("imported", Event::Complete)
-    };
-    progress::fire(&mut *env.pool.acquire().await?, pid, event, env.now()).await?;
+    if let Err(error) = &result {
+        // `rescue => e; cm.fail_with_error!(e); raise e`
+        crate::cartridge::importer::fail_with_error(env, *id, error, None, "error").await?;
+        return result;
+    }
+    cm.progress = Some(100.);
+    progress::fire(&mut *env.pool.acquire().await?, pid, Event::Complete, env.now()).await?;
     db::update_content_migration(
         env.pool,
         *id,
-        state,
+        "imported",
         Some(&settings),
         cm.started_at,
         Some(env.now()),
@@ -157,7 +156,11 @@ where
             .map_err(file_error);
     }
     let Some(R::Str(url)) = url else {
-        return Err(JobError::new("File required for content migration."));
+        // Rails reaches `!settings[:no_archive_file]`, and ZipFileWorker has no `settings`
+        return Err(JobError::raised(
+            "NameError",
+            "undefined local variable or method 'settings' for an instance of Canvas::Migration::Worker::ZipFileWorker",
+        ));
     };
     let response = download(url.clone())
         .await
@@ -310,6 +313,15 @@ async fn save(
     }
     if folder.is_some() {
         fs::handle_duplicates(env.pool, &row, "overwrite", None, env.now()).await?;
+    }
+    // Attachment after_save: `delay.infer_encoding` for text content
+    if fs::mimetype(&filename).contains("text") {
+        let shard = env.current_shard_id().await?;
+        let mut tx = env.pool.begin().await?;
+        fs::enqueue_infer_encoding(&mut tx, row.id, shard, env.now())
+            .await
+            .map_err(|e| JobError::new(e.0))?;
+        tx.commit().await?;
     }
     Ok(row.id)
 }

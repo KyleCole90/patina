@@ -422,7 +422,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             return Err(JobError::new("Expected ContentMigration"));
         }
         cartridge::importer::perform_import_content(env, *id, call.job_id).await?;
-        record_course_copy_audit(env, *id).await?;
+        record_course_copy_audit(env, *id, call.job_id).await?;
         return Ok(());
     }
     if call.tag == "CC::Importer::CCWorker#perform" {
@@ -444,7 +444,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
             _ => return Err(JobError::new("Expected migration_id")),
         };
         cartridge::importer::perform_course_copy_worker(env, id, call.job_id).await?;
-        record_course_copy_audit(env, id).await?;
+        record_course_copy_audit(env, id, call.job_id).await?;
         return Ok(());
     }
     if call.tag == QTI {
@@ -719,7 +719,8 @@ async fn ingest_horizon(env: &Env<'_>, id: i64) -> Result<(), JobError> {
             // The open-source lib/pine_client.rb only defines enabled?.
             // Course#ingest_horizon_content calls this missing method before
             // iterating either collection. Preserve the inst-jobs failure.
-            return Err(JobError::new(
+            return Err(JobError::raised(
+                "NoMethodError",
                 "undefined method 'allowed_attachment_content_types' for class PineClient",
             ));
         }
@@ -842,13 +843,14 @@ pub(super) async fn on_permanent_failure(
                 && class == "ContentMigration"
             {
                 let _ =
-                    cartridge::importer::fail_content_migration(env, *id, &error.message, "error")
+                    cartridge::importer::fail_with_error(env, *id, error, None, "error")
                         .await;
             }
         }
         "CC::Importer::CCWorker#perform"
         | "Canvas::Migration::Worker::CourseCopyWorker#perform"
-        | "Canvas::Migration::Worker::QtiWorker#perform" => {
+        | "Canvas::Migration::Worker::QtiWorker#perform"
+        | "Canvas::Migration::Worker::ZipFileWorker#perform" => {
             let id = match (call.field("migration_id"), call.args.first()) {
                 (Some(R::Int(id)), _) => Some(*id),
                 (_, Some(R::ActiveRecord { class, id })) if class == "ContentMigration" => Some(*id),
@@ -856,7 +858,7 @@ pub(super) async fn on_permanent_failure(
             };
             if let Some(id) = id {
                 let _ =
-                    cartridge::importer::fail_content_migration(env, id, &error.message, "error")
+                    cartridge::importer::fail_with_error(env, id, error, None, "error")
                         .await;
             }
         }
@@ -874,7 +876,7 @@ pub(super) async fn on_permanent_failure(
 
 /// Port of `Auditors::Course.record_copied` called by `Importers::CourseContentImporter`
 /// when a course copy migration finishes in `imported` state.
-async fn record_course_copy_audit(env: &Env<'_>, cm_id: i64) -> Result<(), JobError> {
+async fn record_course_copy_audit(env: &Env<'_>, cm_id: i64, job_id: i64) -> Result<(), JobError> {
     let row: Option<(Option<String>, i64, Option<i64>, Option<i64>, String, Option<String>)> =
         sqlx::query_as(
             "SELECT context_type, context_id, source_course_id, user_id, workflow_state, migration_settings
@@ -932,7 +934,10 @@ async fn record_course_copy_audit(env: &Env<'_>, cm_id: i64) -> Result<(), JobEr
     let now = env.now();
     let mut conn = env.pool.acquire().await?;
     let u1 = canvas_web_core::file_store::generate_uuid();
-    let d1 = format!(r#"{{"copied_from":{src_course_id}}}"#);
+    // `Shard.global_id_for`, and the job's request id
+    let shard = env.current_shard_id().await?;
+    let request_id = job_id.to_string();
+    let d1 = format!(r#"{{"copied_from":{}}}"#, canvas_db::shards::global_id(shard, src_course_id));
     let _ = canvas_db::courses_rows::insert_course_audit_record(
         &mut conn,
         &canvas_db::courses_rows::CourseAuditRecord {
@@ -942,14 +947,14 @@ async fn record_course_copy_audit(env: &Env<'_>, cm_id: i64) -> Result<(), JobEr
             data_json: &d1,
             event_source: &source,
             event_type: "copied_from",
-            request_id: "MISSING",
+            request_id: &request_id,
             user_id,
             created_at: now,
         },
     )
     .await?;
     let u2 = canvas_web_core::file_store::generate_uuid();
-    let d2 = format!(r#"{{"copied_to":{dest_course_id}}}"#);
+    let d2 = format!(r#"{{"copied_to":{}}}"#, canvas_db::shards::global_id(shard, dest_course_id));
     let _ = canvas_db::courses_rows::insert_course_audit_record(
         &mut conn,
         &canvas_db::courses_rows::CourseAuditRecord {
@@ -959,7 +964,7 @@ async fn record_course_copy_audit(env: &Env<'_>, cm_id: i64) -> Result<(), JobEr
             data_json: &d2,
             event_source: &source,
             event_type: "copied_to",
-            request_id: "MISSING",
+            request_id: &request_id,
             user_id,
             created_at: now,
         },

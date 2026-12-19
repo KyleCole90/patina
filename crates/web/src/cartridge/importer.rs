@@ -277,43 +277,157 @@ async fn add_migration_issue(
     Ok(())
 }
 
-pub async fn fail_content_migration(
+/// `ContentMigration#for_course_template?`: `initiated_source == :course_template`
+/// (`Course#copy_from_course_template`). `for_course_template` and the
+/// `course_template_copy` type are the pipeline tests' older markers.
+fn is_course_template(settings: &V, cm: &Migration) -> bool {
+    settings.get("initiated_source").and_then(V::as_str) == Some("course_template")
+        || is_truthy(settings.get("for_course_template"))
+        || cm.migration_type.as_deref() == Some("course_template_copy")
+}
+
+/// `t(:unexpected_error)`, `fail_with_error!`'s issue without an `error_message:`.
+const UNEXPECTED_ERROR: &str = "There was an unexpected error, please contact support.";
+
+/// `ContentMigration#valid?` (`valid_date_shift_options`). Rails' `save`
+/// of an invalid migration writes nothing and returns false.
+fn cm_valid(settings: &V) -> bool {
+    let Some(ds) = settings.get("date_shift_options").filter(|v| !v.is_null()) else {
+        return true;
+    };
+    let shift = is_truthy(ds.get("shift_dates"));
+    let remove = is_truthy(ds.get("remove_dates"));
+    let notify = is_truthy(settings.get("send_item_notifications"));
+    !(shift && remove) && !(notify && (shift || remove))
+}
+
+/// `ActiveRecord::RecordInvalid` from `ContentMigration#save!` on an
+/// invalid migration, with the first message as `errors.full_messages`
+/// joins them.
+fn cm_record_invalid(settings: &V) -> JobError {
+    let ds = settings.get("date_shift_options");
+    let shift = is_truthy(ds.and_then(|d| d.get("shift_dates")));
+    let remove = is_truthy(ds.and_then(|d| d.get("remove_dates")));
+    let mut errors = Vec::new();
+    if shift && remove {
+        errors.push("Date shift options cannot specify shift_dates and remove_dates simultaneously");
+    }
+    if is_truthy(settings.get("send_item_notifications")) && (shift || remove) {
+        errors.push("Date shift options shift_dates or remove_dates cannot be combined with send_item_notifications");
+    }
+    JobError::raised("ActiveRecord::RecordInvalid", format!("Validation failed: {}", errors.join(", ")))
+}
+
+/// `Canvas::Errors.capture_exception(:content_migration, error)` inside the job.
+async fn capture_content_migration(env: &Env<'_>, error: &JobError) -> Result<Option<i64>, JobError> {
+    use canvas_core::yaml::Value as Y;
+    let fields = canvas_jobs::error_report::with_job_context(vec![(
+        Y::Str("type".into()),
+        Y::Str("content_migration".into()),
+    )]);
+    Ok(canvas_jobs::error_report::log_exception(env.pool, "content_migration", error, fields, env.now()).await?)
+}
+
+/// `ContentMigration#fail_with_error!(error, error_message:, issue_level:)`:
+/// the issue (an `:error` one captures the exception), the progress, and a
+/// `save` as `failed` with its callbacks.
+pub async fn fail_with_error(
     env: &Env<'_>,
     cm_id: i64,
-    msg: &str,
+    error: &JobError,
+    error_message: Option<&str>,
     issue_type: &str,
 ) -> Result<(), JobError> {
     let now = env.now();
-    if let Some(cm) = mdb::content_migration_by_id(env.pool, cm_id).await? {
-        let _ = add_migration_issue(env.pool, cm_id, msg, issue_type, Some(msg), now).await;
-        if let Some(p) = mdb::find_progress_by_contexts(env.pool, "ContentMigration", &[cm_id])
+    let Some(cm) = mdb::content_migration_by_id(env.pool, cm_id).await? else {
+        return Ok(());
+    };
+    // add_issue: ISSUE_TYPE_TO_ERROR_LEVEL_MAP; only :error writes a report.
+    let report = if issue_type == "error" { capture_content_migration(env, error).await? } else { None };
+    let description = error_message.unwrap_or(UNEXPECTED_ERROR);
+    sqlx::query(
+        "INSERT INTO migration_issues
+         (content_migration_id, description, workflow_state, issue_type, error_report_id, created_at, updated_at)
+         SELECT $1, $2, 'active', $3, $4, $5, $5
+         WHERE NOT EXISTS (SELECT 1 FROM migration_issues WHERE content_migration_id=$1 AND issue_type=$3
+           AND description=$2 AND error_message IS NULL AND fix_issue_html_url IS NULL)",
+    )
+    .bind(cm_id)
+    .bind(description)
+    .bind(issue_type)
+    .bind(report)
+    .bind(now)
+    .execute(env.pool)
+    .await?;
+    let settings = parse_settings_json(cm.migration_settings.as_deref());
+    if !is_truthy(settings.get("skip_job_progress"))
+        && let Some(p) = mdb::find_progress_by_contexts(env.pool, "ContentMigration", &[cm_id])
             .await?
             .remove(&cm_id)
-        {
-            let _ = progress::fire(&mut *env.pool.acquire().await?, p.id, Event::Fail, now).await;
-        }
-        let new_settings = update_yaml_settings(
-            cm.migration_settings.as_deref(),
-            &[("last_error", R::Str(msg.to_string()))],
-        );
-        mdb::update_content_migration(
-            env.pool,
-            cm_id,
-            "failed",
-            Some(&new_settings),
-            cm.started_at,
-            Some(now),
-            cm.source_course_id,
-            cm.attachment_id,
-            cm.progress,
-            now,
+    {
+        let _ = progress::fire(&mut *env.pool.acquire().await?, p.id, Event::Fail, now).await;
+    }
+    save_failed(env, &cm, &settings).await
+}
+
+/// `self.workflow_state = :failed; save` and its callbacks, then
+/// `update_master_migration("failed")` for a blueprint import.
+async fn save_failed(env: &Env<'_>, cm: &Migration, settings: &V) -> Result<(), JobError> {
+    let now = env.now();
+    if cm_valid(settings) && cm.workflow_state != "failed" {
+        // set_started_at_and_finished_at, then check_for_blocked_migration
+        sqlx::query(
+            "UPDATE content_migrations SET workflow_state='failed', finished_at=COALESCE(finished_at,$2), updated_at=$2
+             WHERE id=$1",
         )
+        .bind(cm.id)
+        .bind(now)
+        .execute(env.pool)
         .await?;
         if let Some(ct) = cm.context_type.as_deref() {
-            let _ = mdb::unblock_next_queued_migration(env.pool, ct, cm.context_id, now).await;
+            mdb::unblock_next_queued_migration(env.pool, ct, cm.context_id, now).await?;
         }
     }
+    if cm.migration_type.as_deref() == Some("master_course_import")
+        && let Some(mm_id) = settings.get("master_migration_id").and_then(V::as_i64)
+    {
+        let _ = super::blueprint::update_import_state(
+            env,
+            cm.id,
+            cm.context_id,
+            mm_id,
+            "failed",
+            &std::collections::BTreeSet::new(),
+            None,
+            now,
+        )
+        .await;
+    }
     Ok(())
+}
+
+/// `ContentMigration#import_content`'s `rescue => e`: `failed`, the
+/// captured report's id in `last_error`, `save`, and the master migration.
+async fn import_failed(env: &Env<'_>, cm_id: i64, error: &JobError) -> Result<(), JobError> {
+    let Some(mut cm) = mdb::content_migration_by_id(env.pool, cm_id).await? else {
+        return Ok(());
+    };
+    let report = capture_content_migration(env, error).await?;
+    let settings_yaml = update_yaml_settings(
+        cm.migration_settings.as_deref(),
+        &[("last_error", R::Str(format!("ErrorReport:{}", report.map_or(String::new(), |id| id.to_string()))))],
+    );
+    let settings = parse_settings_json(Some(&settings_yaml));
+    if cm_valid(&settings) {
+        sqlx::query("UPDATE content_migrations SET migration_settings=$2, updated_at=$3 WHERE id=$1")
+            .bind(cm.id)
+            .bind(&settings_yaml)
+            .bind(env.now())
+            .execute(env.pool)
+            .await?;
+    }
+    cm.migration_settings = Some(settings_yaml);
+    save_failed(env, &cm, &settings).await
 }
 
 async fn store_cm_attachment(
@@ -449,7 +563,9 @@ pub async fn perform_cc_worker(env: &Env<'_>, migration_id: i64, job_id: i64) ->
         } else {
             "error"
         };
-        let _ = fail_content_migration(env, cm.id, &msg, issue_type).await;
+        // `rescue Canvas::Migration::Error => e` passes `error_message: e.message`.
+        let message = (issue_type == "warning").then_some(msg.as_str());
+        let _ = fail_with_error(env, cm.id, err, message, issue_type).await;
     }
     run
 }
@@ -744,7 +860,7 @@ pub async fn perform_qti_worker_enabled(
     .await;
 
     if let Err(err) = &run {
-        let _ = fail_content_migration(env, cm.id, &err.message, "error").await;
+        let _ = fail_with_error(env, cm.id, err, None, "error").await;
     }
     run
 }
@@ -773,6 +889,9 @@ pub async fn perform_course_copy_worker(
     );
     let pid = ensure_cm_progress(env.pool, &cm, now).await?;
     let _ = progress::fire(&mut *env.pool.acquire().await?, pid, Event::Start, now).await;
+    // An invalid migration's `cm.save` calls write nothing.
+    let valid = cm_valid(&parse_settings_json(cm.migration_settings.as_deref()));
+    if valid {
     sqlx::query(
         "UPDATE content_migrations
          SET workflow_state='pre_processing', migration_settings=$2, started_at=COALESCE(started_at, $3), updated_at=$3
@@ -783,10 +902,10 @@ pub async fn perform_course_copy_worker(
     .bind(now)
     .execute(env.pool)
     .await?;
+    }
 
     let settings = parse_settings_json(Some(&updated_settings));
-    let for_template = is_truthy(settings.get("for_course_template"))
-        || cm.migration_type.as_deref() == Some("course_template_copy");
+    let for_template = is_course_template(&settings, &cm);
     let source_course_id = cm
         .source_course_id
         .or_else(|| settings.get("source_course_id").and_then(V::as_i64))
@@ -799,6 +918,17 @@ pub async fn perform_course_copy_worker(
         .ok_or_else(|| JobError::new("Missing source_course_id for CourseCopyWorker"))?;
 
     let run = async {
+        // `cm.source_course || Course.find(source_course_id)`
+        let source: Option<i64> = sqlx::query_scalar("SELECT id FROM courses WHERE id=$1")
+            .bind(source_course_id)
+            .fetch_optional(env.pool)
+            .await?;
+        if source.is_none() {
+            return Err(JobError::raised(
+                "ActiveRecord::RecordNotFound",
+                format!("Couldn't find Course with 'id'={source_course_id}"),
+            ));
+        }
         // 1. Find cached template export or create synchronous ContentExport
         let ce_id = if for_template {
             find_suitable_template_export(env.pool, source_course_id).await?
@@ -806,9 +936,18 @@ pub async fn perform_course_copy_worker(
             None
         };
         let (ce_id, referenced_file_keys) = match ce_id {
-            Some(id) => (id, Vec::new()),
+            Some(id) => {
+                // `cm.content_export = ce` saves the has_one side
+                sqlx::query("UPDATE content_exports SET content_migration_id=$2, updated_at=$3 WHERE id=$1")
+                    .bind(id)
+                    .bind(cm.id)
+                    .bind(now)
+                    .execute(env.pool)
+                    .await?;
+                (id, Vec::new())
+            }
             None => {
-                create_and_run_course_copy_export(
+                let out = create_and_run_course_copy_export(
                     env,
                     &store,
                     source_course_id,
@@ -817,7 +956,11 @@ pub async fn perform_course_copy_worker(
                     for_template,
                     job_id,
                 )
-                .await?
+                .await?;
+                // the exporter's last set_progress(93), through
+                // update_conversion_progress (import_immediately halves it)
+                set_cm_progress(env.pool, cm.id, pid, 46.5, now).await?;
+                out
             }
         };
 
@@ -845,12 +988,15 @@ pub async fn perform_course_copy_worker(
         }
 
         if for_template {
+            // `cm.save!`
+            if !valid {
+                return Err(cm_record_invalid(&settings));
+            }
             // Template export already stores converted JSON directly on ce.attachment_id
             let tpl_settings = update_yaml_settings(
                 Some(&updated_settings),
                 &[
                     ("worker_class", R::Str("CC::Importer::Canvas::Converter".into())),
-                    ("for_course_template", R::Bool(true)),
                 ],
             );
             sqlx::query(
@@ -939,7 +1085,13 @@ pub async fn perform_course_copy_worker(
     .await;
 
     if let Err(err) = &run {
-        let _ = fail_content_migration(env, cm.id, &err.message, "error").await;
+        let _ = fail_with_error(env, cm.id, err, None, "error").await;
+        // `rescue InstFS::ServiceError, ActiveRecord::RecordInvalid` retries
+        // the copy (its :warn capture writes no report); every other error
+        // is re-raised.
+        if matches!(&*err.class, "InstFS::ServiceError" | "ActiveRecord::RecordInvalid") {
+            return Err(JobError::retriable(err.message.clone()).caused_by(err));
+        }
     }
     run
 }
@@ -998,7 +1150,13 @@ async fn create_and_run_course_copy_export(
         "INSERT INTO content_exports
          (context_type, context_id, user_id, content_migration_id, export_type,
           settings, workflow_state, global_identifiers, created_at, updated_at)
-         VALUES ('Course', $1, $2, $3, $4, $5, 'created', true, $6, $6)
+         VALUES ('Course', $1, $2, $3, $4, $5, 'created',
+           -- set_global_identifiers: only CC_EXPORT_TYPES, and only while no
+           -- earlier one from this course used local identifiers
+           $4 = 'course_copy' AND NOT EXISTS (SELECT 1 FROM content_exports
+             WHERE context_type='Course' AND context_id=$1 AND global_identifiers=false
+               AND export_type IN ('common_cartridge','course_copy','master_course_copy','qti','quizzes2')),
+           $6, $6)
          RETURNING id",
     )
     .bind(source_course_id)
@@ -1205,8 +1363,7 @@ pub async fn perform_import_content(
     let settings = parse_settings_json(cm.migration_settings.as_deref());
     let import_immediately = is_truthy(settings.get("import_immediately"));
     let for_master_course = cm.child_subscription_id.is_some();
-    let for_template = is_truthy(settings.get("for_course_template"))
-        || cm.migration_type.as_deref() == Some("course_template_copy");
+    let for_template = is_course_template(&settings, &cm);
     let pid = ensure_cm_progress(env.pool, &cm, now).await?;
     if !import_immediately {
         let _ = progress::fire(&mut *env.pool.acquire().await?, pid, Event::Start, now).await;
@@ -1238,23 +1395,7 @@ pub async fn perform_import_content(
     .await;
 
     if let Err(err) = &run {
-        let _ = fail_content_migration(env, cm.id, &err.message, "error").await;
-        if for_master_course {
-            if let Some(mm_id) = settings.get("master_migration_id").and_then(V::as_i64) {
-                let empty_skipped = std::collections::BTreeSet::new();
-                let _ = super::blueprint::update_import_state(
-                    env,
-                    cm.id,
-                    cm.context_id,
-                    mm_id,
-                    "failed",
-                    &empty_skipped,
-                    None,
-                    now,
-                )
-                .await;
-            }
-        }
+        let _ = import_failed(env, cm.id, err).await;
     }
     run
 }
