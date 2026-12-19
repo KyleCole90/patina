@@ -1066,11 +1066,13 @@ fn encode_version_sharing(entries: Vec<(Yaml, Yaml)>, shared: Option<(&str, &str
         if matches!(value, Yaml::Object { class, .. } if class == "ActiveSupport::TimeWithZone") {
             zones_seen += 1;
         }
+        // a group's picked questions carry no published_at of their own
         if matches!(key, Yaml::Str(name) if name == "quiz_data")
             && let Yaml::Array(rows) = value
-            && rows.len() > 1
-            && let Some(published @ Yaml::Object { .. }) = rows[0].get("published_at")
-            && rows.iter().all(|q| q.get("published_at") == Some(published))
+            && let stamped = rows.iter().filter_map(|q| q.get("published_at")).collect::<Vec<_>>()
+            && stamped.len() > 1
+            && matches!(stamped[0], Yaml::Object { .. })
+            && stamped.iter().all(|p| *p == stamped[0])
         {
             if zones_seen < 2 {
                 zone_id = 2;
@@ -1119,11 +1121,13 @@ fn encode_version_sharing(entries: Vec<(Yaml, Yaml)>, shared: Option<(&str, &str
                 },
                 Yaml::Array(questions) if name == "quiz_data" && published_id != 0 => {
                     let mut rows = questions.into_iter().map(R::from).collect::<Vec<_>>();
-                    for (idx, row) in rows.iter_mut().enumerate() {
+                    let mut anchored = false;
+                    for row in rows.iter_mut() {
                         if let R::Hash(entries) | R::HashWithIndifferentAccess(entries) = row {
                             for (k, v) in entries {
                                 if matches!(k, R::Str(s) | R::Symbol(s) if s == "published_at") {
-                                    *v = if idx == 0 {
+                                    let first = !std::mem::replace(&mut anchored, true);
+                                    *v = if first {
                                         R::Anchor(published_id, Box::new(std::mem::replace(v, R::Nil)))
                                     } else {
                                         R::Alias(published_id)

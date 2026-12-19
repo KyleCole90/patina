@@ -1147,6 +1147,45 @@ impl SubmissionFullRow {
         yaml::encode_ruby(&canvas_core::yaml::RubyValue::Hash(self.loaded_ruby_entries(leading)))
     }
 
+    /// [`Self::to_loaded_version_yaml`] where two attributes hold one
+    /// `TimeWithZone` object. Psych numbers anchors on the second visit, so
+    /// the pair's anchor follows the zone's when the zone repeats first.
+    pub fn to_loaded_version_yaml_sharing(&self, leading: &[&str], a: &str, b: &str) -> String {
+        use canvas_core::yaml::RubyValue as R;
+        let mut entries = self.loaded_ruby_entries(leading);
+        let is_twz = |v: &R| matches!(v, R::Object { class, .. } if class == "ActiveSupport::TimeWithZone");
+        let pos = |name: &str| entries.iter().position(|(k, v)| matches!(k, R::Str(s) if s == name) && is_twz(v));
+        let (Some(x), Some(y)) = (pos(a), pos(b)) else {
+            return yaml::encode_ruby(&R::Hash(entries));
+        };
+        let (first, second) = (x.min(y), x.max(y));
+        let zone_repeats_first = entries[..second].iter().filter(|(_, v)| is_twz(v)).count() >= 2;
+        let id = if zone_repeats_first {
+            2
+        } else {
+            fn renumber(v: &mut R) {
+                match v {
+                    R::Anchor(n, inner) => {
+                        *n = 2;
+                        renumber(inner);
+                    }
+                    R::Alias(n) => *n = 2,
+                    R::Object { ivars: kv, .. } | R::Hash(kv) | R::HashWithIndifferentAccess(kv) => {
+                        kv.iter_mut().for_each(|(_, x)| renumber(x));
+                    }
+                    R::Array(items) => items.iter_mut().for_each(renumber),
+                    _ => {}
+                }
+            }
+            entries.iter_mut().for_each(|(_, v)| renumber(v));
+            1
+        };
+        let shared = std::mem::replace(&mut entries[first].1, R::Nil);
+        entries[first].1 = R::Anchor(id, Box::new(shared));
+        entries[second].1 = R::Alias(id);
+        yaml::encode_ruby(&R::Hash(entries))
+    }
+
     /// The in-memory `attributes` of [`Self::to_loaded_version_yaml`], for
     /// documents that embed them (the submission's stream item data).
     pub fn loaded_ruby_entries(&self, leading: &[&str]) -> Vec<(canvas_core::yaml::RubyValue, canvas_core::yaml::RubyValue)> {
@@ -2140,6 +2179,8 @@ struct SaveOpts<'a> {
     skip_grade_change_audit: bool,
     /// the stream item's attribute order, when it differs from the version's
     stream_leading: Option<&'a [&'a str]>,
+    /// `posted_at = graded_at`: both attributes hold one Time object
+    posted_at_is_graded_at: bool,
 }
 
 /// An assignment change saving its graded submissions.
@@ -2593,6 +2634,7 @@ async fn save_submission_with_callbacks(
     // 7. the version's YAML; `simply_versioned`'s after_save (declared after
     // the callbacks below) writes it before `grade_change_audit`
     let version_yaml = match opts.loaded_version_leading {
+        Some(leading) if opts.posted_at_is_graded_at => sub.to_loaded_version_yaml_sharing(leading, "graded_at", "posted_at"),
         Some(leading) => sub.to_loaded_version_yaml(leading),
         None => sub.to_version_yaml(),
     };
@@ -2782,8 +2824,9 @@ async fn save_submission_with_callbacks(
         let was_posted = before.posted_at.is_some();
         let now_posted = sub.posted_at.is_some();
         if now_posted && !was_posted {
-            // handle_posted_at_changed already set posted_at.
-            post_submissions(
+            // handle_posted_at_changed already set posted_at. Its recompute's
+            // statistics ran above, before this save's UPDATE (the stale read)
+            post_submissions_with(
                 pool,
                 asg.id,
                 course.id,
@@ -2791,6 +2834,7 @@ async fn save_submission_with_callbacks(
                 true,
                 true,
                 true,
+                RecomputeOptions { score_statistics: false, ..RecomputeOptions::default() },
                 Vec::new(),
                 now,
             )
@@ -2976,6 +3020,7 @@ pub async fn save_provisional_grade_submission_as(
             loaded_version_leading: None,
             already_sent_to_stream: false,
             completes_quiz: false,
+            posted_at_is_graded_at: false,
             suspend_assignment_callbacks: false,
 
             mode: GradingMode::Individual,
@@ -3736,6 +3781,7 @@ async fn grade_student_full(
                 loaded_version_leading: Some(&leading),
                 already_sent_to_stream: false,
                 completes_quiz: completed.contains(&before.id),
+                posted_at_is_graded_at: false,
                 suspend_assignment_callbacks: false,
 
                 mode,
@@ -4178,6 +4224,9 @@ pub async fn save_quiz_submission_grade(
     require_module_actions()?;
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;
+    // A quiz taker with no submission row (a login-shard user's raw id on a
+    // remote course) gets a new record: its version lists every column in order
+    let existed = load_submission_any_state(pool, asg.id, user_id).await?.is_some();
     let before =
         find_or_create_submission_full(pool, course.id, asg.id, user_id, asg.root_account_id, now)
             .await?;
@@ -4207,7 +4256,8 @@ pub async fn save_quiz_submission_grade(
     ));
     sub.user_id = user_id;
     sub.submission_type = Some("online_quiz".to_string());
-    if before.posted_at.is_none() && !f.post_manually {
+    let posted_from_graded = before.posted_at.is_none() && !f.post_manually;
+    if posted_from_graded {
         sub.posted_at = sub.graded_at;
     }
     // `grade_submission!` (when just completed), then `update_if_pending`
@@ -4241,6 +4291,7 @@ pub async fn save_quiz_submission_grade(
             suspend_delete_submission_drafts: false,
             request_id: f.request_id,
             loaded_version_leading: Some(match f.instance {
+                QuizSubmissionInstance::Found if !existed => &[],
                 QuizSubmissionInstance::Found => QUIZ_COMPLETE_LEADING,
                 QuizSubmissionInstance::Relink { created: true } => &[],
                 QuizSubmissionInstance::Relink { created: false } => &[
@@ -4255,6 +4306,7 @@ pub async fn save_quiz_submission_grade(
                 QuizSubmissionInstance::AfterExplicitSave { sent_to_stream: true }
             ),
             completes_quiz: false,
+            posted_at_is_graded_at: posted_from_graded,
             suspend_assignment_callbacks: false,
 
             mode: GradingMode::Individual,
@@ -4583,6 +4635,7 @@ pub async fn apply_status_and_sticker(
                 skip_grade_calc: false,
                 skip_grade_change_audit: false,
                 stream_leading: None,
+                posted_at_is_graded_at: false,
                 regraded: false,
                 audit_grade_changes: false,
                 versioning: if previously_graded { Versioning::Save } else { Versioning::Explicit },
@@ -5920,6 +5973,7 @@ pub async fn submit_homework_with(
             }),
             already_sent_to_stream: false,
             completes_quiz: false,
+            posted_at_is_graded_at: false,
             suspend_assignment_callbacks: false,
 
             mode: GradingMode::Individual,
@@ -6750,6 +6804,7 @@ pub async fn ags_reset_or_save_submission(
             loaded_version_leading: Some(&["assignment_id", "score", "workflow_state", "grade"]),
             already_sent_to_stream: false,
             completes_quiz: false,
+            posted_at_is_graded_at: false,
             suspend_assignment_callbacks: false,
 
             mode: GradingMode::Individual,
@@ -6814,6 +6869,7 @@ pub async fn ags_resave_submission(
         loaded_version_leading,
         already_sent_to_stream,
         completes_quiz: false,
+        posted_at_is_graded_at: false,
         suspend_assignment_callbacks: false,
 
         mode: GradingMode::Individual,
@@ -7087,6 +7143,7 @@ async fn late_policy_applicator(
                     })
                 },
                 completes_quiz: false,
+                posted_at_is_graded_at: false,
                 already_sent_to_stream: create_request.is_none() && !quiz,
                 suspend_assignment_callbacks: create_request.is_none() && !quiz,
 

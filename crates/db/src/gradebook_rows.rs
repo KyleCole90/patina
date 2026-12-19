@@ -2273,6 +2273,38 @@ pub async fn history_submissions(
     q.build_query_as().fetch_all(pool).await
 }
 
+/// `submissions_set(...)` paginated as Rails runs it: one table, `ORDER BY
+/// graded_at DESC LIMIT .. OFFSET ..`. Rows with equal `graded_at` keep the
+/// order of that top-N sort over the course shard's own table.
+pub async fn history_page_ids(
+    pool: &PgPool,
+    course_id: i64,
+    date_bounds: Option<(NaiveDateTime, NaiveDateTime)>,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    if canvas_core::id::GlobalId(course_id).shard() != 0 {
+        return Ok(vec![]);
+    }
+    let filter = if date_bounds.is_some() {
+        "(graded_at < $4 AND graded_at > $5)"
+    } else {
+        "graded_at IS NOT NULL"
+    };
+    let sql = format!(
+        "SELECT id FROM submissions WHERE course_id = $1 AND {filter} ORDER BY graded_at DESC LIMIT $2 OFFSET $3"
+    );
+    let (end, start) = date_bounds.map_or((None, None), |(s, e)| (Some(e), Some(s)));
+    let query = sqlx::query_scalar::<_, i64>(&sql).bind(course_id).bind(limit).bind(offset);
+    let query = if date_bounds.is_some() { query.bind(end).bind(start) } else { query };
+    let login = crate::shards::default_shard_id(pool).await?;
+    if login == 0 {
+        return query.fetch_all(pool).await;
+    }
+    let mut tx = crate::shards::read_on(pool, Some(login)).await?;
+    query.fetch_all(&mut *tx).await
+}
+
 #[derive(Clone, Debug, FromRow)]
 pub struct SubmissionVersionRow {
     pub version_id: i64,

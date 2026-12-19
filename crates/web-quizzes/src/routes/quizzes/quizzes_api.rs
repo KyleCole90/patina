@@ -1813,6 +1813,7 @@ async fn update_action(
             quiz.question_count = Some(qcount);
             quiz.unpublished_question_count = Some(qcount);
         }
+        let mut pending_recompute = false;
         if let Some(aid) = quiz.assignment_id {
             let asg_ws = if quiz.is_published() {
                 "published"
@@ -1820,6 +1821,7 @@ async fn update_action(
                 "unpublished"
             };
             let prior_ws = canvas_db::checkpoint_writes::assignment_workflow_state(pool, aid).await?;
+            let prior_points = qdb::assignment_points_possible(pool, aid).await?;
             qdb::sync_quiz_linked_assignment(
                 pool,
                 aid,
@@ -1836,8 +1838,18 @@ async fn update_action(
                 now,
             )
             .await?;
+            let saved = LinkedAssignmentSave {
+                points_changed: matches!(assignment_change, super::common::AssignmentChange::Unchanged)
+                    && prior_points != quiz.points_possible,
+                workflow_changed: prior_ws.as_deref() != Some(asg_ws),
+                due_changed: quiz.due_at != orig_quiz.due_at
+                    || quiz.only_visible_to_overrides != orig_quiz.only_visible_to_overrides,
+                group_changed: quiz.assignment_group_id.is_some()
+                    && quiz.assignment_group_id != orig_quiz.assignment_group_id,
+            };
+            pending_recompute = saved.after_save(&call, &course, aid, me, prior_points, now).await?;
             // `workflow_change_refresh_content_partication_counts`
-            if prior_ws.as_deref() != Some(asg_ws) {
+            if saved.workflow_changed {
                 crate::routes::assignments::refresh_participation_counts(pool, course.id, 1, now).await?;
             }
         }
@@ -1860,20 +1872,27 @@ async fn update_action(
             }
             let mut assigned: Vec<_> = obj.keys().map(String::as_str).collect();
             assigned.sort_unstable();
+            // `update_api_quiz` deletes `published` before `quiz.attributes =`:
+            // a publish alone assigns nothing, and `publish` sets only the state
+            let publish_only = assigned == ["published"];
             leading.extend(assigned);
-            leading.extend([
-                "workflow_state", "points_possible", "quiz_type", "ip_filter", "time_limit",
-                "hide_results", "show_correct_answers_at", "hide_correct_answers_at", "context_type",
-                "title", "description", "cant_go_back", "show_correct_answers_last_attempt",
-                "assignment_id",
-            ]);
-            if quiz.assignment_id.is_some() {
-                leading.push("last_assignment_id");
+            if publish_only {
+                leading.push("workflow_state");
+            } else {
+                leading.extend([
+                    "workflow_state", "points_possible", "quiz_type", "ip_filter", "time_limit",
+                    "hide_results", "show_correct_answers_at", "hide_correct_answers_at", "context_type",
+                    "title", "description", "cant_go_back", "show_correct_answers_last_attempt",
+                    "assignment_id",
+                ]);
+                if quiz.assignment_id.is_some() {
+                    leading.push("last_assignment_id");
+                }
+                leading.extend([
+                    "require_lockdown_browser_for_results", "question_count",
+                    "due_at", "lock_at", "unlock_at",
+                ]);
             }
-            leading.extend([
-                "require_lockdown_browser_for_results", "question_count",
-                "due_at", "lock_at", "unlock_at",
-            ]);
         }
         if published_question_count.is_none() && call.ctx.app.test_mode {
             let (_, _, ucount) =
@@ -1887,6 +1906,12 @@ async fn update_action(
             pool, Some(&before), quiz.id, now, &leading,
             |attrs| version_dates(attrs, &zone, quiz.due_at, quiz.lock_at),
         ).await?;
+        // `update_grades_if_details_changed`: after the save commits
+        if pending_recompute {
+            crate::routes::assignments::recompute_student_scores(
+                call.ctx.app.test_mode, pool, course.id, crate::routes::assignments::RecomputeFrom::Controller, now,
+            ).await.map_err(Fallback::after_write)?;
+        }
         canvas_db::assignments_store::touch_course(pool, course.id, now).await?;
         if new_quiz_data.is_some() {
             super::common::review_after_publish(pool, course.id, quiz.id, now)
@@ -2375,4 +2400,62 @@ async fn incoming_description(call: &Call, course_id: i64, raw: &str) -> Result<
     };
     crate::user_content::rewrite(call, &clean, &c).await?;
     Ok(clean)
+}
+
+/// What the quiz's `update_assignment` save changed on its linked assignment.
+struct LinkedAssignmentSave {
+    points_changed: bool,
+    workflow_changed: bool,
+    due_changed: bool,
+    group_changed: bool,
+}
+
+impl LinkedAssignmentSave {
+    /// The assignment's after_save callbacks, in Rails' order:
+    /// `update_submissions_and_grades_if_details_changed`,
+    /// `update_submissions_later` and `update_cached_due_dates`. Returns
+    /// whether `update_grades_if_details_changed` left a recompute for after
+    /// the commit.
+    async fn after_save(
+        &self, call: &Call, course: &canvas_db::serializer_rows::Course, aid: i64, me: Option<i64>, prior_points: Option<f64>,
+        now: chrono::NaiveDateTime,
+    ) -> Result<bool, Fallback> {
+        use crate::routes::assignments::api_crud;
+        let pool = call.ctx.app.db.default_pool();
+        let graded = if self.points_changed {
+            canvas_db::assignments_store::assignment_graded_submission_ids(pool, aid).await?
+        } else {
+            Vec::new()
+        };
+        let mut pending_recompute = false;
+        if !graded.is_empty() {
+            api_crud::update_student_submissions(call, course.id, aid, me, prior_points, &graded, true, now).await?;
+        } else {
+            pending_recompute = self.points_changed || self.workflow_changed || self.due_changed || self.group_changed;
+        }
+        if self.points_changed {
+            // `update_submissions_later`: every submission saved again
+            if call.ctx.app.test_mode {
+                let post_manually = canvas_db::assignments_store::assignment_post_manually(pool, course.id, aid).await?;
+                let checkpoints = api_crud::course_feature_enabled(call, course.id, "discussion_checkpoints")
+                    .await
+                    .map_err(Fallback::after_write)?;
+                for sid in canvas_db::assignments_store::assignment_submission_ids(pool, aid).await? {
+                    canvas_db::submissions_grading::resave_submission(pool, sid, post_manually, checkpoints, "MISSING", now)
+                        .await
+                        .map_err(Fallback::after_write)?;
+                }
+            } else {
+                api_crud::enqueue_update_submissions(pool, "Assignment", aid, now).await?;
+            }
+        }
+        if self.workflow_changed || self.due_changed {
+            // `update_cached_due_dates`
+            let save = crate::routes::assignments::NewAssignmentSave::plan(call, course.id, "quiz update_assignment").await?;
+            save.refresh_students_for(&call.ctx.app, course.id, course.root_account_id, aid, me, "quiz update_assignment", now, false)
+                .await?;
+            canvas_db::assignments_store::mark_course_progressions_outdated(pool, course.id).await?;
+        }
+        Ok(pending_recompute)
+    }
 }

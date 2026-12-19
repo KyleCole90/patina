@@ -461,8 +461,15 @@ pub async fn recompute_student_scores(
     if test_mode {
         // `recompute_student_scores_without_send_later`: every
         // `admin_visible_student_enrollments` user
-        let students = canvas_db::gradebook_rows::admin_visible_student_ids(pool, course_id).await?;
+        let mut students = canvas_db::gradebook_rows::admin_visible_student_ids(pool, course_id).await?;
         let after_save = matches!(from, RecomputeFrom::AfterSave);
+        // Inline from a login-shard request, `GradeCalculator#enrollments_by_user`
+        // re-relativizes the course-relative ids, so a remote course's own
+        // users find no enrollment and keep their old scores
+        let course_shard = canvas_core::id::GlobalId(course_id).shard();
+        if !after_save && course_shard != 0 {
+            students.retain(|&u| canvas_core::id::GlobalId(u).shard() != course_shard);
+        }
         if after_save {
             canvas_db::score_statistics::update(pool, course_id, now).await?;
         }

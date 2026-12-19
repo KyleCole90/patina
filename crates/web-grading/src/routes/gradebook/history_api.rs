@@ -170,7 +170,8 @@ async fn handle_days(call: Call, raw_course_id: String) -> Outcome {
     let Some(page) = Page::from_params(&call.params, all_subs.len()) else {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
     };
-    let shown = page.slice(&all_subs);
+    let shown = rails_page_order(pool, &page, course.id, None, &all_subs).await?;
+    let shown = shown.as_slice();
     let base = format!(
         "{}/api/v1/courses/{}/gradebook_history/days",
         call.origin, canvas_core::id::GlobalId(course.id).to_param()
@@ -265,7 +266,8 @@ async fn handle_day_details(call: Call, raw_course_id: String, raw_date: String)
     let Some(page) = Page::from_params(&call.params, all_subs.len()) else {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
     };
-    let shown = page.slice(&all_subs);
+    let shown = rails_page_order(pool, &page, course.id, Some(bounds), &all_subs).await?;
+    let shown = shown.as_slice();
     let clean_date = strip_json_ext(&raw_date);
     let base = format!(
         "{}/api/v1/courses/{}/gradebook_history/{clean_date}",
@@ -757,4 +759,22 @@ async fn handle_feed(call: Call, raw_course_id: String) -> Outcome {
     let body: Vec<Value> = versions_json.into_iter().map(Value::Object).collect();
 
     Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+/// The page of `all_subs` in the order Rails' paginated query returns it.
+async fn rails_page_order(
+    pool: &canvas_db::PgPool,
+    page: &Page,
+    course_id: i64,
+    bounds: Option<(NaiveDateTime, NaiveDateTime)>,
+    all_subs: &[db::HistorySubmissionRow],
+) -> Result<Vec<db::HistorySubmissionRow>, Fallback> {
+    let offset = page.range().start as i64;
+    let ids = db::history_page_ids(pool, course_id, bounds, page.per_page, offset).await?;
+    let ordered: Vec<_> = ids.iter().filter_map(|id| all_subs.iter().find(|s| s.id == *id).cloned()).collect();
+    if ordered.len() == page.slice(all_subs).len() {
+        return Ok(ordered);
+    }
+    // the page sets differ (Rails counts deleted submissions): keep ours
+    Ok(page.slice(all_subs).to_vec())
 }

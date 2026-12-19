@@ -1447,6 +1447,13 @@ fn build_update_submission_history(
             vsub.updated_at = Some(t);
         }
         vsub.attempt = parsed.get("attempt").and_then(Value::as_i64).map(|n| n as i32);
+        vsub.last_comment_at = parsed
+            .get("last_comment_at")
+            .and_then(crate::routes::speedgrader::json::parse_version_time);
+        vsub.submission_comments_count = parsed
+            .get("submission_comments_count")
+            .and_then(Value::as_i64)
+            .map(|n| n as i32);
         vsub.posted_at = parsed
             .get("posted_at")
             .and_then(crate::routes::speedgrader::json::parse_version_time);
@@ -1476,7 +1483,11 @@ fn build_update_submission_history(
 
     let mut seen_ts: HashSet<i64> = HashSet::new();
     let mut selected: Vec<sgdb::SgSubmission> = Vec::new();
-    for ver in versions.iter().rev() {
+    // `versions.sort_by(&:created_at).reverse_each`: newest first; equal
+    // times keep the walk order the frozen-clock gates pinned
+    let mut walk: Vec<&sgdb::SgVersionRow> = versions.iter().rev().collect();
+    walk.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    for ver in walk {
         let vsub = parse_ver(ver);
         if let Some(ts) = vsub.submitted_at.map(|t| t.and_utc().timestamp()) {
             if seen_ts.insert(ts) {
