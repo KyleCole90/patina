@@ -543,10 +543,8 @@ async fn render_ctx(req: &GqlRequest) -> Result<Render, Fallback> {
         .ok_or(Fallback::NOT_FOUND)?;
     let parsed_settings = Settings::parse(root.settings.as_deref());
     let can_add_pronouns = parsed_settings.truthy("can_add_pronouns");
-    let avatars_allowed = root
-        .allowed_services
-        .as_deref()
-        .is_some_and(|s| s.split(',').any(|p| p.trim() == "avatars"));
+    let avatars_allowed =
+        canvas_serializers::submissions_ext::avatars_service_enabled(root.allowed_services.as_deref());
     let avatar_setting = root
         .settings
         .as_deref()

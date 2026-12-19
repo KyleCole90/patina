@@ -307,10 +307,10 @@ async fn avatar_urls(req: &GqlRequest, users: &[&db::RosterUser]) -> Result<Hash
     let pool = req.call.ctx.app.db.default_pool();
     let root = req.call.ctx.domain_root_account.id;
     let layout = canvas_db::accounts::layout(pool, root).await.map_err(db_err)?;
-    let allowed = layout
-        .as_ref()
-        .and_then(|a| a.allowed_services.as_deref())
-        .is_some_and(|s| s.split(',').any(|p| p.trim() == "avatars"));
+    // `service_enabled?(:avatars)`, which reads `+avatars` as on
+    let allowed = canvas_serializers::submissions_ext::avatars_service_enabled(
+        layout.as_ref().and_then(|a| a.allowed_services.as_deref()),
+    );
     let mut out = HashMap::new();
     if !allowed {
         return Ok(out);

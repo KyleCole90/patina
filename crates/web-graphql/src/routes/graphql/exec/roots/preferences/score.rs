@@ -23,7 +23,7 @@ fn selection(field: &Sel) -> Option<Vec<Group>> {
     id.key = "id".into();
     id.name = "id".into();
     known.push(id);
-    compile(&field.children, &known, &mut Default::default())
+    compile(&field.children, &known, &mut Default::default(), None)
 }
 
 pub(super) async fn execute(

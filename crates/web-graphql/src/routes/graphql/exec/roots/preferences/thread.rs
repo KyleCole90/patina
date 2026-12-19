@@ -14,7 +14,7 @@ fn selection(field: &Sel) -> Option<Vec<Group>> {
         .children
         .iter()
         .find(|s| s.name == "discussionEntry")?;
-    compile(&field.children, &entry.children, &mut Default::default())
+    compile(&field.children, &entry.children, &mut Default::default(), None)
 }
 
 pub(super) async fn execute(

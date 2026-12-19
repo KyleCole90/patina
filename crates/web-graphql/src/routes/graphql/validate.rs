@@ -6,13 +6,15 @@
 //! Each `on_*` method runs the rules in ALL_RULES order: a rule's checks
 //! before `super` run in that order, a rule that does not call `super` stops
 //! the later rules and the children, and checks after `super` run innermost
-//! first. `FieldsWillMerge` and `OneOfInputObjectsAreValid` are not ported
-//! (Canvas has no OneOf input); a document they would reject still answers 500.
+//! first. `OneOfInputObjectsAreValid` is not ported (Canvas has no OneOf
+//! input).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use serde_json::{Map, Value, json};
+
+mod fields_will_merge;
 
 use super::ruby_parse::{Arg, Definition, Directive, Document, Field, Fragment, Operation, Selection, TypeRef, Val, VarDef};
 
@@ -554,6 +556,11 @@ struct V<'s, 'd> {
     dd_immediate: Vec<(Option<Ctx>, Vec<(usize, String)>)>,
     /// A literal Rails raises on (a 500): no answer is ported.
     unported: bool,
+    // FieldsWillMerge: conflicts so far (capped at `max_errors`) and the
+    // sub-selection pairs already compared, both for the whole document
+    merge_conflicts: usize,
+    max_errors: usize,
+    merge_compared: HashSet<(usize, usize)>,
 }
 
 impl<'s, 'd> V<'s, 'd> {
@@ -738,6 +745,7 @@ impl<'s, 'd> V<'s, 'd> {
             Some((_, nodes)) => nodes.push(op.pos),
             None => self.op_names.push((op.name.clone(), vec![op.pos])),
         }
+        self.fields_will_merge(&op.selections, self.cur);
         // VariableNamesAreUnique
         let mut by_name: Vec<(&str, Vec<usize>)> = Vec::new();
         for v in &op.vars {
@@ -1026,6 +1034,9 @@ impl<'s, 'd> V<'s, 'd> {
             }
             return;
         };
+        if !f.selections.is_empty() && fields_will_merge::may_conflict(&f.selections) {
+            self.fields_will_merge(&f.selections, self.cur);
+        }
         // FieldsHaveAppropriateSelections
         if let Some(t) = self.cur {
             let node_name = format!("field '{}'", f.name);
@@ -1915,6 +1926,9 @@ pub(super) fn errors(text: &str, op_name: Option<&str>, vars: Option<&Map<String
         dd_dependents: HashMap::new(),
         dd_immediate: Vec::new(),
         unported: false,
+        merge_conflicts: 0,
+        max_errors: usize::try_from(tuning.validate_max_errors).unwrap_or(0),
+        merge_compared: HashSet::new(),
     };
     v.document();
     if v.unported {

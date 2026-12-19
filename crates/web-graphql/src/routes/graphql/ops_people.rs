@@ -566,10 +566,9 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
     let root_layout = canvas_db::accounts::layout(pool, domain_aid)
         .await
         .map_err(db_err)?;
-    let avatars_allowed = root_layout
-        .as_ref()
-        .and_then(|a| a.allowed_services.as_deref())
-        .is_some_and(|s| s.split(',').any(|p| p.trim() == "avatars"));
+    let avatars_allowed = canvas_serializers::submissions_ext::avatars_service_enabled(
+        root_layout.as_ref().and_then(|a| a.allowed_services.as_deref()),
+    );
     let root_settings = root_layout
         .as_ref()
         .and_then(|a| a.settings.as_deref())

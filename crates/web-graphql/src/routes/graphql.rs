@@ -476,8 +476,7 @@ async fn execute_request(
         })
     {
         // static validation runs before graphql-ruby reads the variables
-        if viewer_id.is_some()
-            && !canvas_db::graphql_tuning::graphql_tuning_overridden(call.ctx.app.db.default_pool())
+        if !canvas_db::graphql_tuning::graphql_tuning_overridden(call.ctx.app.db.default_pool())
                 .await
                 .map_err(raised::db_err)?
             && let Some(body) = validate::errors(&query, None, None, validate::Tuning::DEFAULT)
@@ -521,11 +520,19 @@ async fn execute_request(
     }
 
     // graphql-ruby's QueryComplexity runs once the variables coerce
-    if viewer_id.is_some()
-        && let Some(c) = exec::complexity::complexity(&query, &variables)
+    if let Some(c) = exec::complexity::complexity(&query, &variables)
         && c > exec::complexity::MAX_COMPLEXITY
         && matches!(variables::coerce(&query, &variables), variables::Coerced::Valid)
     {
+        // with the default tuning, every analyzer error at once (depth
+        // before complexity), as static validation reports them
+        if !canvas_db::graphql_tuning::graphql_tuning_overridden(call.ctx.app.db.default_pool())
+            .await
+            .map_err(raised::db_err)?
+            && let Some(body) = validate::errors(&query, None, Some(&variables), validate::Tuning::DEFAULT)
+        {
+            return Ok(call.json(body));
+        }
         let max = tuned_max_complexity(&call).await?;
         if c > max {
             let message = format!("Query has complexity of {c}, which exceeds max complexity of {max}");
@@ -618,7 +625,10 @@ async fn run_projection(mut gql: GqlRequest) -> Outcome {
         .await
         .map_err(raised::db_err)?;
     let limits = (!overridden).then_some(exec::Limits::DEFAULT);
-    if gql.authenticated && let Some(limits) = limits
+    // Parsing, validation, analysis and the meta fields never read the
+    // user: an anonymous ad hoc query (persisted-query flag on, outside
+    // the app) gets them too.
+    if let Some(limits) = limits
         && let Some(answer) = exec::meta::execute(&gql.raw_query, &gql.op_name, &gql.variables, limits)
     {
         if let Some(res) = variable_errors(&gql.call, &gql.raw_query, &gql.variables).await? {
@@ -636,8 +646,7 @@ async fn run_projection(mut gql: GqlRequest) -> Outcome {
         // graphql-ruby parses, validates, coerces variables and analyzes the
         // query before it resolves any field: those errors are a 200
         // whatever the selection. `schema.execute` gets no operation name.
-        if gql.authenticated
-            && limits.is_some()
+        if limits.is_some()
             && let Some(body) = validate::errors(&gql.raw_query, None, Some(&gql.variables), validate::Tuning::DEFAULT)
         {
             return Ok(gql.call.json(body));

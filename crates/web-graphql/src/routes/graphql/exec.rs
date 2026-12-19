@@ -462,6 +462,48 @@ struct Group {
     /// gives the value; none holding leaves the key out.
     alts: Vec<(Vec<Test>, Src)>,
     children: Option<Vec<Group>>,
+    /// A connection the incoming document pages with its own `first`.
+    page: Option<Page>,
+}
+
+/// `first: limit` on a connection the known document reads with the
+/// default page size: its `lists` (`nodes`, `edges` keys) are cut to
+/// `limit`.
+struct Page {
+    limit: usize,
+    lists: Vec<String>,
+}
+
+/// graphql-tuning's `default_page_size` and `default_max_page_size`.
+const DEFAULT_PAGE_SIZE: usize = 20;
+const MAX_PAGE_SIZE: i64 = 100;
+
+/// `first` (and the arguments besides it) when `sel` is a connection
+/// paged only by a `first` that fits an `Int`. graphql-ruby caps it at the
+/// max page size and reads a negative one as 0; a null one is the default.
+fn first_only(sel: &Sel, vars: &Map<String, Value>) -> Option<(Vec<(String, GValue)>, Option<usize>)> {
+    if !field_type(&sel.scope, &sel.name)?.ends_with("Connection") {
+        return None;
+    }
+    let mut rest = Vec::new();
+    let mut first = None;
+    for (name, value) in &sel.args {
+        match name.as_str() {
+            "first" => first = Some(value),
+            "last" | "before" => return None,
+            _ => rest.push((name.clone(), value.clone())),
+        }
+    }
+    let n = match first? {
+        GValue::Number(n) => Some(n.as_i64()?),
+        GValue::Null => None,
+        GValue::Variable(v) => match vars.get(v.as_str()) {
+            None | Some(Value::Null) => None,
+            Some(n) => Some(n.as_i64()?),
+        },
+        _ => return None,
+    };
+    Some((rest, n.map(|n| n.clamp(0, MAX_PAGE_SIZE) as usize)))
 }
 
 /// What [`run`] needs: the known document to resolve and how to reshape its answer.
@@ -478,7 +520,14 @@ pub(super) struct Plan {
     locs: HashMap<(usize, usize), (usize, usize)>,
 }
 
-fn compile(inc: &[Sel], known: &[Sel], locs: &mut HashMap<(usize, usize), (usize, usize)>) -> Option<Vec<Group>> {
+/// `paging`: the request's variables when Rails' default page sizes apply,
+/// so a connection may take its own `first`.
+fn compile(
+    inc: &[Sel],
+    known: &[Sel],
+    locs: &mut HashMap<(usize, usize), (usize, usize)>,
+    paging: Option<&Map<String, Value>>,
+) -> Option<Vec<Group>> {
     // Incoming fields grouped by response key, in first-seen order.
     let mut order: Vec<&str> = Vec::new();
     let mut groups: HashMap<&str, Vec<&Sel>> = HashMap::new();
@@ -509,6 +558,7 @@ fn compile(inc: &[Sel], known: &[Sel], locs: &mut HashMap<(usize, usize), (usize
         }
         let mut alts = Vec::new();
         let mut children = None;
+        let mut page = None;
         for conds in cond_sets {
             let mut tests = Vec::new();
             for c in conds {
@@ -560,12 +610,34 @@ fn compile(inc: &[Sel], known: &[Sel], locs: &mut HashMap<(usize, usize), (usize
                     }
                 }
             } else {
-                let k = known.iter().find(|k| {
+                let same = |k: &&Sel, args: &[(String, GValue)]| {
                     k.name == first.name
-                        && k.args == first.args
+                        && k.args == args
                         && k.sub == first.sub
                         && k.conds.iter().all(|c| conds.contains(c))
-                });
+                };
+                let mut k = known.iter().find(|k| same(k, &first.args));
+                // A page size the known document leaves to the default: its
+                // page is the start of the incoming one's, unless page info
+                // (which depends on the cut) is selected.
+                if k.is_none()
+                    && let Some(vars) = paging
+                    && let Some((rest, limit)) = first_only(first, vars)
+                    && !g.iter().flat_map(|s| &s.children).any(|c| c.name == "pageInfo")
+                    && let Some(found) = known.iter().find(|k| same(k, &rest))
+                {
+                    k = Some(found);
+                    if let Some(limit) = limit {
+                        let lists = known
+                            .iter()
+                            .filter(|o| o.key == found.key)
+                            .flat_map(|o| &o.children)
+                            .filter(|c| c.name == "nodes" || c.name == "edges")
+                            .map(|c| c.key.clone())
+                            .collect();
+                        page = Some(Page { limit, lists });
+                    }
+                }
                 let Some(k) = k else {
                     return no(|| format!("known document has no {}{:?} at {key}", first.name, first.args));
                 };
@@ -576,7 +648,7 @@ fn compile(inc: &[Sel], known: &[Sel], locs: &mut HashMap<(usize, usize), (usize
                     let inc_children: Vec<Sel> = g.iter().flat_map(|s| s.children.iter().cloned()).collect();
                     let known_children: Vec<Sel> =
                         known.iter().filter(|o| o.key == k.key).flat_map(|o| o.children.iter().cloned()).collect();
-                    children = Some(compile(&inc_children, &known_children, locs)?);
+                    children = Some(compile(&inc_children, &known_children, locs, paging)?);
                 }
                 Src::Key(k.key.clone())
             };
@@ -584,7 +656,7 @@ fn compile(inc: &[Sel], known: &[Sel], locs: &mut HashMap<(usize, usize), (usize
         }
         let nullable = schema().get(&first.scope)?.nullable.get(&first.name)
             .cloned().unwrap_or_else(|| vec![first.name == "__type"]);
-        out.push(Group { key: key.to_string(), pos:first.pos, nullable, alts, children });
+        out.push(Group { key: key.to_string(), pos:first.pos, nullable, alts, children, page });
     }
     Some(out)
 }
@@ -658,12 +730,13 @@ fn plan_fields(
             continue;
         }
         let same_name = kop.name.as_deref() == Some(op_name);
-        let p = plan_one(inc, &kop);
+        let paging = limits.is_some().then_some(vars);
+        let p = plan_one(inc, &kop, paging);
         if p.is_none() && same_name && first_why.is_none() {
             first_why = Some(why());
         }
         let resolved = p.map(|plan| (plan, None)).or_else(|| {
-            bind_root(inc, &kop, vars).map(|(plan, values)| (plan, Some(values)))
+            bind_root(inc, &kop, vars, paging).map(|(plan, values)| (plan, Some(values)))
         });
         if let Some((p, bindings)) = resolved {
             return Some(Plan {
@@ -682,10 +755,18 @@ fn plan_fields(
     no(|| w)
 }
 
-/// Known documents parse once.
+/// Entries [`parsed`] keeps: every known document plus recent request
+/// documents (the cursor and complexity checks parse those too).
+const PARSED_CACHE_MAX: usize = 2048;
+
+/// Known documents parse once. Clients can send any number of distinct
+/// documents, so a full cache starts over rather than grow.
 fn parsed(text: &str) -> Option<std::sync::Arc<ExecutableDocument>> {
     static CACHE: OnceLock<std::sync::Mutex<HashMap<String, Option<std::sync::Arc<ExecutableDocument>>>>> = OnceLock::new();
     let mut c = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if c.len() >= PARSED_CACHE_MAX && !c.contains_key(text) {
+        c.clear();
+    }
     c.entry(text.to_string())
         .or_insert_with(|| async_graphql_parser::parse_query(text).ok().map(std::sync::Arc::new))
         .clone()
@@ -696,7 +777,12 @@ type Compiled = (Vec<Group>, HashMap<(usize, usize), (usize, usize)>);
 /// A client may supply a root argument inline or name its variable
 /// differently. Bind by argument name, leaving the document used for
 /// variable errors untouched. Nested arguments must still match exactly.
-fn bind_root(inc: &Op, known: &Op, vars: &Map<String, Value>) -> Option<(Compiled, Map<String, Value>)> {
+fn bind_root(
+    inc: &Op,
+    known: &Op,
+    vars: &Map<String, Value>,
+    paging: Option<&Map<String, Value>>,
+) -> Option<(Compiled, Map<String, Value>)> {
     if inc.mutation != known.mutation || inc.directives != 0 || known.directives != 0 {
         return None;
     }
@@ -751,7 +837,7 @@ fn bind_root(inc: &Op, known: &Op, vars: &Map<String, Value>) -> Option<(Compile
         }
         adjusted.vars = declarations;
         adjusted.root[0].args = target.args.clone();
-        return Some((plan_one(&adjusted, known)?, bindings));
+        return Some((plan_one(&adjusted, known, paging)?, bindings));
     }
     // Match input objects by key. A missing key can only omit an
     // optional variable in the registered document. Never discard an
@@ -832,16 +918,36 @@ fn bind_root(inc: &Op, known: &Op, vars: &Map<String, Value>) -> Option<(Compile
     }
     adjusted.vars = declarations;
     adjusted.root[0].args = target.args.clone();
-    Some((plan_one(&adjusted, known)?, bindings))
+    Some((plan_one(&adjusted, known, paging)?, bindings))
 }
 
-fn plan_one(inc: &Op, known: &Op) -> Option<Compiled> {
+/// `$var` appears only as some field's `first` argument.
+fn only_first(sels: &[Sel], var: &str) -> bool {
+    sels.iter().all(|s| {
+        s.args.iter().all(|(name, value)| {
+            if name == "first" && matches!(value, GValue::Variable(v) if v.as_str() == var) {
+                return true;
+            }
+            let mut used = HashSet::new();
+            collect_vars(value, &mut used);
+            !used.contains(var)
+        }) && only_first(&s.children, var)
+    })
+}
+
+fn plan_one(inc: &Op, known: &Op, paging: Option<&Map<String, Value>>) -> Option<Compiled> {
     // Depth and complexity can't grow in a projection.
     let mut locs = HashMap::new();
     // Variables: the same declaration for each incoming one, and no
     // required known one the request may lack.
     for (n, (ty, default, pos)) in &inc.vars {
-        let Some((kty, kdefault, kpos)) = known.vars.get(n) else { return no(|| format!("no variable ${n}")) };
+        let Some((kty, kdefault, kpos)) = known.vars.get(n) else {
+            // a page size of the request's own, which compile cuts to
+            if paging.is_some() && matches!(ty.as_str(), "Int" | "Int!") && only_first(&inc.root, n) {
+                continue;
+            }
+            return no(|| format!("no variable ${n}"));
+        };
         if ty != kty || default != kdefault {
             return no(|| format!("variable ${n} declared differently"));
         }
@@ -852,7 +958,7 @@ fn plan_one(inc: &Op, known: &Op) -> Option<Compiled> {
             return no(|| format!("required known variable ${n} missing"));
         }
     }
-    let root = compile(&inc.root, &known.root, &mut locs)?;
+    let root = compile(&inc.root, &known.root, &mut locs, paging)?;
     Some((root, locs))
 }
 
@@ -893,6 +999,14 @@ fn project_obj(groups: &[Group], obj: &Map<String, Value>) -> Result<Map<String,
             Some(Src::Const(s)) => Value::String(s.clone()),
             Some(Src::Key(k)) => {
                 let v = obj.get(k).ok_or(Miss("missing key"))?;
+                let cut;
+                let v = match &g.page {
+                    Some(page) => {
+                        cut = page.cut(v)?;
+                        &cut
+                    }
+                    None => v,
+                };
                 match &g.children {
                     Some(ch) => project_value(ch, v)?,
                     None => v.clone(),
@@ -902,6 +1016,22 @@ fn project_obj(groups: &[Group], obj: &Map<String, Value>) -> Result<Map<String,
         out.insert(g.key.clone(), v);
     }
     Ok(out)
+}
+
+impl Page {
+    /// The connection with each list cut to `limit`. A full default page
+    /// may stop short of what `limit` asks for.
+    fn cut(&self, conn: &Value) -> Result<Value, Miss> {
+        let mut conn = conn.clone();
+        for key in &self.lists {
+            let Some(list) = conn.get_mut(key).and_then(Value::as_array_mut) else { continue };
+            if self.limit > list.len() && list.len() >= DEFAULT_PAGE_SIZE {
+                return Err(Miss("page larger than the known document's"));
+            }
+            list.truncate(self.limit);
+        }
+        Ok(conn)
+    }
 }
 
 fn project_value(groups: &[Group], v: &Value) -> Result<Value, Miss> {

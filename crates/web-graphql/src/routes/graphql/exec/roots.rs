@@ -167,6 +167,15 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<
             id: String::new(),
         });
     }
+    // `QueryType#course` and its siblings raise unless exactly one of
+    // `id` and `sisId` is non-null.
+    if matches!(field.name.as_str(), "account" | "course" | "assignment" | "assignmentGroup" | "term")
+        && field.sub
+        && field.args.iter().all(|(k, _)| k == "id" || k == "sisId")
+        && field.args.iter().filter(|(_, v)| !null_argument(op, vars, v)).count() != 1
+    {
+        return Some(Root { field, kind: String::new(), id: String::new() });
+    }
     let (kind, arg) = match (field.name.as_str(), field.args.as_slice()) {
         (name, [(k, v)]) if k == "id" || k == "sisId" => {
             let kind = match name {
@@ -260,6 +269,19 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel) -> Option<
     })
 }
 
+/// An argument Ruby receives as `nil`: a null literal, or a variable that
+/// is null, absent or undeclared without a default.
+fn null_argument(op: &Op, vars: &Map<String, Value>, value: &GValue) -> bool {
+    match value {
+        GValue::Null => true,
+        GValue::Variable(n) => vars
+            .get(n.as_str())
+            .or_else(|| op.vars.get(n.as_str()).and_then(|(_, default, _)| default.as_ref()))
+            .is_none_or(Value::is_null),
+        _ => false,
+    }
+}
+
 fn applies(field: &Sel, kind: &str) -> bool {
     field
         .conds
@@ -281,7 +303,8 @@ async fn resolve(
         return settings::list(req, field).await;
     }
     if kind.is_empty() {
-        errors.push(json!({"message":"Must specify exactly one of id or name",
+        let which = if field.name == "internalSetting" { "id or name" } else { "id or sisId" };
+        errors.push(json!({"message":format!("Must specify exactly one of {which}"),
             "locations":[{"line":field.pos.line,"column":field.pos.column}], "path":[field.key]}));
         return Ok(Value::Null);
     }
@@ -531,6 +554,15 @@ pub(in super::super) async fn execute(
         } else {
             return None;
         });
+    }
+    // An argument error root answers whatever it selects, so the document
+    // must pass static validation first (graphql-ruby validates before
+    // any resolver runs).
+    if roots.iter().any(|r| matches!(r, Read::Direct(root) if root.kind.is_empty()))
+        && super::super::validate::errors(&req.raw_query, None, Some(&req.variables), super::super::validate::Tuning::DEFAULT)
+            .is_some()
+    {
+        return None;
     }
     let metadata = meta::fields(&op, &req.variables, &meta_fields)?;
     Some(
