@@ -146,11 +146,6 @@ impl Bx {
         self.tag(name, Some(&val.to_string()));
     }
 
-    /// Ruby `Float#to_s`.
-    pub fn f(&mut self, name: &str, val: f64) {
-        self.tag(name, Some(&rf(val)));
-    }
-
     pub fn opt_s(&mut self, name: &str, val: Option<&str>) {
         self.tag(name, val);
     }

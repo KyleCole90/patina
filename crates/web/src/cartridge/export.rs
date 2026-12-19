@@ -1393,9 +1393,6 @@ async fn export_course(
     let course_name: String = course_row
         .get::<Option<String>, _>("name")
         .unwrap_or_default();
-    let course_code: String = course_row
-        .get::<Option<String>, _>("course_code")
-        .unwrap_or_default();
     let syllabus_body: Option<String> = course_row.get("syllabus_body");
 
     let mut link_ctx = ExportLinkContext {

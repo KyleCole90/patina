@@ -170,8 +170,6 @@ pub(super) enum Entry {
 /// A course question bank (id, title, questions' `data`).
 pub(super) struct Bank {
     pub id: i64,
-    pub context_type: Option<String>,
-    pub context_id: Option<i64>,
     pub context_uuid: Option<String>,
     pub title: Option<String>,
     pub deleted: bool,
@@ -264,7 +262,7 @@ pub(super) async fn root_entries(pool: &PgPool, quiz_id: i64) -> Result<Vec<Entr
 /// Active banks of the course, with their active questions.
 pub(super) async fn course_banks(pool: &PgPool, course_id: i64) -> Result<Vec<Bank>, JobError> {
     let rows = sqlx::query(
-        "SELECT b.id, b.context_type, b.context_id, b.title, b.deleted_at, c.uuid AS ctx_uuid
+        "SELECT b.id, b.title, b.deleted_at, c.uuid AS ctx_uuid
          FROM assessment_question_banks b LEFT JOIN courses c ON b.context_type = 'Course' AND c.id = b.context_id
          WHERE b.context_type = 'Course' AND b.context_id = $1 AND b.workflow_state = 'active' ORDER BY b.id",
     )
@@ -282,8 +280,6 @@ pub(super) async fn course_banks(pool: &PgPool, course_id: i64) -> Result<Vec<Ba
         .await?;
         out.push(Bank {
             id,
-            context_type: r.get("context_type"),
-            context_id: r.get("context_id"),
             context_uuid: r.get("ctx_uuid"),
             title: r.get("title"),
             deleted: r.get::<Option<chrono::NaiveDateTime>, _>("deleted_at").is_some(),
