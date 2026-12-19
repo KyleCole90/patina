@@ -86,8 +86,7 @@ Thirty-two waves and thirty-one checkpoints in, the port is:
 
 ## Models and tokens
 
-Token counts come from the agent session logs, over 2026-11-22 to
-2026-12-19.
+Token counts cover 2026-11-22 to 2026-12-19.
 
 **Claude**, from the Claude Code sessions in this checkout. These counts
 are specific to the port.
@@ -102,14 +101,13 @@ reviews. It ran at low or medium effort, and reviewers at high.
 
 **Other models.** Some waves ran on Google Gemini 4 Neon (high) through T3
 Code's Antigravity provider, and some (including a checkpoint) on OpenAI
-GPT 6.3 Astra (medium) through Codex. Their logs are not separated by project,
-so these are account-wide totals for the same window. They are an upper
-bound on what the port used.
+GPT 6.3 Astra (medium) through Codex. These counts come from T3 Code's
+per-turn usage records for this project's threads only.
 
-| Model | Days used | Uncached input | Cached input | Output |
-|---|---:|---:|---:|---:|
-| Gemini 4 Neon (all variants) | 26 | 580 M | 30,864 M | 82.8 M |
-| GPT 6.3 Astra | 8 | 54.1 M | 6,372 M | 11.8 M |
+| Model | Threads | Turns | Uncached input | Cached input | Output |
+|---|---:|---:|---:|---:|---:|
+| Gemini 4 Neon | 182 | 278 | 420 M | 25,009 M | 64.8 M |
+| GPT 6.3 Astra | 65 | 68 | 51.0 M | 6,731 M | 11.3 M |
 
 Almost all input tokens are cache reads. Agents reread the same large
 context on every turn, so prompt caching is what made a project this size
