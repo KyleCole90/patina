@@ -245,7 +245,13 @@ pub(super) async fn summarize(
         .ok_or_else(|| JobError::not_found("Summaries"))?;
     notification.delay_for = Some(0);
     let now = env.now();
-    let rendered = render(&selected, &base, &locale, now, &path)?;
+    let mut rendered = render(&selected, &base, &locale, now, &path)?;
+    // `Message#infer_from_name` for the Summaries category
+    rendered.from_name = Some(
+        mail::outgoing_email_default_name(env.pool, root.unwrap_or(0))
+            .await
+            .map_err(job_error)?,
+    );
     let iso = now.date().iso_week();
     let table = format!("messages_{}_{:02}", iso.year(), iso.week());
     let to_email = matches!(path.as_str(), "email" | "sms");
@@ -307,7 +313,7 @@ fn render(
         body: String::new(),
         html_body: String::new(),
         url: Some(dashboard.clone()),
-        from_name: Some("Instructure Canvas".into()),
+        from_name: None,
         reply_to_name: None,
     };
     if path == "sms" {
