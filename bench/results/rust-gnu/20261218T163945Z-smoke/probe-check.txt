@@ -1,0 +1,9 @@
+graphql_course_work as student: status 500
+graphql_course_work as student: status 500, reference 200
+graphql_course_work as teacher: status 500, reference 200
+graphql_course_work as admin: status 500, reference 200
+grade_submission as teacher: status 500
+grade_submission as teacher: status 500, reference 200
+grade_submission as admin: status 500, reference 200
+reference: results/rails/20261123T082638Z/probe.tsv
+FAIL (7 problems in 75 requests)

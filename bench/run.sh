@@ -13,6 +13,7 @@
 #                     the quiet check is recorded but not enforced, and every
 #                     output is labelled NOT A MEASUREMENT
 #   LEVELS            concurrency levels (default "1 8 32 128")
+#   WARMUP, DURATION, RUNS  override 60s, 5m, 3 (the SLO capacity sweep)
 #   PROBE_REFERENCE   probe.tsv of an earlier run to check this one against
 #   BREAK_ENDPOINT    an endpoint (one with a {course} id) given a course id
 #                     that does not exist for the whole run: the INVALID control
@@ -26,7 +27,7 @@ smoke=${BENCH_SMOKE:-}
 if [[ -n "$smoke" ]]; then
   levels=${LEVELS:-8} warmup=5s duration=20s runs=1
 else
-  levels=${LEVELS:-1 8 32 128} warmup=60s duration=5m runs=3
+  levels=${LEVELS:-1 8 32 128} warmup=${WARMUP:-60s} duration=${DURATION:-5m} runs=${RUNS:-3}
 fi
 out=$BENCH_DIR/results/$target/$(date -u +%Y%m%dT%H%M%SZ)${smoke:+-smoke}
 mkdir -p "$out"

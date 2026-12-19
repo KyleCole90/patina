@@ -1,0 +1,106 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rails vs Rust Canvas: benchmark charts</title>
+<style>
+:root{--s:#fff;--t1:#191919;--t2:#666;--g:#e6e6e6}
+@media (prefers-color-scheme:dark){:root{--s:#191919;--t1:#efefef;--t2:#9c9c9c;--g:#333}}
+body{background:var(--s);color:var(--t1);font:15px/1.45 system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 16px}
+svg{width:100%;height:auto} .grid{stroke:var(--g)} .ref{stroke:var(--t2);stroke-dasharray:3 3}
+.ax{fill:var(--t2);font-size:12px} .lbl{fill:var(--t1);font-size:12px} .pt:hover{opacity:.7}
+table{border-collapse:collapse;font-size:13px;margin:8px 0 24px} td,th{border:1px solid var(--g);padding:3px 8px;text-align:right}
+details{margin-bottom:28px} .note{color:var(--t2);font-size:13px}
+</style></head><body>
+<h1>Rails vs Rust Canvas</h1>
+<p class="note">Same 12-core host slice (24 hardware threads shared by the server, Postgres and Redis),
+same data, same request mix. Rails: production, YJIT, Puma 24 workers x 1 thread. Rust: glibc release
+build, pool 48. Interim: the SLO sweep, Postgres-per-request and jobs measurements are PENDING (quiet host).
+Hover a point or bar for its value. See rust/FINDINGS.md.</p>
+<h2>Throughput vs users</h2><svg viewBox="0 0 560 300" role="img" aria-label="Throughput">
+<line x1="60" x2="450" y1="260.0" y2="260.0" class="grid"/><text x="54" y="264.0" class="ax" text-anchor="end">0</text>
+<line x1="60" x2="450" y1="202.5" y2="202.5" class="grid"/><text x="54" y="206.5" class="ax" text-anchor="end">141</text>
+<line x1="60" x2="450" y1="145.0" y2="145.0" class="grid"/><text x="54" y="149.0" class="ax" text-anchor="end">281</text>
+<line x1="60" x2="450" y1="87.5" y2="87.5" class="grid"/><text x="54" y="91.5" class="ax" text-anchor="end">422</text>
+<line x1="60" x2="450" y1="30.0" y2="30.0" class="grid"/><text x="54" y="34.0" class="ax" text-anchor="end">563</text>
+<text x="60.0" y="278" class="ax" text-anchor="middle">1</text>
+<text x="190.0" y="278" class="ax" text-anchor="middle">8</text>
+<text x="320.0" y="278" class="ax" text-anchor="middle">32</text>
+<text x="450.0" y="278" class="ax" text-anchor="middle">128</text>
+<text x="255.0" y="296" class="ax" text-anchor="middle">concurrent users</text><text x="12" y="18" class="ax">req/s</text>
+<polyline points="60.0,254.5 190.0,232.4 320.0,204.2 450.0,203.3" fill="none" stroke="#257de0" stroke-width="2" stroke-dasharray=""/>
+<circle cx="60.0" cy="254.5" r="5" fill="#257de0" class="pt"><title>Rails run 1, 1 users: 13.4 req/s</title></circle>
+<circle cx="190.0" cy="232.4" r="5" fill="#257de0" class="pt"><title>Rails run 1, 8 users: 67.4 req/s</title></circle>
+<circle cx="320.0" cy="204.2" r="5" fill="#257de0" class="pt"><title>Rails run 1, 32 users: 136.6 req/s</title></circle>
+<circle cx="450.0" cy="203.3" r="5" fill="#257de0" class="pt"><title>Rails run 1, 128 users: 138.7 req/s</title></circle>
+<polyline points="60.0,254.5 190.0,231.9 320.0,202.7 450.0,202.1" fill="none" stroke="#257de0" stroke-width="2" stroke-dasharray="6 4"/>
+<circle cx="60.0" cy="254.5" r="5" fill="#257de0" class="pt"><title>Rails run 2, 1 users: 13.4 req/s</title></circle>
+<circle cx="190.0" cy="231.9" r="5" fill="#257de0" class="pt"><title>Rails run 2, 8 users: 68.7 req/s</title></circle>
+<circle cx="320.0" cy="202.7" r="5" fill="#257de0" class="pt"><title>Rails run 2, 32 users: 140.2 req/s</title></circle>
+<circle cx="450.0" cy="202.1" r="5" fill="#257de0" class="pt"><title>Rails run 2, 128 users: 141.6 req/s</title></circle>
+<polyline points="60.0,236.9 190.0,141.6 320.0,51.6 450.0,50.9" fill="none" stroke="#f47230" stroke-width="2" stroke-dasharray=""/>
+<circle cx="60.0" cy="236.9" r="5" fill="#f47230" class="pt"><title>Rust, 1 users: 56.5 req/s</title></circle>
+<circle cx="190.0" cy="141.6" r="5" fill="#f47230" class="pt"><title>Rust, 8 users: 289.7 req/s</title></circle>
+<circle cx="320.0" cy="51.6" r="5" fill="#f47230" class="pt"><title>Rust, 32 users: 509.9 req/s</title></circle>
+<circle cx="450.0" cy="50.9" r="5" fill="#f47230" class="pt"><title>Rust, 128 users: 511.5 req/s</title></circle>
+<text x="458" y="54.9" class="lbl">Rust</text>
+<text x="458" y="206.1" class="lbl">Rails run 2</text>
+<text x="458" y="220.1" class="lbl">Rails run 1</text>
+</svg>
+<details><summary>Table</summary><table><tr><th>users</th><th>Rails 1</th><th>Rails 2</th><th>Rust</th></tr><tr><td>1</td><td>13.4</td><td>13.4</td><td>56.5</td></tr><tr><td>8</td><td>67.4</td><td>68.7</td><td>289.7</td></tr><tr><td>32</td><td>136.6</td><td>140.2</td><td>509.9</td></tr><tr><td>128</td><td>138.7</td><td>141.6</td><td>511.5</td></tr></table></details>
+<h2>p99 latency vs users</h2><svg viewBox="0 0 560 300" role="img" aria-label="p99 latency">
+<line x1="60" x2="450" y1="260.0" y2="260.0" class="grid"/><text x="54" y="264.0" class="ax" text-anchor="end">0</text>
+<line x1="60" x2="450" y1="202.5" y2="202.5" class="grid"/><text x="54" y="206.5" class="ax" text-anchor="end">677</text>
+<line x1="60" x2="450" y1="145.0" y2="145.0" class="grid"/><text x="54" y="149.0" class="ax" text-anchor="end">1,354</text>
+<line x1="60" x2="450" y1="87.5" y2="87.5" class="grid"/><text x="54" y="91.5" class="ax" text-anchor="end">2,031</text>
+<line x1="60" x2="450" y1="30.0" y2="30.0" class="grid"/><text x="54" y="34.0" class="ax" text-anchor="end">2,708</text>
+<line x1="60" x2="450" y1="175.1" y2="175.1" class="ref"/><text x="454" y="179.1" class="ax">1,000 ms</text>
+<text x="60.0" y="278" class="ax" text-anchor="middle">1</text>
+<text x="190.0" y="278" class="ax" text-anchor="middle">8</text>
+<text x="320.0" y="278" class="ax" text-anchor="middle">32</text>
+<text x="450.0" y="278" class="ax" text-anchor="middle">128</text>
+<text x="255.0" y="296" class="ax" text-anchor="middle">concurrent users</text><text x="12" y="18" class="ax">ms</text>
+<polyline points="60.0,238.0 190.0,225.7 320.0,176.2 450.0,51.2" fill="none" stroke="#257de0" stroke-width="2" stroke-dasharray=""/>
+<circle cx="60.0" cy="238.0" r="5" fill="#257de0" class="pt"><title>Rails run 1, 1 users: 258.8 ms</title></circle>
+<circle cx="190.0" cy="225.7" r="5" fill="#257de0" class="pt"><title>Rails run 1, 8 users: 404.4 ms</title></circle>
+<circle cx="320.0" cy="176.2" r="5" fill="#257de0" class="pt"><title>Rails run 1, 32 users: 987.3 ms</title></circle>
+<circle cx="450.0" cy="51.2" r="5" fill="#257de0" class="pt"><title>Rails run 1, 128 users: 2,458.6 ms</title></circle>
+<polyline points="60.0,236.5 190.0,225.9 320.0,178.0 450.0,69.4" fill="none" stroke="#257de0" stroke-width="2" stroke-dasharray="6 4"/>
+<circle cx="60.0" cy="236.5" r="5" fill="#257de0" class="pt"><title>Rails run 2, 1 users: 276.7 ms</title></circle>
+<circle cx="190.0" cy="225.9" r="5" fill="#257de0" class="pt"><title>Rails run 2, 8 users: 401.6 ms</title></circle>
+<circle cx="320.0" cy="178.0" r="5" fill="#257de0" class="pt"><title>Rails run 2, 32 users: 965.7 ms</title></circle>
+<circle cx="450.0" cy="69.4" r="5" fill="#257de0" class="pt"><title>Rails run 2, 128 users: 2,243.9 ms</title></circle>
+<polyline points="60.0,244.6 190.0,235.5 320.0,207.5 450.0,50.9" fill="none" stroke="#f47230" stroke-width="2" stroke-dasharray=""/>
+<circle cx="60.0" cy="244.6" r="5" fill="#f47230" class="pt"><title>Rust, 1 users: 181.9 ms</title></circle>
+<circle cx="190.0" cy="235.5" r="5" fill="#f47230" class="pt"><title>Rust, 8 users: 288.6 ms</title></circle>
+<circle cx="320.0" cy="207.5" r="5" fill="#f47230" class="pt"><title>Rust, 32 users: 618.4 ms</title></circle>
+<circle cx="450.0" cy="50.9" r="5" fill="#f47230" class="pt"><title>Rust, 128 users: 2,462.1 ms</title></circle>
+<text x="458" y="54.9" class="lbl">Rust</text>
+<text x="458" y="68.9" class="lbl">Rails run 1</text>
+<text x="458" y="82.9" class="lbl">Rails run 2</text>
+</svg>
+<details><summary>Table</summary><table><tr><th>users</th><th>Rails 1</th><th>Rails 2</th><th>Rust</th></tr><tr><td>1</td><td>258.8</td><td>276.7</td><td>181.9</td></tr><tr><td>8</td><td>404.4</td><td>401.6</td><td>288.6</td></tr><tr><td>32</td><td>987.3</td><td>965.7</td><td>618.4</td></tr><tr><td>128</td><td>2,458.6</td><td>2,243.9</td><td>2,462.1</td></tr></table></details>
+<h2>Cores per 1,000 req/s at the SLO (server + Postgres)</h2>
+<p class="note">Coarse: from the protocol's 1/8/32/128-user points, the highest point that meets the SLO.</p>
+<svg viewBox="0 0 560 160" role="img" aria-label="Cores per 1k req/s">
+<text x="4" y="24" class="lbl">p99 &lt; 500 ms</text>
+<rect x="170" y="10" width="223.8" height="22" rx="4" fill="#257de0" class="pt"><title>Rails, p99 < 500 ms: 113.9 hardware threads per 1,000 req/s</title></rect><text x="399.8" y="25" class="ax">Rails 113.9</text>
+<rect x="170" y="36" width="48.9" height="22" rx="4" fill="#f47230" class="pt"><title>Rust, p99 < 500 ms: 24.9 hardware threads per 1,000 req/s</title></rect><text x="224.9" y="51" class="ax">Rust 24.9</text>
+<text x="4" y="84" class="lbl">p99 &lt; 1 s</text>
+<rect x="170" y="70" width="321.7" height="22" rx="4" fill="#257de0" class="pt"><title>Rails, p99 < 1 s: 163.8 hardware threads per 1,000 req/s</title></rect><text x="497.7" y="85" class="ax">Rails 163.8</text>
+<rect x="170" y="96" width="65.8" height="22" rx="4" fill="#f47230" class="pt"><title>Rust, p99 < 1 s: 33.5 hardware threads per 1,000 req/s</title></rect><text x="241.8" y="111" class="ax">Rust 33.5</text>
+<text x="170" y="152" class="ax">hardware threads per 1,000 req/s</text></svg>
+<h2>Total server RSS</h2><svg viewBox="0 0 560 280" role="img" aria-label="RSS">
+<text x="4" y="24" class="lbl">1 users</text>
+<rect x="170" y="10" width="227.4" height="22" rx="4" fill="#257de0" class="pt"><title>Rails, 1 users: 20.2 GB resident (all server processes)</title></rect><text x="403.4" y="25" class="ax">Rails 20.2</text>
+<rect x="170" y="36" width="2.6" height="22" rx="4" fill="#f47230" class="pt"><title>Rust, 1 users: 0.2 GB resident (all server processes)</title></rect><text x="178.6" y="51" class="ax">Rust 0.2</text>
+<text x="4" y="84" class="lbl">8 users</text>
+<rect x="170" y="70" width="291.7" height="22" rx="4" fill="#257de0" class="pt"><title>Rails, 8 users: 26.0 GB resident (all server processes)</title></rect><text x="467.7" y="85" class="ax">Rails 26.0</text>
+<rect x="170" y="96" width="3.4" height="22" rx="4" fill="#f47230" class="pt"><title>Rust, 8 users: 0.3 GB resident (all server processes)</title></rect><text x="179.4" y="111" class="ax">Rust 0.3</text>
+<text x="4" y="144" class="lbl">32 users</text>
+<rect x="170" y="130" width="307.1" height="22" rx="4" fill="#257de0" class="pt"><title>Rails, 32 users: 27.3 GB resident (all server processes)</title></rect><text x="483.1" y="145" class="ax">Rails 27.3</text>
+<rect x="170" y="156" width="4.5" height="22" rx="4" fill="#f47230" class="pt"><title>Rust, 32 users: 0.4 GB resident (all server processes)</title></rect><text x="180.5" y="171" class="ax">Rust 0.4</text>
+<text x="4" y="204" class="lbl">128 users</text>
+<rect x="170" y="190" width="321.7" height="22" rx="4" fill="#257de0" class="pt"><title>Rails, 128 users: 28.6 GB resident (all server processes)</title></rect><text x="497.7" y="205" class="ax">Rails 28.6</text>
+<rect x="170" y="216" width="5.7" height="22" rx="4" fill="#f47230" class="pt"><title>Rust, 128 users: 0.5 GB resident (all server processes)</title></rect><text x="181.7" y="231" class="ax">Rust 0.5</text>
+<text x="170" y="272" class="ax">GB resident (all server processes)</text></svg>
+<details><summary>Table</summary><table><tr><th>users</th><th>Rails MB</th><th>Rust MB</th></tr><tr><td>1</td><td>20,717</td><td>240</td></tr><tr><td>8</td><td>26,582</td><td>308</td></tr><tr><td>32</td><td>27,985</td><td>409</td></tr><tr><td>128</td><td>29,314</td><td>516</td></tr></table></details>
+</body></html>

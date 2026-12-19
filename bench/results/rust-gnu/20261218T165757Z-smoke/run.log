@@ -1,0 +1,59 @@
+[run 16:57:57] target=rust-gnu base_url=http://bench-server:3000 levels=[8] warmup=5s runs=1x20s SMOKE
+[run 16:58:06] host is not quiet (smoke test, continuing)
+[run 16:58:10] restoring canvas_bench from /scratch/canvas-bench/canvas_bench.dump
+DEPRECATION WARNING: `to_time` will always preserve the full timezone rather than offset of the receiver in Rails 8.1. To opt in to the new behavior, set `config.active_support.to_time_preserves_timezone = :zone`. (called from <class:Application> at /usr/src/app/config/application.rb:62)
+/home/docker/.gem/3.4/gems/ritex-1.0.1/lib/ritex/mathml/entities.rb:55: warning: key "rightleftharpoons" is duplicated and overwritten on line 101
+/home/docker/.gem/3.4/gems/ritex-1.0.1/lib/ritex/mathml/entities.rb:178: warning: key "eqslantgtr" is duplicated and overwritten on line 179
+/home/docker/.gem/3.4/gems/ritex-1.0.1/lib/ritex/mathml/entities.rb:225: warning: key "ntrianglelefteq" is duplicated and overwritten on line 229
+/home/docker/.gem/3.4/gems/ritex-1.0.1/lib/ritex/mathml/entities.rb:244: warning: key "nsupseteq" is duplicated and overwritten on line 245
+/home/docker/.gem/3.4/gems/ritex-1.0.1/lib/ritex/mathml/functions.rb:94: warning: key "rowspan" is duplicated and overwritten on line 98
+/home/docker/.gem/3.4/gems/ritex-1.0.1/lib/ritex/mathml/functions.rb:93: warning: key "colspan" is duplicated and overwritten on line 99
+[run 17:01:47] starting bench-server
+time="2026-12-18T17:01:49Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:49Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:49Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:49Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:49Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:49Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:49Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:49Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:49Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:49Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:49Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:49Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:49Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:49Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": dial tcp 172.19.0.5:3000: connect: connection refused"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": dial tcp 172.19.0.5:3000: connect: connection refused"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": dial tcp 172.19.0.5:3000: connect: connection refused"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": dial tcp 172.19.0.5:3000: connect: connection refused"
+time="2026-12-18T17:01:50Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": dial tcp 172.19.0.5:3000: connect: connection refused"
+time="2026-12-18T17:01:51Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": dial tcp 172.19.0.5:3000: connect: connection refused"
+time="2026-12-18T17:01:51Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": dial tcp 172.19.0.5:3000: connect: connection refused"
+time="2026-12-18T17:01:51Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": dial tcp 172.19.0.5:3000: connect: connection refused"
+time="2026-12-18T17:01:51Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": dial tcp 172.19.0.5:3000: connect: connection refused"
+time="2026-12-18T17:01:51Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": dial tcp 172.19.0.5:3000: connect: connection refused"
+time="2026-12-18T17:01:51Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": dial tcp 172.19.0.5:3000: connect: connection refused"
+time="2026-12-18T17:01:51Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": dial tcp 172.19.0.5:3000: connect: connection refused"
+[run 17:01:53] startup: 1.81s to first good request
+logged in 100 users, 0 failures 
+probe: 75 requests, 0 bad on their own role
+[run 17:02:26] probe: PASS (75 requests)
+[run 17:02:34] vus8-warmup done (5s at 8 users)
+[run 17:02:57] vus8-1 done (20s at 8 users)
+[run 17:02:57] summary: /scratch/wt/bench-compare/rust/bench/results/rust-gnu/20261218T165757Z-smoke/summary.md
+**Verdict: VALID**

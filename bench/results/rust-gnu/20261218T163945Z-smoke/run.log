@@ -1,0 +1,54 @@
+[run 16:39:45] target=rust-gnu base_url=http://bench-server:3000 levels=[8] warmup=5s runs=1x20s SMOKE
+[run 16:39:57] host is not quiet (smoke test, continuing)
+[run 16:40:00] restoring canvas_bench from /scratch/canvas-bench/canvas_bench.dump
+[run 16:41:20] starting bench-server
+time="2026-12-18T16:41:21Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:21Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:21Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:21Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:21Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:21Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:22Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": lookup bench-server on 127.0.0.11:53: server misbehaving"
+time="2026-12-18T16:41:23Z" level=warning msg="Request Failed" error="Get \"http://bench-server:3000/api/v1/release_notes/unread_count\": dial tcp 172.19.0.5:3000: connect: connection refused"
+[run 16:41:24] startup: 0.331s to first good request
+logged in 100 users, 0 failures 
+probe: 75 requests, 2 bad on their own role: graphql_course_work status 500, grade_submission status 500
+[run 16:41:49] probe: FAIL (7 problems in 75 requests)
+[run 16:41:58] vus8-warmup done (5s at 8 users)
+[run 16:42:21] vus8-1 done (20s at 8 users)
+[run 16:42:21] summary: /scratch/wt/bench-compare/rust/bench/results/rust-gnu/20261218T163945Z-smoke/summary.md
+**Verdict: INVALID** (vus8-warmup: 60 unexpected responses; vus8-1: 179 unexpected responses; probe: FAIL (7 problems in 75 requests))

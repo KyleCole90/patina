@@ -1,0 +1,83 @@
+FAIL: GitHub Actions jobs running:
+  1844213 /scratch/runners/SEnsei-Panda-2/bin/Runner.Worker spawnclient 156 160
+  1844214 /scratch/runners/SEnsei-Panda-1/bin/Runner.Worker spawnclient 156 160
+  1844217 /scratch/runners/SEnsei-Panda-4/bin/Runner.Worker spawnclient 156 160
+  1844220 /scratch/runners/SEnsei-Panda-3/bin/Runner.Worker spawnclient 157 160
+FAIL: other containers running (CI jobs or stray work):
+  hardcore_germain	canvas-lms-web	Up 17 seconds
+  canvas-rust-test-server-14	canvas-lms-web	Up 17 minutes
+  canvas-rust-test-server-15	canvas-lms-web	Up 24 minutes
+  w31-shard-files-comms-rust	canvas-lms-web	Up 35 minutes
+  canvas-rust-test-server-12	canvas-lms-web	Up About an hour
+  w31-shard-lti-content-rust	canvas-lms-web	Up About an hour
+  canvas-rust-test-server-17	canvas-lms-web	Up About an hour
+  canvas-rust-test-server-11	canvas-lms-web	Up 2 hours
+  w31-shard-assignments-rust	canvas-lms-web	Up 2 hours
+  canvas-test-server-16	canvas-lms-web	Up 2 hours
+  canvas-rust-test-server-16	canvas-lms-web	Up 2 hours
+  w31-shard-quizzes-discussions-rust	canvas-lms-web	Up 2 hours
+  w31-shard-users-accounts-rust	canvas-lms-web	Up 3 hours
+  canvas-rust-test-server-13	canvas-lms-web	Up 4 hours
+  w31-small-tails-fakes	python:3.12-slim	Up 4 hours
+  w31-small-tails-redis	redis:alpine	Up 4 hours
+  w31-small-tails-pg2	canvas-lms-postgres:latest	Up 4 hours
+  w31-small-tails-pg1	canvas-lms-postgres:latest	Up 4 hours
+  w31-jobs-gates-smtp	python:3-alpine	Up 4 hours
+  canvas-rust-test-server-4	canvas-lms-web	Up 4 hours
+  canvas-rust-test-server-2	canvas-lms-web	Up 4 hours
+  canvas-rust-test-server-18	canvas-lms-web	Up 4 hours
+  canvas-rust-test-server-3	canvas-lms-web	Up 4 hours
+  canvas-test-server-4	canvas-lms-web	Up 4 hours
+  canvas-test-server-3	canvas-lms-web	Up 4 hours
+  canvas-test-server-2	canvas-lms-web	Up 4 hours
+  canvas-test-server-18	canvas-lms-web	Up 4 hours
+  canvas-spec-4	canvas-lms-web	Up 4 hours
+  canvas-spec-3	canvas-lms-web	Up 4 hours
+  canvas-spec-18	canvas-lms-web	Up 4 hours
+  canvas-spec-2	canvas-lms-web	Up 4 hours
+  canvas-rce-api-4	instructure/canvas-rce-api	Up 4 hours
+  canvas-rce-api-3	instructure/canvas-rce-api	Up 4 hours
+  canvas-rce-api-18	instructure/canvas-rce-api	Up 4 hours
+  canvas-rce-api-2	instructure/canvas-rce-api	Up 4 hours
+  canvas-selenium-4	selenium/standalone-chromium:145.0	Up 4 hours
+  canvas-selenium-3	selenium/standalone-chromium:145.0	Up 4 hours
+  canvas-selenium-18	selenium/standalone-chromium:145.0	Up 4 hours
+  canvas-selenium-2	selenium/standalone-chromium:145.0	Up 4 hours
+  canvas-test-server-17	canvas-lms-web	Up 4 hours
+  w31-jobs-gates-redis	redis:alpine	Up 4 hours
+  w31-jobs-gates-fakes	canvas-lms-web	Up About an hour
+  w31-jobs-gates-pg	canvas-lms-postgres	Up 4 hours
+  canvas-test-server-13	canvas-lms-web	Up 4 hours
+  canvas-test-server-14	canvas-lms-web	Up 4 hours
+  canvas-test-server-11	canvas-lms-web	Up 4 hours
+  w31-shard-quizzes-discussions-rails	canvas-lms-web	Up 4 hours
+  w31-shard-lti-content-rails	canvas-lms-web	Up 4 hours
+  w31-shard-assignments-rails	canvas-lms-web	Up 4 hours
+  w31-shard-users-accounts-rails	canvas-lms-web	Up 4 hours
+  w31-shard-files-comms-rails	canvas-lms-web	Up 4 hours
+  w31-shard-assignments-redis	redis:alpine	Up 4 hours
+  w31-shard-assignments-remote	canvas-lms-postgres:latest	Up 4 hours
+  w31-shard-assignments-login	canvas-lms-postgres:latest	Up 4 hours
+  w31-shard-lti-content-redis	redis:alpine	Up 4 hours
+  canvas-test-server-15	canvas-lms-web	Up 4 hours
+  w31-shard-lti-content-pg2	canvas-lms-postgres:latest	Up 4 hours
+  w31-shard-users-accounts-redis	redis:alpine	Up 4 hours
+  w31-shard-lti-content-login	canvas-lms-postgres:latest	Up 4 hours
+  w31-shard-users-accounts-remote	canvas-lms-postgres:latest	Up 4 hours
+  w31-shard-files-comms-redis	redis:alpine	Up 4 hours
+  w31-shard-users-accounts-login	canvas-lms-postgres:latest	Up 4 hours
+  w31-shard-files-comms-pg2	canvas-lms-postgres:latest	Up 4 hours
+  w31-shard-files-comms-login	canvas-lms-postgres:latest	Up 4 hours
+  w31-shard-quizzes-discussions-redis	redis:alpine	Up 4 hours
+  w31-shard-quizzes-discussions-postgres	canvas-lms-postgres:latest	Up 4 hours
+  w31-shard-quizzes-discussions-login	canvas-lms-postgres:latest	Up 4 hours
+  canvas-test-server-12	canvas-lms-web	Up 4 hours
+  canvas-rust-test-server-1	canvas-lms-web	Up 4 hours
+  canvas-test-server-1	canvas-lms-web	Up 4 hours
+  cp30-redis-1	redis:alpine	Up 4 hours
+  cp30-postgres-1	canvas-lms-postgres	Up 4 hours
+  w29-jobs-coursecopy-redis-1	redis:alpine	Up 28 hours
+  w29-jobs-coursecopy-postgres-1	w29-jobs-coursecopy-postgres	Up 28 hours
+FAIL: load average 62.30 83.61 89.05 (1-min must be < 2)
+FAIL: host CPU 83.3% busy over 5s (must be < 5%)
+NOT QUIET

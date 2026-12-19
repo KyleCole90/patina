@@ -1,0 +1,63 @@
+## date
+Sat Dec 19 12:23:18 AM UTC 2026
+## git
+be1c10cb9faa143b43107987b06cdc5fce43bcea
+ M rust/bench/endpoints.json
+ M rust/bench/k6/lib.js
+ M rust/bench/run.sh
+ M rust/crates/db/src/shards.rs
+ M rust/crates/server/src/main.rs
+?? rust/bench/results/ab-gnu/
+?? rust/bench/results/ab-musl/
+?? rust/bench/results/cause-musl/
+?? rust/bench/results/pool-24/
+?? rust/bench/results/pool-48/
+?? rust/bench/results/pool-96/
+?? rust/bench/results/rails/20261218T164909Z-smoke/
+?? rust/bench/results/rust-gnu/
+?? rust/bench/results/rust-musl/
+?? rust/bench/rust.sh
+## uptime / load average
+ 19:23:18 up 9 days,  8:48,  1 user,  load average: 10.42, 7.76, 8.98
+10.42 7.76 8.98 2/1773 1829797
+## cpu
+32
+CPU(s):                                  32
+Model name:                              AMD RYZEN AI MAX+ 395 w/ Radeon 8060S
+Thread(s) per core:                      2
+CPU(s) scaling MHz:                      69%
+CPU max MHz:                             5187.5000
+CPU min MHz:                             625.0000
+## governor
+     32 performance
+## memory
+               total        used        free      shared  buff/cache   available
+Mem:             125          21          55           1          55         103
+Swap:            250          11         238
+## kernel
+Linux omarchy 7.2.15-1-omarchy #1 SMP PREEMPT_DYNAMIC Mon, 02 Nov 2026 10:32:17 +0000 x86_64 GNU/Linux
+## docker containers
+bench-server	canvas-lms-web	Up 5 seconds
+w31-shard-lti-content-rust	canvas-lms-web	Up 2 hours (Paused)
+bench-redis	7958cfbb9d15	Up 3 minutes
+bench-postgres	canvas-bench/postgres:14	Up 3 minutes
+w31-shard-lti-content-rails	canvas-lms-web	Up 12 hours (Paused)
+w31-shard-lti-content-redis	redis:alpine	Up 12 hours (Paused)
+w31-shard-lti-content-pg2	canvas-lms-postgres:latest	Up 12 hours (Paused)
+w31-shard-lti-content-login	canvas-lms-postgres:latest	Up 12 hours (Paused)
+cp30-redis-1	redis:alpine	Up 12 hours (Paused)
+cp30-postgres-1	canvas-lms-postgres	Up 12 hours (Paused)
+w29-jobs-coursecopy-redis-1	redis:alpine	Up 36 hours (Paused)
+w29-jobs-coursecopy-postgres-1	w29-jobs-coursecopy-postgres	Up 36 hours (Paused)
+canvas-lms-web-run-42c4f5561378	canvas-lms-web	Up 36 hours
+canvas-lms-redis-1	redis:alpine	Up 37 hours
+canvas-lms-postgres-1	canvas-lms-postgres	Up 37 hours
+canvas-rust-test-server	canvas-lms-web	Up 8 days
+canvas-test-server	canvas-lms-web	Up 8 days
+## runner jobs
+none
+## images
+pg=canvas-bench/postgres:14 redis=redis@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3 k6=grafana/k6@sha256:3d8e5c7f1d53ec59408c2ffbd9943602a0985ffcbd4a2430ec00f3ffca89796e
+## dump
+fc4e136cad52f7a54d1e67f2a3e3e7ffb4682d581e9c2bed9eb0e6727712b9e0  canvas_bench.dump
+96958717e6733d5328215c44902d54b075f0ec9743a7cc1ef84f8d4e47a074fc  fixtures.json

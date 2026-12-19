@@ -1,0 +1,125 @@
+## date
+Fri Dec 18 04:58:06 PM UTC 2026
+## git
+be1c10cb9faa143b43107987b06cdc5fce43bcea
+ M rust/bench/endpoints.json
+ M rust/bench/k6/lib.js
+ M rust/bench/run.sh
+ M rust/crates/db/src/shards.rs
+ M rust/crates/server/src/main.rs
+?? rust/bench/results/rails/20261218T164909Z-smoke/
+?? rust/bench/results/rust-gnu/
+?? rust/bench/rust.sh
+## uptime / load average
+ 11:58:07 up 9 days,  1:23,  1 user,  load average: 59.79, 82.74, 88.74
+59.79 82.74 88.74 41/9357 1849619
+## cpu
+32
+CPU(s):                                  32
+Model name:                              AMD RYZEN AI MAX+ 395 w/ Radeon 8060S
+Thread(s) per core:                      2
+CPU(s) scaling MHz:                      90%
+CPU max MHz:                             5187.5000
+CPU min MHz:                             625.0000
+## governor
+     32 performance
+## memory
+               total        used        free      shared  buff/cache   available
+Mem:             125          79          26           0          26          45
+Swap:            250          22         227
+## kernel
+Linux omarchy 7.2.15-1-omarchy #1 SMP PREEMPT_DYNAMIC Mon, 02 Nov 2026 10:32:17 +0000 x86_64 GNU/Linux
+## docker containers
+wonderful_hofstadter	canvas-lms-web	Up 8 seconds
+bench-server	canvas-lms-web	Up 11 seconds
+hardcore_germain	canvas-lms-web	Up 26 seconds
+canvas-rust-test-server-14	canvas-lms-web	Up 17 minutes
+bench-redis	7958cfbb9d15	Up 3 minutes
+bench-postgres	canvas-bench/postgres:14	Up 3 minutes
+canvas-rust-test-server-15	canvas-lms-web	Up 24 minutes
+w31-shard-files-comms-rust	canvas-lms-web	Up 35 minutes
+canvas-rust-test-server-12	canvas-lms-web	Up About an hour
+w31-shard-lti-content-rust	canvas-lms-web	Up About an hour
+canvas-rust-test-server-17	canvas-lms-web	Up About an hour
+canvas-rust-test-server-11	canvas-lms-web	Up 2 hours
+w31-shard-assignments-rust	canvas-lms-web	Up 2 hours
+canvas-test-server-16	canvas-lms-web	Up 2 hours
+canvas-rust-test-server-16	canvas-lms-web	Up 2 hours
+w31-shard-quizzes-discussions-rust	canvas-lms-web	Up 2 hours
+w31-shard-users-accounts-rust	canvas-lms-web	Up 3 hours
+canvas-rust-test-server-13	canvas-lms-web	Up 4 hours
+w31-small-tails-fakes	python:3.12-slim	Up 4 hours
+w31-small-tails-redis	redis:alpine	Up 4 hours
+w31-small-tails-pg2	canvas-lms-postgres:latest	Up 4 hours
+w31-small-tails-pg1	canvas-lms-postgres:latest	Up 4 hours
+w31-jobs-gates-smtp	python:3-alpine	Up 4 hours
+canvas-rust-test-server-4	canvas-lms-web	Up 4 hours
+canvas-rust-test-server-2	canvas-lms-web	Up 4 hours
+canvas-rust-test-server-18	canvas-lms-web	Up 4 hours
+canvas-rust-test-server-3	canvas-lms-web	Up 4 hours
+canvas-test-server-4	canvas-lms-web	Up 4 hours
+canvas-test-server-3	canvas-lms-web	Up 4 hours
+canvas-test-server-2	canvas-lms-web	Up 4 hours
+canvas-test-server-18	canvas-lms-web	Up 4 hours
+canvas-spec-4	canvas-lms-web	Up 4 hours
+canvas-spec-3	canvas-lms-web	Up 4 hours
+canvas-spec-18	canvas-lms-web	Up 4 hours
+canvas-spec-2	canvas-lms-web	Up 4 hours
+canvas-rce-api-4	instructure/canvas-rce-api	Up 4 hours
+canvas-rce-api-3	instructure/canvas-rce-api	Up 4 hours
+canvas-rce-api-18	instructure/canvas-rce-api	Up 4 hours
+canvas-rce-api-2	instructure/canvas-rce-api	Up 4 hours
+canvas-selenium-4	selenium/standalone-chromium:145.0	Up 4 hours
+canvas-selenium-3	selenium/standalone-chromium:145.0	Up 4 hours
+canvas-selenium-18	selenium/standalone-chromium:145.0	Up 4 hours
+canvas-selenium-2	selenium/standalone-chromium:145.0	Up 4 hours
+canvas-test-server-17	canvas-lms-web	Up 4 hours
+w31-jobs-gates-redis	redis:alpine	Up 4 hours
+w31-jobs-gates-fakes	canvas-lms-web	Up About an hour
+w31-jobs-gates-pg	canvas-lms-postgres	Up 4 hours
+canvas-test-server-13	canvas-lms-web	Up 4 hours
+canvas-test-server-14	canvas-lms-web	Up 4 hours
+canvas-test-server-11	canvas-lms-web	Up 4 hours
+w31-shard-quizzes-discussions-rails	canvas-lms-web	Up 4 hours
+w31-shard-lti-content-rails	canvas-lms-web	Up 4 hours
+w31-shard-assignments-rails	canvas-lms-web	Up 4 hours
+w31-shard-users-accounts-rails	canvas-lms-web	Up 4 hours
+w31-shard-files-comms-rails	canvas-lms-web	Up 4 hours
+w31-shard-assignments-redis	redis:alpine	Up 4 hours
+w31-shard-assignments-remote	canvas-lms-postgres:latest	Up 4 hours
+w31-shard-assignments-login	canvas-lms-postgres:latest	Up 4 hours
+w31-shard-lti-content-redis	redis:alpine	Up 4 hours
+canvas-test-server-15	canvas-lms-web	Up 4 hours
+w31-shard-lti-content-pg2	canvas-lms-postgres:latest	Up 4 hours
+w31-shard-users-accounts-redis	redis:alpine	Up 4 hours
+w31-shard-lti-content-login	canvas-lms-postgres:latest	Up 4 hours
+w31-shard-users-accounts-remote	canvas-lms-postgres:latest	Up 4 hours
+w31-shard-files-comms-redis	redis:alpine	Up 4 hours
+w31-shard-users-accounts-login	canvas-lms-postgres:latest	Up 4 hours
+w31-shard-files-comms-pg2	canvas-lms-postgres:latest	Up 4 hours
+w31-shard-files-comms-login	canvas-lms-postgres:latest	Up 4 hours
+w31-shard-quizzes-discussions-redis	redis:alpine	Up 4 hours
+w31-shard-quizzes-discussions-postgres	canvas-lms-postgres:latest	Up 4 hours
+w31-shard-quizzes-discussions-login	canvas-lms-postgres:latest	Up 4 hours
+canvas-test-server-12	canvas-lms-web	Up 4 hours
+canvas-rust-test-server-1	canvas-lms-web	Up 4 hours
+canvas-test-server-1	canvas-lms-web	Up 4 hours
+cp30-redis-1	redis:alpine	Up 4 hours
+cp30-postgres-1	canvas-lms-postgres	Up 4 hours
+w29-jobs-coursecopy-redis-1	redis:alpine	Up 28 hours
+w29-jobs-coursecopy-postgres-1	w29-jobs-coursecopy-postgres	Up 28 hours
+canvas-lms-web-run-42c4f5561378	canvas-lms-web	Up 29 hours
+canvas-lms-redis-1	redis:alpine	Up 30 hours
+canvas-lms-postgres-1	canvas-lms-postgres	Up 30 hours
+canvas-rust-test-server	canvas-lms-web	Up 8 days
+canvas-test-server	canvas-lms-web	Up 8 days
+## runner jobs
+1844213 /scratch/runners/SEnsei-Panda-2/bin/Runner.Worker spawnclient 156 160
+1844214 /scratch/runners/SEnsei-Panda-1/bin/Runner.Worker spawnclient 156 160
+1844217 /scratch/runners/SEnsei-Panda-4/bin/Runner.Worker spawnclient 156 160
+1844220 /scratch/runners/SEnsei-Panda-3/bin/Runner.Worker spawnclient 157 160
+## images
+pg=canvas-bench/postgres:14 redis=redis@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3 k6=grafana/k6@sha256:3d8e5c7f1d53ec59408c2ffbd9943602a0985ffcbd4a2430ec00f3ffca89796e
+## dump
+fc4e136cad52f7a54d1e67f2a3e3e7ffb4682d581e9c2bed9eb0e6727712b9e0  canvas_bench.dump
+96958717e6733d5328215c44902d54b075f0ec9743a7cc1ef84f8d4e47a074fc  fixtures.json

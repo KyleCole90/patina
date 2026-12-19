@@ -1,0 +1,7 @@
+epoch	pid	rss_kb	command
+1797639988.100394751	1843283	249376	/usr/local/bin/canvas-server
+1797639989.163250942	1843283	249376	/usr/local/bin/canvas-server
+1797639990.197930127	1843283	249404	/usr/local/bin/canvas-server
+1797639991.223794096	1843283	249404	/usr/local/bin/canvas-server
+1797639992.250392460	1843283	249404	/usr/local/bin/canvas-server
+1797639993.277112475	1843283	249404	/usr/local/bin/canvas-server

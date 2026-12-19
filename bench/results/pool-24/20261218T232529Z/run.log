@@ -1,0 +1,2 @@
+[run 23:25:29] target=pool-24 base_url=http://bench-server:3000 levels=[32 128] warmup=10s runs=1x60s 
+[run 23:25:34] host is not quiet; refusing to measure (see quiet-check.txt)
