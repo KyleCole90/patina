@@ -18,5 +18,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 canvas-db = { path = "../db" }
 canvas-docs = { path = "../docs" }
 md-5 = "0.10"
+redcarpet = { path = "../redcarpet" }
+regex = "1"
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio"] }
 tokio = { version = "1", features = ["rt"] }

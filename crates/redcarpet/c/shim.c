@@ -5,10 +5,31 @@
 #include "markdown.h"
 #include "html.h"
 
+/* A Ruby renderer's `block_code(code, language)` override: writes its
+ * result into `ob`; `lang` is NULL when the block names none. */
+typedef void (*rc_block_code_fn)(void *ctx, struct buf *ob, const uint8_t *code,
+	size_t code_len, const uint8_t *lang, size_t lang_len);
+
 struct shim_opt {
 	struct html_renderopt html;
 	const char *link_attrs;
+	rc_block_code_fn block_code;
+	void *block_code_ctx;
 };
+
+static void
+shim_blockcode(struct buf *ob, const struct buf *text, const struct buf *lang, void *opaque)
+{
+	struct shim_opt *opt = opaque;
+	opt->block_code(opt->block_code_ctx, ob, text ? text->data : NULL, text ? text->size : 0,
+		lang ? lang->data : NULL, lang ? lang->size : 0);
+}
+
+void
+rc_bufput(struct buf *ob, const uint8_t *data, size_t len)
+{
+	bufput(ob, data, len);
+}
 
 static void
 shim_link_attributes(struct buf *ob, const struct buf *url, void *opaque)
@@ -21,12 +42,14 @@ shim_link_attributes(struct buf *ob, const struct buf *url, void *opaque)
 /* Renders `len` bytes of `in`; returns a malloc'd buffer the caller frees with
  * rc_free. `link_attrs` is written into every <a>, as cb_link_attribute does. */
 uint8_t *
-rc_render_html_flags(
+rc_render_html_block_code(
 	const uint8_t *in,
 	size_t len,
 	unsigned int extensions,
 	unsigned int render_flags,
 	const char *link_attrs,
+	rc_block_code_fn block_code,
+	void *block_code_ctx,
 	size_t *out_len)
 {
 	struct sd_callbacks callbacks;
@@ -36,6 +59,11 @@ rc_render_html_flags(
 	if (link_attrs && *link_attrs) {
 		opt.link_attrs = link_attrs;
 		opt.html.link_attributes = &shim_link_attributes;
+	}
+	if (block_code) {
+		opt.block_code = block_code;
+		opt.block_code_ctx = block_code_ctx;
+		callbacks.blockcode = &shim_blockcode;
 	}
 	struct sd_markdown *md = sd_markdown_new(extensions, 16, &callbacks, &opt);
 	if (!md)
@@ -48,6 +76,18 @@ rc_render_html_flags(
 	ob->data = NULL;
 	bufrelease(ob);
 	return out;
+}
+
+uint8_t *
+rc_render_html_flags(
+	const uint8_t *in,
+	size_t len,
+	unsigned int extensions,
+	unsigned int render_flags,
+	const char *link_attrs,
+	size_t *out_len)
+{
+	return rc_render_html_block_code(in, len, extensions, render_flags, link_attrs, NULL, NULL, out_len);
 }
 
 uint8_t *

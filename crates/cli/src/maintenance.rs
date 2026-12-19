@@ -6,18 +6,6 @@ use std::{
     process::Command,
 };
 
-pub fn styleguide() -> Result<()> {
-    println!("--> creating styleguide");
-    if !Command::new("bin/dress_code")
-        .arg("config/styleguide.yml")
-        .status()?
-        .success()
-    {
-        return Err("error running dress_code".into());
-    }
-    Ok(())
-}
-
 pub fn lint() -> Result<()> {
     let output = Command::new("script/render_json_lint")
         .stderr(std::process::Stdio::inherit())

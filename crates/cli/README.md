@@ -21,8 +21,12 @@ canvas graphql:schema
   `ui/shared/apollo-v3/possibleTypes.json` from the introspection
   snapshot used by the Rust endpoint. Regenerate the snapshot when
   the GraphQL API changes. This command does not boot the Rails app.
-* `css:styleguide` and `lint:render_json` invoke the existing DressCode
-  and Prism tools, which require the project's Ruby gems.
+* `css:styleguide` ports DressCode: it writes the same
+  `app/views/info/styleguide.html.erb`, highlighting `html` code blocks
+  with a port of Pygments' HTML lexer. A block in another language, or
+  one with `<script>` or `<style>`, is an error.
+* `lint:render_json` invokes the existing Prism tool, which requires
+  the project's Ruby gems.
 * `remove_schema_signature` and its alias `remove_schema_sig` rewrite
   top-level model, model spec and fixture files. The legacy expression
   matches a signature only if it occupies the entire file.

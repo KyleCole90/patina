@@ -13,6 +13,7 @@ mod schema;
 mod seed;
 mod setup;
 mod spec;
+mod styleguide;
 mod translations;
 
 use std::{
@@ -188,7 +189,7 @@ fn run(task: &str) -> Result<()> {
         }
         "graphql:schema" => schema::generate(),
         "canvas:upload_sentry_sourcemaps" => maintenance::sentry(""),
-        "css:styleguide" => maintenance::styleguide(),
+        "css:styleguide" => styleguide::run(),
         "lint:render_json" => maintenance::lint(),
         "remove_schema_signature" | "remove_schema_sig" => maintenance::remove_signature(),
         "i18n:i18n_environment" => translations::extract("environment"),
