@@ -215,6 +215,9 @@ KNOWN = {
     "/api/v1/users/:id/enrollments": ({"header cache-control", "header link", "status", "value",
                                        "header x-canvas-meta", "header content-security-policy"},
         "Rails raises PG::SyntaxError (state[]=current_future_and_restricted builds `AND (())`); Rust answers"),
+    "/api/v1/courses/:id/quizzes/:id/submission_users": ({"serialization"},
+        "QuizSubmissionUserSerializer's hash holds both :id and \"id\", so Rails' to_json writes \"id\" twice; "
+        "the parsed JSON is the same"),
 }
 SEED_TS = None
 TS = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?")
