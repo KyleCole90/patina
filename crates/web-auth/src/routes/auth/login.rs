@@ -1111,19 +1111,15 @@ async fn canvas_create_action(
     } else {
         None
     };
-    let new_tz = if user.time_zone.is_none() {
-        root_row
-            .as_ref()
-            .and_then(|r| r.default_time_zone.as_deref())
-            .or(Some("UTC"))
-    } else {
-        None
-    };
+    let new_tz = user
+        .time_zone
+        .is_none()
+        .then(|| crate::time_parse::login_asserted_zone(root_row.as_ref().and_then(|r| r.default_time_zone.as_deref())));
     // `login_assertions_for_user`: `add_ldap_channel` comes before the user save
     if let Some(l) = &ldap_login {
         super::ldap_login::add_ldap_channel(&ctx, &ps, &l.entry).await?;
     }
-    let _ = db::register_user_and_set_tz(pool, user.id, new_ws, new_tz, now).await;
+    let _ = db::register_user_and_set_tz(pool, user.id, new_ws, new_tz.as_deref(), now).await;
 
     // `PseudonymSession#save_cookie`: a `SessionPersistenceToken` and its
     // `pseudonym_credentials` cookie for two weeks

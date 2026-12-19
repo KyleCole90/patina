@@ -132,6 +132,13 @@ pub fn account_zone_name(stored: Option<&str>) -> Option<String> {
     rails_zone_name(stored.unwrap_or(if canvas_serializers::account::utc_default_time_zone() { "UTC" } else { "America/Denver" }))
 }
 
+/// `Pseudonym#login_assertions_for_user` for a user without a zone:
+/// `user.time_zone = account.default_time_zone` (the reader, so its default
+/// when unset), `||= Time.zone` (the configured UTC), saved by Rails name.
+pub fn login_asserted_zone(account_stored: Option<&str>) -> String {
+    account_zone_name(account_stored).unwrap_or_else(|| "UTC".into())
+}
+
 /// A `time_zone_attribute` reader's `.name`:
 /// `TimeZoneHelper.rails_preferred_zone(TimeZone[stored])`, so `America/Denver`
 /// reads as `Mountain Time (US & Canada)` and a Rails name reads as itself.

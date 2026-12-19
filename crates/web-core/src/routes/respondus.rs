@@ -498,8 +498,8 @@ impl Api<'_> {
                         // `login_assertions_for_user`: register and/or set time zone
                         if register_user || user_tz_unset {
                             let new_state = register_user.then_some("registered");
-                            let tz = user_tz_unset.then(|| self.root.default_time_zone.as_deref().unwrap_or("UTC"));
-                            adb::register_user_and_set_tz(self.pool(), ps.user_id, new_state, tz, self.now)
+                            let tz = user_tz_unset.then(|| crate::time_parse::login_asserted_zone(self.root.default_time_zone.as_deref()));
+                            adb::register_user_and_set_tz(self.pool(), ps.user_id, new_state, tz.as_deref(), self.now)
                                 .await
                                 .map_err(Fallback::after_write)?;
                             if register_user {

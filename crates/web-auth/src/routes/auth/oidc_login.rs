@@ -808,8 +808,8 @@ pub(super) async fn start_session(
     let new_tz = user
         .time_zone
         .is_none()
-        .then(|| account.as_ref().and_then(|a| a.default_time_zone.as_deref()).unwrap_or("UTC"));
-    db::register_user_and_set_tz(pool, user.id, new_ws, new_tz, now).await.map_err(Fallback::after_write)?;
+        .then(|| crate::time_parse::login_asserted_zone(account.as_ref().and_then(|a| a.default_time_zone.as_deref())));
+    db::register_user_and_set_tz(pool, user.id, new_ws, new_tz.as_deref(), now).await.map_err(Fallback::after_write)?;
     let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
     let remote_ip = crate::remote_ip::remote_ip(&parts.headers, peer).map(|ip| ip.to_string());
     db::record_pseudonym_successful_login(pool, &ps, remote_ip.as_deref(), new_persistence.as_deref(), None, now)
