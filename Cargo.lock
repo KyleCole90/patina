@@ -281,6 +281,8 @@ dependencies = [
  "canvas-migrate",
  "canvas-web-core",
  "md-5",
+ "redcarpet",
+ "regex",
  "serde_json",
  "sqlx",
  "tokio",
