@@ -540,7 +540,7 @@ pub async fn terms_required(mut req: crate::page::Req) -> Result<axum::response:
     .await?;
     let terms_required = !(terms_type == "no_terms" || passive);
     let a = crate::page::assets::get().map_err(Fallback)?;
-    let logo = a.path_to_asset("images/login/canvas-logo@2x.png");
+    let logo = a.tag_path(&req.scheme, "images/login/canvas-logo@2x.png");
     // `form_tag` emits a token only while forgery protection is on
     let csrf_input = if req.ctx.csrf.protect {
         let token = crate::session::masked_csrf_token(&req.ctx.csrf.token);

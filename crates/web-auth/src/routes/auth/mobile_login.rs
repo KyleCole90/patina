@@ -54,32 +54,37 @@ pub(super) async fn render(req: &Req, shell: &Shell, form: Form<'_>) -> Result<R
     env.extend(form.extra_env);
     let env = crate::page::layout::json_for_html(&Value::Object(env));
     let variant = shell.css_variant(false);
-    let brand_css = shell.brand_url(a, "css", false);
-    let common_css = a.css_url("common", &variant).map_err(Fallback)?;
-    let mut css = format!(r#"<link rel="stylesheet" href="{}" media="screen" />"#, a.css_url("mobile_auth", &variant).map_err(Fallback)?);
+    // the asset tag helpers put the CDN host on bucket files
+    let asset_host = crate::cdn::asset_host(&req.scheme);
+    let hosted = |p: String| a.hosted(asset_host.as_deref(), p);
+    let brand_css = hosted(crate::cdn::tag_source("stylesheets", shell.brand_url(a, "css", false)));
+    let common_css = hosted(a.css_url("common", &variant).map_err(Fallback)?);
+    let mut css = format!(r#"<link rel="stylesheet" href="{}" media="screen" />"#, hosted(a.css_url("mobile_auth", &variant).map_err(Fallback)?));
     if std::env::var("DISABLE_CSS_TRANSITIONS").as_deref().unwrap_or("1") == "1" && req.ctx.app.test_mode {
         css.push_str(&format!(
             r#"<link rel="stylesheet" href="{}" media="screen" />"#,
-            a.css_url("disable_transitions", &variant).map_err(Fallback)?
+            hosted(a.css_url("disable_transitions", &variant).map_err(Fallback)?)
         ));
     }
     let mut head_js: String = [
-        shell.brand_url(a, "js", false),
-        a.path_to_asset(&format!("timezone/{}.js", shell.time_zone)),
-        a.path_to_asset(&format!("timezone/{}.js", crate::i18n::bigeasy_locale(&shell.locale))),
+        hosted(crate::cdn::tag_source("javascripts", shell.brand_url(a, "js", false))),
+        a.tag_path(&req.scheme, &format!("timezone/{}.js", shell.time_zone)),
+        a.tag_path(&req.scheme, &format!("timezone/{}.js", crate::i18n::bigeasy_locale(&shell.locale))),
     ]
-    .iter()
-    .map(|s| format!(r#"<script src="{s}" defer="defer"></script>"#))
+    .into_iter()
+    .map(|s| format!(r#"<script src="{}" defer="defer"></script>"#, crate::cdn::tag_source("javascripts", s)))
     .collect();
     let moment = crate::i18n::moment_locale(locale);
     if moment != "en" {
-        for s in a.scripts_for(&format!("moment/locale/{moment}")) {
+        for s in a.scripts_for(&format!("moment/locale/{moment}")).into_iter().map(hosted).map(|s| crate::cdn::tag_source("javascripts", s)) {
             head_js.push_str(&format!(r#"<script src="{s}" defer="defer"></script>"#));
         }
     }
     let entries: String = a
         .entries()
-        .iter()
+        .into_iter()
+        .map(hosted)
+        .map(|s| crate::cdn::tag_source("javascripts", s))
         .map(|s| format!(r#"<script src="{s}" crossorigin="anonymous" defer="defer"></script>"#))
         .collect();
 

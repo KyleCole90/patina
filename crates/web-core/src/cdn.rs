@@ -55,10 +55,10 @@ static HOST: OnceLock<Option<String>> = OnceLock::new();
 
 /// Loads the process's `Canvas::Cdn.config.host` once, at boot (Rails
 /// memoizes `Canvas::Cdn.config` per process). A config that fails to load
-/// leaves the host unset.
+/// leaves the host unset. An empty string is a host: Ruby treats `""` as true.
 pub async fn init(environment: &str) {
-    let host = match host_for(environment).await {
-        Ok(h) => (!h.is_empty()).then_some(h),
+    let host = match config(environment).await {
+        Ok(c) => c["host"].as_str().map(str::to_owned),
         Err(e) => {
             tracing::error!("canvas_cdn.yml: {e}");
             None
@@ -96,6 +96,17 @@ pub fn uri_like(s: &str) -> bool {
 /// source, which Rails puts under the public asset directory.
 pub fn tag_source(dir: &str, url: String) -> String {
     if url.starts_with('/') || uri_like(&url) { url } else { format!("/{dir}/{url}") }
+}
+
+/// `asset_path` of a path a helper already computed (`preload_link_tag(font_path(..))`):
+/// a relative one, as `"https:/dist/.."` under an empty CDN host, gets a leading slash.
+pub fn repath(url: String) -> String {
+    if url.starts_with('/') || uri_like(&url) { url } else { format!("/{url}") }
+}
+
+/// `request.scheme` from a base URL (`"https://host"`).
+pub fn scheme_of(base_url: &str) -> &str {
+    base_url.split_once("://").map_or("http", |(s, _)| s)
 }
 
 /// `File.join(host, path)`: one slash between them.

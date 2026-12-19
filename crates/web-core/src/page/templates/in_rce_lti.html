@@ -17,6 +17,26 @@
     window.CANVAS_COOKIE_CONSENT_STATE = {{ pre_cookie_consent }};
   </script>
 {%- endif %}
+{%- if onetrust_head %}
+  <script src="https://cdn.cookielaw.org/consent/{{ onetrust_head }}/otSDKStub.js" data-document-language="true" type="text/javascript" charset="UTF-8" data-domain-script="{{ onetrust_head }}" ></script>
+  <script type="text/javascript">
+    if (window.ENV && window.ENV['RAILS_ENVIRONMENT'] === 'development') {
+      console.warn("OneTrust will initialize.");
+    }
+    window.addEventListener('OneTrustGroupsUpdated', e => {
+      if (e.detail.includes('C0002')) {
+        window.CANVAS_COOKIE_CONSENT_STATE = true;
+      } else {
+        window.CANVAS_COOKIE_CONSENT_STATE = false;
+      }
+    });
+  function OptanonWrapper() {
+    OneTrust.OnConsentChanged(function() {
+      console.log(`OneTrust cookie consent preferences have been updated: ${JSON.stringify(OnetrustActiveGroups)}`);
+    });
+   }
+  </script>
+{%- endif %}
   <link rel="stylesheet" href="{{ common_css }}" media="all" />
   <link rel="apple-touch-icon" href="{{ apple_touch_icon }}" />
   <link rel="icon" type="image/x-icon" href="{{ favicon }}" />

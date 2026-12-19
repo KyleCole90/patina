@@ -133,6 +133,11 @@ impl Assets {
         self.hosted(crate::cdn::asset_host(scheme).as_deref(), self.path_to_asset(logical))
     }
 
+    /// [`Assets::url_for`] with the CDN host a view helper puts on it.
+    pub fn url_for_tag(&self, scheme: &str, logical: &str) -> Option<String> {
+        self.url_for(logical).map(|p| self.hosted(crate::cdn::asset_host(scheme).as_deref(), p))
+    }
+
     /// `Registry::Webpack#scripts_for`.
     pub fn scripts_for(&self, bundle: &str) -> Vec<String> {
         match self.webpack.get(bundle).and_then(Value::as_str) {

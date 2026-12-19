@@ -153,6 +153,7 @@ pub async fn sequence_items_by_asset_id(
     };
     let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
     mrows.thumbnail_host = super::default_host(ctx);
+    mrows.thumbnail_protocol = crate::routes::context_pages::protocol(ctx.app.test_mode);
 
     // Check CYOE / mastery paths only when returning items; Rails leaves
     // `mastery_path` null unless an active rule matches a returned item's assignment.

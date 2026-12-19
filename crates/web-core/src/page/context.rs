@@ -696,6 +696,7 @@ impl AccountShell {
     /// `page` with the account's tabs, its crumbs first, its `INST.editorButtons`, and its `ENV`.
     pub fn page(self, mut page: Page) -> Page {
         let mut crumbs = self.crumbs;
+        page.context_crumbs += crumbs.len();
         let mut crumb_ids = self.crumb_ids;
         crumb_ids.resize(crumbs.len(), None);
         crumbs.append(&mut page.crumbs);
@@ -1053,6 +1054,7 @@ impl GroupShell {
 
     /// `page` with the group's tabs, its crumb first (matching `get_context`), and its `ENV`.
     pub fn page(self, mut page: Page) -> Page {
+        page.context_crumbs += 1;
         page.crumbs.insert(0, self.crumb);
         if !page.crumb_ids.is_empty() {
             page.crumb_ids.insert(0, None);

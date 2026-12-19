@@ -586,13 +586,13 @@ async fn login_form(
     // its alt text the root's name when the brand changed the logo
     let (logo_url, logo_alt) = match shell.brand.as_ref().and_then(|b| b.value("ic-brand-Login-logo")) {
         None | Some("login/canvas-logo.svg") => (
-            a.path_to_asset("images/login/canvas-logo.svg"),
+            a.tag_path(&req.scheme, "images/login/canvas-logo.svg"),
             crate::i18n::t_inferred(&shell.locale, "Canvas by Instructure", &[]),
         ),
         Some(u) if u.starts_with("http://") || u.starts_with("https://") || u.starts_with('/') => {
             (u.to_string(), root_row.name.clone().unwrap_or_default())
         }
-        Some(name) => (a.path_to_asset(&format!("images/{name}")), root_row.name.clone().unwrap_or_default()),
+        Some(name) => (a.tag_path(&req.scheme, &format!("images/{name}")), root_row.name.clone().unwrap_or_default()),
     };
     let form_csrf = req.ctx.csrf.protect.then(|| {
         let mut pad = [0u8; 32];
@@ -1260,7 +1260,7 @@ async fn oauth2_confirm_page(
     let profile_url = format!("{}/about/{}", req.base_url(), shell.user.id);
     let logo_src = assets::get()
         .ok()
-        .and_then(|a| a.url_for("images/login/canvas-logo@2x.png"))
+        .and_then(|a| a.url_for_tag(&req.scheme, "images/login/canvas-logo@2x.png"))
         .unwrap_or_else(|| "/images/login/canvas-logo@2x.png".to_string());
 
     let logo_alt = html_escape(&crate::i18n::t_inferred(l, "Canvas by Instructure", &[]));

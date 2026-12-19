@@ -2081,7 +2081,7 @@ pub(super) async fn file_content(
             }
         } else if let Some(id) = f.thumb_id {
             let host = crate::routes::modules::default_host(&req.call.ctx).unwrap_or_default();
-            let mut url = format!("http://{host}/images/thumbnails/show/{id}");
+            let mut url = format!("{}://{host}/images/thumbnails/show/{id}", crate::routes::context_pages::protocol(req.call.ctx.app.test_mode));
             if !file_association {
                 url.push('/');
                 url.push_str(f.thumb_uuid.as_deref().unwrap_or_default());

@@ -478,6 +478,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         user_top_navigation_tools(req, shell).await?.insert(&mut page.env);
     }
     let asset_host = crate::cdn::asset_host(&req.scheme);
+    let usage = env::UsageMetrics::load(req, page.initial_env_shell.as_deref().unwrap_or(shell)).await?;
     let mut js_env = env::base(&Inputs {
         session_timezone: req.params.get("session_timezone"),
         shell: page.initial_env_shell.as_deref().unwrap_or(shell),
@@ -490,6 +491,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         user_context,
         top_nav_scopes: page.env.get("LTI_TOOL_SCOPES"),
         page_view_update_url: pv_record.as_ref().map(|(_, u)| u.as_str()),
+        usage: &usage,
     })
     // write-safety: a page shape its handler always builds (not data)
     .map_err(Fallback)?;
@@ -704,7 +706,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     // `_new_nav_header` adds nav_tourpoints after the head's
     // include_js_bundles ran, so `_foot`'s second call emits it.
     // `lti/in_rce_launch` adds its `js_bundles` after `_head`.
-    let foot_bundles: Vec<(&str, &str)> = if page.in_rce_lti {
+    let mut foot_bundles: Vec<(&str, &str)> = if page.in_rce_lti {
         page.js_bundles
             .iter()
             .copied()
@@ -728,6 +730,11 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .flat_map(|(b, _)| a.scripts_for(b))
         .filter(|p| !entries.contains(p) && !preloads.contains(p))
         .collect();
+    // `_head` ends with `deferred_js_bundle :usage_metrics if (load_usage_metrics? ||
+    // load_consented_usage_metrics?)`, after its include_js_bundles ran
+    if usage.loads() {
+        foot_bundles.insert(0, ("usage_metrics", "window.deferredBundles"));
+    }
     // K5Mode#set_k5_mode runs before HTML rendering. Elementary
     // classes have their own K-5 theme and take precedence.
     let k6 = page.context.as_ref().is_some_and(|c| c.k6_theme == true)
@@ -892,6 +899,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     // the asset tag helpers put the CDN host on what the registry tracks
     let hosted = |p: String| a.hosted(asset_host.as_deref(), p);
     let hosted_all = |v: Vec<String>| v.into_iter().map(hosted).collect::<Vec<_>>();
+    // `javascript_include_tag` of hosted paths: a relative one (`"https:/dist/.."`
+    // under an empty CDN host) goes under `/javascripts/`
+    let scripts = |v: Vec<String>| hosted_all(v).into_iter().map(|p| crate::cdn::tag_source("javascripts", p)).collect::<Vec<_>>();
     // `shared/_static_notices`: the theme editor preview notice, naming
     // `Context.get_account(@context) || @domain_root_account`
     // (`editing_brand_config` names no account: the theme-preview page)
@@ -935,6 +945,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     // `shared/_canvas_footer`
     let opensource_linkback = page.show_footer
         && canvas_db::settings::get(req.ctx.app.db.default_pool(), "show_opensource_linkback").await?.as_deref() == Some("true");
+    // `@js_env[:ONETRUST_CONSENT_DOMAIN_ID].present?` in `layouts/_head` and the footer
+    let onetrust = js_env.get("ONETRUST_CONSENT_DOMAIN_ID").and_then(Value::as_str).map(str::to_owned);
     let template_name = if styleguide {
         "styleguide.html"
     } else if bare {
@@ -962,9 +974,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
             t.render(context! {
                 title,
                 header_title,
-                font_preloads => hosted_all(fonts),
+                font_preloads => hosted_all(fonts).into_iter().map(crate::cdn::repath).collect::<Vec<_>>(),
                 fonts_css => hosted(fonts_css),
-                brand_css => crate::cdn::tag_source("stylesheets", shell.brand_url_in(page.context.as_ref(), a, "css", false)),
+                brand_css => hosted(crate::cdn::tag_source("stylesheets", shell.brand_url_in(page.context.as_ref(), a, "css", false))),
                 theme_preview_account,
                 bouncing_notice,
                 content_only,
@@ -984,6 +996,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 meta_tags => Tpl::from_safe_string(page.meta_tags),
                 theme_color => shell.brand_in(page.context.as_ref()).and_then(|b| b.value("ic-brand-global-nav-bgd")).unwrap_or("#334451"),
                 head_js_env => !page.js_env_from_view && !js_env_off,
+                onetrust_head => onetrust.clone().filter(|_| !page.js_env_from_view && !js_env_off),
+                onetrust_domain_id => onetrust.filter(|_| !js_env_off),
                 pre_cookie_consent => Tpl::from_safe_string(js_env["PRE_COOKIE_CONSENT"].as_str().unwrap_or("null").to_string()),
                 common_css => hosted(common_css),
                 css_bundles => hosted_all(css),
@@ -1014,8 +1028,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 ),
                 no_headers => page.no_headers,
                 show_fixed_bottom,
-                head_scripts => hosted_all(head_scripts),
-                entries => hosted_all(entries),
+                head_scripts => scripts(head_scripts),
+                entries => scripts(entries),
                 preloads => hosted_all(preloads),
                 bundles => bundles.iter().map(|(b, c)| context! { name => b, container => c }).collect::<Vec<_>>(),
                 foot_bundles => foot_bundles.iter().map(|(b, c)| context! { name => b, container => c }).collect::<Vec<_>>(),
@@ -1326,6 +1340,7 @@ pub async fn json_env(req: &Req, shell: &Shell, context: Option<&env::ContextEnv
         user_context: false,
         top_nav_scopes: None,
         page_view_update_url: None,
+        usage: &env::UsageMetrics::load(req, shell).await?,
     })
     .map_err(Fallback)?;
     if let Some(c) = context {

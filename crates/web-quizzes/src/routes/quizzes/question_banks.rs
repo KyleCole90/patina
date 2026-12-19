@@ -1126,8 +1126,8 @@ fn render_bank_question_teaser_html(
            </div>\n\
          </div>\n",
         html_escape(qname),
-        img_edit = super::show_page::image_url("edit.png"),
-        img_delete = super::show_page::image_url("delete.png"),
+        img_edit = super::show_page::image_url(crate::cdn::scheme_of(_origin), "edit.png"),
+        img_delete = super::show_page::image_url(crate::cdn::scheme_of(_origin), "delete.png"),
     );
 }
 
@@ -1613,7 +1613,7 @@ async fn bank_show_html_inner(
     ));
     render_display_question_for_bank(&mut body, &prefix, bank.id, None);
     render_display_answer(&mut body, None, None, "", "", false);
-    render_form_answer_template(&mut body);
+    render_form_answer_template(&mut body, &req.scheme);
     render_form_question_template(&mut body, super::edit_page::Locks::default(), "");
     let _ = write!(
         body,

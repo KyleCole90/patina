@@ -263,7 +263,7 @@ async fn page(req: crate::page::Req, parts: axum::http::request::Parts, v: View)
     use crate::page::{Page, Shell};
     let shell = Shell::load(&req).await?;
     let a = crate::page::assets::get().map_err(Fallback)?;
-    let logo = a.url_for("images/login/canvas-logo@2x.png").ok_or(Fallback::TEMPLATE_ERROR)?;
+    let logo = a.url_for_tag(&req.scheme, "images/login/canvas-logo@2x.png").ok_or(Fallback::TEMPLATE_ERROR)?;
     // `form_for` emits a token only while forgery protection is on
     let csrf_input = if req.ctx.csrf.protect {
         let token = crate::session::masked_csrf_token(&req.ctx.csrf.token);

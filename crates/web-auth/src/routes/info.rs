@@ -117,6 +117,8 @@ async fn browserconfig(State(app): State<AppState>, req: Request) -> Response {
 }
 
 async fn web_app_manifest(State(app): State<AppState>, req: Request) -> Response {
+    // `request.scheme`, for the CDN host `image_path` puts on the icon
+    let scheme = req.headers().get("x-forwarded-proto").and_then(|v| v.to_str().ok()).unwrap_or("http").to_string();
     api::serve(app, req, |call| async move {
         let assets = page::assets::get().map_err(|_| Fallback::TEMPLATE_ERROR)?;
         let custom_icon = brand_vars_for_account(
@@ -128,9 +130,9 @@ async fn web_app_manifest(State(app): State<AppState>, req: Request) -> Response
         .filter(|s| !s.is_empty());
         let icon = match custom_icon {
             Some(ref u) if u.starts_with("http://") || u.starts_with("https://") || u.starts_with("//") => u.clone(),
-            Some(ref u) => assets.url_for(u).unwrap_or_else(|| u.clone()),
+            Some(ref u) => assets.url_for_tag(&scheme, u).unwrap_or_else(|| u.clone()),
             None => assets
-                .url_for("images/apple-touch-icon.png")
+                .url_for_tag(&scheme, "images/apple-touch-icon.png")
                 .unwrap_or_else(|| "/images/apple-touch-icon.png".into()),
         };
         let body = json!({

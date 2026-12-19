@@ -233,7 +233,11 @@ async fn build(req: &Req) -> Result<Result<Value, ApiError>, Fallback> {
     }
     apply_rcs_test_host(req, &shell, page.context.as_ref(), &mut env).await?;
 
-    let base_url = format!("{}://{}", req.scheme, shell.default_host);
+    // `should_add_base_url = !Canvas::Cdn.config.host`
+    let base_url = match crate::cdn::host() {
+        None => format!("{}://{}", req.scheme, shell.default_host),
+        Some(_) => String::new(),
+    };
     let with_base = |v: &Value| -> Value {
         match v.as_str() {
             Some(s) => json!(format!("{base_url}{s}")),

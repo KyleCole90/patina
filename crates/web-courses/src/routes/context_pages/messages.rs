@@ -145,7 +145,7 @@ fn entry(
     let author_name = t("discussion_topics.sub_entry.authors_name", "Author's name");
     let delete = h(&crate::page::assets::get()
         .map_err(|why| Fallback::raised("ActionView::Template::Error", why.into()))?
-        .path_to_asset("images/delete.png"));
+        .tag_path(&req.scheme, "images/delete.png"));
     let token = if req.ctx.csrf.protect {
         format!(r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#, crate::session::masked_csrf_token(&req.ctx.csrf.token))
     } else { String::new() };

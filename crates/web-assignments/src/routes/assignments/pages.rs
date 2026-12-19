@@ -2007,6 +2007,17 @@ async fn show_assignment_inner(
                 let xhr = headers.get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
                 return show_unsupported_format(&req, &headers, &raw_course, id, crate::api::format::mime_symbol(ext), xhr).await;
             }
+            // `request.format.html?` is false: `Accept: */*` alone is an unregistered type with no symbol
+            (id, crate::api::format::Format::None) if !req.ctx.format_html => {
+                let xhr = headers.get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
+                let formats = crate::api::format::request_formats(&headers, crate::api::format::Format::None);
+                let symbol = match formats.first() {
+                    Some(&"*/*") => "",
+                    Some(sym) => sym,
+                    None => return Err(Fallback::nil_method("html?")),
+                };
+                return show_unsupported_format(&req, &headers, &raw_course, id, symbol, xhr).await;
+            }
             (id, _) => id,
         }
     };
@@ -3273,7 +3284,8 @@ async fn show_assignment_inner(
             if is_graded {
                 graded_count += 1;
             }
-            if is_graded && s.grade_matches_current_submission == Some(false) {
+            // `needs_regrading?`: `graded? && !grade_matches_current_submission?` (nil is false)
+            if is_graded && s.grade_matches_current_submission != Some(true) {
                 resubmitted_count += 1;
             }
         }
@@ -3328,10 +3340,10 @@ async fn show_assignment_inner(
 
     let asset_manifest = assets::get().map_err(Fallback)?;
     let find_png = asset_manifest
-        .url_for("images/find.png")
+        .url_for_tag(&req.scheme, "images/find.png")
         .unwrap_or_else(|| "/images/find.png".into());
     let rubric_comment_png = asset_manifest
-        .url_for("images/rubric_comment.png")
+        .url_for_tag(&req.scheme, "images/rubric_comment.png")
         .unwrap_or_else(|| "/images/rubric_comment.png".into());
 
     let non_scoring_rubrics = fenv
@@ -3447,7 +3459,7 @@ async fn show_assignment_inner(
     let ajax_loader_small_url = if show_download_submissions {
         assets::get()
             .map_err(Fallback)?
-            .path_to_asset("images/ajax-loader-small.gif")
+            .tag_path(&req.scheme, "images/ajax-loader-small.gif")
     } else {
         String::new()
     };
@@ -3766,7 +3778,7 @@ async fn submit_form(
     // `feature_enabled?(:kaltura)`: the recording form instead of the disabled note
     let kaltura = has_media_recording && fenv.feature_enabled(course_target, "kaltura").await?;
     let media_comment_png = if kaltura {
-        assets::get().map_err(Fallback)?.path_to_asset("images/media_comment.png")
+        assets::get().map_err(Fallback)?.tag_path(&req.scheme, "images/media_comment.png")
     } else {
         String::new()
     };
@@ -3857,10 +3869,10 @@ async fn legacy_rubrics(
     // Rubrics component (rendered for student view even when enhanced_rubrics is enabled)
     let asset_manifest = assets::get().map_err(Fallback)?;
     let find_png = asset_manifest
-        .url_for("images/find.png")
+        .url_for_tag(crate::cdn::scheme_of(&shell.base_url), "images/find.png")
         .unwrap_or_else(|| "/images/find.png".into());
     let rubric_comment_png = asset_manifest
-        .url_for("images/rubric_comment.png")
+        .url_for_tag(crate::cdn::scheme_of(&shell.base_url), "images/rubric_comment.png")
         .unwrap_or_else(|| "/images/rubric_comment.png".into());
     let non_scoring_rubrics = fenv
         .feature_enabled(root_target, "non_scoring_rubrics")
@@ -6315,7 +6327,7 @@ async fn render_classic_edit_or_new(
         .unwrap_or(false);
     let asset_manifest = assets::get().map_err(Fallback)?;
     let find_png = asset_manifest
-        .url_for("images/find.png")
+        .url_for_tag(&req.scheme, "images/find.png")
         .unwrap_or_else(|| "/images/find.png".into());
 
     // `js_env` writes these values' `Time`s in `Time.zone`
@@ -6895,13 +6907,13 @@ async fn rubric_inner(
 
     let asset_manifest = assets::get().map_err(Fallback)?;
     let find_png = asset_manifest
-        .url_for("images/find.png")
+        .url_for_tag(&req.scheme, "images/find.png")
         .unwrap_or_else(|| "/images/find.png".into());
     let rubric_comment_png = asset_manifest
-        .url_for("images/rubric_comment.png")
+        .url_for_tag(&req.scheme, "images/rubric_comment.png")
         .unwrap_or_else(|| "/images/rubric_comment.png".into());
     let rubric_png = asset_manifest
-        .url_for("images/rubric.png")
+        .url_for_tag(&req.scheme, "images/rubric.png")
         .unwrap_or_else(|| "/images/rubric.png".into());
 
     let show_grading = !matches!(

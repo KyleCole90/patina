@@ -366,6 +366,7 @@ async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> O
     let domain_root = call.ctx.domain_root_account.id;
     let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
     mrows.thumbnail_host = super::default_host(&call.ctx);
+    mrows.thumbnail_protocol = crate::routes::context_pages::protocol(call.ctx.app.test_mode);
     super::api_items::load_content_locks(&call, &need, &mut mrows, &mut perm).await?;
 
     let (mut gscope, cw_scope) = mrows.policy_scopes(target_user, domain_root);
@@ -531,6 +532,7 @@ async fn show_action(
     let domain_root = call.ctx.domain_root_account.id;
     let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
     mrows.thumbnail_host = super::default_host(&call.ctx);
+    mrows.thumbnail_protocol = crate::routes::context_pages::protocol(call.ctx.app.test_mode);
     super::api_items::load_content_locks(&call, &need, &mut mrows, &mut perm).await?;
 
     let (mut gscope, cw_scope) = mrows.policy_scopes(target_user, domain_root);
@@ -1147,6 +1149,7 @@ pub(crate) async fn render_single_module_json(
     };
     let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
     mrows.thumbnail_host = super::default_host(&call.ctx);
+    mrows.thumbnail_protocol = crate::routes::context_pages::protocol(call.ctx.app.test_mode);
     let scope = GroupScope {
         users: viewer.into_iter().map(UserId).collect(),
         courses: vec![CourseId(course.id)],

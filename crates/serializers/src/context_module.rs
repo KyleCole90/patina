@@ -165,6 +165,8 @@ pub struct ModuleRows {
     /// `HostUrl.default_host`, for local-storage thumbnail URLs in `content_details`;
     /// Required for files with local thumbnails.
     pub thumbnail_host: Option<String>,
+    /// `HostUrl.protocol`, which `authenticated_s3_url` puts before it.
+    pub thumbnail_protocol: &'static str,
     pub media_thumbnails: HashMap<i64, String>,
     pub attachment_rows: Option<AttachmentRows>,
     /// Progressions for `viewer` across loaded modules (used by `locked_for?`).
@@ -1012,7 +1014,7 @@ impl<'a> ModuleView<'a> {
                             .ok_or(ProjectionError::NilMethod("[]"))?.clone()),
                         (Some(tid), _, Some(host)) => {
                             let root = cm.root_account_id.unwrap_or(self.domain_root);
-                            let mut url = format!("http://{host}/images/thumbnails/show/{tid}");
+                            let mut url = format!("{}://{host}/images/thumbnails/show/{tid}", self.rows.thumbnail_protocol);
                             if !self.p.feature_enabled(canvas_policy::ids::AccountId(root), "file_association_access") {
                                 url.push('/');
                                 url.push_str(att.thumb_uuid.as_deref().unwrap_or(""));

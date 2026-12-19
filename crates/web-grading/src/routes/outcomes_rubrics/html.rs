@@ -1116,8 +1116,8 @@ async fn user_rubrics_page(
     }
 
     let assets = page::assets::get().map_err(Fallback)?;
-    let find_img = assets.path_to_asset("images/find.png");
-    let comment_img = assets.path_to_asset("images/rubric_comment.png");
+    let find_img = assets.tag_path(&req.scheme, "images/find.png");
+    let comment_img = assets.tag_path(&req.scheme, "images/rubric_comment.png");
     let me = shell.user.id;
 
     if let (Some(rid), Some((_, facts))) = (rubric_id_num, &show) {
@@ -2057,8 +2057,8 @@ async fn build_legacy_rubrics_page(
     let crumb = crate::i18n::t(locale, "crumbs.rubrics", "Rubrics", &[]);
     let rubrics_heading = escape_html(&crumb);
     let assets = page::assets::get().map_err(Fallback)?;
-    let find_img = assets.path_to_asset("images/find.png");
-    let comment_img = assets.path_to_asset("images/rubric_comment.png");
+    let find_img = assets.tag_path(&req.scheme, "images/find.png");
+    let comment_img = assets.tag_path(&req.scheme, "images/rubric_comment.png");
     let ctx_prefix = if ctx_type == "Course" {
         format!("/courses/{ctx_id}")
     } else {

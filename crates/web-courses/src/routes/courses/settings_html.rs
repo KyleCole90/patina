@@ -1742,7 +1742,7 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
                 } else if matches!(pstate.as_str(), "queued" | "running") {
                     let loader_img = page::assets::get()
                         .ok()
-                        .and_then(|a| a.url_for("images/ajax-loader-small.gif"))
+                        .and_then(|a| a.url_for_tag(&req.scheme, "images/ajax-loader-small.gif"))
                         .unwrap_or_else(|| "/images/ajax-loader-small.gif".into());
                     let _ = write!(
                         content,
@@ -2516,7 +2516,7 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     if can_manage {
         let find_img = page::assets::get()
             .ok()
-            .and_then(|a| a.url_for("images/find.png"))
+            .and_then(|a| a.url_for_tag(&req.scheme, "images/find.png"))
             .unwrap_or_else(|| "/images/find.png".into());
         let _ = write!(
             content,

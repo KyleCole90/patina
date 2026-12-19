@@ -1289,7 +1289,7 @@ async fn fetch_courses_with_grades(
         .await?;
 
     let nicks = read_all_nicknames(pool, me, prefs_vec).await?;
-    let image_origin = format!("http://{}", shell.default_host);
+    let image_origin = format!("{}://{}", crate::routes::context_pages::protocol(req.ctx.app.test_mode), shell.default_host);
 
     let mut items: Vec<(String, Value)> = Vec::with_capacity(filtered_rows.len());
     for row in &filtered_rows {
@@ -1861,7 +1861,7 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
         let src = if logo.starts_with("http://") || logo.starts_with("https://") || logo.starts_with('/') {
             logo
         } else {
-            crate::page::assets::get().map_err(Fallback)?.path_to_asset(&format!("images/{logo}"))
+            crate::page::assets::get().map_err(Fallback)?.tag_path(parts.headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).unwrap_or("http"), &format!("images/{logo}"))
         };
         let block = format!(
             "<div class=\"ic-sidebar-logo\">\n  <img class=\"ic-sidebar-logo__image\" alt=\"Canvas by Instructure\" src=\"{}\" />\n</div>\n",

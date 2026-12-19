@@ -83,7 +83,7 @@ pub async fn render_other_profile_form(
     let group_ids: Vec<i64> = common.groups.keys().copied().collect();
     // Course links use HostUrl.context_host. Group links use the request origin.
     // (Rails drops the port: `X-Canvas-Test-Host: h:1234` gives `http://h`)
-    let context_origin = format!("http://{}", req.test_host.as_deref().map_or("localhost", |h| h.split(':').next().unwrap_or(h)));
+    let context_origin = format!("{}://{}", req.scheme, req.test_host.as_deref().map_or("localhost", |h| h.split(':').next().unwrap_or(h)));
     let mut contexts: Vec<(String, String, String)> = Vec::new();
     for (cid, name) in db::active_course_names(pool, &course_ids).await? {
         let roles: Vec<String> = common.courses[&cid].iter().map(|t| readable_enrollment_type(&shell.locale, t)).collect();
@@ -2278,7 +2278,7 @@ pub async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum:
                 let name = &s.service;
                 let title = service_title(name);
                 let link = html_esc(&service_link(s));
-                let icon = asset_manifest.path_to_asset(&format!("images/{name}.png"));
+                let icon = asset_manifest.tag_path(&req.scheme, &format!("images/{name}.png"));
                 let username = if name == "google_drive" {
                     format!("<span>{}</span>", html_esc(s.service_user_name.as_deref().unwrap_or("")))
                 } else {

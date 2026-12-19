@@ -70,11 +70,11 @@ const SHOW_RIGHTS: &[&'static str] = &[
 // ============================================================================
 
 /// `image_tag(name)`'s src: the fingerprinted `/dist/images/...` path.
-pub fn image_url(name: &str) -> String {
+pub fn image_url(scheme: &str, name: &str) -> String {
     let logical = format!("images/{name}");
     crate::page::assets::get()
         .ok()
-        .and_then(|a| a.url_for(&logical))
+        .and_then(|a| a.url_for_tag(scheme, &logical))
         .unwrap_or_else(|| format!("/{logical}"))
 }
 
@@ -1350,6 +1350,7 @@ pub(super) async fn quizzes_show_inner(
             can_view_speed_grader,
             has_file_upload_download,
             triggers_mastery_paths && cp.view_all_grades,
+            &req.scheme,
         );
         if let Some(sub_rs) = completed_right_side_html {
             rs.push_str(&sub_rs);
@@ -1575,6 +1576,7 @@ fn render_show_right_side(
     can_view_speed_grader: bool,
     has_file_upload_download: bool,
     show_graphs: bool,
+    scheme: &str,
 ) -> String {
     let qos_stats = if quiz.is_survey() {
         "Survey Statistics"
@@ -1643,7 +1645,7 @@ fn render_show_right_side(
     }
 
     if has_file_upload_download {
-        let loader = image_url("ajax-loader-small.gif");
+        let loader = image_url(scheme, "ajax-loader-small.gif");
         let _ = write!(
             out,
             "<div id=\"download_submissions_dialog\" style=\"display: none;\">\n\

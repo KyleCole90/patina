@@ -254,7 +254,9 @@ pub fn logins_fieldset(
         let acct_href = if p.account_id == root_id {
             format!("{base}/accounts/{}", p.account_id)
         } else {
-            format!("http://{default_host}/accounts/{}/users/{target}", p.account_id)
+            // `account_user_url(.., host: HostUrl.context_host(..))`: the request's protocol
+            let scheme = base.split_once("://").map_or("http", |(s, _)| s);
+            format!("{scheme}://{default_host}/accounts/{}/users/{target}", p.account_id)
         };
         o.push_str(&format!(
             "</th>\n<td class='account'>\n<a class=\"account_name\" href=\"{acct_href}\">{}</a>\n</td>\n<td class='details'>\n{}</td>\n",

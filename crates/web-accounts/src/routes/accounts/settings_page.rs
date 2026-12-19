@@ -2149,20 +2149,18 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
 
         // Suppress Notifications
         if !site_admin && primary_settings_root {
-            let cats = adb::notification_categories(pool).await?;
-            let mut cat_objs: Vec<Value> = cats
-                .into_iter()
+            // `Notification.all_cached.map { {slug:, displayName:} }.uniq { slug }.sort_by { displayName }`
+            let mut cats: Vec<(String, String)> = adb::notification_categories(pool)
+                .await?
+                .iter()
                 .map(|c| {
-                    let slug = c.to_ascii_lowercase().replace(' ', "_");
-                    json!({ "slug": slug, "displayName": c })
+                    (crate::notifications::category_slug(c), crate::notifications::category_display_name(&shell.locale, c))
                 })
                 .collect();
-            cat_objs.sort_by(|a, b| {
-                a.get("displayName")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .cmp(b.get("displayName").and_then(Value::as_str).unwrap_or(""))
-            });
+            cats.sort();
+            cats.dedup_by(|a, b| a.0 == b.0);
+            cats.sort_by(|a, b| a.1.cmp(&b.1));
+            let cat_objs: Vec<Value> = cats.into_iter().map(|(slug, name)| json!({ "slug": slug, "displayName": name })).collect();
             let sup_val: Value = match yget(acct_settings, "suppress_notifications") {
                 Some(Yaml::Bool(b)) => Value::Bool(*b),
                 Some(Yaml::Array(arr)) if !arr.is_empty() => Value::Array(
@@ -2616,11 +2614,13 @@ acknowledge that you have read and agreed to the
     // ---- Tab 4: Notifications ----
     if can_manage_settings && primary_settings_root && !site_admin {
         let custom_name = ystr(yget(acct_settings, "outgoing_email_default_name"));
+        // `HostUrl.outgoing_email_default_name`
+        let default_name = crate::notifications::outgoing_email_default_name(pool, 0).await?;
         let notif_vals = serde_json::to_string(&json!({
             "externalWarning": yget(acct_settings, "external_notification_warning").map(|v| ybool(Some(v), false)),
             "customName": custom_name,
             "customNameOption": if custom_name.is_none() { "default" } else { "custom" },
-            "defaultName": "Instructure Canvas"
+            "defaultName": default_name
         }))
         .unwrap_or_default();
         let _ = writeln!(

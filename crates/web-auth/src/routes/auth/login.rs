@@ -1728,7 +1728,7 @@ async fn logout_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Outcome {
     let l = shell.locale.as_str();
     let esc = crate::page::nav::esc;
     let a = crate::page::assets::get().map_err(Fallback)?;
-    let logo = a.path_to_asset("images/login/canvas-logo.svg");
+    let logo = a.tag_path(&req.scheme, "images/login/canvas-logo.svg");
     let csrf_input = if req.ctx.csrf.protect {
         let token = crate::session::masked_csrf_token(&req.ctx.csrf.token);
         format!(r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#, esc(&token))

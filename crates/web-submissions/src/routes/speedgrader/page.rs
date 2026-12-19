@@ -683,10 +683,10 @@ async fn speed_grader_page_action(
         if let (Some(assoc), Some(r)) = (rubric_assoc.as_ref(), rubric.as_ref()) {
             let assets_ref = assets::get().map_err(Fallback)?;
             let find_png = assets_ref
-                .url_for("images/find.png")
+                .url_for_tag(&req.scheme, "images/find.png")
                 .unwrap_or_else(|| "/images/find.png".to_string());
             let rubric_comment_png = assets_ref
-                .url_for("images/rubric_comment.png")
+                .url_for_tag(&req.scheme, "images/rubric_comment.png")
                 .unwrap_or_else(|| "/images/rubric_comment.png".to_string());
             let assessments_count =
                 db::rubric_assessments_count_for_association(pool, assoc.id).await?;

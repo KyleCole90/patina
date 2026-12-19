@@ -530,6 +530,7 @@ pub(super) async fn content_details_json(
     };
     let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
     mrows.thumbnail_host = super::default_host(&call.ctx);
+    mrows.thumbnail_protocol = crate::routes::context_pages::protocol(call.ctx.app.test_mode);
     let (mut gscope, cw_scope) = match &mrows.assignment_rows {
         Some(ar) => ar.policy_scopes(Some(me), domain_root),
         None => (GroupScope::default(), Default::default()),

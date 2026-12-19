@@ -519,7 +519,7 @@ async fn quizzes_moderate_html_inner(
              </tr>\n\
            </thead>\n\
            <tbody>\n",
-        img_ajax_reload = super::show_page::image_url("ajax-reload.gif"),
+        img_ajax_reload = super::show_page::image_url(&req.scheme, "ajax-reload.gif"),
     );
 
     let anon = quiz.is_survey() && quiz.anonymous_submissions;
@@ -631,7 +631,7 @@ async fn quizzes_moderate_html_inner(
             stu_id,
             stu_id,
             stu_id,
-        img_history = super::show_page::image_url("history.png"),
+        img_history = super::show_page::image_url(&req.scheme, "history.png"),
     );
     }
 

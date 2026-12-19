@@ -181,9 +181,9 @@ async fn forwarding(app: &AppState, parts: &Parts) -> Outcome {
     };
     let script = page::assets::get()
         .map_err(|reason| Fallback::raised("ActionView::Template::Error", reason.into()))?
-        .path_to_asset("javascripts/lti_post_message_forwarding.js");
-    // HostUrl.protocol is http: test domain.yml sets no ssl, and the env isn't production
-    let origin = Encoding::default().encode(Value::String(format!("http://{parent}")));
+        .tag_path(parts.headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).unwrap_or("http"), "javascripts/lti_post_message_forwarding.js");
+    // `HostUrl.protocol`
+    let origin = Encoding::default().encode(Value::String(format!("{}://{parent}", crate::routes::context_pages::protocol(app.test_mode))));
     let html = format!(
         "\n<!DOCTYPE html>\n<html>\n<head>\n  <meta name=\"robots\" content=\"noindex,nofollow\" />\n  \
          <title>Canvas LTI PostMessageForwarding</title>\n  <script>\n    \

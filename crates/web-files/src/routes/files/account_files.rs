@@ -17,8 +17,6 @@ const FILE_RIGHTS: [&str; 4] = ["read_files", "manage_files_add", "manage_files_
 pub(super) async fn account_files_html(State(app): State<AppState>, Path(raw): Path<String>, req: Request) -> Response {
     let headers = req.headers().clone();
     let cookie = req.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
-    // `request.format`: the first of `request.formats` (`*/*` is `html?`)
-    let format = crate::api::format::request_formats(req.headers(), crate::api::format::Format::None).first().copied();
     let (parts, body) = req.into_parts();
     let facts = RequestFacts::new(&parts);
     let req = Request::from_parts(parts, body);
@@ -29,19 +27,8 @@ pub(super) async fn account_files_html(State(app): State<AppState>, Path(raw): P
             Some(aid) if canvas_db::auth_rows::find_account(pool, aid).await?.is_some_and(|a| a.workflow_state != "deleted") => aid,
             _ => return crate::page::error_pages::not_found_page(&r, &headers, None).await,
         };
-        // `react_files`: `render body: ..., status: :bad_request` unless `request.format.html?`
-        match format {
-            Some("html" | "*/*") => {}
-            Some(sym) => {
-                use axum::response::IntoResponse;
-                let mut res = (axum::http::StatusCode::BAD_REQUEST, format!("endpoint does not support {sym}")).into_response();
-                let h = res.headers_mut();
-                h.insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/plain; charset=utf-8"));
-                h.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
-                h.insert(header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
-                return Ok(res);
-            }
-            None => return Err(Fallback::nil_method("html?")),
+        if let Some(res) = super::react_files_unsupported(&headers)? {
+            return Ok(res);
         }
         if r.ctx.login.is_none() {
             // `authorized_action(@context, nil, ...)`

@@ -315,7 +315,7 @@ pub async fn load_extra_user_data(
         match db::user_first_email_channel(pool, uid).await? {
             Some((_, _, Some(c))) => {
                 let host = crate::routes::modules::default_host(&call.ctx).unwrap_or_default();
-                Some(format!("http://{host}/register/{c}"))
+                Some(format!("{}://{host}/register/{c}", crate::routes::context_pages::protocol(call.ctx.app.test_mode)))
             }
             _ => None,
         }

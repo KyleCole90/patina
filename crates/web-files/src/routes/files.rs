@@ -4119,6 +4119,24 @@ async fn course_files_html(
     crate::page::serve(app, req, move |req| course_files_html_inner(req, raw_cid, cookie, headers)).await
 }
 
+/// `react_files`' first line: `render body: "endpoint does not support
+/// #{request.format.symbol}", status: :bad_request` unless
+/// `request.format.html?`. A lone `Accept: */*` has no symbol and isn't html.
+fn react_files_unsupported(headers: &axum::http::HeaderMap) -> Result<Option<Response>, Fallback> {
+    let sym = match crate::api::format::request_formats(headers, crate::api::format::Format::None).first().copied() {
+        Some("html") => return Ok(None),
+        Some("*/*") => "",
+        Some(sym) => sym,
+        None => return Err(Fallback::nil_method("html?")),
+    };
+    let mut res = axum::response::IntoResponse::into_response((axum::http::StatusCode::BAD_REQUEST, format!("endpoint does not support {sym}")));
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/plain; charset=utf-8"));
+    h.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    h.insert(header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+    Ok(Some(res))
+}
+
 /// The raw `Cookie` header, for the logged-out login redirect.
 fn cookie_of(req: &Request) -> Option<String> {
     req.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string)
@@ -4145,6 +4163,15 @@ async fn course_files_html_inner(
     use crate::page::{CourseShell, Owner, Page, Shell};
 
     let cid = parse_numeric_id(&raw_cid)?;
+    // `require_context` (`api_find(Course.active, ..)`) runs before `react_files`' format check
+    if canvas_db::courses_rows::course_by_id(req.ctx.app.db.default_pool(), cid)
+        .await?
+        .is_some_and(|c| c.workflow_state != "deleted")
+    {
+        if let Some(res) = react_files_unsupported(&headers)? {
+            return Ok(res);
+        }
+    }
     req.ctx.localized = true;
     // logged out: a public course renders with the anonymous shell
     let shell = if req.ctx.login.is_some() {

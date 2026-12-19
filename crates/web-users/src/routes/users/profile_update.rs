@@ -503,7 +503,7 @@ async fn profile_json(call: &Call, me: i64, stuck_json: &[String], eff_locale: &
     }
     // `avatar_url` with no request: a set image, else the fallback on HostUrl
     let host = crate::routes::modules::default_host(&call.ctx).unwrap_or_else(|| "localhost".into());
-    let host_origin = format!("http://{host}");
+    let host_origin = format!("{}://{host}", crate::routes::context_pages::protocol(call.ctx.app.test_mode));
     let avatar = match (user.avatar_image_url.as_deref(), user.avatar_image_source.as_deref()) {
         (Some(url), Some("attachment" | "external")) => {
             if super::profile_api::file_association_access_any_ctx(&call.ctx, me).await? {

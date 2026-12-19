@@ -828,7 +828,7 @@ pub(super) async fn render_quiz_submission_results_html(
             {
                 let _ = write!(out,
                     r#"<img alt="" src="{}" /> The quiz has changed significantly since this submission was made. This submission may need re-grading.<br/>"#,
-                    super::show_page::image_url("pending_review.png"),
+                    super::show_page::image_url(crate::cdn::scheme_of(base_url), "pending_review.png"),
                 );
             }
         }

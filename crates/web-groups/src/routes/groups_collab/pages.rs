@@ -1168,7 +1168,7 @@ async fn group_show_page(
     // The view calls js_env after adding the Atom link to content_for_head.
     if !instui_nav && l != "en" {
         let locale = &crate::i18n::js_locales(l)[0];
-        let file = crate::page::assets::get().map_err(Fallback)?.path_to_asset(&format!("javascripts/translations/{locale}.json"));
+        let file = crate::page::assets::get().map_err(Fallback)?.tag_path(&req.scheme, &format!("javascripts/translations/{locale}.json"));
         head_extra.push_str(&format!(r#" <link rel="preload" href="{file}" as="fetch" type="application/json" crossorigin="anonymous">"#));
     }
     let mut env = Map::new();

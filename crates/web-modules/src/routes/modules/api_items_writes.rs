@@ -1511,6 +1511,7 @@ pub(super) async fn render_module_items_json(
     };
     let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
     mrows.thumbnail_host = super::default_host(&call.ctx);
+    mrows.thumbnail_protocol = crate::routes::context_pages::protocol(call.ctx.app.test_mode);
     let scope = GroupScope {
         users: viewer.into_iter().map(UserId).collect(),
         courses: vec![CourseId(course.id)],

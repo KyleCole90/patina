@@ -1518,17 +1518,17 @@ async fn submission_show_action(
     // Rubric HTML partials (reusing `speedgrader/page.rs`!)
     let assets_ref = assets::get().map_err(Fallback)?;
     let delete_circle_png = assets_ref
-        .url_for("images/delete_circle.png")
+        .url_for_tag(&req.scheme, "images/delete_circle.png")
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
 
     let (rubric_full_html, rubric_dialog_html) = if let Some(ref assoc) = rubric_assoc {
         let dialog = render_rubric_dialog()?;
         let full = if let Some(ref r) = rubric {
             let find_png = assets_ref
-                .url_for("images/find.png")
+                .url_for_tag(&req.scheme, "images/find.png")
                 .ok_or(crate::api::Fallback::AFTER_WRITE)?;
             let rubric_comment_png = assets_ref
-                .url_for("images/rubric_comment.png")
+                .url_for_tag(&req.scheme, "images/rubric_comment.png")
                 .ok_or(crate::api::Fallback::AFTER_WRITE)?;
             let assessments_count =
                 sgdb::rubric_assessment_count_for_association(pool, assoc.id).await?;

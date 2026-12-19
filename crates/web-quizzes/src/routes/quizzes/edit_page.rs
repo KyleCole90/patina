@@ -748,6 +748,7 @@ async fn quizzes_edit_inner(
     };
 
     let content = render_edit_content(EditContentArgs {
+        scheme: &req.scheme,
         course_id,
         quiz: &quiz,
         display_title: &display_title,
@@ -825,6 +826,8 @@ pub(super) struct Locks {
 }
 
 struct EditContentArgs<'a> {
+    /// `request.scheme`, for the CDN host on images
+    scheme: &'a str,
     course_id: i64,
     quiz: &'a QuizRow,
     display_title: &'a str,
@@ -1487,7 +1490,7 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
                  </div>\n",
         html_escape(ac),
         html_escape(ipf),
-        img_find = super::show_page::image_url("find.png"),
+        img_find = super::show_page::image_url(a.scheme, "find.png"),
     );
 
     if a.lockdown_browser {
@@ -1605,7 +1608,7 @@ fn render_edit_questions(out: &mut String, a: &EditContentArgs<'_>) {
                 let bank = g.assessment_question_bank_id.and_then(|b| a.banks.iter().find(|x| x.0 == b));
                 render_question_group(out, cid, qid, Some(g), gqs, a.can_read_question_banks, a.csrf, a.locks, bank);
             }
-            RootEntry::Question(q, qd) if a.teasers => render_question_teaser(out, cid, qid, Some((q, qd))),
+            RootEntry::Question(q, qd) if a.teasers => render_question_teaser(out, a.scheme, cid, qid, Some((q, qd))),
             RootEntry::Question(q, qd) => {
                 render_display_question(out, cid, qid, Some((q, qd)), false, None, a.locks);
             }
@@ -1615,12 +1618,12 @@ fn render_edit_questions(out: &mut String, a: &EditContentArgs<'_>) {
     out.push_str("</div>\n");
 
     // Blank / template partials required by `quizzes.js`
-    render_question_teaser_blank(out, cid, qid);
+    render_question_teaser_blank(out, a.scheme, cid, qid);
     render_display_question(out, cid, qid, None, false, None, a.locks);
     // `render :partial => "display_answer", :object => nil`: a blank
     // `QuestionType`, so no answer type and no entry type
     render_display_answer(out, None, None, "", "", false);
-    render_form_answer_template(out);
+    render_form_answer_template(out, a.scheme);
     render_form_question_template(out, a.locks, "200");
     render_question_group(out, cid, qid, None, &[], a.can_read_question_banks, a.csrf, a.locks, None);
     render_find_question_from_bank(out, cid, qid);
@@ -1682,12 +1685,12 @@ pub(super) fn render_move_handle(out: &mut String) {
     );
 }
 
-pub(super) fn render_question_teaser_blank(out: &mut String, cid: i64, qid: i64) {
-    render_question_teaser(out, cid, qid, None);
+pub(super) fn render_question_teaser_blank(out: &mut String, scheme: &str, cid: i64, qid: i64) {
+    render_question_teaser(out, scheme, cid, qid, None);
 }
 
 /// `_question_teaser` (past `QUIZ_QUESTIONS_DETAIL_LIMIT`, and the blank template).
-pub(super) fn render_question_teaser(out: &mut String, cid: i64, qid: i64, question: Option<(&QuizQuestionRow, &Value)>) {
+pub(super) fn render_question_teaser(out: &mut String, scheme: &str, cid: i64, qid: i64, question: Option<(&QuizQuestionRow, &Value)>) {
     let (dom_id, style) = match question {
         Some((q, _)) => (q.id.to_string(), ""),
         None => ("blank".to_string(), "display: none;"),
@@ -1726,8 +1729,8 @@ pub(super) fn render_question_teaser(out: &mut String, cid: i64, qid: i64, quest
          <div class=\"clear\"></div>\n\
          </div>\n\
          </div>\n",
-        img_edit = super::show_page::image_url("edit.png"),
-        img_delete = super::show_page::image_url("delete.png"),
+        img_edit = super::show_page::image_url(scheme, "edit.png"),
+        img_delete = super::show_page::image_url(scheme, "delete.png"),
     );
 }
 
@@ -2722,7 +2725,7 @@ pub(super) fn render_question_group(
     );
 }
 
-pub(super) fn render_form_answer_template(out: &mut String) {
+pub(super) fn render_form_answer_template(out: &mut String, scheme: &str) {
     out.push_str(&r##"<div class="answer" id="form_answer_template" style="display: none; _width: 100%;">
   <table style="width: 100%; position: relative; _height: 10px; min-height: 10px;">
     <tr>
@@ -2815,7 +2818,7 @@ pub(super) fn render_form_answer_template(out: &mut String) {
   </table>
 </div>
 "##
-        .replace("/images/blank_answer.png", &super::show_page::image_url("blank_answer.png")),
+        .replace("/images/blank_answer.png", &super::show_page::image_url(scheme, "blank_answer.png")),
     );
 }
 

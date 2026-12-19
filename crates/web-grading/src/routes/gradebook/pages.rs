@@ -1453,7 +1453,7 @@ fn render_gradebook_body(
 ) -> Result<String, Fallback> {
     let assets = crate::page::assets::get().map_err(Fallback)?;
     let loader_img = assets
-        .url_for("images/ajax-loader-small.gif")
+        .url_for_tag(crate::cdn::scheme_of(base), "images/ajax-loader-small.gif")
         .unwrap_or_else(|| "/images/ajax-loader-small.gif".to_string());
     let toolbar_id = if instui_nav {
         "gradebook-toolbar"

@@ -119,6 +119,109 @@ pub struct Inputs<'a> {
     pub top_nav_scopes: Option<&'a Value>,
     /// `page_view_path(@page_view.id, page_view_token: @page_view.token)`.
     pub page_view_update_url: Option<&'a str>,
+    pub usage: &'a UsageMetrics,
+}
+
+/// `js_env`'s usage metrics keys: `PRE_COOKIE_CONSENT`,
+/// `EXPECTED_USAGE_METRICS_BEHAVIOR`, the Pendo keys and OneTrust's domain id.
+pub struct UsageMetrics {
+    pre_cookie_consent: String,
+    expected: &'static str,
+    pendo: Option<(String, String)>,
+    onetrust_domain_id: Option<String>,
+}
+
+impl UsageMetrics {
+    /// `load_usage_metrics?`, `load_consented_usage_metrics?` and the block of
+    /// `js_env` that reads them, with `should_track_usage`.
+    pub async fn load(req: &super::Req, s: &Shell) -> Result<UsageMetrics, crate::api::Fallback> {
+        let test = req.ctx.app.test_mode;
+        let present = |v: &String| !v.trim().is_empty();
+        let private = crate::dynamic_settings::find(None).tree("private");
+        let underage = s.potentially_underage();
+        let ccn = s.flag(Owner::Root, "cookie_consent_necessary");
+        // `DynamicSettings.find(tree: :private)[:pendo_app_id, failsafe: nil]`
+        let classic = match s.flag(Owner::Root, "send_usage_metrics") {
+            true => private.get_failsafe(None, test, "pendo_app_id").await.filter(present),
+            false => None,
+        };
+        let consented = match classic.is_none() && s.flag(Owner::Root, "send_usage_metrics_after_consent") {
+            true => {
+                let id = private.get_failsafe(None, test, "pendo_regional_app_id").await.filter(present);
+                let env = private
+                    .fetch(None, test, "pendo_regional_app_env", Some(Some("io".into())))
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(present);
+                id.zip(env)
+            }
+            false => None,
+        };
+        let expected = if s.anonymous || underage || (classic.is_none() && consented.is_none()) {
+            "no_track_usage"
+        } else if classic.is_some() || !ccn {
+            "track_usage"
+        } else {
+            "ask_for_consent"
+        };
+        let mut pre = if underage { "false" } else { "null" }.to_string();
+        let mut onetrust_domain_id = None;
+        let pendo = if let Some(key) = classic {
+            pre = (!underage).to_string();
+            Some((key, "io".to_string()))
+        } else if let Some((key, env)) = consented {
+            if ccn && !underage {
+                let sess = crate::routes::auth::session_cookie::SessionHash::from_ctx(&req.ctx);
+                use crate::routes::auth::session_cookie::SessionVal;
+                let webview = sess.get("is_mobile_webview");
+                if matches!(webview, None | Some(SessionVal::Nil | SessionVal::Bool(false))) && !native_app(req.user_agent.as_deref()) {
+                    let host = req.host.split(':').next().unwrap_or_default();
+                    let key = if host.ends_with(".beta.instructure.com") {
+                        "beta_domain_id"
+                    } else if host.ends_with(".instructure.com") {
+                        "domain_id"
+                    } else {
+                        "vanity_domain_id"
+                    };
+                    let id = match s.root_settings.get("onetrust_consent_domain_id") {
+                        Some(v) if !v.is_null() => v.as_str().map(str::to_owned),
+                        _ => crate::dynamic_settings::find(Some("onetrust-cookie-consent"))
+                            .fetch(None, test, key, None)
+                            .await
+                            .map_err(|e| e.raised())?,
+                    };
+                    onetrust_domain_id = id.filter(|id| present(id) && id != "-");
+                }
+                if webview == Some(&SessionVal::Bool(true)) {
+                    pre = match sess.get("mobile_cookie_consent") {
+                        Some(SessionVal::Bool(b)) => b.to_string(),
+                        Some(v) => v.as_str().unwrap_or_default(),
+                        None => String::new(),
+                    };
+                }
+            } else {
+                pre = (!underage).to_string();
+            }
+            Some((key, env))
+        } else {
+            None
+        };
+        Ok(UsageMetrics { pre_cookie_consent: pre, expected, pendo, onetrust_domain_id })
+    }
+}
+
+impl UsageMetrics {
+    /// `load_usage_metrics? || load_consented_usage_metrics?`
+    pub fn loads(&self) -> bool {
+        self.pendo.is_some()
+    }
+}
+
+/// `native_app?`
+fn native_app(user_agent: Option<&str>) -> bool {
+    let ua = user_agent.unwrap_or_default().to_ascii_lowercase();
+    ["iosteacher", "iosparent", "icanvas", "candroid", "androidparent", "androidteacher"].iter().any(|a| ua.contains(a))
 }
 
 pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
@@ -151,7 +254,6 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     features.insert("canvas_k6_theme".into(), cx.map_or(Value::Null, |c| c.k6_theme.clone()));
     features.insert("lti_asset_processor_course".into(), cx.map_or(Value::Null, |c| c.asset_processor_course.clone()));
 
-    let underage = s.potentially_underage();
     let mut current_user = json!({
         "id": s.user.id,
         "anonymous_id": base36(s.user.id),
@@ -255,8 +357,16 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     put("DIRECT_SHARE_ENABLED", json!(cx.is_some_and(|c| c.direct_share)));
     put("CAN_VIEW_CONTENT_SHARES", json!(s.non_student_enrollment() || s.account_membership()));
     put("FEATURES", Value::Object(features));
-    put("PRE_COOKIE_CONSENT", json!(if underage { "false" } else { "null" }));
-    put("EXPECTED_USAGE_METRICS_BEHAVIOR", json!("no_track_usage"));
+    let u = i.usage;
+    put("PRE_COOKIE_CONSENT", json!(u.pre_cookie_consent));
+    put("EXPECTED_USAGE_METRICS_BEHAVIOR", json!(u.expected));
+    if let Some((app_id, app_env)) = &u.pendo {
+        put("PENDO_APP_ID", json!(app_id));
+        put("PENDO_APP_ENV", json!(app_env));
+    }
+    if let Some(id) = &u.onetrust_domain_id {
+        put("ONETRUST_CONSENT_DOMAIN_ID", json!(id));
+    }
     put("current_user", current_user);
     let course = cx.and_then(|c| c.course.as_ref());
     if let Some(c) = course {

@@ -1196,11 +1196,11 @@ async fn handle_grade_summary(
     if !non_scoring_rubrics && !flat_visible_assessments.is_empty() {
         let find_png = page::assets::get()
             .ok()
-            .and_then(|a| a.url_for("images/find.png"))
+            .and_then(|a| a.url_for_tag(&req.scheme, "images/find.png"))
             .unwrap_or_else(|| "/images/find.png".to_string());
         let rubric_comment_png = page::assets::get()
             .ok()
-            .and_then(|a| a.url_for("images/rubric_comment.png"))
+            .and_then(|a| a.url_for_tag(&req.scheme, "images/rubric_comment.png"))
             .unwrap_or_else(|| "/images/rubric_comment.png".to_string());
         for (vis, assoc) in &flat_visible_assessments {
             let Some(aid) = assoc.association_id else {
@@ -1884,7 +1884,8 @@ fn user_as_json(u: &db::GradeSummaryUserJsonRow) -> Value {
         "name": u.name,
         "sortable_name": u.sortable_name,
         "workflow_state": u.workflow_state,
-        "time_zone": u.time_zone,
+        // `time_zone_attribute`: an `ActiveSupport::TimeZone`, whose JSON is its TZInfo name
+        "time_zone": u.time_zone.as_deref().and_then(crate::time_parse::tzinfo_name),
         "created_at": u.created_at.map(t),
         "updated_at": u.updated_at.map(t),
         "avatar_image_url": u.avatar_image_url,
@@ -2742,6 +2743,7 @@ fn render_grade_summary_body(
                         presenter_turnitin_enabled,
                         new_gb_plagiarism_icon,
                         elevated,
+                        crate::cdn::scheme_of(base_url),
                     )
                 } else {
                     String::new()
@@ -2862,7 +2864,7 @@ fn render_grade_summary_body(
                         if let Some(raw_ids) = c.attachment_ids.as_deref() {
                             let file_png = page::assets::get()
                                 .ok()
-                                .and_then(|a| a.url_for("images/file.png"))
+                                .and_then(|a| a.url_for_tag(crate::cdn::scheme_of(base_url), "images/file.png"))
                                 .unwrap_or_else(|| "/images/file.png".to_string());
                             for part in raw_ids.split(',') {
                                 if let Ok(att_id) = part.trim().parse::<i64>() {
@@ -3502,6 +3504,7 @@ fn render_grade_summary_plagiarism_html(
     presenter_turnitin_enabled: bool,
     new_gb_plagiarism_icon: bool,
     elevated: bool,
+    scheme: &str,
 ) -> String {
     let is_text_entry = sub.submission_type.as_deref() == Some("online_text_entry");
     let is_online_upload = sub.submission_type.as_deref() == Some("online_upload");
@@ -3717,7 +3720,7 @@ fn render_grade_summary_plagiarism_html(
         let img_key = format!("images/turnitin_{}_score.png", p.state);
         let img_src = page::assets::get()
             .ok()
-            .and_then(|a| a.url_for(&img_key))
+            .and_then(|a| a.url_for_tag(scheme, &img_key))
             .unwrap_or_else(|| format!("/{img_key}"));
         format!(
             "<a title=\"{}\" href=\"{}\" style=\"\" target=\"_blank\" data-tooltip=\"left\">\n  <img alt=\"{}\" src=\"{}\" />\n</a>\n",
@@ -3729,7 +3732,7 @@ fn render_grade_summary_plagiarism_html(
     } else {
         let blank_src = page::assets::get()
             .ok()
-            .and_then(|a| a.url_for("images/blank.png"))
+            .and_then(|a| a.url_for_tag(scheme, "images/blank.png"))
             .unwrap_or_else(|| "/images/blank.png".to_string());
         format!(
             "<a title=\"{}\" href=\"{}\" style=\"visibility: hidden;\" target=\"_blank\" data-tooltip=\"left\">\n  <img alt=\"\" src=\"{}\" />\n</a>\n",

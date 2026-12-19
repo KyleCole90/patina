@@ -2053,7 +2053,7 @@ async fn show_after_invitation(
     // Creating the wiki saves the course, running `validate_license`.
     let license = course.license.as_deref()
         .filter(|value| course.wiki_id.is_some() || cdb::VALID_LICENSES.contains(value));
-    let content = crate::routes::k5_subject::with_license_banner(content, l, license);
+    let content = crate::routes::k5_subject::with_license_banner(content, &req.scheme, l, license);
     // `csp_enabled?` reads the course's own root account
     let csp_flag = course.root_account_id != shell.root.id
         && flag_enabled_on(&req, &shell, ContextRef::Account(course.root_account_id), "javascript_csp").await?;

@@ -430,6 +430,7 @@ async fn index_action(
     };
     let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
     mrows.thumbnail_host = super::default_host(&call.ctx);
+    mrows.thumbnail_protocol = crate::routes::context_pages::protocol(call.ctx.app.test_mode);
     load_content_locks(&call, &need, &mut mrows, &mut perm).await?;
     let (mut gscope, cw_scope) = mrows.policy_scopes(target_user, domain_root);
     if let Some(u) = target_user {
@@ -677,6 +678,7 @@ async fn show_action(
     };
     let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
     mrows.thumbnail_host = super::default_host(&call.ctx);
+    mrows.thumbnail_protocol = crate::routes::context_pages::protocol(call.ctx.app.test_mode);
     load_content_locks(&call, &need, &mut mrows, &mut perm).await?;
     let (mut gscope, cw_scope) = mrows.policy_scopes(target_user, domain_root);
     if let Some(u) = target_user {
@@ -804,6 +806,7 @@ async fn destroy_action(
     };
     let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
     mrows.thumbnail_host = super::default_host(&call.ctx);
+    mrows.thumbnail_protocol = crate::routes::context_pages::protocol(call.ctx.app.test_mode);
     let ser_scope = GroupScope {
         users: me.into_iter().map(UserId).collect(),
         courses: vec![CourseId(course.id)],

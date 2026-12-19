@@ -366,7 +366,7 @@ async fn join(
                 } else {
                     String::new()
                 };
-                let ready_url = format!("http://{}/api/v1{ctx_path}/conferences/{}/recording_ready", shell.default_host, row.id);
+                let ready_url = format!("{}://{}/api/v1{ctx_path}/conferences/{}/recording_ready", crate::routes::context_pages::protocol(req.ctx.app.test_mode), shell.default_host, row.id);
                 let str = |v: String| RubyValue::Str(v);
                 let flag = |key: &str| RubyValue::Bool(!truthy(s.get(key)));
                 let key = conf.cur.conference_key.clone().unwrap_or_default();
@@ -562,7 +562,7 @@ async fn plain_avatar_url(req: &Req, shell: &Shell) -> Result<String, Fallback> 
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     // `avatar_fallback_url(nil, nil)`: `HostUrl.protocol`, the CDN or default host
-    let origin = format!("http://{}", req.cdn_host.as_deref().unwrap_or(&shell.default_host));
+    let origin = format!("{}://{}", crate::routes::context_pages::protocol(req.ctx.app.test_mode), req.cdn_host.as_deref().unwrap_or(&shell.default_host));
     let fallback = avatar::avatar_fallback_url(None, &origin);
     let source = canvas_db::users::avatar_info(pool, me).await?.and_then(|i| i.avatar_image_source);
     let stored = match shell.user.avatar_image_url.as_deref() {

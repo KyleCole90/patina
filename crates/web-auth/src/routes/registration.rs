@@ -450,10 +450,10 @@ async fn login_to_confirm(
 }
 
 /// `image_tag("login/canvas-logo@2x.png")`'s fingerprinted path.
-fn login_logo() -> Result<String, Fallback> {
+fn login_logo(scheme: &str) -> Result<String, Fallback> {
     assets::get()
         .ok()
-        .and_then(|a| a.url_for("images/login/canvas-logo@2x.png"))
+        .and_then(|a| a.url_for_tag(scheme, "images/login/canvas-logo@2x.png"))
         .ok_or(Fallback::TEMPLATE_ERROR)
 }
 
@@ -461,7 +461,7 @@ fn login_logo() -> Result<String, Fallback> {
 async fn confirm_failed(req: &Req) -> Result<Response, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let shell = if req.ctx.login.is_some() { Shell::load(req).await? } else { Shell::load_anonymous(req).await? };
-    let logo = login_logo()?;
+    let logo = login_logo(&req.scheme)?;
     let feedback = if canvas_db::settings::get(pool, "show_feedback_link").await?.as_deref() == Some("true") {
         let root = canvas_db::auth_rows::find_account(pool, req.ctx.domain_root_account.id).await?;
         let settings = canvas_policy::facts::Settings::parse(root.as_ref().and_then(|r| r.settings.as_deref()));
@@ -633,7 +633,7 @@ async fn confirm_page(req: Req, nonce: String, p: Pending) -> Result<Response, F
     } else {
         Shell::load_anonymous(&req).await?
     };
-    let logo = login_logo()?;
+    let logo = login_logo(&req.scheme)?;
     let mut action = format!("{}/register/{}", req.base_url(), nonce);
     let query = req.params.to_query(&[]);
     if !query.is_empty() {

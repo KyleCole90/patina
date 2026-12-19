@@ -270,7 +270,7 @@ async fn read_only_page(req: Req, raw_course: String, raw_quiz: String, headers:
                 );
             }
             RootEntry::Question(q, qd) if teasers => {
-                super::edit_page::render_question_teaser(&mut content, course_id, quiz.id, Some((q, qd)));
+                super::edit_page::render_question_teaser(&mut content, &req.scheme, course_id, quiz.id, Some((q, qd)));
             }
             RootEntry::Question(q, qd) => {
                 super::edit_page::render_display_question(&mut content, course_id, quiz.id, Some((q, qd)), false, None, locks);
@@ -285,10 +285,10 @@ async fn read_only_page(req: Req, raw_course: String, raw_quiz: String, headers:
          #questions .group_top .quiz_group_form .links {\n  display: none;\n}\n\n\
          </style>\n\n",
     );
-    super::edit_page::render_question_teaser_blank(&mut content, course_id, quiz.id);
+    super::edit_page::render_question_teaser_blank(&mut content, &req.scheme, course_id, quiz.id);
     super::edit_page::render_display_question(&mut content, course_id, quiz.id, None, false, None, locks);
     super::edit_page::render_display_answer(&mut content, None, None, "", "", false);
-    super::edit_page::render_form_answer_template(&mut content);
+    super::edit_page::render_form_answer_template(&mut content, &req.scheme);
     super::edit_page::render_form_question_template(&mut content, locks, "200");
     super::edit_page::render_question_group(&mut content, course_id, quiz.id, None, &[], can_read_banks, &csrf, locks, None);
     super::edit_page::render_find_question_from_bank(&mut content, course_id, quiz.id);

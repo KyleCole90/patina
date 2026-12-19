@@ -669,7 +669,7 @@ async fn grades_page(
     }
     let email_img = assets::get()
         .map_err(Fallback)?
-        .url_for("images/email.png")
+        .url_for_tag(&req.scheme, "images/email.png")
         .unwrap_or_else(|| "/images/email.png".to_string());
 
     let l = shell.locale.as_str();

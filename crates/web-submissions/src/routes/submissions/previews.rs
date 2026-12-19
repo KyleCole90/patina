@@ -684,7 +684,7 @@ async fn render_preview(
             if !entries.is_empty() {
                 delete_png_url = assets::get()
                     .ok()
-                    .and_then(|a| a.url_for("images/delete.png"))
+                    .and_then(|a| a.url_for_tag(&req.scheme, "images/delete.png"))
                     .unwrap_or_else(|| "/images/delete.png".to_string());
 
                 let pad = random_bytes::<32>();
@@ -1499,7 +1499,7 @@ fn render_originality_score_html(
             let img_name = format!("images/turnitin_{}_score.png", entry.state);
             let img_url = assets::get()
                 .ok()
-                .and_then(|a| a.url_for(&img_name))
+                .and_then(|a| a.url_for_tag(crate::cdn::scheme_of(base_url), &img_name))
                 .unwrap_or_else(|| format!("/{img_name}"));
             Ok(format!(
                 "<span class=\"turnitin_score_container\">\n        <span class=\"turnitin_score_container_caret {st_esc}_score\"></span>\n            <a title=\"{}\"\n               href=\"{}\"\n               data-tooltip=\"left\"\n               target=\"_blank\" >\n              <img alt=\"{}\" src=\"{}\" />\n            </a>\n      </span>",

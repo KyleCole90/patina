@@ -426,8 +426,8 @@ pub(crate) async fn render_collaborations_index(
     let instui_nav = shell.flag(Owner::Root, "instui_nav");
 
     let assets = page::assets::get().map_err(Fallback)?;
-    let edit_img = assets.path_to_asset("images/edit.png");
-    let delete_img = assets.path_to_asset("images/delete.png");
+    let edit_img = assets.tag_path(&req.scheme, "images/edit.png");
+    let delete_img = assets.tag_path(&req.scheme, "images/delete.png");
 
     let full_url = format!("{}{}", shell.base_url, shell.fullpath);
     let oauth_return_url = |ret: &str| {

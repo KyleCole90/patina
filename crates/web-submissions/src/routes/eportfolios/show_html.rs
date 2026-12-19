@@ -449,7 +449,7 @@ async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
         v.templates = editing_templates(pool, shell.user.id, &now, v.ep.id, l, rtl).await?;
     }
     let assets = page::assets::get().map_err(Fallback)?;
-    let img = |p: &str| assets.path_to_asset(p);
+    let img = |p: &str| assets.tag_path(&req.scheme, p);
     let (move_png, delete_png, loader_gif) =
         (img("images/move.png"), img("images/delete.png"), img("images/ajax-loader-bar.gif"));
     let ep = &v.ep;

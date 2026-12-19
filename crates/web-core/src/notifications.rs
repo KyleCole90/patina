@@ -186,9 +186,9 @@ pub fn recipients(plan: &Plan) -> impl Iterator<Item = i64> + '_ {
     plan.deliveries.iter().map(|d| d.user_id).chain(plan.summaries.iter().map(|s| s.user_id))
 }
 
-/// Every message's origin (`HostUrl.protocol` is http in test).
+/// Every message's origin: `Message#default_url_options` (`HostUrl.protocol`).
 pub fn base_url(ctx: &crate::ctx::Ctx) -> String {
-    format!("http://{}", ctx.test_host.as_deref().unwrap_or("localhost"))
+    format!("{}://{}", crate::routes::context_pages::protocol(ctx.app.test_mode), ctx.test_host.as_deref().unwrap_or("localhost"))
 }
 
 /// `apply_html_template`: the layout around `inner`, with the footer link if any.
@@ -460,6 +460,50 @@ pub async fn outgoing_email_default_name(
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Instructure Canvas".to_string()))
+}
+
+/// `Notification#category_display_name` in `locale`.
+pub fn category_display_name(locale: &str, category: &str) -> String {
+    let tr = |k: &str, def: &str| crate::i18n::t(locale, k, def, &[]);
+    let tri = |def: &str| crate::i18n::t_inferred(locale, def, &[]);
+    match category {
+        "Announcement" => tr("notification.announcement_display", "Announcement"),
+        "Announcement Created By You" => tr("notification.announcement_created_by_you_display", "Announcement Created By You"),
+        "Course Content" => tr("notification.course_content_display", "Course Content"),
+        "Files" => tr("notification.files_display", "Files"),
+        "Discussion" => tr("notification.discussion_display", "New Topic"),
+        "DiscussionEntry" => tr("notification.discussion_post_display", "New Reply"),
+        "DiscussionMention" => tri("New Mention"),
+        "ReportedReply" => tri("Reported Reply"),
+        "Due Date" => tr("notification.due_date_display", "Due Date"),
+        "Grading" => tr("notification.grading_display", "Grading"),
+        "Late Grading" => tr("notification.late_grading_display", "Late Grading"),
+        "All Submissions" => tr("notification.all_submissions_display", "All Submissions"),
+        "Submission Comment" => tr("notification.submission_comment_display", "Submission Comment"),
+        "Grading Policies" => tr("notification.grading_policies_display", "Grading Policies"),
+        "Invitation" => tr("notification.invitation_display", "Invitation"),
+        "Other" => tr("notification.other_display", "Administrative Notifications"),
+        "Calendar" => tr("notification.calendar_display", "Calendar"),
+        "Student Appointment Signups" => tr("notification.student_appointment_display", "Student Appointment Signups"),
+        "Appointment Availability" => tr("notification.appointment_availability_display", "Appointment Availability"),
+        "Appointment Signups" => tr("notification.appointment_signups_display", "Appointment Signups"),
+        "Appointment Cancelations" => tr("notification.appointment_cancelations_display", "Appointment Cancellations"),
+        "Conversation Message" => tr("notification.conversation_message_display", "Conversation Message"),
+        "Added To Conversation" => tr("notification.added_to_conversation_display", "Added To Conversation"),
+        "Conversation Created" => tr("notification.conversation_created_display", "Conversations Created By Me"),
+        "Membership Update" => tr("notification.membership_update_display", "Membership Update"),
+        "Reminder" => tr("notification.reminder_display", "Reminder"),
+        "Recording Ready" => tr("notification.recording_ready_display", "Recording Ready"),
+        "Blueprint" => tr("notification.blueprint_display", "Blueprint Sync"),
+        "Content Link Error" => tr("notification.content_link_error_display", "Content Link Error"),
+        "Account Notification" => tr("notification.account_notification_display", "Global Announcements"),
+        _ => crate::i18n::t(locale, "notification.missing_display_display", "For %{category} notifications", &[("category", category)]),
+    }
+}
+
+/// `Notification#category_slug`.
+pub fn category_slug(category: &str) -> String {
+    category.replace(' ', "_").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>().to_lowercase()
 }
 
 /// ActiveSupport's `Array#to_sentence` in English.

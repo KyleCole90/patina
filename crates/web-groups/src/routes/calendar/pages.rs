@@ -1037,7 +1037,7 @@ async fn calendars_show_page(
     if l != "en" && req.html_format {
         let locales = crate::i18n::js_locales(l);
         if let Ok(a) = crate::page::assets::get()
-            && let Some(file) = a.url_for(&format!("javascripts/translations/{}.json", locales[0]))
+            && let Some(file) = a.url_for_tag(&req.scheme, &format!("javascripts/translations/{}.json", locales[0]))
         {
             head_extra.push_str(&format!(
                 "\n  <link rel=\"preload\" href=\"{file}\" as=\"fetch\" type=\"application/json\" crossorigin=\"anonymous\">"

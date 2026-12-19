@@ -276,7 +276,7 @@ async fn tag_converter(
 /// `courses/show`'s banner when `@context.public_license?` (any license but
 /// `private`), above `#wizard_box`. A license `validate_license` would have
 /// reset reads as `private`'s (`license_data`).
-pub(super) fn with_license_banner(content: String, l: &str, license: Option<&str>) -> String {
+pub(super) fn with_license_banner(content: String, scheme: &str, l: &str, license: Option<&str>) -> String {
     let Some(lic) = license.filter(|l| *l != "private") else {
         return content;
     };
@@ -292,7 +292,7 @@ pub(super) fn with_license_banner(content: String, l: &str, license: Option<&str
     };
     let readable = html_escape(&crate::i18n::t(l, key, default, &[]));
     let path = format!("images/cc/{lic}.png");
-    let img = page::assets::get().ok().and_then(|a| a.url_for(&path)).unwrap_or_else(|| format!("/{path}"));
+    let img = page::assets::get().ok().and_then(|a| a.url_for_tag(scheme, &path)).unwrap_or_else(|| format!("/{path}"));
     let link = format!("<b><a href=\"{url}\">{readable}</a></b>");
     let notice = html_escape(&crate::i18n::t(
         l,
@@ -432,7 +432,7 @@ async fn course_show_k5_subject(
     // Classic hidden modules (`load_modules` + `_content_next`)
     let m = crate::routes::modules::progression::course_home_classic_k5(&req, &shell, cid).await?;
 
-    let image_origin = format!("http://{}", shell.default_host);
+    let image_origin = format!("{}://{}", crate::routes::context_pages::protocol(req.ctx.app.test_mode), shell.default_host);
     let image_url = crate::routes::dashboard::resolve_course_image(pool, cid, &cs, &image_origin).await?;
     let banner_image_url = crate::routes::dashboard::resolve_course_image_setting(
         pool, cid, &cs, &image_origin, "banner_image_id", "banner_image_url",
@@ -776,7 +776,7 @@ async fn course_show_k5_subject(
         "{banner}<div id=\"course_home_content\">\n{tag_converter}  <div id=\"course-dashboard-container\"></div>\n  <div id=\"k5-modules-container\" style=\"display: none; padding-top: 17px;\">\n    {}\n  </div>\n</div>\n<div id=\"wizard_box\"></div>",
         m.content
     );
-    let content = with_license_banner(content, shell.locale.as_str(), course.license.as_deref());
+    let content = with_license_banner(content, &req.scheme, shell.locale.as_str(), course.license.as_deref());
 
     let mut css_bundles = ctx.k5_css_bundles(&shell);
     css_bundles.push("dashboard");
@@ -1337,7 +1337,7 @@ async fn course_show_k5_homeroom(
         content.push_str("<div id=\"announcements_on_home_page\"></div>\n");
     }
     content.push_str(&format!("<div id=\"course_home_content\">\n{tag_converter}{syllabus}</div>\n<div id=\"wizard_box\"></div>"));
-    let content = with_license_banner(content, shell.locale.as_str(), course.license.as_deref());
+    let content = with_license_banner(content, &req.scheme, shell.locale.as_str(), course.license.as_deref());
 
     // `#right-side`: `courses/_course_show_secondary` only (homeroom omits Coming Up & Recent Feedback)
     let can_publish = ctx.can("manage_courses_publish");

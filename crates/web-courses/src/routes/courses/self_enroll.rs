@@ -355,7 +355,7 @@ async fn new_page(mut req: Req, code: String, cookie: Option<String>) -> Result<
     } else {
         let logo = assets::get()
             .ok()
-            .and_then(|a| a.url_for("images/login/canvas-logo@2x.png"))
+            .and_then(|a| a.url_for_tag(&req.scheme, "images/login/canvas-logo@2x.png"))
             .unwrap_or_else(|| "/images/login/canvas-logo@2x.png".to_string());
         content.push_str(&format!(
             "\n\n<div\n  id=\"modal-box\"\n  class=\"ic-Login-confirmation\"\n>\n    <header class=\"ic-Login-confirmation__header\">\n      <img class=\"ic-Login-confirmation__logo\" alt=\"Canvas by Instructure\" src=\"{}\" />\n    </header>\n    <div class=\"ic-Login-confirmation__content\">\n",
