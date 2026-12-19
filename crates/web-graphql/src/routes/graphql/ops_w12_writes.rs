@@ -1070,11 +1070,21 @@ async fn mark_submission_items(
                 false
             };
             let root = s.assignment_root_account_id.unwrap_or(req.call.ctx.domain_root_account.id);
-            canvas_db::submissions_rows::participate_submission(
-                pool, s.id, s.course_id, user_id, root, content_item, state, content_posted, now,
-            )
-            .await
-            .map_err(db_err)?;
+            match item {
+                // `Submission#change_read_state` writes the stream item
+                // itself, then `ContentParticipation.create_or_update`,
+                // which does not touch it again
+                ReadItem::Grade(_) => canvas_db::submissions_rows::participate_submission_counted(
+                    pool, s.id, s.course_id, user_id, root, content_item, state, content_posted, None, now,
+                )
+                .await
+                .map_err(db_err)?,
+                ReadItem::Rubric => canvas_db::submissions_rows::participate_submission(
+                    pool, s.id, s.course_id, user_id, root, content_item, state, content_posted, now,
+                )
+                .await
+                .map_err(db_err)?,
+            }
             authed_subs.push(s);
         }
         let unread = if matches!(item, ReadItem::Rubric) {

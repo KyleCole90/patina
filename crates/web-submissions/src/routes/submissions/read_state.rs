@@ -468,8 +468,10 @@ pub(crate) async fn apply_change_read_state(
         .await?;
     let content_posted = if post_manually { s.posted_at.is_some() } else { true };
 
+    // `Submission#change_read_state`: the stream item, then
+    // `ContentParticipation.create_or_update`, which leaves it alone
     sdb::update_stream_item_instances_read_state(pool, sub_id, viewer, new_state).await?;
-    sdb::participate_submission(
+    sdb::participate_submission_counted(
         pool,
         sub_id,
         course_id,
@@ -478,6 +480,7 @@ pub(crate) async fn apply_change_read_state(
         "grade",
         new_state,
         content_posted,
+        None,
         now,
     )
     .await?;
