@@ -144,7 +144,7 @@ pub(super) async fn resolve(
     let Some(ctx) = find_ctx(req, &name, key).await? else {
         return Ok(Value::Null);
     };
-    let me = Some(UserId(req.user_id));
+    let me = req.viewer_id().map(UserId);
     let perm = Perm::load(&req.call, scope_for_context(&ctx, me), &Default::default()).await?;
     let mut scale = None;
     let (key, context_type, context_id, mut item, right) = if ty == METHOD {

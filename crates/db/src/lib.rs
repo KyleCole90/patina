@@ -84,6 +84,7 @@ pub mod graphql_w30;
 pub mod graphql_w31_gradebook;
 pub mod graphql_w31_assignments;
 pub mod graphql_people;
+pub mod graphql_public;
 pub mod groups_collab_store;
 pub mod groups_slm;
 pub mod google_drive_rows;

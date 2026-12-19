@@ -1211,18 +1211,14 @@ async fn get_assignment_groups(req: &GqlRequest) -> Outcome {
 // 5. GetPagesQuery
 // ============================================================================
 
-async fn get_pages(req: &GqlRequest) -> Outcome {
-    let Some(raw_id) = var_id(&req.variables, "courseId") else {
-        return required_variable(req, "courseId");
-    };
-    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
-        Ok(id) => id,
-        Err(response) => return response,
-    };
-    let Some((course, facts)) = load_readable_course(req, course_id).await? else {
-        return null_legacy_node(req, "course");
-    };
-
+/// `pages_scope` for a signed-in viewer: `course.wiki.wiki_pages.not_deleted`
+/// through `WikiPages::ScopedToUser`, by id.
+pub(super) async fn course_pages(
+    req: &GqlRequest,
+    course: &gdb::CourseRow,
+    facts: &canvas_policy::facts::Facts,
+    search_like: Option<&str>,
+) -> Result<Vec<gdb::PageRow>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let wiki_id = match course.wiki_id {
         Some(wid) => wid,
@@ -1243,21 +1239,17 @@ async fn get_pages(req: &GqlRequest) -> Outcome {
     };
     let can_view_unpub = course_has_any_right(
         req,
-        &facts,
+        facts,
         course.id,
         &["read_as_admin", "view_unpublished_items", "manage_wiki_update"],
     )
     .await?;
-    let search_like = var_str(&req.variables, "searchTerm")
-        .filter(|s| !s.is_empty())
-        .map(gdb::wildcard_like);
-    let after = var_str(&req.variables, "after");
 
-    let pages = gdb::course_wiki_pages(pool, wiki_id, can_view_unpub, search_like.as_deref())
+    let pages = gdb::course_wiki_pages(pool, wiki_id, can_view_unpub, search_like)
         .await
         .map_err(db_err)?;
     // `WikiPages::ScopedToUser`: `DifferentiableAssignment.scope_filter`
-    let pages = match da_filter_user_ids(req, &facts, course.id).await? {
+    let pages = match da_filter_user_ids(req, facts, course.id).await? {
         Some(ids) => {
             let visible: HashSet<i64> = canvas_db::pages_store::visible_wiki_page_ids_for_students(pool, course.id, &ids)
                 .await
@@ -1268,6 +1260,26 @@ async fn get_pages(req: &GqlRequest) -> Outcome {
         }
         None => pages,
     };
+
+    Ok(pages)
+}
+
+async fn get_pages(req: &GqlRequest) -> Outcome {
+    let Some(raw_id) = var_id(&req.variables, "courseId") else {
+        return required_variable(req, "courseId");
+    };
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let Some((course, facts)) = load_readable_course(req, course_id).await? else {
+        return null_legacy_node(req, "course");
+    };
+    let search_like = var_str(&req.variables, "searchTerm")
+        .filter(|s| !s.is_empty())
+        .map(gdb::wildcard_like);
+    let after = var_str(&req.variables, "after");
+    let pages = course_pages(req, &course, &facts, search_like.as_deref()).await?;
 
     let page = paginate_connection(
         &pages,
@@ -1313,31 +1325,24 @@ async fn get_pages(req: &GqlRequest) -> Outcome {
 // 6. GetDiscussionsQuery
 // ============================================================================
 
-async fn get_discussions(req: &GqlRequest) -> Outcome {
-    let Some(raw_id) = var_id(&req.variables, "courseId") else {
-        return required_variable(req, "courseId");
-    };
-    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
-        Ok(id) => id,
-        Err(response) => return response,
-    };
-    let Some((course, facts)) = load_readable_course(req, course_id).await? else {
-        return null_legacy_node(req, "course");
-    };
+/// `discussions_scope` for a signed-in viewer: `course.discussion_topics.active`
+/// through `DiscussionTopic::ScopedToUser`, by id.
+pub(super) async fn course_topics(
+    req: &GqlRequest,
+    course: &gdb::CourseRow,
+    facts: &canvas_policy::facts::Facts,
+    search_like: Option<&str>,
+) -> Result<Vec<gdb::DiscussionRow>, Fallback> {
 
-    let can_admin = course_has_any_right(req, &facts, course.id, &["read_as_admin"]).await?;
-    let search_like = var_str(&req.variables, "searchTerm")
-        .filter(|s| !s.is_empty())
-        .map(gdb::wildcard_like);
-    let after = var_str(&req.variables, "after");
+    let can_admin = course_has_any_right(req, facts, course.id, &["read_as_admin"]).await?;
 
     let pool = req.call.ctx.app.db.default_pool();
     // `course.discussion_topics.active`, then `DiscussionTopic::ScopedToUser`'s
     // `DifferentiableAssignment.scope_filter` (which drops unpublished topics)
-    let topics = gdb::course_discussions(pool, course.id, true, search_like.as_deref())
+    let topics = gdb::course_discussions(pool, course.id, true, search_like)
         .await
         .map_err(db_err)?;
-    let da_users = if can_admin { None } else { da_filter_user_ids(req, &facts, course.id).await? };
+    let da_users = if can_admin { None } else { da_filter_user_ids(req, facts, course.id).await? };
     let topics = match da_users {
         Some(ids) => {
             // `DiscussionTopic.visible_to_students_in_course_with_da`: graded
@@ -1361,6 +1366,26 @@ async fn get_discussions(req: &GqlRequest) -> Outcome {
         }
         None => topics,
     };
+
+    Ok(topics)
+}
+
+async fn get_discussions(req: &GqlRequest) -> Outcome {
+    let Some(raw_id) = var_id(&req.variables, "courseId") else {
+        return required_variable(req, "courseId");
+    };
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let Some((course, facts)) = load_readable_course(req, course_id).await? else {
+        return null_legacy_node(req, "course");
+    };
+    let search_like = var_str(&req.variables, "searchTerm")
+        .filter(|s| !s.is_empty())
+        .map(gdb::wildcard_like);
+    let after = var_str(&req.variables, "after");
+    let topics = course_topics(req, &course, &facts, search_like.as_deref()).await?;
 
     let page = paginate_connection(
         &topics,
@@ -1558,30 +1583,32 @@ async fn get_files(req: &GqlRequest) -> Outcome {
 // 8. GetQuizzesQuery
 // ============================================================================
 
-async fn get_quizzes(req: &GqlRequest) -> Outcome {
-    let Some(raw_id) = var_id(&req.variables, "courseId") else {
-        return required_variable(req, "courseId");
-    };
-    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
-        Ok(id) => id,
-        Err(response) => return response,
-    };
-    let Some((course, facts)) = load_readable_course(req, course_id).await? else {
-        return null_legacy_node(req, "course");
-    };
+/// One quiz or new-quizzes assignment of [`course_quiz_items`].
+pub(super) struct QuizItem {
+    pub id: i64,
+    pub title: Option<String>,
+    pub points_possible: Option<f64>,
+    pub published: bool,
+    pub quiz_type: &'static str,
+}
+
+/// `quizzes_scope` for a signed-in viewer: classic quizzes, then new quizzes
+/// when enabled, by id.
+pub(super) async fn course_quiz_items(
+    req: &GqlRequest,
+    course: &gdb::CourseRow,
+    facts: &canvas_policy::facts::Facts,
+    search_like: Option<&str>,
+) -> Result<Vec<QuizItem>, Fallback> {
 
     let pool = req.call.ctx.app.db.default_pool();
-    let can_admin = course_has_any_right(req, &facts, course.id, &["read_as_admin"]).await?;
-    let search_like = var_str(&req.variables, "searchTerm")
-        .filter(|s| !s.is_empty())
-        .map(gdb::wildcard_like);
-    let after = var_str(&req.variables, "after");
+    let can_admin = course_has_any_right(req, facts, course.id, &["read_as_admin"]).await?;
 
-    let all_quizzes = gdb::course_quizzes(pool, course.id, search_like.as_deref())
+    let all_quizzes = gdb::course_quizzes(pool, course.id, search_like)
         .await
         .map_err(db_err)?;
     // `DifferentiableAssignment.scope_filter` for a user without `read_as_admin`
-    let da_users = if can_admin { None } else { da_filter_user_ids(req, &facts, course.id).await? };
+    let da_users = if can_admin { None } else { da_filter_user_ids(req, facts, course.id).await? };
     let visible_quizzes = match &da_users {
         Some(ids) => Some(mdb::visible_quiz_ids_for_students(pool, course.id, ids).await.map_err(db_err)?),
         None => None,
@@ -1609,18 +1636,11 @@ async fn get_quizzes(req: &GqlRequest) -> Outcome {
         }
     };
 
-    struct MergedQuizItem {
-        id: i64,
-        title: Option<String>,
-        points_possible: Option<f64>,
-        published: bool,
-        quiz_type: &'static str,
-    }
 
-    let mut merged: Vec<MergedQuizItem> = all_quizzes
+    let mut merged: Vec<QuizItem> = all_quizzes
         .into_iter()
         .filter(|q| visible_quizzes.as_ref().is_none_or(|v| v.contains(&q.id)))
-        .map(|q| MergedQuizItem {
+        .map(|q| QuizItem {
             id: q.id,
             title: q.title,
             points_possible: q.points_possible,
@@ -1630,7 +1650,7 @@ async fn get_quizzes(req: &GqlRequest) -> Outcome {
         .collect();
 
     if nq_enabled {
-        let lti_quizzes = gmdb::course_lti_quizzes(pool, course.id, search_like.as_deref())
+        let lti_quizzes = gmdb::course_lti_quizzes(pool, course.id, search_like)
             .await
             .map_err(db_err)?;
         let visible = match &da_users {
@@ -1641,7 +1661,7 @@ async fn get_quizzes(req: &GqlRequest) -> Outcome {
             if visible.as_ref().is_some_and(|v| !v.contains(&a.id)) {
                 continue;
             }
-            merged.push(MergedQuizItem {
+            merged.push(QuizItem {
                 id: a.id,
                 title: a.title,
                 points_possible: a.points_possible,
@@ -1651,6 +1671,26 @@ async fn get_quizzes(req: &GqlRequest) -> Outcome {
         }
         merged.sort_by_key(|q| q.id);
     }
+
+    Ok(merged)
+}
+
+async fn get_quizzes(req: &GqlRequest) -> Outcome {
+    let Some(raw_id) = var_id(&req.variables, "courseId") else {
+        return required_variable(req, "courseId");
+    };
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let Some((course, facts)) = load_readable_course(req, course_id).await? else {
+        return null_legacy_node(req, "course");
+    };
+    let search_like = var_str(&req.variables, "searchTerm")
+        .filter(|s| !s.is_empty())
+        .map(gdb::wildcard_like);
+    let after = var_str(&req.variables, "after");
+    let merged = course_quiz_items(req, &course, &facts, search_like.as_deref()).await?;
 
     let page = paginate_connection(
         &merged,
@@ -1723,17 +1763,14 @@ const ALLOWED_SUBMISSION_TYPES: &[&str] = &[
     "wiki_page",
 ];
 
-async fn get_assignments(req: &GqlRequest) -> Outcome {
-    let Some(raw_id) = var_id(&req.variables, "courseId") else {
-        return required_variable(req, "courseId");
-    };
-    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
-        Ok(id) => id,
-        Err(response) => return response,
-    };
-    let Some((course, mut facts)) = load_readable_course(req, course_id).await? else {
-        return null_legacy_node(req, "course");
-    };
+/// `assignments_connection` for a signed-in viewer looking at their own
+/// assignments: `Assignments::ScopedToUser`, then the current grading period.
+pub(super) async fn course_assignment_rows(
+    req: &GqlRequest,
+    course: &gdb::CourseRow,
+    facts: &mut canvas_policy::facts::Facts,
+    search_like: Option<&str>,
+) -> Result<Vec<gdb::AssignmentListRow>, Fallback> {
 
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
@@ -1750,7 +1787,7 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
 
     let can_view_unpub = course_has_any_right(
         req,
-        &facts,
+        facts,
         course.id,
         &[
             "read_as_admin",
@@ -1774,23 +1811,19 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
         None => false,
     };
 
-    let search_like = var_str(&req.variables, "searchTerm")
-        .filter(|s| !s.is_empty())
-        .map(gdb::wildcard_like);
-    let after = var_str(&req.variables, "after");
 
     let mut assignments = gdb::course_assignments(
         pool,
         course.id,
         can_view_unpub,
         exclude_hidden,
-        search_like.as_deref(),
+        search_like,
     )
     .await
     .map_err(db_err)?;
 
     if !can_view_unpub && assignments.iter().any(|a| a.only_visible_to_overrides) {
-        if let Some(uids) = da_filter_user_ids(req, &facts, course.id).await? {
+        if let Some(uids) = da_filter_user_ids(req, facts, course.id).await? {
             let vis_asgns = mdb::visible_assignment_ids_for_students(pool, course.id, &uids)
                 .await
                 .map_err(db_err)?;
@@ -1811,6 +1844,28 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     } else if has_grading_periods {
         assignments.clear();
     }
+
+    Ok(assignments)
+}
+
+async fn get_assignments(req: &GqlRequest) -> Outcome {
+    let Some(raw_id) = var_id(&req.variables, "courseId") else {
+        return required_variable(req, "courseId");
+    };
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let Some((course, mut facts)) = load_readable_course(req, course_id).await? else {
+        return null_legacy_node(req, "course");
+    };
+    let search_like = var_str(&req.variables, "searchTerm")
+        .filter(|s| !s.is_empty())
+        .map(gdb::wildcard_like);
+    let after = var_str(&req.variables, "after");
+    let assignments = course_assignment_rows(req, &course, &mut facts, search_like.as_deref()).await?;
+    let pool = req.call.ctx.app.db.default_pool();
+    let env = flag_env(&req.call).await?;
 
     let page = paginate_connection(
         &assignments,

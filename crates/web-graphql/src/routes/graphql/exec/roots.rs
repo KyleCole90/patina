@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod coverage;
 mod audit;
+mod course;
 mod grading_settings;
 mod learning;
 mod outcome_groups;
@@ -308,9 +309,12 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel, anonymous:
         if keys.insert(&f.key, &f.name).is_some_and(|n| n != &f.name) {
             return None;
         }
+        let course_field = kind == "Course" && course::supported(f, anonymous);
         if anonymous {
-            complete &= anonymous_supported(kind, f);
-        } else if !supported(kind, f) {
+            complete &= anonymous_supported(kind, f)
+                || course_field
+                || (kind == "Course" && outcomes::supported(kind, f));
+        } else if !supported(kind, f) && !course_field {
             return None;
         }
     }
@@ -509,6 +513,7 @@ async fn resolve(
         }
     };
     let mut result = Map::new();
+    let mut course_ctx = None;
     for child in field.children.iter().filter(|c| applies(c, kind)) {
         let value = match child.name.as_str() {
             "__typename" => json!(kind),
@@ -520,6 +525,15 @@ async fn resolve(
             "_id" => json!(id.to_string()),
             name if outcomes::kind(kind, name).is_some() => {
                 outcomes::resolve(req, op, kind, id, child).await?
+            }
+            _ if kind == "Course" && course::supported(child, !req.authenticated) => {
+                if course_ctx.is_none() {
+                    course_ctx = course::Course::load(req, id).await?;
+                }
+                match course_ctx.as_mut() {
+                    Some(course) => course::resolve(req, op, course, child, errors).await?,
+                    None => Value::Null,
+                }
             }
             name if child.sub && !attrs[name].is_null() => Value::Object(
                 child
@@ -650,7 +664,7 @@ pub(in super::super) async fn execute(
     // An argument error root answers whatever it selects, so the document
     // must pass static validation first (graphql-ruby validates before
     // any resolver runs).
-    if (anonymous || roots.iter().any(|r| matches!(r, Read::Direct(root) if root.kind.is_empty())))
+    if (anonymous || roots.iter().any(|r| matches!(r, Read::Direct(root) if root.kind.is_empty() || root.kind == "Course")))
         && super::super::validate::errors(&req.raw_query, None, Some(&req.variables), super::super::validate::Tuning::DEFAULT)
             .is_some()
     {

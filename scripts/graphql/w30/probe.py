@@ -100,7 +100,9 @@ def psql(sql):
 
 XLOG = re.compile(r":xlog_location: [0-9A-F]+/[0-9A-F]+")
 # random per insert: Submission#anonymous_id
-RANDOM_COLS = {"submissions": ("anonymous_id",)}
+RANDOM_COLS = {"submissions": ("anonymous_id",), "error_reports": ("backtrace",)}
+# per process in an ErrorReport's data: Ruby's Mime::Type#hash, the host, the pid
+PROCESS = re.compile(r"(\\n  hash: |\\nhostname: |\\npid: )[^\\]*")
 
 
 def mask(row, table="", cols=""):
@@ -112,6 +114,8 @@ def mask(row, table="", cols=""):
             if c in names and names.index(c) < len(vals):
                 vals[names.index(c)] = "<random>"
         row = "\t".join(vals)
+    if table == "error_reports":
+        row = PROCESS.sub(lambda m: m.group(1) + "<process>", row)
     row = XLOG.sub(":xlog_location: <xlog>", UUID.sub(mask_uuid, row))
     return TS.sub(lambda m: "<now>" if m.group(0)[:19] > SEED_TS and not m.group(0).startswith("2026-12-12")
                   else m.group(0), TOKEN.sub("<token>", row))

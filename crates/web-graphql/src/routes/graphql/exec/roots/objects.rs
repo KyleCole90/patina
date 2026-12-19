@@ -247,12 +247,12 @@ pub(super) async fn attributes(
                 return Ok(Value::Null);
             };
             let sis = if selected("sisId") {
-                let me = UserId(req.user_id);
+                let me = req.viewer_id().map(UserId);
                 let aid = AccountId(root);
                 let mut perm = Perm::load(
                     &req.call,
                     &GroupScope {
-                        users: vec![me],
+                        users: me.into_iter().collect(),
                         accounts: vec![aid],
                         ..Default::default()
                     },
@@ -260,8 +260,8 @@ pub(super) async fn attributes(
                 .await?;
                 perm.ask(|p| {
                     let account = p.account(aid);
-                    p.grants(account, Some(me), "read_sis")
-                        || p.grants(account, Some(me), "manage_sis")
+                    p.grants(account, me, "read_sis")
+                        || p.grants(account, me, "manage_sis")
                 })
                 .await?
             } else {
@@ -356,7 +356,7 @@ async fn folder(req: &GqlRequest, id: i64) -> Result<Value, Fallback> {
                 // hidden? on a visible root evaluates to nil via parent_folder&.hidden?.
                 (
                     p.folder_hidden(f).then_some(true),
-                    p.grants(f, Some(UserId(req.user_id)), "manage_contents"),
+                    p.grants(f, req.viewer_id().map(UserId), "manage_contents"),
                 )
             })
         })
