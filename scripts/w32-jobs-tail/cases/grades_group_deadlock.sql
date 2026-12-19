@@ -1,0 +1,1 @@
+CREATE TRIGGER w32_fail_scores BEFORE INSERT ON scores FOR EACH ROW WHEN (NEW.assignment_group_id IS NOT NULL) EXECUTE FUNCTION w32_fail('40P01');
