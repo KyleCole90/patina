@@ -339,10 +339,13 @@ pub(super) async fn decode_source_id(call: &ServiceCall, tool: &db::ExternalTool
     if raw.trim().is_empty() {
         return Ok(Err(Invalid::Source("sourcedid_invalid", "Invalid sourcedid")));
     }
+    // Switchman `find_by(id:)`: a global id on the default shard is its local id.
+    let login = canvas_db::default_shard_id(&call.pool).await?;
+    let local = |id: i64| canvas_db::shards::relative_to(id, login, login).unwrap_or(id);
     let (sid_tool, c, a, u) = if let Some([t, c, a, u, sig]) = raw.split('\n').find_map(legacy_parts) {
         // Sign the captures verbatim, including any leading zeros.
         let payload = format!("{t}-{c}-{a}-{u}");
-        let id = |s: &str| s.parse::<i64>().unwrap_or(crate::api::find::NO_ROW);
+        let id = |s: &str| s.parse::<i64>().map_or(crate::api::find::NO_ROW, local);
         let Some(sid_tool) = db::find_external_tool(&call.pool, id(t)).await? else {
             return Ok(Err(Invalid::Source("tool_invalid", "Tool is invalid")));
         };
@@ -355,7 +358,7 @@ pub(super) async fn decode_source_id(call: &ServiceCall, tool: &db::ExternalTool
             Ok(ids) => ids,
             Err(err) => return Ok(Err(err)),
         };
-        (db::find_external_tool(&call.pool, t).await?, c, a, u)
+        (db::find_external_tool(&call.pool, local(t)).await?, local(c), local(a), local(u))
     };
     let found = canvas_db::lti13_sourcedid::load(&call.pool, c, a, u).await?;
     if !found.course {

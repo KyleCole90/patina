@@ -129,7 +129,7 @@ impl Upgrade {
 /// `tool.opaque_identifier_for(tag)`
 fn tag_opaque_id(e: &Env<'_>, tag: i64) -> String {
     super::super::crypto::hmac_sha1_hex(
-        &format!("content_tag_{}", e.shard * canvas_core::id::IDS_PER_SHARD + tag),
+        &format!("content_tag_{}", canvas_core::id::GlobalId(tag).local()),
         e.call.ctx.app.encryption_keys.current(),
     )
 }
@@ -155,7 +155,7 @@ async fn migrate_assignment(
         return Ok(());
     };
     let opaque = tag_opaque_id(e, tag.id);
-    let client = e.shard * canvas_core::id::IDS_PER_SHARD + key;
+    let client = canvas_db::shards::global_id(e.shard, key);
     gates::migrate_launch_item(e.pool, assignment, tool.id, client, &opaque, now).await?;
     Ok(())
 }

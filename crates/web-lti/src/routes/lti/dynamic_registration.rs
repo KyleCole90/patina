@@ -122,7 +122,7 @@ async fn ims_as_json_with_overlay(
     ctx_root_id: i64,
 ) -> Result<Value, Fallback> {
     let shard = e.shard;
-    let mut val = lti_config::ims_as_json(ims, move |id| shard * IDS_PER_SHARD + id)?;
+    let mut val = lti_config::ims_as_json(ims, move |id| canvas_db::shards::global_id(shard, id))?;
     if let Some(reg_id) = ims.lti_registration_id {
         if let Some(reg) = grows::active_registration_full(e.pool, reg_id).await? {
             if let Some(ov) = overlay_for(e, reg_id, reg.account_id, ctx_root_id).await? {
@@ -166,8 +166,8 @@ pub async fn registration_token(
         let uuid = crypto::random_uuid_v4();
         let now = e.call.ctx.clock.now();
         let initiated_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
-        let user_id = e.shard * IDS_PER_SHARD + e.user_id().expect("require_login");
-        let root_account_global_id = e.shard * IDS_PER_SHARD + account_ctx.id;
+        let user_id = canvas_db::shards::global_id(e.shard, e.user_id().expect("require_login"));
+        let root_account_global_id = canvas_db::shards::global_id(e.shard, account_ctx.id);
         let domains = canvas_db::auth_admin_rows::active_account_domain_hosts(e.pool, account_ctx.id).await;
         let root_account_domain = domains
             .into_iter()
@@ -200,7 +200,7 @@ pub async fn registration_token(
                 let Some(reg) = grows::find_registration(e.pool, id).await? else {
                     return e.render(ApiError::NotFound);
                 };
-                Some(e.shard * IDS_PER_SHARD + reg.id)
+                Some(canvas_db::shards::global_id(e.shard, reg.id))
             }
             _ => None,
         };
@@ -314,12 +314,12 @@ pub async fn dr_iframe(
             Ok(j) => j,
             Err(_) => return e.render(ApiError::Status(StatusCode::UNAUTHORIZED)),
         };
-        let expected_acct = e.shard * IDS_PER_SHARD + acc.id;
+        let expected_acct = canvas_db::shards::global_id(e.shard, acc.id);
         let jwt_acct = jwt.get("root_account_global_id").and_then(Value::as_i64);
         if jwt_acct != Some(expected_acct) {
             return Ok(error_message(StatusCode::UNAUTHORIZED, "Invalid root_account_id in registration_token"));
         }
-        let expected_user = e.shard * IDS_PER_SHARD + e.user_id().expect("require_login");
+        let expected_user = canvas_db::shards::global_id(e.shard, e.user_id().expect("require_login"));
         let jwt_user = jwt.get("user_id").and_then(Value::as_i64);
         if jwt_user != Some(expected_user) {
             return Ok(error_message(
@@ -769,12 +769,12 @@ async fn verify_dk_token_and_scopes(
     if token.scopes.is_empty() || !scopes_ok(&token.scopes) {
         return Ok(Err(error_message(StatusCode::UNAUTHORIZED, "Insufficient permissions")));
     }
-    Ok(Ok((shard * IDS_PER_SHARD + key.id, key)))
+    Ok(Ok((canvas_db::shards::global_id(shard, key.id), key)))
 }
 
 async fn opaque_account_id(call: &ServiceCall, shard: i64, account_id: i64) -> Result<String, Fallback> {
     let key = call.app.encryption_keys.current();
-    let global_id = shard * IDS_PER_SHARD + account_id;
+    let global_id = canvas_db::shards::global_id(shard, account_id);
     if let Some(a) = db::find_account(&call.pool, account_id).await? {
         if let Some(id) = a.lti_context_id {
             return Ok(id);
@@ -799,7 +799,7 @@ fn render_registration(
     reg_account_id: i64,
     deployment_id: Option<String>,
 ) -> Response {
-    let global = |id: i64| shard * IDS_PER_SHARD + id;
+    let global = |id: i64| canvas_db::shards::global_id(shard, id);
     let mut scope_parts = ims.scopes.clone();
     scope_parts.push("openid".to_string());
 
@@ -900,7 +900,7 @@ pub async fn show_configuration(
         let Some((ims, _ws, root_account_id)) = reg_rows::ims_by_id(&call.pool, local_id).await? else {
             return Ok(advantage::not_found());
         };
-        let ims_dk_global = shard * IDS_PER_SHARD + ims.developer_key_id;
+        let ims_dk_global = canvas_db::shards::global_id(shard, ims.developer_key_id);
         if token_dk_global != ims_dk_global {
             return Ok(error_message(
                 StatusCode::FORBIDDEN,
@@ -1431,7 +1431,7 @@ pub async fn update(
             Ok(v) => v,
             Err(res) => return Ok(res),
         };
-        let ims_dk_global = shard * IDS_PER_SHARD + ims.developer_key_id;
+        let ims_dk_global = canvas_db::shards::global_id(shard, ims.developer_key_id);
         if token_dk_global != ims_dk_global {
             return Ok(error_message(
                 StatusCode::FORBIDDEN,

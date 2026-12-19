@@ -19,7 +19,7 @@ fn remember(req: &page::Req, ctx: &ContextKind, shard: i64, key: &str, password:
     if req.ctx.app.test_mode {
         return;
     }
-    let gid = shard * IDS_PER_SHARD + ctx.id();
+    let gid = canvas_db::shards::global_id(shard, ctx.id());
     let key = format!("rails80:lti_registration_request/{}/{gid}/{key}", ctx.db_type());
     let data = M::Hash(
         RHash {
@@ -204,7 +204,7 @@ async fn basic_fields(
     let pool = req.ctx.app.db.default_pool();
     let login = req.ctx.login.as_ref().ok_or(Fallback::NOT_FOUND)?;
     let user = &login.user;
-    let gid = |id: i64| shard * IDS_PER_SHARD + id;
+    let gid = |id: i64| canvas_db::shards::global_id(shard, id);
     let secret = req.ctx.app.encryption_keys.current();
     let secure = req
         .params

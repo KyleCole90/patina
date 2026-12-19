@@ -5,7 +5,6 @@ pub mod fields;
 
 use std::collections::BTreeMap;
 
-use canvas_core::id::IDS_PER_SHARD;
 use serde_json::{Map, Value};
 
 use super::super::crypto::{hmac_sha1_hex, random_hex};
@@ -191,11 +190,11 @@ pub fn expand_name(ctx: &ExpandCtx<'_>, name: &str) -> Option<String> {
         },
         "Canvas.account.id" => Some(ctx.account_id.to_string()),
         "Canvas.rootAccount.id" | "Canvas.root_account.id" => Some(ctx.root_account_id.to_string()),
-        "Canvas.root_account.global_id" => Some((ctx.shard * IDS_PER_SHARD + ctx.root_account_id).to_string()),
+        "Canvas.root_account.global_id" => Some((canvas_db::shards::global_id(ctx.shard, ctx.root_account_id)).to_string()),
         "Canvas.shard.id" => Some(ctx.shard.to_string()),
         "Canvas.api.domain" => Some(ctx.api_domain.to_string()),
         "Canvas.api.baseUrl" => Some(format!("{}://{}", ctx.scheme, ctx.api_domain)),
-        "Canvas.user.globalId" => ctx.user_id.map(|id| (ctx.shard * IDS_PER_SHARD + id).to_string()).or_else(literal),
+        "Canvas.user.globalId" => ctx.user_id.map(|id| (canvas_db::shards::global_id(ctx.shard, id)).to_string()).or_else(literal),
         "com.instructure.contextLabel" => ctx.extra.and_then(|vars| match vars.value(name) {
             Val::Text(s) => Some(s.clone()), _ => literal(),
         }),
@@ -227,7 +226,7 @@ pub fn expand_name(ctx: &ExpandCtx<'_>, name: &str) -> Option<String> {
         "Message.documentTarget" => Some("iframe".to_string()),
         "ResourceLink.id" => Some(ctx.resource_link_id.to_string()),
         "ResourceLink.title" => Some(ctx.resource_link_title.to_string()),
-        "Canvas.externalTool.global_id" => Some((ctx.shard * IDS_PER_SHARD + ctx.tool_id).to_string()),
+        "Canvas.externalTool.global_id" => Some((canvas_db::shards::global_id(ctx.shard, ctx.tool_id)).to_string()),
         "Canvas.enrollment.enrollmentState" => match ctx.enrollment_state {
             Some(s) => Some(s.to_string()),
             None => literal(),
@@ -376,7 +375,7 @@ impl Vars13 {
         let text = |s: String| Val::Text(s);
         let mut vals = vec![
             ("Canvas.user.id", text(user_id.to_string())),
-            ("Canvas.user.globalId", text((shard * IDS_PER_SHARD + user_id).to_string())),
+            ("Canvas.user.globalId", text((canvas_db::shards::global_id(shard, user_id)).to_string())),
             ("Person.name.full", Val::of(user_name.map(str::to_string))),
             ("Person.name.given", text(given)),
             ("Person.name.family", text(family)),
@@ -384,7 +383,7 @@ impl Vars13 {
             ("Canvas.account.id", text(account_id.to_string())),
             ("Canvas.rootAccount.id", text(domain_root_account_id.to_string())),
             ("Canvas.root_account.id", text(domain_root_account_id.to_string())),
-            ("Canvas.root_account.global_id", text((shard * IDS_PER_SHARD + domain_root_account_id).to_string())),
+            ("Canvas.root_account.global_id", text((canvas_db::shards::global_id(shard, domain_root_account_id)).to_string())),
             ("Canvas.shard.id", text(if shard == 0 { "default".into() } else { shard.to_string() })),
             ("Canvas.api.domain", text(api_domain.to_string())),
         ];

@@ -209,7 +209,7 @@ pub async fn context_opaque_id(ctx: &crate::ctx::Ctx, c: &LaunchCtx, shard: i64)
         return Ok(id.clone());
     }
     let key = ctx.app.encryption_keys.current();
-    let id = hmac_sha1_hex(&format!("{}_{}", c.kind.to_ascii_lowercase(), shard * IDS_PER_SHARD + c.id), key);
+    let id = hmac_sha1_hex(&format!("{}_{}", c.kind.to_ascii_lowercase(), canvas_db::shards::global_id(shard, c.id)), key);
     let (pool, now) = (ctx.app.db.default_pool(), ctx.clock.now_naive());
     if c.kind == "Course" {
         db::set_course_lti_context_id(pool, c.id, &id, now).await?;

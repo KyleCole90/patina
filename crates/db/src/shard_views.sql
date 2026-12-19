@@ -35,6 +35,15 @@ WITH columns AS (
                           WHEN %1$I BETWEEN 1 - %2$s AND -1 THEN %1$I - %3$s
                           WHEN %1$I / %2$s IN (%4$s, -%4$s) THEN %1$I %% %2$s ELSE %1$I END',
                     c.col, $2::bigint, s.id * $2, $3::bigint)
+             -- Lti::ContextControl#path ("a1.a2.c3.") holds ids the way
+             -- the shard stores them; show them relative to the default
+             -- shard like the key columns.
+             WHEN c.tbl = 'lti_context_controls' AND c.col = 'path' THEN
+             format('(SELECT string_agg(left(t, 1) || (CASE WHEN n BETWEEN 1 AND %1$s - 1 THEN n + %2$s
+                                                            WHEN n / %1$s = %3$s THEN n %% %1$s ELSE n END)::text, ''.'' ORDER BY o) || ''.''
+                        FROM unnest(string_to_array(rtrim(path, ''.''), ''.'')) WITH ORDINALITY u(t, o),
+                             LATERAL (SELECT substr(t, 2)::bigint AS n) v) AS path',
+                    $2::bigint, s.id * $2, $3::bigint)
              ELSE quote_ident(c.col) END, ', ' ORDER BY c.attnum),
            s.name, c.tbl,
            CASE WHEN k.key IS NOT NULL

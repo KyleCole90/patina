@@ -109,7 +109,7 @@ impl Tab {
             )
         };
         let id = match &self.id {
-            TabId::Tool(id) if self.external => format!("context_external_tool_{id}-link"),
+            TabId::Tool(id) if self.external => format!("context_external_tool_{}-link", canvas_core::id::GlobalId(*id).local()),
             TabId::MessageHandler(id) => format!("lti/message_handler_{id}-link"),
             TabId::NavMenuLink(id) => format!("nav_menu_link_{id}-link"),
             _ => format!("{}-link", self.label.to_lowercase().replace(' ', "-")),
@@ -351,7 +351,7 @@ impl ToolTab {
             id: TabId::Tool(id),
             label: self.label.clone(),
             raw_label: self.raw_label.clone(),
-            css_class: format!("context_external_tool_{id}"),
+            css_class: format!("context_external_tool_{}", canvas_core::id::GlobalId(id).local()),
             href: format!(
                 "/{context}/{context_id}/external_tools/{id}{}",
                 if self.blank { "?display=borderless" } else { "" }
@@ -651,7 +651,7 @@ pub struct CourseFacts {
 
 /// `Course.default_tabs`, hrefs resolved.
 pub fn course_defaults(id: i64, conference_label: &str) -> Vec<Tab> {
-    let b = format!("/courses/{id}");
+    let b = format!("/courses/{}", crate::shard::to_param(id));
     let p = |s: &str| format!("{b}{s}");
     let mut rubrics = Tab::link(TAB_RUBRICS, "Rubrics", "rubrics", p("/rubrics"));
     rubrics.visibility = Some("admins".into());
@@ -717,7 +717,7 @@ fn course_tabs_with(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, 
 
 fn add_search(c: &CourseFacts, defaults: &mut Vec<Tab>) {
     if c.content.smart_search {
-        defaults.insert(1, Tab::link(TAB_SEARCH, "IgniteAI Search", "search", format!("/courses/{}/search", c.id)));
+        defaults.insert(1, Tab::link(TAB_SEARCH, "IgniteAI Search", "search", format!("/courses/{}/search", crate::shard::to_param(c.id))));
     }
 }
 
@@ -731,7 +731,7 @@ fn add_youtube_migration(c: &CourseFacts, tabs: &mut Vec<Tab>, can: &dyn Fn(&str
     if c.content.youtube_migration && rights::GRANULAR_MANAGE_COURSE_CONTENT.iter().any(|p| can(p)) {
         let at = tabs.iter().position(|t| t.is(TAB_SETTINGS)).unwrap_or(tabs.len());
         tabs.insert(at, Tab::link(TAB_YOUTUBE_MIGRATION, "YouTube Migration", "youtube_migration",
-            format!("/courses/{}/youtube_migration", c.id)));
+            format!("/courses/{}/youtube_migration", crate::shard::to_param(c.id))));
     }
 }
 
@@ -739,7 +739,7 @@ fn add_youtube_migration(c: &CourseFacts, tabs: &mut Vec<Tab>, can: &dyn Fn(&str
 pub fn course_tabs_full(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, api: bool, reorder: bool, links: Vec<Tab>) -> Vec<Tab> {
     use rights::*;
     let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
-    let p = |s: &str| format!("/courses/{}{s}", c.id);
+    let p = |s: &str| format!("/courses/{}{s}", crate::shard::to_param(c.id));
     let mut defaults = course_defaults(c.id, c.content.conference_tab_name());
     if horizon {
         defaults.retain(|t| !HORIZON_HIDDEN_TABS.iter().any(|&h| t.is(h)));
@@ -909,7 +909,7 @@ pub fn course_subject_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool, has_acti
 pub fn course_subject_tabs_with_links(c: &CourseFacts, can: &dyn Fn(&str) -> bool, has_active_groups: bool, links: Vec<Tab>) -> Vec<Tab> {
     use rights::*;
     let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
-    let b = format!("/courses/{}", c.id);
+    let b = format!("/courses/{}", crate::shard::to_param(c.id));
     let base = course_defaults(c.id, c.content.conference_tab_name());
     let pick = |id: i64| base.iter().find(|t| t.is(id)).cloned();
     let mut defaults: Vec<Tab> = [
@@ -1008,7 +1008,7 @@ pub fn elementary_course_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -
 pub fn elementary_course_nav_tabs_with_links(c: &CourseFacts, can: &dyn Fn(&str) -> bool, links: Vec<Tab>, api: bool) -> Vec<Tab> {
     use rights::*;
     let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
-    let p = |s: &str| format!("/courses/{}{s}", c.id);
+    let p = |s: &str| format!("/courses/{}{s}", crate::shard::to_param(c.id));
     let mut defaults: Vec<Tab> = course_defaults(c.id, c.content.conference_tab_name())
         .into_iter()
         .filter(|t| !t.is(TAB_HOME))
@@ -1144,7 +1144,7 @@ pub fn elementary_course_nav_tabs_with_links(c: &CourseFacts, can: &dyn Fn(&str)
 pub fn elementary_homeroom_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
     use rights::*;
     let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
-    let p = |s: &str| format!("/courses/{}{s}", c.id);
+    let p = |s: &str| format!("/courses/{}{s}", crate::shard::to_param(c.id));
     let mut defaults: Vec<Tab> = [
         TAB_ANNOUNCEMENTS,
         TAB_SYLLABUS,

@@ -164,7 +164,7 @@ async fn enqueue(
         ],
     };
     let shard = shard_id_from_default(e.shard);
-    let global = e.shard * canvas_core::id::IDS_PER_SHARD + p.context_id;
+    let global = canvas_db::shards::global_id(e.shard, p.context_id);
     let opts = RubyOptions {
         priority: priority::HIGH,
         strand: Strand::One(format!("tii_migration_account_{global}")),

@@ -1409,8 +1409,10 @@ async fn root_outcome_group_json_for_course(
         Some(g) => g,
         None => {
             // write-safety: find-or-create root outcome group; Rails' rerun finds it
-            orw::create_outcome_group(
-                pool,
+            // `context.learning_outcome_groups.create!` writes on the course's shard.
+            let mut tx = canvas_db::shards::begin_translated(pool, course_id).await?;
+            let group = orw::create_outcome_group(
+                &mut *tx,
                 Some(("Course", course_id)),
                 None,
                 course_name.unwrap_or(""),
@@ -1419,7 +1421,9 @@ async fn root_outcome_group_json_for_course(
                 root_account_id,
                 req.ctx.clock.now_naive(),
             )
-            .await?
+            .await?;
+            tx.commit().await?;
+            group
         }
     };
     let prefix = format!("/api/v1/courses/{course_id}");

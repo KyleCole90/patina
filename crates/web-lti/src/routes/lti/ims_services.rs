@@ -69,7 +69,15 @@ where
     let Ok(bytes) = to_bytes(body, usize::MAX).await else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let call = build_service_call(&app, &parts, bytes.to_vec());
+    let mut call = build_service_call(&app, &parts, bytes.to_vec());
+    // Ids in the path and params pick the Switchman shards the service reads,
+    // as `Ctx` does for controller routes.
+    let app = match crate::shard::for_request(&app, &parts.uri, Some(&call.params)).await {
+        Ok(sharded) => sharded,
+        Err(e) => return crate::page::finish(app, parts, Body::from(bytes), Err(e.into())).await,
+    };
+    call.pool = app.db.default_pool().clone();
+    call.app = app.clone();
     if let Some(rc) = &call.request_context {
         rc.store_request_meta(parts.method.as_str(), parts.uri.path());
     }
@@ -324,7 +332,7 @@ fn registration_request(call: &ServiceCall, shard: i64, ctx: &ContextKind, key: 
     let gid = if account >= IDS_PER_SHARD {
         account
     } else {
-        shard * IDS_PER_SHARD + account
+        canvas_db::shards::global_id(shard, account)
     };
     let key = format!("rails80:lti_registration_request/{ty}/{gid}/{key}");
     let entry = RedisClient::connect()?.get_bytes(&key)?;
@@ -460,7 +468,7 @@ async fn ims_authorize_action(call: ServiceCall, raw: String) -> Outcome {
                         )
                         .await;
                     }
-                    let global_dk_id = shard * IDS_PER_SHARD + dk.id;
+                    let global_dk_id = canvas_db::shards::global_id(shard, dk.id);
                     resolved_sub = global_dk_id.to_string();
                     secret = dk.api_key;
                 }
@@ -677,7 +685,7 @@ async fn plagiarism_assignment_show_action(call: ServiceCall, raw_id: String) ->
     let course = db::find_course(&call.pool, assignment.context_id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
-    let global_course_id = shard * IDS_PER_SHARD + course.id;
+    let global_course_id = canvas_db::shards::global_id(shard, course.id);
     let lti_course_id = match course.lti_context_id {
         Some(id) => id,
         None => {
@@ -824,7 +832,7 @@ async fn lti_user_json(
         let key = call
             .app
             .encryption_keys.current();
-        let gid = shard * IDS_PER_SHARD + u.id;
+        let gid = canvas_db::shards::global_id(shard, u.id);
         let computed = hmac_sha1_hex(&format!("user_{gid}"), key);
         db::set_user_lti_context_id(&call.pool, u.id, &computed, call.now_naive()).await?;
         computed
@@ -1745,7 +1753,7 @@ async fn manage_subscription(
     .ok_or_else(|| Fallback::nil_method("global_root_account_id"))?;
     let uuid = db::account_uuid(pool, root).await?.ok_or_else(|| Fallback::nil_method("uuid"))?;
     let shard = canvas_db::default_shard_id(pool).await?;
-    let global = |id: i64| if id >= IDS_PER_SHARD { id } else { shard * IDS_PER_SHARD + id };
+    let global = |id: i64| if id >= IDS_PER_SHARD { id } else { canvas_db::shards::global_id(shard, id) };
     let claims = json!({
         "iss":"Canvas","aud":["Instructure"],"exp":now+3600,"nbf":now-30,"iat":now,"jti":crypto::random_uuid_v4(),
         "sub":format!("ltiToolProxy:{}",tp.guid),"DeveloperKey":global(developer_key).to_string(),

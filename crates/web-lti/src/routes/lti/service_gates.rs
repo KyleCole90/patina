@@ -139,7 +139,6 @@ pub async fn token(State(app): State<AppState>, req: Request) -> Response {
 }
 
 async fn token_action(call: Call, is_lti2: bool) -> Result<Response, Fallback> {
-    use canvas_core::id::IDS_PER_SHARD;
     use canvas_db::lti_rows as db;
     use serde_json::{Map, Value, json};
 
@@ -252,13 +251,13 @@ async fn token_action(call: Call, is_lti2: bool) -> Result<Response, Fallback> {
         let uuid = db::account_uuid(pool, aid).await?;
         custom.insert("account_uuid".into(), json!(uuid));
     }
-    let user_gid = shard * IDS_PER_SHARD + call.ctx.login.as_ref().expect("require_login").user.id;
+    let user_gid = canvas_db::shards::global_id(shard, call.ctx.login.as_ref().expect("require_login").user.id);
     custom.insert("token_generated_for".into(), json!("site_admin"));
     custom.insert("token_generated_by".into(), json!(user_gid));
 
     let mut claims = Map::new();
     claims.insert("iss".into(), json!(iss));
-    claims.insert("sub".into(), json!(shard * IDS_PER_SHARD + dk.id));
+    claims.insert("sub".into(), json!(canvas_db::shards::global_id(shard, dk.id)));
     claims.insert("aud".into(), json!(format!("{}/login/oauth2/token", call.origin)));
     claims.insert("iat".into(), json!(now_s));
     claims.insert("exp".into(), json!(now_s + 3600));

@@ -128,7 +128,7 @@ async fn log_level(
     let pool = pool.clone();
     let asset_code = local_asset_code(asset_code);
     let asset_category = asset_category.to_owned();
-    let asset_group_code = asset_group_code.to_owned();
+    let asset_group_code = local_asset_code(asset_group_code);
     let title = default_shard_display_name(course_id, title).map(str::to_owned);
     crate::asset_access::after_answer(async move {
         let pool = &pool;

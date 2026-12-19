@@ -28,8 +28,8 @@ pub fn clear_multi_cache_for_reg(
         return;
     }
     let Ok(mut r) = RedisClient::connect(test_mode) else { return };
-    let reg_gid = shard * IDS_PER_SHARD + reg_id;
-    let dk_gid = shard * IDS_PER_SHARD + dk_id;
+    let reg_gid = canvas_db::shards::global_id(shard, reg_id);
+    let dk_gid = canvas_db::shards::global_id(shard, dk_id);
     let keys: Vec<String> = vec![
         format!("lti_registration/{reg_gid}"),
         format!("lti_registration_overlay/{reg_gid}"),
@@ -56,7 +56,7 @@ pub fn invalidate_navigation_cache(
         return;
     }
     let Ok(mut r) = RedisClient::connect(test_mode) else { return };
-    let acct_gid = shard * IDS_PER_SHARD + account_id;
+    let acct_gid = canvas_db::shards::global_id(shard, account_id);
     let ts = updated_at.and_utc().timestamp();
     let k = format!("lti_navigation_cache/{acct_gid}/{ts}");
     let _ = r.cmd(&["DEL", &k]);
@@ -186,7 +186,7 @@ pub fn dk_manage_job(
     now: NaiveDateTime,
     shard: i64,
 ) -> (RubyJob, RubyOptions) {
-    let owner_global = dk_account_id.map(|id| if id >= IDS_PER_SHARD { id } else { shard * IDS_PER_SHARD + id });
+    let owner_global = dk_account_id.map(|id| if id >= IDS_PER_SHARD { id } else { canvas_db::shards::global_id(shard, id) });
     let shard_opt = rjob::shard_id_from_default(shard);
     let ts = now.and_utc().timestamp();
     match affected_account_id {
@@ -324,4 +324,99 @@ pub async fn destroy_registration(e: &Env<'_>, acc: &AccountRow, reg: &Registrat
         );
     }
     Ok(Ok(()))
+}
+
+// ============================================================================
+// Lti::AccountBindingService (inside transaction)
+// ============================================================================
+
+/// `Lti::AccountBindingService.resolve_workflow_state`: `(binding,
+/// registration)`.
+pub fn resolve_workflow_state(s: &str) -> Option<(&'static str, &'static str)> {
+    match s {
+        "on" | "active" => Some(("on", "active")),
+        "off" | "inactive" => Some(("off", "inactive")),
+        "allow" => Some(("allow", "active")),
+        _ => None,
+    }
+}
+
+pub struct AccountBindingResult {
+    pub rab_id: i64,
+    pub jobs: Vec<(RubyJob, RubyOptions)>,
+}
+
+/// `Lti::AccountBindingService#call` inside the caller's transaction; the
+/// jobs it returns are enqueued by the caller before commit.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_account_binding_tx(
+    tx: &mut canvas_db::PgConnection,
+    reg_id: i64,
+    reg_account_id: i64,
+    reg_workflow_state: &str,
+    dk_id: i64,
+    dk_account_id: Option<i64>,
+    dk_has_tool_config: bool,
+    account: &AccountRow,
+    site_admin: i64,
+    user_id: Option<i64>,
+    workflow_state: &str,
+    overwrite_created_by: bool,
+    now: NaiveDateTime,
+    shard: i64,
+) -> Result<AccountBindingResult, canvas_db::Error> {
+    let mut jobs = Vec::new();
+    let root_id = account.resolved_root_id();
+
+    // 1. update_registration (only when registration.account == account)
+    if reg_account_id == account.id {
+        if let Some((_, target_reg_state)) = resolve_workflow_state(workflow_state) {
+            if reg_workflow_state != target_reg_state {
+                reg_rows::update_registration_workflow_state(&mut *tx, reg_id, target_reg_state, Some(user_id), now).await?;
+            }
+        }
+    }
+
+    // 2. bind_to_registration
+    let rab_id = match reg_rows::find_reg_binding(&mut *tx, reg_id, account.id).await? {
+        Some(existing) => {
+            let created_by = if overwrite_created_by { user_id } else { existing.created_by_id };
+            reg_rows::update_reg_binding(&mut *tx, existing.id, created_by, user_id, workflow_state, now).await?;
+            existing.id
+        }
+        None => {
+            reg_rows::insert_reg_binding(&mut *tx, reg_id, account.id, root_id, user_id, user_id, workflow_state, now).await?
+        }
+    };
+
+    // 3. bind_to_developer_key
+    let dkab_id = match reg_rows::find_dkab_for(&mut *tx, dk_id, account.id).await? {
+        Some(existing) => {
+            reg_rows::set_reg_binding_dkab_id(&mut *tx, rab_id, existing.id, now).await?;
+            let changed = existing.workflow_state != workflow_state;
+            if changed {
+                reg_rows::update_dkab_state(&mut *tx, existing.id, workflow_state, now).await?;
+                if dk_has_tool_config {
+                    let method = match workflow_state {
+                        "off" | "deleted" => Some("disable_tools_on_active_shard!"),
+                        "on" => Some("enable_tools_on_active_shard!"),
+                        "allow" => Some("restore_tools_on_active_shard!"),
+                        _ => None,
+                    };
+                    if let Some(m) = method {
+                        jobs.push(dk_manage_job(dk_id, dk_account_id, m, Some(account.id), site_admin, now, shard));
+                    }
+                }
+            }
+            existing.id
+        }
+        None => {
+            let new_id = reg_rows::insert_dkab(&mut *tx, dk_id, account.id, root_id, workflow_state, now).await?;
+            reg_rows::set_reg_binding_dkab_id(&mut *tx, rab_id, new_id, now).await?;
+            new_id
+        }
+    };
+    let _ = dkab_id;
+
+    Ok(AccountBindingResult { rab_id, jobs })
 }

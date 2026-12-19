@@ -160,7 +160,7 @@ impl DevKeyToolConfig {
 /// `developer_key_json(key, nil, nil, key.owner_account)` for `ToolConfigurationSerializer`.
 async fn serialize_dk_for_tool_config(e: &Env<'_>, dk: &Key, owner: &AccountRow) -> Result<Value, Fallback> {
     let at = |t: NaiveDateTime| json!(api::json::time(Utc.from_utc_datetime(&t)));
-    let global = |id: i64| e.shard * canvas_core::id::IDS_PER_SHARD + id;
+    let global = |id: i64| canvas_db::shards::global_id(e.shard, id);
     let chain = db::account_chain(e.pool, owner.id).await?;
     let root_first: Vec<i64> = chain.iter().rev().map(|a| a.id).collect();
     let binding: Option<Binding> = dk_store::binding_for(e.pool, dk, e.site_admin, &root_first).await?;

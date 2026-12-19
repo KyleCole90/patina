@@ -369,7 +369,7 @@ async fn index_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     };
     let opts = e.opts(&ac, inherited, !inherited).await?;
     // `api_v1_account_developer_keys_url(@context)`; site admin's to_param is "site_admin"
-    let param = if context.id == e.site_admin { "site_admin".to_string() } else { context.id.to_string() };
+    let param = if context.id == e.site_admin { "site_admin".to_string() } else { crate::shard::to_param(context.id) };
     let base = format!("{}/api/v1/accounts/{param}/developer_keys", e.call.origin);
     let _ = e.rendered.set(Rendered::Link(page.link_header(&base, p)));
     let body = e.keys_json(page.slice(&keys), &ac, &opts).await?;
@@ -780,6 +780,15 @@ async fn bind_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
         // `write_initial_state`: a state the workflow doesn't know saves as the initial `off`
         Some(_) => "off".to_string(),
     };
+    // `bind_lti_key`: a key whose registration this account owns goes
+    // through `Lti::AccountBindingService`, which keeps the registration's
+    // binding (and its state) in step with the key's.
+    if let Some(reg_id) = key.lti_registration_id
+        && let Some(reg) = canvas_db::dev_keys_lti::registration(e.pool, reg_id).await?
+        && reg.account_id == account.id
+    {
+        return bind_lti_key(e, &key, reg_id, &reg, account.id, &state).await;
+    }
     let is_default = key.name.as_deref() == Some("User-Generated")
         && canvas_db::settings::get(e.pool, "User-Generated_developer_key_id").await?.as_deref()
             == Some(key.id.to_string().as_str());
@@ -808,6 +817,53 @@ async fn bind_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     let body = json::binding_json(&binding, account.id, &opts);
     // `previously_new_record? ? :ok : :created`, as Rails has it
     let status = if created { StatusCode::OK } else { StatusCode::CREATED };
+    Ok(e.call.enc.render(status, body))
+}
+
+async fn bind_lti_key(
+    e: &Env<'_>,
+    key: &Key,
+    reg_id: i64,
+    reg: &canvas_db::dev_keys_lti::Registration,
+    account_id: i64,
+    state: &str,
+) -> Outcome {
+    use canvas_web_core::routes::lti::reg_services::{clear_multi_cache_for_reg, run_account_binding_tx};
+    let Some(lti_account) = canvas_db::lti_rows::find_account(e.pool, account_id).await? else {
+        return e.render(ApiError::NotFound);
+    };
+    let existed = store::find_binding(e.pool, account_id, key.id).await?.is_some();
+    let has_tool_config = canvas_db::lti_reg_rows::has_tool_configuration(e.pool, key.id).await?;
+    let now = e.call.ctx.clock.now_naive();
+    let mut tx = e.pool.begin().await?;
+    let ab = run_account_binding_tx(
+        &mut tx,
+        reg_id,
+        reg.account_id,
+        &reg.workflow_state,
+        key.id,
+        key.account_id,
+        has_tool_config,
+        &lti_account,
+        e.site_admin,
+        Some(e.user()),
+        state,
+        false,
+        now,
+        e.shard,
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+    for (job, opts) in &ab.jobs {
+        canvas_jobs::ruby::enqueue(&mut *tx, job, opts, now).await.map_err(|_| Fallback::AFTER_WRITE)?;
+    }
+    tx.commit().await.map_err(Fallback::after_write)?;
+    clear_multi_cache_for_reg(e.call.ctx.app.test_mode, e.shard, reg_id, key.id, None, account_id == e.site_admin);
+    let binding = store::find_binding(e.pool, account_id, key.id).await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)?;
+    let account = e.account(&account_id.to_string()).await.map_err(|_| Fallback::AFTER_WRITE)?.ok_or(Fallback::AFTER_WRITE)?;
+    let opts = e.opts(&account, false, false).await.map_err(|_| Fallback::AFTER_WRITE)?;
+    let body = json::binding_json(&binding, account_id, &opts);
+    let status = if existed { StatusCode::CREATED } else { StatusCode::OK };
     Ok(e.call.enc.render(status, body))
 }
 

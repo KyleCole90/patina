@@ -208,7 +208,8 @@ pub(super) async fn gradebook_user(call: &ServiceCall, course_id: i64) -> Result
             .map(|f| f as i64),
         _ => raw_user.as_deref().and_then(|s| s.parse::<i64>().ok().filter(|i| i.to_string() == s)),
     };
-    Ok(match rows::find_user(&call.pool, raw_user.as_deref(), numeric_id).await? {
+    let current = call.domain_root_account_id.map_or(0, |id| canvas_core::id::GlobalId(id).shard());
+    Ok(match rows::find_user(&call.pool, raw_user.as_deref(), numeric_id, current).await? {
         Some(u) => Some(u),
         None => match raw_user.as_deref() {
             Some(lti) => rows::past_lti_id_user(&call.pool, course_id, lti).await?,
@@ -829,9 +830,14 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
                 None => None,
             };
             let root = sub_root.unwrap_or(adv.course.root_account_id);
-            rows::insert_result(pool, li.id, user, submission_id, root, &attrs, &timestamp_sql)
+            // The result lives on its line item's shard
+            let lift = |e: canvas_db::Error| if wrote { Fallback::after_write(e) } else { Fallback::from(e) };
+            let mut tx = canvas_db::shards::begin_translated(pool, li.id).await.map_err(lift)?;
+            let id = rows::insert_result(&mut *tx, li.id, user, submission_id, root, &attrs, &timestamp_sql)
                 .await
-                .map_err(|e| if wrote { Fallback::after_write(e) } else { Fallback::from(e) })?
+                .map_err(lift)?;
+            tx.commit().await.map_err(lift)?;
+            id
         }
         Some(r) => {
             rows::update_result(pool, r.id, &attrs, call.params.value("comment").is_none(), &timestamp_sql)

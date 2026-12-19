@@ -201,6 +201,8 @@ pub async fn reset_or_create_progress(
     workflow_state: &str,
     now: NaiveDateTime,
 ) -> Result<ProgressRow, sqlx::Error> {
+    // The progress lives on its context's shard
+    let mut tx = crate::shards::begin_translated(pool, context_id).await?;
     let existing: Option<ProgressRow> = sqlx::query_as(
         "SELECT id, context_type, context_id, user_id, tag, completion, delayed_job_id, \
          workflow_state, created_at, updated_at \
@@ -208,9 +210,9 @@ pub async fn reset_or_create_progress(
     )
     .bind(context_type)
     .bind(context_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
-    if let Some(p) = existing {
+    let row = if let Some(p) = existing {
         sqlx::query_as(
             "UPDATE progresses SET workflow_state = $2, completion = 0.0, user_id = $3, updated_at = $4 \
              WHERE id = $1 \
@@ -221,8 +223,8 @@ pub async fn reset_or_create_progress(
         .bind(workflow_state)
         .bind(user_id)
         .bind(now)
-        .fetch_one(pool)
-        .await
+        .fetch_one(&mut *tx)
+        .await?
     } else {
         sqlx::query_as(
             "INSERT INTO progresses (context_type, context_id, user_id, tag, completion, \
@@ -237,18 +239,29 @@ pub async fn reset_or_create_progress(
         .bind(tag)
         .bind(workflow_state)
         .bind(now)
-        .fetch_one(pool)
-        .await
-    }
+        .fetch_one(&mut *tx)
+        .await?
+    };
+    tx.commit().await?;
+    Ok(row)
 }
 
 pub async fn fail_progress(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE progresses SET workflow_state = 'failed', updated_at = $2 WHERE id = $1")
-        .bind(id)
-        .bind(now)
-        .execute(pool)
-        .await?;
-    Ok(())
+    // Write on id's shard
+    let mut tx = crate::shards::begin_translated(pool, id).await?;
+    let out: Result<(), sqlx::Error> = async {
+        sqlx::query("UPDATE progresses SET workflow_state = 'failed', updated_at = $2 WHERE id = $1")
+            .bind(id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        Ok(())
+    }
+    .await;
+    if out.is_ok() {
+        tx.commit().await?;
+    }
+    out
 }
 
 pub async fn set_progress_delayed_job_id(
@@ -257,13 +270,22 @@ pub async fn set_progress_delayed_job_id(
     job_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE progresses SET delayed_job_id = $2, updated_at = $3 WHERE id = $1")
-        .bind(id)
-        .bind(job_id.to_string())
-        .bind(now)
-        .execute(pool)
-        .await?;
-    Ok(())
+    // Write on id's shard
+    let mut tx = crate::shards::begin_translated(pool, id).await?;
+    let out: Result<(), sqlx::Error> = async {
+        sqlx::query("UPDATE progresses SET delayed_job_id = $2, updated_at = $3 WHERE id = $1")
+            .bind(id)
+            .bind(job_id.to_string())
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        Ok(())
+    }
+    .await;
+    if out.is_ok() {
+        tx.commit().await?;
+    }
+    out
 }
 
 // write-safety: a lazy find-or-create; Rails' rerun finds the row
@@ -413,7 +435,8 @@ pub async fn insert_content_migration(
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11) \
          RETURNING {CM_COLS}"
     );
-    sqlx::query_as(&sql)
+    let mut tx = crate::shards::begin_translated(pool, new.context_id).await?;
+    let row = sqlx::query_as(&sql)
         .bind(new.context_type)
         .bind(new.context_id)
         .bind(new.user_id)
@@ -425,8 +448,10 @@ pub async fn insert_content_migration(
         .bind(new.started_at)
         .bind(new.finished_at)
         .bind(new.now)
-        .fetch_one(pool)
-        .await
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(row)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -448,7 +473,8 @@ pub async fn update_content_migration(
            source_course_id = $6, attachment_id = $7, progress = $8, updated_at = $9 \
          WHERE id = $1 RETURNING {CM_COLS}"
     );
-    sqlx::query_as(&sql)
+    let mut tx = crate::shards::begin_translated(pool, id).await?;
+    let row = sqlx::query_as(&sql)
         .bind(id)
         .bind(workflow_state)
         .bind(migration_settings)
@@ -458,8 +484,10 @@ pub async fn update_content_migration(
         .bind(attachment_id)
         .bind(progress)
         .bind(now)
-        .fetch_one(pool)
-        .await
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(row)
 }
 
 pub async fn has_blocking_migration(
@@ -703,38 +731,47 @@ pub async fn insert_migration_issue_dedup(
     fix_issue_html_url: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM migration_issues \
-         WHERE content_migration_id = $1 AND issue_type = $2 \
-           AND description IS NOT DISTINCT FROM $3 \
-           AND error_message IS NOT DISTINCT FROM $4 \
-           AND fix_issue_html_url IS NOT DISTINCT FROM $5)",
-    )
-    .bind(content_migration_id)
-    .bind(issue_type)
-    .bind(description)
-    .bind(error_message)
-    .bind(fix_issue_html_url)
-    .fetch_one(pool)
-    .await?;
-    if exists {
-        return Ok(());
+    // Write on content_migration_id's shard
+    let mut tx = crate::shards::begin_translated(pool, content_migration_id).await?;
+    let out: Result<(), sqlx::Error> = async {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM migration_issues \
+             WHERE content_migration_id = $1 AND issue_type = $2 \
+               AND description IS NOT DISTINCT FROM $3 \
+               AND error_message IS NOT DISTINCT FROM $4 \
+               AND fix_issue_html_url IS NOT DISTINCT FROM $5)",
+        )
+        .bind(content_migration_id)
+        .bind(issue_type)
+        .bind(description)
+        .bind(error_message)
+        .bind(fix_issue_html_url)
+        .fetch_one(&mut *tx)
+        .await?;
+        if exists {
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO migration_issues \
+             (content_migration_id, description, workflow_state, fix_issue_html_url, \
+              issue_type, error_message, created_at, updated_at) \
+             VALUES ($1, $2, 'active', $3, $4, $5, $6, $6)",
+        )
+        .bind(content_migration_id)
+        .bind(description)
+        .bind(fix_issue_html_url)
+        .bind(issue_type)
+        .bind(error_message)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        Ok(())
     }
-    sqlx::query(
-        "INSERT INTO migration_issues \
-         (content_migration_id, description, workflow_state, fix_issue_html_url, \
-          issue_type, error_message, created_at, updated_at) \
-         VALUES ($1, $2, 'active', $3, $4, $5, $6, $6)",
-    )
-    .bind(content_migration_id)
-    .bind(description)
-    .bind(fix_issue_html_url)
-    .bind(issue_type)
-    .bind(error_message)
-    .bind(now)
-    .execute(pool)
-    .await?;
-    Ok(())
+    .await;
+    if out.is_ok() {
+        tx.commit().await?;
+    }
+    out
 }
 
 pub async fn update_migration_issue_state(
@@ -743,27 +780,45 @@ pub async fn update_migration_issue_state(
     workflow_state: &str,
     now: NaiveDateTime,
 ) -> Result<MigrationIssueRow, sqlx::Error> {
-    sqlx::query_as(
-        "UPDATE migration_issues SET workflow_state = $2, updated_at = $3 WHERE id = $1 \
-         RETURNING id, content_migration_id, description, workflow_state, fix_issue_html_url, \
-                   issue_type, error_report_id, error_message, created_at, updated_at",
-    )
-    .bind(id)
-    .bind(workflow_state)
-    .bind(now)
-    .fetch_one(pool)
-    .await
+    // Write on id's shard
+    let mut tx = crate::shards::begin_translated(pool, id).await?;
+    let out: Result<MigrationIssueRow, sqlx::Error> = async {
+        sqlx::query_as(
+            "UPDATE migration_issues SET workflow_state = $2, updated_at = $3 WHERE id = $1 \
+             RETURNING id, content_migration_id, description, workflow_state, fix_issue_html_url, \
+                       issue_type, error_report_id, error_message, created_at, updated_at",
+        )
+        .bind(id)
+        .bind(workflow_state)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+    }
+    .await;
+    if out.is_ok() {
+        tx.commit().await?;
+    }
+    out
 }
 
 pub async fn delete_migration_issues(
     pool: &PgPool,
     content_migration_id: i64,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM migration_issues WHERE content_migration_id = $1")
-        .bind(content_migration_id)
-        .execute(pool)
-        .await?;
-    Ok(())
+    // Write on content_migration_id's shard
+    let mut tx = crate::shards::begin_translated(pool, content_migration_id).await?;
+    let out: Result<(), sqlx::Error> = async {
+        sqlx::query("DELETE FROM migration_issues WHERE content_migration_id = $1")
+            .bind(content_migration_id)
+            .execute(&mut *tx)
+            .await?;
+        Ok(())
+    }
+    .await;
+    if out.is_ok() {
+        tx.commit().await?;
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1088,25 +1143,34 @@ pub async fn insert_content_export(
     global_identifiers: bool,
     now: NaiveDateTime,
 ) -> Result<ContentExportRow, sqlx::Error> {
-    let sql = format!(
-        "INSERT INTO content_exports \
-         (context_type, context_id, user_id, export_type, workflow_state, settings, progress, \
-          global_identifiers, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9) \
-         RETURNING {CE_COLS}"
-    );
-    sqlx::query_as(&sql)
-        .bind(context_type)
-        .bind(context_id)
-        .bind(user_id)
-        .bind(export_type)
-        .bind(workflow_state)
-        .bind(settings)
-        .bind(progress)
-        .bind(global_identifiers)
-        .bind(now)
-        .fetch_one(pool)
-        .await
+    // Write on context_id's shard
+    let mut tx = crate::shards::begin_translated(pool, context_id).await?;
+    let out: Result<ContentExportRow, sqlx::Error> = async {
+        let sql = format!(
+            "INSERT INTO content_exports \
+             (context_type, context_id, user_id, export_type, workflow_state, settings, progress, \
+              global_identifiers, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9) \
+             RETURNING {CE_COLS}"
+        );
+        sqlx::query_as(&sql)
+            .bind(context_type)
+            .bind(context_id)
+            .bind(user_id)
+            .bind(export_type)
+            .bind(workflow_state)
+            .bind(settings)
+            .bind(progress)
+            .bind(global_identifiers)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+    }
+    .await;
+    if out.is_ok() {
+        tx.commit().await?;
+    }
+    out
 }
 
 pub async fn update_content_export(
@@ -1116,17 +1180,26 @@ pub async fn update_content_export(
     settings: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<ContentExportRow, sqlx::Error> {
-    let sql = format!(
-        "UPDATE content_exports SET workflow_state = $2, settings = $3, updated_at = $4 \
-         WHERE id = $1 RETURNING {CE_COLS}"
-    );
-    sqlx::query_as(&sql)
-        .bind(id)
-        .bind(workflow_state)
-        .bind(settings)
-        .bind(now)
-        .fetch_one(pool)
-        .await
+    // Write on id's shard
+    let mut tx = crate::shards::begin_translated(pool, id).await?;
+    let out: Result<ContentExportRow, sqlx::Error> = async {
+        let sql = format!(
+            "UPDATE content_exports SET workflow_state = $2, settings = $3, updated_at = $4 \
+             WHERE id = $1 RETURNING {CE_COLS}"
+        );
+        sqlx::query_as(&sql)
+            .bind(id)
+            .bind(workflow_state)
+            .bind(settings)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+    }
+    .await;
+    if out.is_ok() {
+        tx.commit().await?;
+    }
+    out
 }
 
 pub async fn user_has_content_share(
@@ -1806,20 +1879,29 @@ pub async fn insert_child_subscription(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<ChildSubscriptionRow, sqlx::Error> {
-    sqlx::query_as(
-        "INSERT INTO master_courses_child_subscriptions \
-         (master_template_id, child_course_id, workflow_state, use_selective_copy, \
-          root_account_id, created_at, updated_at) \
-         VALUES ($1, $2, 'active', false, $3, $4, $4) \
-         RETURNING id, master_template_id, child_course_id, workflow_state, use_selective_copy, \
-                   created_at, updated_at, root_account_id",
-    )
-    .bind(template_id)
-    .bind(child_course_id)
-    .bind(root_account_id)
-    .bind(now)
-    .fetch_one(pool)
-    .await
+    // Write on template_id's shard
+    let mut tx = crate::shards::begin_translated(pool, template_id).await?;
+    let out: Result<ChildSubscriptionRow, sqlx::Error> = async {
+        sqlx::query_as(
+            "INSERT INTO master_courses_child_subscriptions \
+             (master_template_id, child_course_id, workflow_state, use_selective_copy, \
+              root_account_id, created_at, updated_at) \
+             VALUES ($1, $2, 'active', false, $3, $4, $4) \
+             RETURNING id, master_template_id, child_course_id, workflow_state, use_selective_copy, \
+                       created_at, updated_at, root_account_id",
+        )
+        .bind(template_id)
+        .bind(child_course_id)
+        .bind(root_account_id)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+    }
+    .await;
+    if out.is_ok() {
+        tx.commit().await?;
+    }
+    out
 }
 
 pub async fn reactivate_child_subscription(
@@ -1864,15 +1946,24 @@ pub async fn soft_delete_child_subscription(
     sub_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE master_courses_child_subscriptions \
-         SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
-    )
-    .bind(sub_id)
-    .bind(now)
-    .execute(pool)
-    .await?;
-    Ok(())
+    // Write on sub_id's shard
+    let mut tx = crate::shards::begin_translated(pool, sub_id).await?;
+    let out: Result<(), sqlx::Error> = async {
+        sqlx::query(
+            "UPDATE master_courses_child_subscriptions \
+             SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
+        )
+        .bind(sub_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        Ok(())
+    }
+    .await;
+    if out.is_ok() {
+        tx.commit().await?;
+    }
+    out
 }
 
 pub async fn update_course_settings(
@@ -1881,13 +1972,22 @@ pub async fn update_course_settings(
     settings: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE courses SET settings = $2, updated_at = $3 WHERE id = $1")
-        .bind(course_id)
-        .bind(settings)
-        .bind(now)
-        .execute(pool)
-        .await?;
-    Ok(())
+    // Write on course_id's shard
+    let mut tx = crate::shards::begin_translated(pool, course_id).await?;
+    let out: Result<(), sqlx::Error> = async {
+        sqlx::query("UPDATE courses SET settings = $2, updated_at = $3 WHERE id = $1")
+            .bind(course_id)
+            .bind(settings)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        Ok(())
+    }
+    .await;
+    if out.is_ok() {
+        tx.commit().await?;
+    }
+    out
 }
 
 /// `ChildSubscription#add_deactivation_prefix!`
@@ -1989,7 +2089,7 @@ pub async fn insert_master_migration_and_set_active(
     migration_settings: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<MasterMigrationRow, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::shards::begin_translated(pool, template_id).await?;
     let mm: MasterMigrationRow = sqlx::query_as(
         "INSERT INTO master_courses_master_migrations \
          (master_template_id, user_id, workflow_state, comment, send_notification, \
@@ -2256,40 +2356,49 @@ pub async fn find_or_create_master_content_tag(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<(MasterContentTagRow, bool), sqlx::Error> {
-    if let Some(tag) = sqlx::query_as::<_, MasterContentTagRow>(
-        "SELECT id, master_template_id, content_type, content_id, restrictions, \
-         migration_id, use_default_restrictions, root_account_id \
-         FROM master_courses_master_content_tags \
-         WHERE master_template_id = $1 AND content_type = $2 AND content_id = $3",
-    )
-    .bind(template_id)
-    .bind(content_type)
-    .bind(content_id)
-    .fetch_optional(pool)
-    .await?
-    {
-        return Ok((tag, false));
-    }
+    // Write on template_id's shard
+    let mut tx = crate::shards::begin_translated(pool, template_id).await?;
+    let out: Result<(MasterContentTagRow, bool), sqlx::Error> = async {
+        if let Some(tag) = sqlx::query_as::<_, MasterContentTagRow>(
+            "SELECT id, master_template_id, content_type, content_id, restrictions, \
+             migration_id, use_default_restrictions, root_account_id \
+             FROM master_courses_master_content_tags \
+             WHERE master_template_id = $1 AND content_type = $2 AND content_id = $3",
+        )
+        .bind(template_id)
+        .bind(content_type)
+        .bind(content_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            return Ok((tag, false));
+        }
 
-    let tag: MasterContentTagRow = sqlx::query_as(
-        "INSERT INTO master_courses_master_content_tags \
-         (master_template_id, content_type, content_id, restrictions, migration_id, \
-          use_default_restrictions, root_account_id, created_at, updated_at) \
-         VALUES ($1, $2, $3, '--- {}\n', $4, false, $5, $6, $6) \
-         ON CONFLICT (master_template_id, content_type, content_id) DO UPDATE \
-           SET master_template_id = EXCLUDED.master_template_id \
-         RETURNING id, master_template_id, content_type, content_id, restrictions, \
-                   migration_id, use_default_restrictions, root_account_id",
-    )
-    .bind(template_id)
-    .bind(content_type)
-    .bind(content_id)
-    .bind(migration_id)
-    .bind(root_account_id)
-    .bind(now)
-    .fetch_one(pool)
-    .await?;
-    Ok((tag, true))
+        let tag: MasterContentTagRow = sqlx::query_as(
+            "INSERT INTO master_courses_master_content_tags \
+             (master_template_id, content_type, content_id, restrictions, migration_id, \
+              use_default_restrictions, root_account_id, created_at, updated_at) \
+             VALUES ($1, $2, $3, '--- {}\n', $4, false, $5, $6, $6) \
+             ON CONFLICT (master_template_id, content_type, content_id) DO UPDATE \
+               SET master_template_id = EXCLUDED.master_template_id \
+             RETURNING id, master_template_id, content_type, content_id, restrictions, \
+                       migration_id, use_default_restrictions, root_account_id",
+        )
+        .bind(template_id)
+        .bind(content_type)
+        .bind(content_id)
+        .bind(migration_id)
+        .bind(root_account_id)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        Ok((tag, true))
+    }
+    .await;
+    if out.is_ok() {
+        tx.commit().await?;
+    }
+    out
 }
 
 pub async fn update_master_content_tag(
@@ -2299,18 +2408,27 @@ pub async fn update_master_content_tag(
     use_default_restrictions: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE master_courses_master_content_tags \
-         SET restrictions = $2, use_default_restrictions = $3, updated_at = $4 \
-         WHERE id = $1",
-    )
-    .bind(tag_id)
-    .bind(restrictions)
-    .bind(use_default_restrictions)
-    .bind(now)
-    .execute(pool)
-    .await?;
-    Ok(())
+    // Write on tag_id's shard
+    let mut tx = crate::shards::begin_translated(pool, tag_id).await?;
+    let out: Result<(), sqlx::Error> = async {
+        sqlx::query(
+            "UPDATE master_courses_master_content_tags \
+             SET restrictions = $2, use_default_restrictions = $3, updated_at = $4 \
+             WHERE id = $1",
+        )
+        .bind(tag_id)
+        .bind(restrictions)
+        .bind(use_default_restrictions)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        Ok(())
+    }
+    .await;
+    if out.is_ok() {
+        tx.commit().await?;
+    }
+    out
 }
 
 /// Touch a content row's `updated_at` when blueprint restrictions are tightened.

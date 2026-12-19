@@ -221,7 +221,7 @@ pub(crate) async fn registration_json(
     if ims.is_some() {
         m.insert("dynamic_registration".into(), json!(true));
     }
-    m.insert("developer_key_id".into(), json!(l.developer_key.map(|id| e.shard * canvas_core::id::IDS_PER_SHARD + id)));
+    m.insert("developer_key_id".into(), json!(l.developer_key.map(|id| canvas_db::shards::global_id(e.shard, id))));
     m.insert("ims_registration_id".into(), json!(ims.map(|i| i.0)));
     m.insert("dynamic_registration_url".into(), json!(ims.and_then(|i| i.1.clone())));
     let reinstall_disabled = match ims {

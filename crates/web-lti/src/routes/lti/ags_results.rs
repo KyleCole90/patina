@@ -68,7 +68,7 @@ async fn action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, raw_id: O
         return Ok(not_found());
     };
     // `verify_line_item_client_id_connection` (show only)
-    if raw_id.is_some() && li.client_id != Some(adv.dk_global) {
+    if raw_id.is_some() && !super::ags_line_items::tool_owns(call, &li, adv.dk_global).await? {
         return Ok(render_error(StatusCode::PRECONDITION_FAILED, "precondition_failed", "Tool does not have permission to view line_item"));
     }
     // `verify_line_item_in_context`
@@ -98,6 +98,10 @@ async fn action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, raw_id: O
         }
     }
     let mut results = rows::results(&call.pool, li.id).await?;
+    // `Lti::Result.active.where(line_item:)` is not an association scope:
+    // it reads `Shard.current`
+    let current = call.domain_root_account_id.map_or(0, |id| canvas_core::id::GlobalId(id).shard());
+    results.retain(|r| canvas_core::id::GlobalId(r.id).shard() == current);
     // `results.where(user:)` when `params.key?(:user_id)`
     if call.params.value("user_id").is_some() {
         results.retain(|r| Some(r.user_id) == user);

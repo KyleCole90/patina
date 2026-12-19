@@ -150,7 +150,7 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
     };
     let course_id = (c.kind == "Course").then_some(c.id);
     let roles = all_roles_lti13(pool, user.id, course_id, c.account_id, c.root_account_id).await?;
-    let dk_global = (shard * IDS_PER_SHARD + dk_id).to_string();
+    let dk_global = (canvas_db::shards::global_id(shard, dk_id)).to_string();
     let deployment_id = installation.deployment_id(&req.ctx, tool.id, shard, &ctx_opaque_id).await?;
     super::eula::validate_message(&iss, &target_link_uri)?;
     let host = &shell.default_host;
@@ -209,7 +209,7 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
             "verifier": verifier,
             "canvas_domain": host,
             "context_type": c.kind,
-            "context_id": shard * IDS_PER_SHARD + c.id,
+            "context_id": canvas_db::shards::global_id(shard, c.id),
             "canvas_locale": "en",
             "include_storage_target": true,
             "exp": now + HINT_LIFESPAN,
@@ -223,7 +223,7 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
             Some(id) => id,
             None => {
                 let key = req.ctx.app.encryption_keys.current();
-                let id = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + user.id), key);
+                let id = hmac_sha1_hex(&format!("user_{}", canvas_db::shards::global_id(shard, user.id)), key);
                 db::set_user_lti_context_id(pool, user.id, &id, req.ctx.clock.now_naive()).await?;
                 id
             }

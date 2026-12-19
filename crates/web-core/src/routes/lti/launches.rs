@@ -8,7 +8,6 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use canvas_core::id::IDS_PER_SHARD;
 use canvas_db::lti_rows::{self as db, ExternalToolRow};
 use serde_json::{Map, Value, json};
 
@@ -271,8 +270,17 @@ pub async fn lti1_html_params(
     launch_fields(req, lctx, tool, settings, effective_url, context_id, return_url, shape, shard, tz_iana, false).await
 }
 
+/// `BasicLTI::Sourcedid#to_s` runs under the tool's shard: its ids are
+/// relative to that shard, not to the login one.
+pub fn sourcedid_payload(login: i64, tool_id: i64, course_id: i64, assignment_id: i64, user_id: i64) -> String {
+    let home = canvas_core::id::GlobalId(tool_id).shard();
+    let rel = |id: i64| if home == 0 { id } else { canvas_db::shards::relative_to(id, login, home).unwrap_or(id) };
+    format!("{}-{}-{}-{}", rel(tool_id), rel(course_id), rel(assignment_id), rel(user_id))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn add_assignment_outcomes(
-    params: &mut BTreeMap<String, String>, tool_id: i64, course_id: i64, assignment_id: i64,
+    params: &mut BTreeMap<String, String>, login: i64, tool_id: i64, course_id: i64, assignment_id: i64,
     submission_types: &str, me: i64, key: &str, base_url: &str,
 ) {
     // `ToolLaunch#for_assignment!`
@@ -280,17 +288,17 @@ pub fn add_assignment_outcomes(
         .get("roles")
         .is_some_and(|r| r.split(',').any(|x| x == "Learner" || x == "urn:lti:role:ims/lis/Learner"));
     if learner {
-        let payload = format!("{}-{}-{}-{me}", tool_id, course_id, assignment_id);
+        let payload = sourcedid_payload(login, tool_id, course_id, assignment_id, me);
         let sig = hmac_sha1_hex(&payload, key);
         params.insert("lis_result_sourcedid".into(), format!("{payload}-{sig}"));
     }
     params.insert(
         "lis_outcome_service_url".into(),
-        format!("{base_url}/api/lti/v1/tools/{}/grade_passback", tool_id),
+        format!("{base_url}/api/lti/v1/tools/{}/grade_passback", crate::shard::to_param(tool_id)),
     );
     params.insert(
         "ext_ims_lis_basic_outcome_url".into(),
-        format!("{base_url}/api/lti/v1/tools/{}/ext_grade_passback", tool_id),
+        format!("{base_url}/api/lti/v1/tools/{}/ext_grade_passback", crate::shard::to_param(tool_id)),
     );
     // `LtiAssignmentCreator::SUBMISSION_TYPES_MAP`
     let return_types: Vec<&str> = submission_types
@@ -361,7 +369,7 @@ pub async fn new_quiz_fields(
     let key = req.ctx.app.encryption_keys.current();
     let context_id = eula::context_opaque_id(&req.ctx, &ctx, shard).await?;
     let resource = match assignment {
-        Some((_, tag)) => hmac_sha1_hex(&format!("content_tag_{}", shard * IDS_PER_SHARD + tag), key),
+        Some((_, tag)) => hmac_sha1_hex(&format!("content_tag_{}", canvas_core::id::GlobalId(tag).local()), key),
         None => context_id.clone(),
     };
     let shape = LaunchShape {
@@ -380,7 +388,7 @@ pub async fn new_quiz_fields(
     if let Some((a, _)) = assignment
         && req.params.get("participant_session_id").is_none_or(|s| s.trim().is_empty())
     {
-        add_assignment_outcomes(&mut fields, tool.id, a.context_id, a.id, a.submission_types.as_deref().unwrap_or(""),
+        add_assignment_outcomes(&mut fields, shard, tool.id, a.context_id, a.id, a.submission_types.as_deref().unwrap_or(""),
                                 me, key, &req.base_url());
     }
     Ok(fields)
@@ -439,7 +447,7 @@ pub async fn launch_fields(
         let user = &login.user;
         let uname = user.name.as_deref().unwrap_or("");
         if !native {
-            let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + user.id), key);
+            let computed = hmac_sha1_hex(&format!("user_{}", canvas_db::shards::global_id(shard, user.id)), key);
             let user_opaque = user_opaque_identifier(pool, user.id, lctx.db_type(), lctx.id(), computed, req.ctx.clock.now_naive()).await?;
             if privacy != "anonymous" || !effective_url.contains("edu-apps.org") {
                 out.insert("user_id".into(), user_opaque);
@@ -543,7 +551,7 @@ pub async fn launch_fields(
                     let oid = match obs_ctx_id {
                         Some(s) => s,
                         None => {
-                            let c = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + obs_id), key);
+                            let c = hmac_sha1_hex(&format!("user_{}", canvas_db::shards::global_id(shard, obs_id)), key);
                             user_opaque_identifier(pool, obs_id, lctx.db_type(), lctx.id(), c, req.ctx.clock.now_naive()).await?
                         }
                     };
@@ -812,7 +820,7 @@ pub async fn tag_launch_inner(
     let Some(tool) = find_tool_from_url(&tools, &url, tag.content_id) else {
         let msg = crate::i18n::t(&shell.locale, "application.errors.invalid_external_tool", "Couldn't find valid settings for this link", &[]);
         let suffix = if assignment.is_some() { "" } else { "/modules" };
-        let to = format!("{}/courses/{}{suffix}", req.base_url(), course.id);
+        let to = format!("{}/courses/{}{suffix}", req.base_url(), crate::shard::to_param(course.id));
         return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &to, "error", &msg, true).map(Err);
     };
     if tool.tool_id.as_deref() == Some("Quizzes 2")
@@ -861,13 +869,13 @@ pub async fn tag_launch_inner(
     let context_id = match course.lti_context_id.clone() {
         Some(id) => id,
         None => {
-            let computed = hmac_sha1_hex(&format!("course_{}", shard * IDS_PER_SHARD + course.id), key);
+            let computed = hmac_sha1_hex(&format!("course_{}", canvas_db::shards::global_id(shard, course.id)), key);
             db::set_course_lti_context_id(pool, course.id, &computed, req.ctx.clock.now_naive()).await?;
             computed
         }
     };
     // `opaque_identifier_for(@tag)`: content tags have no `lti_context_id`
-    let resource_link_id = hmac_sha1_hex(&format!("content_tag_{}", shard * IDS_PER_SHARD + tag.tag_id), key);
+    let resource_link_id = hmac_sha1_hex(&format!("content_tag_{}", canvas_core::id::GlobalId(tag.tag_id).local()), key);
     let success_url = format!("{base_url}/courses/{}/{}", course.id, tag.tab);
     let quiz_return_url = assignment.filter(|a| a.quiz_lti).and_then(|a| a.quiz_return_url.clone());
     let return_url = if new_tab {
@@ -875,7 +883,7 @@ pub async fn tag_launch_inner(
     } else if let Some(url) = quiz_return_url {
         url
     } else {
-        format!("{base_url}/courses/{}/external_content/success/external_tool_redirect", course.id)
+        format!("{base_url}/courses/{}/external_content/success/external_tool_redirect", crate::shard::to_param(course.id))
     };
     let shape = LaunchShape {
         resource_link_id: &resource_link_id,
@@ -894,7 +902,7 @@ pub async fn tag_launch_inner(
             let sourcedid = if page_flag_enabled(req, shell, root, "encrypted_sourcedids").await? {
                 encrypted_sourcedid(req, tool.id, course.id, a.assignment_id, me)?
             } else {
-                let payload = format!("{}-{}-{}-{me}", tool.id, course.id, a.assignment_id);
+                let payload = sourcedid_payload(shard, tool.id, course.id, a.assignment_id, me);
                 let sig = hmac_sha1_hex(&payload, key);
                 format!("{payload}-{sig}")
             };
@@ -907,11 +915,11 @@ pub async fn tag_launch_inner(
         }
         params.insert(
             "lis_outcome_service_url".into(),
-            format!("{base_url}/api/lti/v1/tools/{}/grade_passback", tool.id),
+            format!("{base_url}/api/lti/v1/tools/{}/grade_passback", crate::shard::to_param(tool.id)),
         );
         params.insert(
             "ext_ims_lis_basic_outcome_url".into(),
-            format!("{base_url}/api/lti/v1/tools/{}/ext_grade_passback", tool.id),
+            format!("{base_url}/api/lti/v1/tools/{}/ext_grade_passback", crate::shard::to_param(tool.id)),
         );
         // `LtiAssignmentCreator::SUBMISSION_TYPES_MAP`
         let return_types: Vec<&str> = a
@@ -1082,7 +1090,7 @@ pub async fn lti13_tag_launch(
     } else if let Some(url) = assignment.filter(|a| a.quiz_lti).and_then(|a| a.quiz_return_url.clone()) {
         url
     } else {
-        format!("{base_url}/courses/{}/external_content/success/external_tool_redirect", course.id)
+        format!("{base_url}/courses/{}/external_content/success/external_tool_redirect", crate::shard::to_param(course.id))
     };
     // a module item: `tag.migrate_to_1_3_if_needed!(@tool)`, then the
     // tag's `associated_asset_lti_resource_link`
@@ -1098,8 +1106,7 @@ pub async fn lti13_tag_launch(
                     None => false,
                 };
                 if !content_13 {
-                    let shard = canvas_db::default_shard_id(pool).await?;
-                    let code = hmac_sha1_hex(&format!("content_tag_{}", shard * IDS_PER_SHARD + tag.tag_id),
+                    let code = hmac_sha1_hex(&format!("content_tag_{}", canvas_core::id::GlobalId(tag.tag_id).local()),
                         req.ctx.app.encryption_keys.current());
                     canvas_db::lti_gates_rows::migrate_module_launch(
                         pool, tag.tag_id, tool.id, &code, req.ctx.clock.now_naive(),

@@ -9,7 +9,6 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
-use canvas_core::id::IDS_PER_SHARD;
 use canvas_db::lti_rows as db;
 use serde_json::{Value, json};
 
@@ -86,7 +85,7 @@ async fn action(call: &ServiceCall, parts: &Parts, raw_id: &str, id: Option<Stri
     let shard = call.default_shard().await?;
     let uuid = canvas_db::accounts::uuid(pool, account.id).await?.unwrap_or_default();
     let dk = key.dk_global.to_string();
-    let jwt = json!({ "sub": format!("{dk}:{uuid}"), "DeveloperKey": dk, "RootAccountId": shard * IDS_PER_SHARD + account.id, "RootAccountUUID": uuid });
+    let jwt = json!({ "sub": format!("{dk}:{uuid}"), "DeveloperKey": dk, "RootAccountId": canvas_db::shards::global_id(shard, account.id), "RootAccountUUID": uuid });
     let id = id.unwrap_or_default();
     let res = match scope {
         "list" => send(call, &host, "GET", "/api/root_account_subscriptions?limit_deleted=90&exclude_services=true", &jwt, None, None).await?,
@@ -337,7 +336,7 @@ async fn add_owner(
         put(sub, type_key, json!("person"));
     } else if let Ok(tool) = advantage::find_tool(call, key.key.id, None, account, account).await? {
         let shard = call.default_shard().await?;
-        put(sub, id_key, json!((shard * IDS_PER_SHARD + tool.id).to_string()));
+        put(sub, id_key, json!((canvas_db::shards::global_id(shard, tool.id)).to_string()));
         put(sub, type_key, json!("external_tool"));
     } else {
         put(sub, id_key, json!(key.dk_global.to_string()));
@@ -466,7 +465,7 @@ async fn tool_proxy_jwt(call: &ServiceCall, tp: &db::ToolProxyRow) -> Result<Val
         None => None,
     };
     let key = key.ok_or_else(|| nil("global_id"))?;
-    let global = |id: i64| if id == 0 { 0 } else { shard * IDS_PER_SHARD + id };
+    let global = |id: i64| if id == 0 { 0 } else { canvas_db::shards::global_id(shard, id) };
     // `context.global_root_account_id || context.global_id` (a root
     // account's own `root_account_id` is 0, which Ruby takes), and
     // `context.root_account.uuid`
@@ -481,7 +480,7 @@ async fn tool_proxy_jwt(call: &ServiceCall, tp: &db::ToolProxyRow) -> Result<Val
     let uuid = canvas_db::accounts::uuid(pool, root).await?.unwrap_or_default();
     Ok(json!({
         "sub": format!("ltiToolProxy:{}", tp.guid),
-        "DeveloperKey": (shard * IDS_PER_SHARD + key.id).to_string(),
+        "DeveloperKey": (canvas_db::shards::global_id(shard, key.id)).to_string(),
         "RootAccountId": id.to_string(),
         "RootAccountUUID": uuid,
     }))

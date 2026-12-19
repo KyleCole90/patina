@@ -42,7 +42,7 @@ impl Delivery<'_> {
 
     pub async fn claims(&self, tool: &db::ExternalToolRow, kind: &str, course_id: Option<i64>) -> Result<Map<String,Value>, Fallback> {
         let key = tool.developer_key_id.ok_or_else(|| Fallback::nil_method("global_id"))?;
-        let aud = (self.shard * IDS_PER_SHARD + key).to_string();
+        let aud = (canvas_db::shards::global_id(self.shard, key)).to_string();
         let (opaque, mut context) = self.context(tool.context_type.as_deref().unwrap_or("Account"), tool.context_id.ok_or(Fallback::NOT_FOUND)?).await?;
         if let Some(id) = course_id {
             context = self.context("Course", id).await?.1;

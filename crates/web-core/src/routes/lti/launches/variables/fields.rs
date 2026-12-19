@@ -84,7 +84,7 @@ impl Vars13 {
         let user = canvas_db::lti13_launch::user(pool, uid)
             .await?
             .ok_or(Fallback::NOT_FOUND)?;
-        let gid = shard * IDS_PER_SHARD + c.id;
+        let gid = canvas_db::shards::global_id(shard, c.id);
         let enc_key = ctx.app.encryption_keys.current();
         self.set("com.instructure.Context.globalId", gid);
         self.optional(
@@ -106,7 +106,7 @@ impl Vars13 {
         self.set("Canvas.api.baseUrl", origin);
         self.set(
             "Canvas.externalTool.global_id",
-            shard * IDS_PER_SHARD + tool.id,
+            canvas_db::shards::global_id(shard, tool.id),
         );
         if let Some(tid) = tool.context_id {
             let path = if tool.context_type.as_deref() == Some("Course") {
@@ -283,7 +283,7 @@ impl Vars13 {
         } else if tool.lti_version != "1.3" {
             // A legacy launch already obtained the opaque identifier.
             history.push(hmac_sha1_hex(
-                &format!("user_{}", shard * IDS_PER_SHARD + uid),
+                &format!("user_{}", canvas_db::shards::global_id(shard, uid)),
                 enc_key,
             ));
         }
@@ -802,7 +802,7 @@ impl Vars13 {
                     Some(id) => id,
                     None => {
                         let id = hmac_sha1_hex(
-                            &format!("group_{}", shard * IDS_PER_SHARD + gid),
+                            &format!("group_{}", canvas_db::shards::global_id(shard, gid)),
                             ctx.app.encryption_keys.current(),
                         );
                         canvas_db::lti_ags::set_group_lti_context_id(

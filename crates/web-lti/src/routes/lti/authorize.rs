@@ -297,7 +297,7 @@ async fn authorize_request(call: Call, parts: Parts, save_user_id: &mut Option<(
                 let expected = match db::user_lti_ids(pool, me).await?.1 {
                     Some(stored) => db::find_past_lti_id(pool, me, kind, ctx_id).await?.unwrap_or(stored),
                     None => {
-                        let gid = shard * IDS_PER_SHARD + me;
+                        let gid = canvas_db::shards::global_id(shard, me);
                         let id = super::crypto::hmac_sha1_hex(&format!("user_{gid}"), call.ctx.app.encryption_keys.current());
                         *save_user_id = Some((me, id.clone()));
                         id

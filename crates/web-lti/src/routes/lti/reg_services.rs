@@ -26,7 +26,6 @@ use serde_json::{Map, Value, json};
 
 use super::Env;
 use super::hashdiff;
-use super::registration_writes::resolve_workflow_state;
 use super::schema::Schema;
 use super::settings::{
     ALL_PLACEMENTS, calculate_identity_hash, dump_settings, extension_keys_for_placement,
@@ -1399,7 +1398,7 @@ pub(super) async fn report_missing_copy(e: &Env<'_>, reg_id: i64, account: i64) 
         (s("hostname"), s(std::env::var("HOSTNAME").as_deref().unwrap_or_default())),
         (s("pid"), Y::Int(std::process::id().into())),
     ]));
-    let global = |id| if id < IDS_PER_SHARD { e.shard * IDS_PER_SHARD + id } else { id };
+    let global = |id| if id < IDS_PER_SHARD { canvas_db::shards::global_id(e.shard, id) } else { id };
     let category = format!(
         "No local copy found for registration {} on account {}",
         global(reg_id),
@@ -1747,83 +1746,6 @@ pub(super) async fn save_deployment(
 // ============================================================================
 // Lti::AccountBindingService (inside transaction)
 // ============================================================================
-
-struct AccountBindingResult {
-    rab_id: i64,
-    jobs: Vec<(RubyJob, RubyOptions)>,
-}
-
-async fn run_account_binding_tx(
-    tx: &mut canvas_db::PgConnection,
-    reg_id: i64,
-    reg_account_id: i64,
-    reg_workflow_state: &str,
-    dk_id: i64,
-    dk_account_id: Option<i64>,
-    dk_has_tool_config: bool,
-    account: &AccountRow,
-    site_admin: i64,
-    user_id: Option<i64>,
-    workflow_state: &str,
-    overwrite_created_by: bool,
-    now: NaiveDateTime,
-    shard: i64,
-) -> Result<AccountBindingResult, canvas_db::Error> {
-    let mut jobs = Vec::new();
-    let root_id = account.resolved_root_id();
-
-    // 1. update_registration (only when registration.account == account)
-    if reg_account_id == account.id {
-        if let Some((_, target_reg_state)) = resolve_workflow_state(workflow_state) {
-            if reg_workflow_state != target_reg_state {
-                reg_rows::update_registration_workflow_state(&mut *tx, reg_id, target_reg_state, Some(user_id), now).await?;
-            }
-        }
-    }
-
-    // 2. bind_to_registration
-    let rab_id = match reg_rows::find_reg_binding(&mut *tx, reg_id, account.id).await? {
-        Some(existing) => {
-            let created_by = if overwrite_created_by { user_id } else { existing.created_by_id };
-            reg_rows::update_reg_binding(&mut *tx, existing.id, created_by, user_id, workflow_state, now).await?;
-            existing.id
-        }
-        None => {
-            reg_rows::insert_reg_binding(&mut *tx, reg_id, account.id, root_id, user_id, user_id, workflow_state, now).await?
-        }
-    };
-
-    // 3. bind_to_developer_key
-    let dkab_id = match reg_rows::find_dkab_for(&mut *tx, dk_id, account.id).await? {
-        Some(existing) => {
-            reg_rows::set_reg_binding_dkab_id(&mut *tx, rab_id, existing.id, now).await?;
-            let changed = existing.workflow_state != workflow_state;
-            if changed {
-                reg_rows::update_dkab_state(&mut *tx, existing.id, workflow_state, now).await?;
-                if dk_has_tool_config {
-                    let method = match workflow_state {
-                        "off" | "deleted" => Some("disable_tools_on_active_shard!"),
-                        "on" => Some("enable_tools_on_active_shard!"),
-                        "allow" => Some("restore_tools_on_active_shard!"),
-                        _ => None,
-                    };
-                    if let Some(m) = method {
-                        jobs.push(dk_manage_job(dk_id, dk_account_id, m, Some(account.id), site_admin, now, shard));
-                    }
-                }
-            }
-            existing.id
-        }
-        None => {
-            let new_id = reg_rows::insert_dkab(&mut *tx, dk_id, account.id, root_id, workflow_state, now).await?;
-            reg_rows::set_reg_binding_dkab_id(&mut *tx, rab_id, new_id, now).await?;
-            new_id
-        }
-    };
-    let _ = dkab_id;
-
-    Ok(AccountBindingResult { rab_id, jobs })
-}
 
 // ============================================================================
 // RegistrationHistoryEntry.track_changes snapshots

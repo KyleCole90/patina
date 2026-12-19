@@ -5,7 +5,6 @@ pub mod delivery;
 use canvas_db::{lti_ags as rows, lti_rows as db};
 use serde_json::{Map, Value, json};
 use super::crypto::hmac_sha1_hex;
-use canvas_core::id::IDS_PER_SHARD;
 use crate::AppState;
 use crate::api::Fallback;
 pub const HELLO_WORLD: &str = "LtiHelloWorldNotice";
@@ -22,7 +21,7 @@ pub fn unsigned_notice() -> Fallback {
 pub async fn save_opaque_id(
     pool: &canvas_db::PgPool, key: &str, shard: i64, kind: &str, id: i64, now: chrono::NaiveDateTime,
 ) -> Result<String, canvas_db::Error> {
-    let opaque = hmac_sha1_hex(&format!("{}_{}", kind.to_ascii_lowercase(), shard * IDS_PER_SHARD + id), key);
+    let opaque = hmac_sha1_hex(&format!("{}_{}", kind.to_ascii_lowercase(), canvas_db::shards::global_id(shard, id)), key);
     match kind {
         "Course" => db::set_course_lti_context_id(pool, id, &opaque, now).await?,
         "Account" => db::set_account_lti_context_id(pool, id, &opaque, now).await?,

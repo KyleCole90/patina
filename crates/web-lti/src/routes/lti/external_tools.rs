@@ -387,9 +387,16 @@ pub(super) async fn index_action(
         && tools.iter().any(|t| t.lti_version != "1.1")
     {
         let paths = super::lti_apps::context_control_paths(&account_ids, course_ids.first().copied());
+        // `ContextToolFinder` reads each context's shard; the
+        // `only_for` branch reads `Shard.current`
+        let available = if include_parents {
+            db::context_control_available_deployment_ids(e.pool, &paths).await?
+        } else {
+            let current = e.call.ctx.domain_root_account.id;
+            db::context_control_available_deployment_ids_on(e.pool, &paths, current).await?
+        };
         let allowed_ids: std::collections::HashSet<i64> =
-            db::context_control_available_deployment_ids(e.pool, &paths)
-                .await?
+            available
                 .into_iter()
                 .collect();
         tools.retain(|t| t.lti_version == "1.1" || allowed_ids.contains(&t.id));
@@ -1358,7 +1365,7 @@ async fn mark_rce_favorite_action(e: &Env<'_>, acc: AccountRow, tool_id: i64) ->
     }
 
     let mut fav_ids = get_rce_favorite_tool_ids(e, &account_chain, &tools).await?;
-    let global_tid = e.shard * IDS_PER_SHARD + tool.id;
+    let global_tid = canvas_db::shards::global_id(e.shard, tool.id);
     if !fav_ids.contains(&global_tid) {
         fav_ids.push(global_tid);
     }
@@ -1369,7 +1376,7 @@ async fn mark_rce_favorite_action(e: &Env<'_>, acc: AccountRow, tool_id: i64) ->
         let valid_global_ids: Vec<i64> = pl_rows
             .into_iter()
             .filter(|(_, p)| p == "editor_button")
-            .map(|(tid, _)| e.shard * IDS_PER_SHARD + tid)
+            .map(|(tid, _)| canvas_db::shards::global_id(e.shard, tid))
             .collect();
         fav_ids.retain(|id| valid_global_ids.contains(id));
     }
@@ -1389,7 +1396,7 @@ async fn mark_rce_favorite_action(e: &Env<'_>, acc: AccountRow, tool_id: i64) ->
     let non_default_count = fav_tools
         .iter()
         .filter(|t| {
-            let gdk = t.developer_key_id.map(|dk| e.shard * IDS_PER_SHARD + dk);
+            let gdk = t.developer_key_id.map(|dk| canvas_db::shards::global_id(e.shard, dk));
             !gdk.is_some_and(|k| on_by_default_ids.contains(&k))
         })
         .count();
@@ -1446,7 +1453,7 @@ pub async fn add_top_nav_favorite(
             ));
         }
         let mut ids = account_chain_i64_list(&chain, "top_nav_favorite_tool_ids").unwrap_or_default();
-        let gid = e.shard * IDS_PER_SHARD + tool.id;
+        let gid = canvas_db::shards::global_id(e.shard, tool.id);
         if !ids.contains(&gid) {
             ids.push(gid);
         }
@@ -1459,7 +1466,7 @@ pub async fn add_top_nav_favorite(
             let valid_gids: Vec<i64> = tools
                 .iter()
                 .filter(|t| has_placement(t, pmap.get(&t.id).map(Vec::as_slice).unwrap_or(&[]), "top_navigation"))
-                .map(|t| e.shard * IDS_PER_SHARD + t.id)
+                .map(|t| canvas_db::shards::global_id(e.shard, t.id))
                 .collect();
             ids.retain(|id| valid_gids.contains(id));
             if ids.len() > 2 {
@@ -1500,7 +1507,7 @@ pub async fn remove_top_nav_favorite(
         let gid = crate::api::find::find_id(&tool_id)
             .ok()
             .flatten()
-            .map(|id| if id < IDS_PER_SHARD { e.shard * IDS_PER_SHARD + id } else { id });
+            .map(|id| if id < IDS_PER_SHARD { canvas_db::shards::global_id(e.shard, id) } else { id });
         if let Some(i) = gid.and_then(|gid| ids.iter().position(|&x| x == gid)) {
             ids.remove(i);
             save_account_favorites(&e, &acc, "top_nav_favorite_tool_ids", &ids).await?;
@@ -1519,7 +1526,7 @@ async fn unmark_rce_favorite_action(e: &Env<'_>, acc: AccountRow, tool_id: i64) 
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
     let tools = db::list_active_tools_for_contexts(e.pool, &[], &account_ids, &[]).await?;
     let mut fav_ids = get_rce_favorite_tool_ids(e, &account_chain, &tools).await?;
-    let global_tid = e.shard * IDS_PER_SHARD + tool_id;
+    let global_tid = canvas_db::shards::global_id(e.shard, tool_id);
     let before = fav_ids.len();
     fav_ids.retain(|&id| id != global_tid);
     if fav_ids.len() != before {
@@ -1542,7 +1549,7 @@ async fn get_rce_favorite_tool_ids(
     let mut ids = Vec::new();
     for t in tools {
         if t.is_rce_favorite && pl_rows.iter().any(|(tid, p)| *tid == t.id && p == "editor_button") {
-            ids.push(e.shard * IDS_PER_SHARD + t.id);
+            ids.push(canvas_db::shards::global_id(e.shard, t.id));
         }
     }
     Ok(ids)

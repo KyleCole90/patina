@@ -244,14 +244,23 @@ pub async fn middleware_root(app: &AppState, headers: &HeaderMap) -> Result<(Clo
     let test = if app.test_mode { TestHeaders::read(headers) } else { TestHeaders::default() };
     let clock = test.clock();
     let root = match test.domain_root_account {
-        Some(id) => accounts::find(app.db.default_pool(), id)
-            .await?
-            .ok_or(CtxError::Unsupported("test domain root account missing"))?,
+        Some(id) => test_domain_root(app, id).await?,
         None => crate::site_admin::default_at(app, clock.now_naive())
             .await
             .map_err(|f| CtxError::Unsupported(f.0))?,
     };
     Ok((clock, root))
+}
+
+/// `Account.find(id)` for the test harness's domain root account header. A
+/// global id finds a root account on another shard (Switchman), without
+/// activating that shard.
+async fn test_domain_root(app: &AppState, id: i64) -> Result<Account, CtxError> {
+    let shard = canvas_core::id::GlobalId(id).shard();
+    let remote = if shard > 0 { app.db.including(&[shard]).await? } else { None };
+    let pool = remote.as_ref().unwrap_or(&app.db).default_pool();
+    let found = accounts::find(pool, id).await?;
+    found.ok_or(CtxError::Unsupported("test domain root account missing"))
 }
 
 impl Ctx {
@@ -362,9 +371,7 @@ impl Ctx {
 
         let domain_root_account = match test.domain_root_account {
             // `Account.find(id)` in the harness's `default_domain_root_account`
-            Some(id) => accounts::find(pool, id)
-                .await?
-                .ok_or(CtxError::Unsupported("test domain root account missing"))?,
+            Some(id) => test_domain_root(app, id).await?,
             None => crate::site_admin::default_at(app, clock.now_naive())
                 .await
                 .map_err(|f| CtxError::Unsupported(f.0))?,

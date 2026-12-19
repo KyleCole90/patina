@@ -364,7 +364,7 @@ pub async fn context_login(
     // writes from here on
     let now_naive = ctx.clock.now_naive();
     if let (Some(primary_id), Some(tag_id)) = (migrate, spec.tag_id) {
-        let rl_1_1 = hmac_sha1_hex(&format!("content_tag_{}", canvas_db::shards::global_id(shard, tag_id)), &enc_key);
+        let rl_1_1 = hmac_sha1_hex(&format!("content_tag_{}", canvas_core::id::GlobalId(tag_id).local()), &enc_key);
         rows::set_lti_1_1_id(pool, primary_id, &rl_1_1, now_naive).await?;
         // the launch reads the link after the save
         if let Some(l) = link.as_mut().filter(|l| l.id == primary_id) {
@@ -482,7 +482,7 @@ pub async fn context_login(
     let verifier = random_hex(64);
     let mut redis = RedisClient::connect().ok_or_else(|| crate::routes::auth::redis_client::unreachable(ctx.app.test_mode))?;
     redis.setex(&format!("{}:{ID_TOKEN_PREFIX}{verifier}", c.kind), CACHE_TTL, &cached.to_string()).map_err(|err| err.raised(ctx.app.test_mode))?;
-    let hint = message_hint(&verifier, host, c.kind, shard * IDS_PER_SHARD + c.id, spec.parent_frame_context, now, &jwt_key);
+    let hint = message_hint(&verifier, host, c.kind, canvas_db::shards::global_id(shard, c.id), spec.parent_frame_context, now, &jwt_key);
     let login_hint = past_hint.unwrap_or_else(|| user_opaque.clone());
     let params = vec![
         ("iss".into(), iss),
@@ -533,9 +533,9 @@ pub async fn assignment_migration(
         return Ok(());
     }
     let now = ctx.clock.now_naive();
-    let code = hmac_sha1_hex(&format!("content_tag_{}", shard * IDS_PER_SHARD + tag_id), ctx.app.encryption_keys.current());
+    let code = hmac_sha1_hex(&format!("content_tag_{}", canvas_core::id::GlobalId(tag_id).local()), ctx.app.encryption_keys.current());
     if !active {
-        canvas_db::lti_gates_rows::couple_launch_item(pool, assignment_id, tool.id, shard * IDS_PER_SHARD + key, &code, now).await?;
+        canvas_db::lti_gates_rows::couple_launch_item(pool, assignment_id, tool.id, canvas_db::shards::global_id(shard, key), &code, now).await?;
     }
     if let Some((id, _)) = primary {
         rows::set_lti_1_1_id(pool, id, &code, now).await?;

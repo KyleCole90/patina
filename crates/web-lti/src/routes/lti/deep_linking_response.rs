@@ -466,7 +466,25 @@ async fn handle_response(req: Req, parts: axum::http::request::Parts, kind: DlCt
     let course_ids: Vec<i64> = course_id_opt.into_iter().collect();
     let group_ids: Vec<i64> = group_id_opt.into_iter().collect();
     let tools = db::list_active_tools_for_contexts(pool, &course_ids, &account_ids, &group_ids).await?;
-    let tool = tools.into_iter().find(|t| t.developer_key_id == Some(dk.id));
+    let mut tool = tools.into_iter().find(|t| t.developer_key_id == Some(dk.id));
+    // `ToolFinder.from_context` drops 1.3 tools the context controls on
+    // `Shard.current` don't make available
+    if tool.as_ref().is_some_and(|t| t.lti_version != "1.1") {
+        let flags = FlagEnv {
+            pool,
+            registry: &req.ctx.app.flags,
+            site_admin_id: Some(site_admin),
+            domain_root_account_id: Some(req.ctx.domain_root_account.id),
+            local: req.ctx.app.test_mode,
+        };
+        let root_target = Target::account(&flags, root_id).await?;
+        if flags.feature_enabled(&root_target, "lti_registrations_next").await? {
+            let paths = super::lti_apps::context_control_paths(&account_ids, course_id_opt);
+            let current = req.ctx.domain_root_account.id;
+            let available = db::context_control_available_deployment_ids_on(pool, &paths, current).await?;
+            tool = tool.filter(|t| available.contains(&t.id));
+        }
+    }
 
     let authorized = if create_resources {
         let uid = req.ctx.login.as_ref().map(|l| UserId(l.user.id));
@@ -532,7 +550,7 @@ async fn handle_response(req: Req, parts: axum::http::request::Parts, kind: DlCt
     };
 
     let save = if needs_module && authorized && tool.is_some() {
-        let client = shard * canvas_core::id::IDS_PER_SHARD + dk.id;
+        let client = canvas_db::shards::global_id(shard, dk.id);
         Some(resources::Plan::prepare(&req, ctx_id, root_id, client, allow_line_items, &mut render_items).await?)
     } else {
         None

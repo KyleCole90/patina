@@ -155,7 +155,7 @@ pub(super) async fn resource_selection_login(
     let user_opaque = match user_ctx_id {
         Some(id) => id,
         None => {
-            let id = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + me), &enc_key);
+            let id = hmac_sha1_hex(&format!("user_{}", canvas_db::shards::global_id(shard, me)), &enc_key);
             db::set_user_lti_context_id(pool, me, &id, now_naive).await?;
             id
         }
@@ -163,7 +163,7 @@ pub(super) async fn resource_selection_login(
     let now = req.ctx.clock.now().timestamp();
     let host = shell.default_host.clone();
     let base_url = req.base_url();
-    let dk_global = (shard * IDS_PER_SHARD + dk_id).to_string();
+    let dk_global = (canvas_db::shards::global_id(shard, dk_id)).to_string();
     let deployment_id = installation.deployment_id(&req.ctx, tool.id, shard, &ctx_opaque_id).await?;
     super::eula::validate_message(&iss, &target_link_uri)?;
 
@@ -274,7 +274,7 @@ pub(super) async fn resource_selection_login(
     let mut redis = RedisClient::connect().ok_or_else(|| crate::routes::auth::redis_client::unreachable(req.ctx.app.test_mode))?;
     redis.setex(&format!("{}:{ID_TOKEN_PREFIX}{verifier}", course.kind), CACHE_TTL, &cached.to_string()).map_err(|err| err.raised(req.ctx.app.test_mode))?;
     let hint = super::resource_link::message_hint(
-        &verifier, &host, course.kind, shard * IDS_PER_SHARD + course.id,
+        &verifier, &host, course.kind, canvas_db::shards::global_id(shard, course.id),
         req.params.value("parent_frame_context").map(|p| p.to_json()), now, &jwt_key,
     );
     let params = vec![

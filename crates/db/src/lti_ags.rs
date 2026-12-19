@@ -274,13 +274,18 @@ pub async fn soft_delete_line_item(pool: &PgPool, id: i64, now: NaiveDateTime) -
 /// `GradebookServices#user`: an active user with that `lti_id`, or the user
 /// with that numeric id (`take`, no order); `None` sends the caller to
 /// `user_past_lti_ids`.
-pub async fn find_user(pool: &PgPool, lti_id: Option<&str>, id: Option<i64>) -> Result<Option<i64>, sqlx::Error> {
+/// The `lti_id` match reads `Shard.current` (`current_shard`) only.
+pub async fn find_user(pool: &PgPool, lti_id: Option<&str>, id: Option<i64>, current_shard: i64) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT users.id FROM users
-         WHERE (users.workflow_state <> 'deleted' AND users.lti_id = $1 AND users.lti_id IS NOT NULL) OR users.id = $2 LIMIT 1",
+         WHERE (users.workflow_state <> 'deleted' AND users.lti_id = $1 AND users.lti_id IS NOT NULL
+                AND users.id / $3 = $4)
+            OR users.id = $2 LIMIT 1",
     )
     .bind(lti_id)
     .bind(id)
+    .bind(canvas_core::id::IDS_PER_SHARD)
+    .bind(current_shard)
     .fetch_optional(pool)
     .await
 }
@@ -1682,21 +1687,30 @@ pub async fn update_mapped_assignment(
     all_day_date: Option<crate::civil_date::CivilDate>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE assignments SET title = $2, points_possible = $3, unlock_at = $4, due_at = $5,
-           all_day = $6, all_day_date = $7, updated_at = $8 WHERE id = $1",
-    )
-    .bind(id)
-    .bind(&attrs.label)
-    .bind(points)
-    .bind(attrs.start_date_time)
-    .bind(attrs.end_date_time)
-    .bind(all_day)
-    .bind(all_day_date)
-    .bind(now)
-    .execute(pool)
-    .await?;
-    Ok(())
+    // Write on id's shard
+    let mut tx = crate::shards::begin_translated(pool, id).await?;
+    let out: Result<(), sqlx::Error> = async {
+        sqlx::query(
+            "UPDATE assignments SET title = $2, points_possible = $3, unlock_at = $4, due_at = $5,
+               all_day = $6, all_day_date = $7, updated_at = $8 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(&attrs.label)
+        .bind(points)
+        .bind(attrs.start_date_time)
+        .bind(attrs.end_date_time)
+        .bind(all_day)
+        .bind(all_day_date)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        Ok(())
+    }
+    .await;
+    if out.is_ok() {
+        tx.commit().await?;
+    }
+    out
 }
 
 /// Metadata needed after a platform notice has persisted its assets.

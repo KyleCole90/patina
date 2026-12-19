@@ -226,6 +226,14 @@ pub(crate) async fn line_item(call: &ServiceCall, raw_id: &str) -> Result<Option
     Ok(rows::active(&call.pool, id).await?)
 }
 
+/// `line_item.client_id != developer_key.global_id`: a remote item's key
+/// reads login-relative through the shard views, so compare global ids.
+pub(crate) async fn tool_owns(call: &ServiceCall, li: &LineItem, dk_global: i64) -> Result<bool, Fallback> {
+    let Some(c) = li.client_id else { return Ok(false) };
+    let login = canvas_db::default_shard_id(&call.pool).await?;
+    Ok(canvas_db::shards::global_id(login, c) == dk_global)
+}
+
 async fn show_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, host: &str) -> Result<Response, Fallback> {
     let adv = match advantage::authorize(call, raw_course_id, any_of(&[LINE_ITEM, LINE_ITEM_READ_ONLY])).await? {
         Ok(a) => a,
@@ -240,7 +248,7 @@ async fn show_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, host
     let Some(li) = line_item(call, raw_id).await? else {
         return Ok(not_found());
     };
-    if li.client_id != Some(adv.dk_global) {
+    if !tool_owns(call, &li, adv.dk_global).await? {
         return Ok(render_error(StatusCode::PRECONDITION_FAILED, "precondition_failed", "Tool does not have permission to view line_item"));
     }
     // `verify_line_item_in_context`

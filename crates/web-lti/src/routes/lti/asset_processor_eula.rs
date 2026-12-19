@@ -135,7 +135,7 @@ async fn create_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response
     };
     let user = rows::active_user_by_lti_id(&call.pool, &ids).await?;
     let shard = call.default_shard().await?;
-    let global_root = shard * canvas_core::id::IDS_PER_SHARD + t.root_account_id;
+    let global_root = canvas_db::shards::global_id(shard, t.root_account_id);
     let Some((user_id, _, lti_id)) = user.filter(|(_, roots, _)| roots.iter().any(|r| *r == t.root_account_id || *r == global_root)) else {
         return Ok(render_error(StatusCode::NOT_FOUND, "not_found", "not found"));
     };

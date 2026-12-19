@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::deployments::{int_id, param};
 use super::gates::{self, Family, Gate};
-use super::reg_services::{self, CreateInput, UpdateInput};
+use super::reg_services::{self, CreateInput, UpdateInput, resolve_workflow_state};
 use super::schema::{self, Schema};
 use super::{Env, Outcome};
 use crate::AppState;
@@ -58,17 +58,6 @@ fn configuration_errors(e: &Env<'_>, errors: Vec<String>) -> Response {
 /// `params[:x].present?` for a param.
 fn present(p: Option<&Param>) -> bool {
     p.is_some_and(|v| !v.blank() && *v != Param::Bool(false))
-}
-
-/// `Lti::AccountBindingService.resolve_workflow_state`: `(binding,
-/// registration)`.
-pub(super) fn resolve_workflow_state(s: &str) -> Option<(&'static str, &'static str)> {
-    match s {
-        "on" | "active" => Some(("on", "active")),
-        "off" | "inactive" => Some(("off", "inactive")),
-        "allow" => Some(("allow", "active")),
-        _ => None,
-    }
 }
 
 /// `params[:workflow_state]` as `to_sym` takes it: `Ok(None)` when nil.
@@ -714,7 +703,7 @@ async fn unbind_writes(
     let job = match &dkab {
         Some(b) if b.has_tool_configuration => {
             let shard = canvas_db::default_shard_id(e.pool).await?;
-            let owner = b.key_account_id.map(|id| if id >= IDS_PER_SHARD { id } else { shard * IDS_PER_SHARD + id });
+            let owner = b.key_account_id.map(|id| if id >= IDS_PER_SHARD { id } else { canvas_db::shards::global_id(shard, id) });
             Some(canvas_jobs::ruby::developer_key_manage_external_tools(
                 b.developer_key_id,
                 owner,

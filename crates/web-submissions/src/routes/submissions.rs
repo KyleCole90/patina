@@ -580,9 +580,9 @@ impl CourseOrSection {
     pub fn context_prefix(&self) -> String {
         // route helpers take `to_param`: a remote id prints `shard~local`
         if let Some(sid) = self.section_id {
-            format!("/api/v1/sections/{}", canvas_core::id::GlobalId(sid).to_param())
+            format!("/api/v1/sections/{}", crate::shard::to_param(sid))
         } else {
-            format!("/api/v1/courses/{}", canvas_core::id::GlobalId(self.course.id).to_param())
+            format!("/api/v1/courses/{}", crate::shard::to_param(self.course.id))
         }
     }
 }

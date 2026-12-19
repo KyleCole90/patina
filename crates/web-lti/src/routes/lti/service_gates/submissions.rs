@@ -3,7 +3,6 @@ pub use canvas_web_core::routes::lti::service_gates::submissions::*;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
-use canvas_core::id::IDS_PER_SHARD;
 use canvas_db::{files_store as files, lti_rows as db};
 use serde_json::{Value, json};
 
@@ -111,7 +110,7 @@ async fn submission(call: &ServiceCall, raw: &str, file: Option<&str>, history: 
         return Ok(call.error(ApiError::NotFound));
     };
     let existing = db::find_past_lti_id(pool, user.id, "Course", course.id).await?.or(user.lti_context_id);
-    let global = |id| shard * IDS_PER_SHARD + id;
+    let global = |id| canvas_db::shards::global_id(shard, id);
     let opaque = |kind: &str, id| crypto::hmac_sha1_hex(&format!("{kind}_{}", global(id)), call.app.encryption_keys.current());
     let uid = existing.clone().unwrap_or_else(|| opaque("user", user.id));
     let cid = course.lti_context_id.clone().unwrap_or_else(|| opaque("course", course.id));

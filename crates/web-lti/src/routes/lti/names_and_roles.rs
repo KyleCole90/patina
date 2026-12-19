@@ -11,7 +11,6 @@ use serde_json::{Map, Value, json};
 
 use super::advantage::{self, all_of};
 use super::crypto::hmac_sha1_hex;
-use canvas_core::id::IDS_PER_SHARD;
 use super::ags_line_items::{cache_headers, default_host, json_with};
 use super::ims_services::{ServiceCall, serve_lti_service};
 use crate::AppState;
@@ -99,7 +98,7 @@ async fn link_filter(
     };
     let course = course.ok_or_else(|| Fallback::nil_method("lti_context_id"))?;
     let opaque = course.lti_context_id.clone().unwrap_or_else(||
-        hmac_sha1_hex(&format!("course_{}", shard * IDS_PER_SHARD + course.id), call.app.encryption_keys.current()));
+        hmac_sha1_hex(&format!("course_{}", canvas_db::shards::global_id(shard, course.id)), call.app.encryption_keys.current()));
     let mut filter = LinkFilter { assignment: None, custom: Map::new() };
     if opaque == rlid {
         return Ok(Ok(Some(filter)));
@@ -206,7 +205,13 @@ async fn action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<R
     let types = role_filter.map(course_role_enrollment_types);
     let learners = course_role_enrollment_types("http://purl.imsglobal.org/vocab/lis/v2/membership#Learner");
     let assignment = filter.as_ref().and_then(|f| f.assignment).filter(|_| types.is_none_or(|t| t == learners));
-    let user_ids = rows::nrps_user_ids(pool, course.id, types, assignment, learners).await?;
+    let mut user_ids = rows::nrps_user_ids(pool, course.id, types, assignment, learners).await?;
+    // `order(:id)` / `order(:user_id)` run on the course's shard, over the
+    // ids as it stores them
+    let home = canvas_core::id::GlobalId(course.id).shard();
+    let login = if home != 0 { canvas_db::default_shard_id(pool).await? } else { 0 };
+    let stored = |u: i64| if home == 0 { u } else { canvas_db::shards::relative_to(u, login, home).unwrap_or(u) };
+    user_ids.sort_by_key(|&u| stored(u));
     let Some(mut page) = Page::from_params(&link_params, user_ids.len()) else {
         return Ok(call.json(
             StatusCode::NOT_FOUND,
@@ -215,7 +220,8 @@ async fn action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<R
     };
     page.per_page = per_page;
     let ids = page.slice(&user_ids).to_vec();
-    let enrollments = rows::nrps_enrollments(pool, course.id, &ids).await?;
+    let mut enrollments = rows::nrps_enrollments(pool, course.id, &ids).await?;
+    enrollments.sort_by_key(|(u, _)| stored(*u));
     let users = rows::nrps_users(pool, &ids).await?;
     let file_assoc = advantage::root_flag(call, course.root_account_id, "file_association_access").await?;
 
@@ -297,7 +303,7 @@ async fn action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<R
 
     // `request.url` with the root account's domain (the default host) as host
     let url = format!("{}://{}{}", call.scheme, host, call.full_url.split_once(&call.host_with_port).map_or("", |(_, rest)| rest));
-    let base = format!("{}/api/lti/courses/{}/names_and_roles", call.origin, course.id);
+    let base = format!("{}/api/lti/courses/{}/names_and_roles", call.origin, crate::shard::to_param(course.id));
     // `origin` is a `to_str` header (visible ASCII, ims_services.rs:183) and
     // `link_header` CGI-escapes every param, so the value is always valid
     let link = HeaderValue::from_str(&page.link_header(&base, &link_params)).expect("an ASCII Link header");
@@ -309,13 +315,13 @@ async fn action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<R
     let course_opaque = match &course.lti_context_id {
         Some(id) => id.clone(),
         None => {
-            let id = hmac_sha1_hex(&format!("course_{}", shard * IDS_PER_SHARD + course.id), key);
+            let id = hmac_sha1_hex(&format!("course_{}", canvas_db::shards::global_id(shard, course.id)), key);
             canvas_db::lti_rows::set_course_lti_context_id(pool, course.id, &id, now).await?;
             id
         }
     };
     for (i, uid) in unsaved {
-        let id = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + uid), key);
+        let id = hmac_sha1_hex(&format!("user_{}", canvas_db::shards::global_id(shard, uid)), key);
         canvas_db::lti_rows::set_user_lti_context_id(pool, uid, &id, now).await.map_err(Fallback::after_write)?;
         set_opaque(&mut members[i], &id);
     }
@@ -469,7 +475,7 @@ async fn group_action(call: &ServiceCall, raw_group_id: &str, host: &str) -> Res
     }
 
     let url = format!("{}://{}{}", call.scheme, host, call.full_url.split_once(&call.host_with_port).map_or("", |(_, rest)| rest));
-    let base = format!("{}/api/lti/groups/{}/names_and_roles", call.origin, group.id);
+    let base = format!("{}/api/lti/groups/{}/names_and_roles", call.origin, crate::shard::to_param(group.id));
     let link = HeaderValue::from_str(&page.link_header(&base, &link_params)).expect("an ASCII Link header");
 
     let enc_key = call.app.encryption_keys.current();
@@ -477,13 +483,13 @@ async fn group_action(call: &ServiceCall, raw_group_id: &str, host: &str) -> Res
     let group_opaque = match &group.lti_context_id {
         Some(id) => id.clone(),
         None => {
-            let id = hmac_sha1_hex(&format!("group_{}", shard * IDS_PER_SHARD + group.id), enc_key);
+            let id = hmac_sha1_hex(&format!("group_{}", canvas_db::shards::global_id(shard, group.id)), enc_key);
             rows::set_group_lti_context_id(pool, group.id, &id, now).await?;
             id
         }
     };
     for (i, uid) in unsaved {
-        let id = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + uid), enc_key);
+        let id = hmac_sha1_hex(&format!("user_{}", canvas_db::shards::global_id(shard, uid)), enc_key);
         canvas_db::lti_rows::set_user_lti_context_id(pool, uid, &id, now)
             .await
             .map_err(Fallback::after_write)?;

@@ -217,7 +217,7 @@ async fn member(call: &ServiceCall, adv: &Advantage, raw_course_id: &str, raw_id
     let Some(li) = super::ags_line_items::line_item(call, raw_id).await? else {
         return Ok(Err(not_found()));
     };
-    if li.client_id != Some(adv.dk_global) {
+    if !super::ags_line_items::tool_owns(call, &li, adv.dk_global).await? {
         return Ok(Err(render_error(StatusCode::PRECONDITION_FAILED, "precondition_failed", "Tool does not have permission to view line_item")));
     }
     if li.assignment_context_id != crate::api::paginate::ruby_to_i(raw_course_id) {
@@ -363,9 +363,8 @@ async fn linked_assignment(call: &ServiceCall, adv: &Advantage, uuid: &str) -> R
         && a.submission_types.as_deref() == Some("external_tool")
         && let Some(t) = tag.as_ref().filter(|t| t.content_type.as_deref() == Some("ContextExternalTool"))
     {
-        let shard = call.default_shard().await?;
         let opaque = super::crypto::hmac_sha1_hex(
-            &format!("content_tag_{}", shard * canvas_core::id::IDS_PER_SHARD + t.id),
+            &format!("content_tag_{}", canvas_core::id::GlobalId(t.id).local()),
             call.app.encryption_keys.current(),
         );
         canvas_db::lti_gates_rows::couple_launch_item(pool, a.id, adv.tool.id, adv.dk_global, &opaque, call.now_naive()).await?;
@@ -380,9 +379,8 @@ async fn linked_assignment(call: &ServiceCall, adv: &Advantage, uuid: &str) -> R
     }
     let (_, _, primary) = lti13_launch::migration_state(pool, a.id).await?;
     let migration = if primary.is_some_and(|(_, id)| id.is_none_or(|s| s.is_empty())) {
-        let shard = call.default_shard().await?;
         tag.map(|t| super::crypto::hmac_sha1_hex(
-            &format!("content_tag_{}", shard * canvas_core::id::IDS_PER_SHARD + t.id),
+            &format!("content_tag_{}", canvas_core::id::GlobalId(t.id).local()),
             call.app.encryption_keys.current(),
         ))
     } else {

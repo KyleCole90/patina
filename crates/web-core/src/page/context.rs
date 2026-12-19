@@ -609,7 +609,7 @@ impl CourseShell {
             },
         };
         let crumb = if can("read") {
-            Crumb::link(crumb_name, format!("/courses/{id}"))
+            Crumb::link(crumb_name, format!("/courses/{}", crate::shard::to_param(id)))
         } else {
             Crumb::text(crumb_name)
         };
@@ -1119,7 +1119,7 @@ impl GroupShell {
                     time_zone = course_time_zone(pool, shell, c.time_zone.as_deref(), c.root_account_id).await?;
                     let crumb = Crumb::link(
                         c.course_code.clone().unwrap_or_default(),
-                        format!("/courses/{}", c.id),
+                        format!("/courses/{}", crate::shard::to_param(c.id)),
                     );
                     let aid = c.account_id;
                     let cref = ContextRef::Course(c.id);

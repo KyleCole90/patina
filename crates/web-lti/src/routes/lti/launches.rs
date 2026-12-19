@@ -15,7 +15,6 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use canvas_core::id::IDS_PER_SHARD;
 use canvas_db::lti_rows::{self as db, ExternalToolRow};
 use serde_json::{Map, Value, json};
 
@@ -479,7 +478,7 @@ async fn generate_sessionless_launch_action(e: &Env<'_>, ctx: ContextKind) -> Ou
         "{}/{}/{}/external_tools/sessionless_launch?{qs}",
         e.call.origin,
         ctx.url_segment(),
-        canvas_core::id::GlobalId(ctx.id()).to_param()
+        crate::shard::to_param(ctx.id())
     );
 
     Ok(e.call.json(json!({
@@ -513,7 +512,7 @@ async fn card_student(
     }
     let shard = canvas_db::default_shard_id(pool).await?;
     let (lti_id, _) = db::user_lti_ids(pool, uid).await?;
-    Ok(Some(CardStudent { global_id: shard * IDS_PER_SHARD + uid, lti_id }))
+    Ok(Some(CardStudent { global_id: canvas_db::shards::global_id(shard, uid), lti_id }))
 }
 
 /// `LtiAdvantageAdapter#generate_lti_params` treats an unspecified message
@@ -615,12 +614,12 @@ async fn external_tool_show_html_action(
         .map(str::to_string);
     let base_url = req.base_url();
     let success_url = if placement == "course_settings_sub_navigation" {
-        format!("{base_url}/courses/{}/settings", course.id)
+        format!("{base_url}/courses/{}/settings", crate::shard::to_param(course.id))
     } else {
-        format!("{base_url}/courses/{}", course.id)
+        format!("{base_url}/courses/{}", crate::shard::to_param(course.id))
     };
     let cancel_url = if placement == "course_home_sub_navigation" {
-        format!("{base_url}/courses/{}", course.id)
+        format!("{base_url}/courses/{}", crate::shard::to_param(course.id))
     } else {
         success_url.clone()
     };
@@ -674,12 +673,12 @@ async fn external_tool_show_html_action(
         // the 1.1 adapter's `prepare_tool_launch` saved the opaque ids
         // before the check; the 1.3 adapter reads nothing yet
         if !is_13 && course.lti_context_id.is_none() {
-            let computed = hmac_sha1_hex(&format!("course_{}", shard * IDS_PER_SHARD + course.id), enc_key);
+            let computed = hmac_sha1_hex(&format!("course_{}", canvas_db::shards::global_id(shard, course.id)), enc_key);
             let _ = db::set_course_lti_context_id(pool, course.id, &computed, now).await;
         }
         if let Some(ref login) = req.ctx.login {
             if !is_13 {
-                let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + login.user.id), enc_key);
+                let computed = hmac_sha1_hex(&format!("user_{}", canvas_db::shards::global_id(shard, login.user.id)), enc_key);
                 let _ = user_opaque_identifier(pool, login.user.id, "Course", course.id, computed, now).await;
             }
             let _ = db::log_asset_user_access(
@@ -744,7 +743,7 @@ async fn external_tool_show_html_action(
         .get("launch_url")
         .filter(|u| tool_matches_host(&tool, u))
         .map(str::to_string);
-    let return_url = format!("{base_url}/courses/{}/external_content/success/external_tool_redirect", course.id);
+    let return_url = format!("{base_url}/courses/{}/external_content/success/external_tool_redirect", crate::shard::to_param(course.id));
     let launch = if is_13 && deep_link_request(&req, parts, tool.developer_key_id, Some(placement), &msg_type).await? {
         Some(deep_linking::resource_selection_login(
             &req, &shell, &eula::LaunchCtx::course(&course), &tool, &settings, placement, req.params.get("secure_params"),
@@ -790,7 +789,7 @@ async fn external_tool_show_html_action(
         .await;
     }
     let Some((resource_url, form_params)) = launch else {
-        return launch_url_error(&req, &shell, &format!("{base_url}/courses/{}", course.id));
+        return launch_url_error(&req, &shell, &format!("{base_url}/courses/{}", crate::shard::to_param(course.id)));
     };
 
     let label = label_for(&tool, &settings, Some(placement), "en");
@@ -959,7 +958,7 @@ async fn lti11_show_form(
         .ctx
         .app
         .encryption_keys.current();
-    let global_course_id = shard * IDS_PER_SHARD + course.id;
+    let global_course_id = canvas_db::shards::global_id(shard, course.id);
     let link_code = match course.lti_context_id.clone() {
         Some(id) => id,
         None => {
@@ -1166,12 +1165,12 @@ pub(super) async fn account_show_html_with_headers(
             // the 1.1 adapter's `prepare_tool_launch` saved the opaque ids
             // before the check; the 1.3 adapter reads nothing yet
             if !is_13 && account.lti_context_id.is_none() {
-                let computed = hmac_sha1_hex(&format!("account_{}", shard * IDS_PER_SHARD + account.id), enc_key);
+                let computed = hmac_sha1_hex(&format!("account_{}", canvas_db::shards::global_id(shard, account.id)), enc_key);
                 let _ = db::set_account_lti_context_id(pool, account.id, &computed, now).await;
             }
             if let Some(ref login) = req.ctx.login {
                 if !is_13 {
-                    let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + login.user.id), enc_key);
+                    let computed = hmac_sha1_hex(&format!("user_{}", canvas_db::shards::global_id(shard, login.user.id)), enc_key);
                     let _ = user_opaque_identifier(pool, login.user.id, "Account", account.id, computed, now).await;
                 }
                 let _ = db::log_asset_user_access_in(
@@ -1267,7 +1266,7 @@ pub(super) async fn account_show_html_with_headers(
         let link_code = match account.lti_context_id.clone() {
             Some(id) => id,
             None => {
-                let computed = hmac_sha1_hex(&format!("account_{}", shard * IDS_PER_SHARD + account.id), key);
+                let computed = hmac_sha1_hex(&format!("account_{}", canvas_db::shards::global_id(shard, account.id)), key);
                 if !matches!(content, Some(content_item::Message::UnsupportedExport)) {
                     db::set_account_lti_context_id(pool, account.id, &computed, req.ctx.clock.now_naive()).await?;
                 }
@@ -1276,7 +1275,7 @@ pub(super) async fn account_show_html_with_headers(
         };
         if effective_url.is_empty() {
             if let Some(login) = &req.ctx.login {
-                let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + login.user.id), key);
+                let computed = hmac_sha1_hex(&format!("user_{}", canvas_db::shards::global_id(shard, login.user.id)), key);
                 user_opaque_identifier(pool, login.user.id, "Account", account.id, computed, req.ctx.clock.now_naive()).await?;
             }
             return Err(missing_launch_url("Account", account.id));
@@ -1339,7 +1338,7 @@ pub(super) async fn account_show_html_with_headers(
         .await;
     }
     let Some((resource_url, form_params)) = launch else {
-        return launch_url_error(&req, &shell, &format!("{}/accounts/{}", req.base_url(), account.id));
+        return launch_url_error(&req, &shell, &format!("{}/accounts/{}", req.base_url(), crate::shard::to_param(account.id)));
     };
     let label = label_for(&tool, &settings, Some(placement), "en");
     let analytics_id = tool.tool_id.clone().unwrap_or_else(|| host_of_url(&resource_url).unwrap_or_else(|| "unknown".into()));
@@ -1495,7 +1494,7 @@ async fn user_external_tool_action(req: page::Req, raw_tool_id: String, parts: &
     let me = login.user.id;
     let key = req.ctx.app.encryption_keys.current();
     // `@tool.opaque_identifier_for(@current_user, context: @domain_root_account)`
-    let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + me), key);
+    let computed = hmac_sha1_hex(&format!("user_{}", canvas_db::shards::global_id(shard, me)), key);
     // 1.3: the launch saves the same id after its checks
     let link_code = if is_13 {
         String::new()
@@ -1548,7 +1547,7 @@ async fn user_external_tool_action(req: page::Req, raw_tool_id: String, parts: &
         let context_id = match root.lti_context_id.clone() {
             Some(id) => id,
             None => {
-                let computed = hmac_sha1_hex(&format!("account_{}", shard * IDS_PER_SHARD + root.id), key);
+                let computed = hmac_sha1_hex(&format!("account_{}", canvas_db::shards::global_id(shard, root.id)), key);
                 db::set_account_lti_context_id(pool, root.id, &computed, req.ctx.clock.now_naive()).await?;
                 computed
             }
@@ -1860,7 +1859,7 @@ async fn launch_assignment(
                 .await?
             {
                 if let Some(tag) = tag {
-                    link_override = Some(hmac_sha1_hex(&format!("content_tag_{}", shard * IDS_PER_SHARD + tag.id), key));
+                    link_override = Some(hmac_sha1_hex(&format!("content_tag_{}", canvas_core::id::GlobalId(tag.id).local()), key));
                 }
             }
             Some(a)
@@ -1909,7 +1908,7 @@ async fn retrieve_html_action(
     let (Some(url), Some(tool)) = (url, found) else {
         // `invalid_settings_error`, rescued as `InvalidSettingsError`
         let msg = crate::i18n::t(&shell.locale, "application.errors.invalid_external_tool", "Couldn't find valid settings for this link", &[]);
-        let to = format!("{}/courses/{}", req.base_url(), course.id);
+        let to = format!("{}/courses/{}", req.base_url(), crate::shard::to_param(course.id));
         return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &to, "error", &msg, true);
     };
     let is_13 = tool.lti_version == "1.3";
@@ -1922,7 +1921,7 @@ async fn retrieve_html_action(
                 Some(&tool.name), req.ctx.clock.now_naive()).await?;
         }
         let msg = "Couldn't find valid settings for this link: Resource link not found";
-        let to = format!("{}/courses/{}", req.base_url(), course.id);
+        let to = format!("{}/courses/{}", req.base_url(), crate::shard::to_param(course.id));
         return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &to, "error", msg, true);
     }
     let resource_link = link.checked(&req, &shell, &account_ids, &tool).await?;
@@ -1980,12 +1979,12 @@ async fn retrieve_html_action(
             // the 1.1 adapter's `prepare_tool_launch` saved the opaque ids
             // before the check; the 1.3 adapter reads nothing yet
             if !is_13 && course.lti_context_id.is_none() {
-                let computed = hmac_sha1_hex(&format!("course_{}", shard * IDS_PER_SHARD + course.id), enc_key);
+                let computed = hmac_sha1_hex(&format!("course_{}", canvas_db::shards::global_id(shard, course.id)), enc_key);
                 let _ = db::set_course_lti_context_id(pool, course.id, &computed, now).await;
             }
             if let Some(ref login) = req.ctx.login {
                 if !is_13 {
-                    let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + login.user.id), enc_key);
+                    let computed = hmac_sha1_hex(&format!("user_{}", canvas_db::shards::global_id(shard, login.user.id)), enc_key);
                     let _ = user_opaque_identifier(pool, login.user.id, "Course", course.id, computed, now).await;
                 }
                 let _ = db::log_asset_user_access(
@@ -2029,7 +2028,7 @@ async fn retrieve_html_action(
 
     let base_url = req.base_url();
     // `@return_url ||= url_for(@context)`
-    let return_url = format!("{base_url}/courses/{}", course.id);
+    let return_url = format!("{base_url}/courses/{}", crate::shard::to_param(course.id));
     let launch = if is_13 && deep_link_request(&req, parts, tool.developer_key_id, placement, &prop("message_type")).await? {
         Some(deep_linking::resource_selection_login(
             &req, &shell, &eula::LaunchCtx::course(&course), &tool, &settings, placement.unwrap_or_default(),
@@ -2054,7 +2053,7 @@ async fn retrieve_html_action(
         let link_code = match course.lti_context_id.clone() {
             Some(id) => id,
             None => {
-                let computed = hmac_sha1_hex(&format!("course_{}", shard * IDS_PER_SHARD + course.id), key);
+                let computed = hmac_sha1_hex(&format!("course_{}", canvas_db::shards::global_id(shard, course.id)), key);
                 if !matches!(content, Some(content_item::Message::UnsupportedExport)) {
                     db::set_course_lti_context_id(pool, course.id, &computed, req.ctx.clock.now_naive()).await?;
                 }
@@ -2338,7 +2337,7 @@ async fn resource_selection_action(
         .ctx
         .app
         .encryption_keys.current();
-    let global_course_id = shard * IDS_PER_SHARD + course.id;
+    let global_course_id = canvas_db::shards::global_id(shard, course.id);
     // Rails saves a missing context id only after validating the assignment
     // and the export selections. Compute it now and persist it below.
     let unsaved_link_code = course.lti_context_id.is_none();
@@ -2466,7 +2465,7 @@ async fn resource_selection_action(
         .await;
     }
     let Some(signed) = signed.filter(|_| content.as_ref().is_none_or(content_item::Message::supported)) else {
-        return launch_url_error(&req, &shell, &format!("{}/courses/{}", req.base_url(), course.id));
+        return launch_url_error(&req, &shell, &format!("{}/courses/{}", req.base_url(), crate::shard::to_param(course.id)));
     };
     let post_only = settings
         .get("post_only")
@@ -2729,7 +2728,7 @@ async fn mock_lti_login_action(
         return crate::rescue::server_error(&req, &shell, &facts, &act, &raised, Page::default()).await;
     };
     let shard = canvas_db::default_shard_id(pool).await?;
-    let client_id = shard * IDS_PER_SHARD + dk;
+    let client_id = canvas_db::shards::global_id(shard, dk);
     let host = req.test_host.clone().unwrap_or_else(|| "localhost".into());
     let field = |name: &str, value: Option<&str>| match value {
         Some(v) => format!(
@@ -2856,8 +2855,9 @@ fn opaque_id_for_tag(e: &Env<'_>, tag_id: i64) -> Result<String, Fallback> {
         .ctx
         .app
         .encryption_keys.current();
-    let global_id = e.shard * IDS_PER_SHARD + tag_id;
-    Ok(hmac_sha1_hex(&format!("content_tag_{global_id}"), key))
+    // `asset_string` under the tool's shard: the tag's own (local) id
+    let local = canvas_core::id::GlobalId(tag_id).local();
+    Ok(hmac_sha1_hex(&format!("content_tag_{local}"), key))
 }
 
 async fn maybe_session_token(e: &Env<'_>) -> Result<Option<String>, Fallback> {
@@ -2886,11 +2886,11 @@ async fn maybe_session_token(e: &Env<'_>) -> Result<Option<String>, Fallback> {
         .app
         .encryption_keys.current();
     let created_at = e.call.ctx.clock.now().timestamp();
-    let pseudo_gid = e.shard * IDS_PER_SHARD + pseudo.id;
+    let pseudo_gid = canvas_db::shards::global_id(e.shard, pseudo.id);
     let cur_gid = login
         .real
         .as_ref()
-        .map(|_| e.shard * IDS_PER_SHARD + login.user.id);
+        .map(|_| canvas_db::shards::global_id(e.shard, login.user.id));
     let cur_str = cur_gid.map(|id| id.to_string()).unwrap_or_default();
     let sig_str = format!("{created_at}::{pseudo_gid}::{cur_str}::true");
     let sig = hmac_sha1_hex(&sig_str, key);
@@ -2956,6 +2956,8 @@ async fn build_lti1_launch_params(
     if let Some(ref login) = e.call.ctx.login {
         let user = &login.user;
         let uname = user.name.as_deref().unwrap_or("");
+        // `prepare_tool_launch`: `opaque_identifier_for(user, context:)` saves
+        // a missing `lti_context_id`
         let computed = hmac_sha1_hex(&format!("user_{}", canvas_db::shards::global_id(e.shard, user.id)), key);
         let now = e.call.ctx.clock.now_naive();
         let user_opaque = user_opaque_identifier(e.pool, user.id, ctx.db_type(), ctx.id(), computed, now).await?;
@@ -3047,11 +3049,11 @@ async fn build_lti1_launch_params(
         }
         out.insert(
             "lis_outcome_service_url".into(),
-            format!("{}/api/lti/v1/tools/{}/grade_passback", e.call.origin, tool.id),
+            format!("{}/api/lti/v1/tools/{}/grade_passback", e.call.origin, crate::shard::to_param(tool.id)),
         );
         out.insert(
             "ext_ims_lis_basic_outcome_url".into(),
-            format!("{}/api/lti/v1/tools/{}/ext_grade_passback", e.call.origin, tool.id),
+            format!("{}/api/lti/v1/tools/{}/ext_grade_passback", e.call.origin, crate::shard::to_param(tool.id)),
         );
         out.insert(
             "ext_outcomes_tool_placement_url".into(),
@@ -3563,7 +3565,7 @@ fn tool_not_found(req: &page::Req, headers: &HeaderMap, course_id: i64) -> Resul
         marshal_hash(vec![("discard", SessionVal::Array(Vec::new())), ("flashes", marshal_hash(vec![("error", val)]))]),
     );
     // `find_tool`'s `redirect_to` in the action: the cache buster runs
-    let mut res = crate::routes::modules::redirect_302(&format!("{}/courses/{course_id}", req.base_url()), true)?;
+    let mut res = crate::routes::modules::redirect_302(&format!("{}/courses/{}", req.base_url(), crate::shard::to_param(course_id)), true)?;
     res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
     // the `_csrf_token` cookie every response carries
     let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];

@@ -113,12 +113,12 @@ pub(crate) async fn authenticate(
     crate::after_write::note_no_context();
     // `verify_developer_key`: the `dk` meta header for any key found
     if let (Some(k), Some(rc)) = (&key, &call.request_context) {
-        rc.add_meta("dk", shard * canvas_core::id::IDS_PER_SHARD + k.id);
+        rc.add_meta("dk", canvas_db::shards::global_id(shard, k.id));
     }
     let Some(key) = key.filter(|k| k.workflow_state == "active") else {
         return Ok(Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unknown or inactive Developer Key")));
     };
-    let dk_global = shard * canvas_core::id::IDS_PER_SHARD + key.id;
+    let dk_global = canvas_db::shards::global_id(shard, key.id);
     if !scopes_ok(&token.scopes) {
         return Ok(Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Insufficient permissions")));
     }

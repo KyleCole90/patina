@@ -279,8 +279,11 @@ pub(super) async fn render(
             body_classes: body_class.into_iter().collect(),
             env,
             crumbs: vec![
-                Crumb::link(crate::i18n::t(l, "crumbs.assignments", "Assignments", &[]), format!("/courses/{cid}/assignments")),
-                Crumb::link(p.title.to_string(), format!("{base}/courses/{cid}/assignments/{}", p.assignment_id)),
+                Crumb::link(crate::i18n::t(l, "crumbs.assignments", "Assignments", &[]), format!("/courses/{}/assignments", crate::shard::to_param(cid))),
+                Crumb::link(
+                    p.title.to_string(),
+                    format!("{base}/courses/{}/assignments/{}", crate::shard::to_param(cid), crate::shard::to_param(p.assignment_id)),
+                ),
                 Crumb { name: p.title.to_string(), url: None },
             ],
             active_tab: Some("assignments".into()),

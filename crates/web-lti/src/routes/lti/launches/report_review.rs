@@ -222,14 +222,14 @@ async fn processor_launch(req: Req, raw_ap: String, raw_report: Option<String>) 
     let user_opaque = match user_ctx_id {
         Some(id) => id,
         None => {
-            let id = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + me), &enc_key);
+            let id = hmac_sha1_hex(&format!("user_{}", canvas_db::shards::global_id(shard, me)), &enc_key);
             db::set_user_lti_context_id(pool, me, &id, now_naive).await?;
             id
         }
     };
     let now = req.ctx.clock.now().timestamp();
     let host = shell.default_host.clone();
-    let dk_global = (shard * IDS_PER_SHARD + dk_id).to_string();
+    let dk_global = (canvas_db::shards::global_id(shard, dk_id)).to_string();
     let deployment_id = installation.deployment_id(&req.ctx, tool.id, shard, &ctx_opaque_id).await?;
     super::eula::validate_message(&iss, &target_link_uri)?;
 
@@ -317,7 +317,7 @@ async fn processor_launch(req: Req, raw_ap: String, raw_report: Option<String>) 
             "verifier": verifier,
             "canvas_domain": host,
             "context_type": "Course",
-            "context_id": shard * IDS_PER_SHARD + course.id,
+            "context_id": canvas_db::shards::global_id(shard, course.id),
             "canvas_locale": "en",
             "include_storage_target": true,
             "exp": now + HINT_LIFESPAN,

@@ -2,7 +2,6 @@
 //! course-group collator and the OAuth-only tool access path.
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use canvas_core::id::IDS_PER_SHARD;
 use canvas_db::{groups_collab_store as groups, lti_ags as rows, lti_rows as db, serializer_rows as roster};
 use serde_json::json;
 use canvas_policy::enrollment_facts::GroupScope;
@@ -179,7 +178,7 @@ async fn present(e: &Env<'_>, ctx: &Subject) -> Outcome {
     let offset = (page - 1).saturating_mul(per_page);
     let mut pending = Vec::new();
     let mut opaque = |kind: &'static str, id: i64, value: Option<String>| value.unwrap_or_else(|| {
-        let gid = e.shard * IDS_PER_SHARD + id;
+        let gid = canvas_db::shards::global_id(e.shard, id);
         let token = crypto::hmac_sha1_hex(&format!("{kind}_{gid}"), e.call.ctx.app.encryption_keys.current());
         pending.push((kind, id, token.clone()));
         token

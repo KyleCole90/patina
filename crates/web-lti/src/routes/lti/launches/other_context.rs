@@ -50,7 +50,7 @@ pub(in crate::routes::lti) async fn launch(
             )
         }
     };
-    let back = format!("{}/{path}/{}", req.base_url(), c.id);
+    let back = format!("{}/{path}/{}", req.base_url(), crate::shard::to_param(c.id));
     let accounts: Vec<_> = db::account_chain(pool, c.account_id)
         .await?
         .into_iter()

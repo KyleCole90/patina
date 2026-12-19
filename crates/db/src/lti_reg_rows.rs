@@ -2181,3 +2181,15 @@ pub async fn history_entries_after(
         .fetch_all(pool)
         .await
 }
+
+/// `developer_key.tool_configuration.present?`: an IMS registration or a
+/// manual tool configuration.
+pub async fn has_tool_configuration(pool: &PgPool, dk_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM lti_tool_configurations c WHERE c.developer_key_id = $1)
+             OR EXISTS (SELECT 1 FROM lti_ims_registrations r WHERE r.developer_key_id = $1)",
+    )
+    .bind(dk_id)
+    .fetch_one(pool)
+    .await
+}

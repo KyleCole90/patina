@@ -567,7 +567,7 @@ async fn lti_apps_index_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
                     )
                     .await?;
                 let dep_id = deployment_id(t.id, &ctx_opaque);
-                let global_tool_id = e.shard * canvas_core::id::IDS_PER_SHARD + t.id;
+                let global_tool_id = canvas_db::shards::global_id(e.shard, t.id);
                 let mut obj = Map::new();
                 obj.insert("app_type".into(), json!("ContextExternalTool"));
                 obj.insert("app_id".into(), json!(t.id));

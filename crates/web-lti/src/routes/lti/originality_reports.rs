@@ -8,7 +8,7 @@
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use canvas_core::id::{GlobalId, IDS_PER_SHARD};
+use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::lti_rows::{
     self as db, AssignmentLookupRow, LtiLinkRow, OriginalityReportRow, SubmissionLookupRow,
@@ -317,7 +317,7 @@ async fn attachment_in_history(
     shard: i64,
 ) -> Result<bool, Fallback> {
     let local_s = attachment_id.to_string();
-    let global_s = (shard * IDS_PER_SHARD + attachment_id).to_string();
+    let global_s = (canvas_db::shards::global_id(shard, attachment_id)).to_string();
 
     if let Some(ref cur) = submission.attachment_ids {
         if cur.split(',').any(|s| s.trim() == local_s || s.trim() == global_s) {

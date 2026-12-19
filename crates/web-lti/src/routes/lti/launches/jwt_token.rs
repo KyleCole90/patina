@@ -41,7 +41,7 @@ pub(crate) async fn jwt_token(e: &Env<'_>, ctx: ContextKind) -> Outcome {
             let chain = db::account_chain(e.pool, course.account_id).await?;
             let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
             let tools = launch_candidates(e.pool, Some(course.id), &account_ids).await?;
-            (tools, course.root_account_id, format!("{}/courses/{}", call.origin, course.id))
+            (tools, course.root_account_id, format!("{}/courses/{}", call.origin, crate::shard::to_param(course.id)))
         }
         ContextKind::Account(account) => {
             let chain = db::account_chain(e.pool, account.id).await?;
@@ -93,7 +93,7 @@ pub(crate) async fn jwt_token(e: &Env<'_>, ctx: ContextKind) -> Outcome {
         ContextKind::Course(course) => match course.lti_context_id.clone() {
             Some(id) => id,
             None => {
-                let computed = hmac_sha1_hex(&format!("course_{}", e.shard * IDS_PER_SHARD + course.id), key);
+                let computed = hmac_sha1_hex(&format!("course_{}", canvas_db::shards::global_id(e.shard, course.id)), key);
                 db::set_course_lti_context_id(e.pool, course.id, &computed, call.ctx.clock.now_naive()).await?;
                 computed
             }
@@ -101,7 +101,7 @@ pub(crate) async fn jwt_token(e: &Env<'_>, ctx: ContextKind) -> Outcome {
         ContextKind::Account(account) => match account.lti_context_id.clone() {
             Some(id) => id,
             None => {
-                let computed = hmac_sha1_hex(&format!("account_{}", e.shard * IDS_PER_SHARD + account.id), key);
+                let computed = hmac_sha1_hex(&format!("account_{}", canvas_db::shards::global_id(e.shard, account.id)), key);
                 db::set_account_lti_context_id(e.pool, account.id, &computed, call.ctx.clock.now_naive()).await?;
                 computed
             }

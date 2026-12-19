@@ -350,6 +350,25 @@ pub async fn context_control_available_deployment_ids(
     pool: &PgPool,
     paths: &[String],
 ) -> Result<Vec<i64>, sqlx::Error> {
+    available_deployment_ids(pool, paths, None).await
+}
+
+/// `Lti::ContextControl.deployment_ids_for_context` outside a shard
+/// activation: Rails reads only the controls on `Shard.current`, the shard
+/// of the request's domain root account (`id`'s shard, 0 for the login one).
+pub async fn context_control_available_deployment_ids_on(
+    pool: &PgPool,
+    paths: &[String],
+    current_shard_of: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    available_deployment_ids(pool, paths, Some(canvas_core::id::GlobalId(current_shard_of).shard())).await
+}
+
+async fn available_deployment_ids(
+    pool: &PgPool,
+    paths: &[String],
+    shard: Option<i64>,
+) -> Result<Vec<i64>, sqlx::Error> {
     if paths.is_empty() {
         return Ok(vec![]);
     }
@@ -359,11 +378,14 @@ pub async fn context_control_available_deployment_ids(
              FROM lti_context_controls
              WHERE workflow_state NOT IN ('deleted', 'deleted_with_context')
                AND path = ANY($1)
+               AND ($2::bigint IS NULL OR id / $3 = $2)
              ORDER BY deployment_id, LENGTH(path) DESC
          ) sub
          WHERE available = TRUE",
     )
     .bind(paths)
+    .bind(shard)
+    .bind(canvas_core::id::IDS_PER_SHARD)
     .fetch_all(pool)
     .await
 }
@@ -1788,9 +1810,9 @@ pub async fn log_asset_access_with_context(
 ) -> Result<(), sqlx::Error> {
     let pool = pool.clone();
     let asset_code = asset_code.to_owned();
-    let asset_group_code = asset_group_code.to_owned();
+    let asset_group_code = crate::asset_access::local_asset_code(asset_group_code);
     let asset_category = asset_category.to_owned();
-    let display_name = display_name.map(str::to_owned);
+    let display_name = crate::asset_access::default_shard_display_name(course_id, display_name).map(str::to_owned);
     crate::asset_access::after_answer(async move {
         let pool = &pool;
         let asset_code = crate::asset_access::local_asset_code(&asset_code);
@@ -2095,13 +2117,17 @@ pub async fn user_lti_role_facts(
     .fetch_one(pool)
     .await?;
 
+    // `user.enrollments` spans `associated_shards`, only the default shard
+    // in OSS (as `user_associated_accounts`)
     let root_active_enrollment_types: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT type
          FROM enrollments
-         WHERE root_account_id = $1 AND user_id = $2 AND workflow_state = 'active'",
+         WHERE root_account_id = $1 AND user_id = $2 AND workflow_state = 'active'
+           AND id < $3",
     )
     .bind(root_account_id)
     .bind(user_id)
+    .bind(canvas_core::id::IDS_PER_SHARD)
     .fetch_all(pool)
     .await?;
 

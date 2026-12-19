@@ -1790,9 +1790,9 @@ pub async fn log_course_asset_access(
     let pool = pool.clone();
     let asset_code = asset_code.to_owned();
     let asset_category = asset_category.to_owned();
-    let asset_group_code = asset_group_code.to_owned();
+    let asset_group_code = crate::asset_access::local_asset_code(asset_group_code);
     let membership_type = membership_type.map(str::to_owned);
-    let display_name = display_name.map(str::to_owned);
+    let display_name = crate::asset_access::default_shard_display_name(course_id, display_name).map(str::to_owned);
     crate::asset_access::after_answer(async move {
         let pool = &pool;
         let asset_code = crate::asset_access::local_asset_code(&asset_code);
