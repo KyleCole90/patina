@@ -1,8 +1,5 @@
 //! Upload immutable assets, publishing the tag manifest only after success.
-use crate::{
-    Result,
-    seed::{config, quoted},
-};
+use crate::{Result, seed::quoted};
 use serde_json::Value;
 use std::{
     collections::HashSet,
@@ -26,9 +23,10 @@ enum Request<'a> {
 }
 
 impl Cdn {
-    pub fn new() -> Result<Self> {
+    pub async fn new() -> Result<Self> {
+        let environment = env::var("RAILS_ENV").unwrap_or_else(|_| "development".into());
         let mut cdn = Self {
-            cfg: config("canvas_cdn")?,
+            cfg: canvas_migrate::cdn::config(&environment).await.map_err(|e| e.to_string())?,
             manifest: env::var("MANIFEST_TAG")
                 .ok()
                 .map(|tag| format!("manifests/{tag}.json")),
@@ -41,6 +39,10 @@ impl Cdn {
             cdn.previous = serde_json::from_slice(&cdn.request(key, Request::Read)?)?;
         }
         Ok(cdn)
+    }
+    /// `new` for the tasks that run outside the database runtime.
+    pub fn blocking() -> Result<Self> {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(Self::new())
     }
     pub fn host(&self) -> &str {
         self.cfg["host"]
@@ -220,7 +222,7 @@ fn list(dir: &Path, files: &mut Vec<String>) -> Result<()> {
 }
 
 pub fn push() -> Result<()> {
-    let cdn = Cdn::new()?;
+    let cdn = Cdn::blocking()?;
     let dir = Path::new("public/dist");
     if !cdn.enabled() || !dir.is_dir() {
         return Ok(());

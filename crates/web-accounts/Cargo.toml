@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 canvas-web-core = { path = "../web-core" }
+canvas-migrate = { path = "../migrate" }
 async-graphql-parser = "7"
 async-graphql-value = "7"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json"] }

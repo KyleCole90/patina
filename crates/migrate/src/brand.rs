@@ -6,6 +6,10 @@ use canvas_core::yaml::{self, Value};
 use sqlx::PgConnection;
 use std::{collections::HashMap, fs, path::PathBuf};
 
+/// The NoMethodError `compute_asset_host` raises for a CDN host without a
+/// scheme: `ActionController::Base.helpers` has no request to take it from.
+pub const PROTOCOL_ERROR: &str = "undefined method 'protocol' for nil";
+
 /// `BrandableCSS.high_contrast_overrides`.
 pub const HIGH_CONTRAST: [(&str, &str); 2] = [("ic-brand-primary", "#0A5A9E"), ("ic-link-color", "#09508C")];
 
@@ -23,6 +27,8 @@ struct Variable {
 /// `all_brand_variable_values` renders.
 pub struct Theme {
     pub digest: String,
+    /// `BrandableCSS.variables_map`: each variable's definition by name.
+    pub variables_map: serde_json::Map<String, serde_json::Value>,
     variables: Vec<Variable>,
     /// `compute_asset_host` outside a request: a host without a scheme
     /// takes `request.protocol`, which raises once an image is fingerprinted.
@@ -42,15 +48,16 @@ impl Theme {
     /// (`Canvas::Cdn::Registry::Gulp`, which raises only in production).
     /// `cdn_host` is `canvas_cdn.yml`'s `host`, empty when unset.
     pub fn load(environment: &str, cdn_host: &str) -> Result<Self> {
-        let config = yaml::decode(&fs::read_to_string("config/brandable_css.yml")?)
+        let root = PathBuf::from(std::env::var_os("CANVAS_ROOT").unwrap_or_else(|| ".".into()));
+        let config = yaml::decode(&fs::read_to_string(root.join("config/brandable_css.yml"))?)
             .map_err(|e| format!("{e:?}"))?
             .as_json()
             .map_err(|e| format!("{e:?}"))?;
         let path = config["paths"]["brandable_variables_json"]
             .as_str()
             .ok_or("missing brandable_variables_json")?;
-        let groups: Vec<serde_json::Value> = serde_json::from_str(&fs::read_to_string(path)?)?;
-        let manifest = match fs::read_to_string("public/dist/rev-manifest.json") {
+        let groups: Vec<serde_json::Value> = serde_json::from_str(&fs::read_to_string(root.join(path))?)?;
+        let manifest = match fs::read_to_string(root.join("public/dist/rev-manifest.json")) {
             Ok(text) => serde_json::from_str(&text)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && environment != "production" => {
                 serde_json::Value::Null
@@ -66,8 +73,10 @@ impl Theme {
             || lower.split_once("://").is_some_and(|(s, _)| !s.is_empty() && s.bytes().all(|b| b == b'-' || b.is_ascii_lowercase()));
         let mut url_error = None;
         let mut variables = Vec::new();
+        let mut variables_map = serde_json::Map::new();
         for variable in groups.iter().flat_map(|g| g["variables"].as_array().into_iter().flatten()) {
             let name = variable["variable_name"].as_str().ok_or("missing variable name")?;
+            variables_map.insert(name.to_owned(), variable.clone());
             let image = variable["type"].as_str() == Some("image");
             let mut path = variable["default"].as_str().unwrap_or("").to_owned();
             let mut url = path.clone();
@@ -78,7 +87,7 @@ impl Theme {
                     path = format!("/dist/{revved}");
                     url = format!("{host}{path}");
                     if !host.is_empty() && !schemed {
-                        url_error = Some("undefined method 'protocol' for nil".to_owned());
+                        url_error = Some(PROTOCOL_ERROR.to_owned());
                     }
                 }
             }
@@ -89,7 +98,7 @@ impl Theme {
             .map(|v| Ok(format!("{}:{}", serde_json::to_string(&v.name)?, serde_json::to_string(&v.path)?)))
             .collect::<Result<Vec<_>>>()?;
         let digest = canvas_web_core::file_store::md5_hex(json_text(&format!("{{{}}}", json.join(","))).as_bytes());
-        Ok(Self { digest, variables, url_error })
+        Ok(Self { digest, variables_map, variables, url_error })
     }
 
     /// `brand_variable_value` over `variables_map_with_image_urls`; `css`
@@ -280,8 +289,8 @@ pub async fn regenerate(db: &mut PgConnection, environment: &str) -> Result<()> 
 }
 
 pub async fn save_files(db: &mut PgConnection, environment: &str, id: &str) -> Result<()> {
-    let cdn = crate::cdn::Bucket::load(environment)?;
-    let theme = Theme::load(environment, &crate::cdn::host(environment)?)?;
+    let cdn = crate::cdn::Bucket::load(environment).await?;
+    let theme = Theme::load(environment, &crate::cdn::host(environment).await?)?;
     let root = PathBuf::from(
         std::env::var_os("CANVAS_BRAND_DIR").unwrap_or_else(|| "public/dist/brandable_css".into()),
     );

@@ -48,36 +48,41 @@ fn defaults(theme: &Theme, cdn: &Cdn) -> Result<()> {
 }
 
 pub fn save_defaults() -> Result<()> {
-    let cdn = Cdn::new()?;
+    let cdn = Cdn::blocking()?;
     defaults(&load(&cdn)?, &cdn)
 }
 
 pub async fn generate(pool: &PgPool, all: bool) -> Result<()> {
-    let cdn = Cdn::new()?;
+    let cdn = Cdn::new().await?;
     let theme = load(&cdn)?;
     if all {
         defaults(&theme, &cdn)?;
     }
     let only = env::var("BRAND_CONFIG_MD5").ok();
-    let schemas: Vec<(i64, String, String)> = sqlx::query_as(
-        r#"SELECT id, COALESCE(name, 'public'),
-                  CASE WHEN "default" THEN 'public' ELSE quote_ident(name) END
-           FROM public.switchman_shards ORDER BY id"#,
+    let environment = env::var("RAILS_ENV").unwrap_or_else(|_| "development".into());
+    // `Shard.with_each_shard`: every shard on every database server, in
+    // Switchman's order, each read through its own server's connection.
+    let shards: Vec<(i64, String, String)> = sqlx::query_as(
+        r#"SELECT id, concat_ws(':', coalesce(database_server_id, $1), name),
+                  CASE WHEN "default" THEN 'public' ELSE quote_ident(coalesce(name, 'public')) END
+           FROM public.switchman_shards
+           ORDER BY database_server_id IS NOT NULL, database_server_id, id"#,
     )
+    .bind(&environment)
     .fetch_all(pool)
     .await?;
-    let environment = env::var("RAILS_ENV").unwrap_or_else(|_| "development".into());
     let mut configs = HashMap::new();
-    for (id, _, schema) in &schemas {
+    for (id, _, schema) in &shards {
+        let db = canvas_db::shards::shard_pool(pool, *id).await?.unwrap_or_else(|| pool.clone());
         if only.is_none() {
             sqlx::query(&format!("DELETE FROM {schema}.brand_configs b WHERE created_at < now()-interval '7 days'
                 AND NOT EXISTS (SELECT FROM {schema}.accounts WHERE brand_config_md5=b.md5)
-                AND NOT EXISTS (SELECT FROM {schema}.shared_brand_configs WHERE brand_config_md5=b.md5)")).execute(pool).await?;
+                AND NOT EXISTS (SELECT FROM {schema}.shared_brand_configs WHERE brand_config_md5=b.md5)")).execute(&db).await?;
         }
         let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(&format!(
             "SELECT md5,parent_md5,variables FROM {schema}.brand_configs ORDER BY md5"
         ))
-        .fetch_all(pool)
+        .fetch_all(&db)
         .await?;
         configs.insert(
             *id,
@@ -86,8 +91,8 @@ pub async fn generate(pool: &PgPool, all: bool) -> Result<()> {
                 .collect::<std::collections::BTreeMap<_, _>>(),
         );
     }
-    for (id, name, _) in schemas {
-        println!("{id}: {environment}:{name}");
+    for (id, description, _) in shards {
+        println!("{id}: {description}");
         if let Some(key) = &only
             && !configs[&id].contains_key(key)
         {

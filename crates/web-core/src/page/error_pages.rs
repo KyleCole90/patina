@@ -445,7 +445,14 @@ async fn render_raised_page(
         page.env.clear();
     }
     page.locale_override = Some("en");
-    page.title = Some(crate::i18n::t(l, title_key, "Page Error", &[]));
+    // `_head`'s `<title>` prefers an `@page_title` the action set before it
+    // raised; the template's `provide :page_title` still heads the page.
+    let error_title = crate::i18n::t(l, title_key, "Page Error", &[]);
+    if page.title.is_some() {
+        page.header_title = Some(error_title);
+    } else {
+        page.title = Some(error_title);
+    }
     page.body_classes.push("full-width");
     page.js_bundles.push("error_form");
     page.content = content;

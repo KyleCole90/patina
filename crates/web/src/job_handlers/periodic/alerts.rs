@@ -127,24 +127,17 @@ async fn evaluate(env: &Env<'_>, course: i64) -> Result<(), JobError> {
             }) {
                 continue;
             }
-            let key = format!(
-                "canvas:alerts:{}:{}:{}:{}",
-                env.current_shard_id().await?,
-                alert.id,
-                alert.updated_at.and_utc().timestamp_micros(),
-                student
-            );
+            // `[alert, user_id].cache_key` under RedisCacheStore's `rails80:` namespace.
+            let key = format!("rails80:alerts/{}-{}/{student}", alert.id, alert.updated_at.format("%Y%m%d%H%M%S%6f"));
             if rails_cache_redis(env).await
                 && let Ok(mut cache) = RedisClient::connect(env.local)
             {
-                if let Some(sent) = cache.get(&key).ok().flatten().and_then(|s| s.parse::<i64>().ok())
-                    && alert
-                        .repetition
-                        .is_none_or(|days| today.and_utc().timestamp() < sent + i64::from(days) * 86400)
+                if let Some(sent) = cache.get_bytes(&key).ok().flatten().and_then(|e| last_sent(&e))
+                    && alert.repetition.is_none_or(|days| today < sent + chrono::Duration::days(i64::from(days)))
                 {
                     continue;
                 }
-                let _ = cache.cmd(&["SET", &key, &today.and_utc().timestamp().to_string()]);
+                let _ = cache.cmd_bytes(&[b"SET", key.as_bytes(), &last_sent_entry(today)]);
             }
             let mut ids = vec![];
             for v in recipients.as_array().unwrap_or_default() {
@@ -357,4 +350,51 @@ async fn rails_cache_redis(env: &Env<'_>) -> bool {
     let config = consul.or_else(|| config_file("cache_store"));
     let store = config.as_ref().and_then(|c| c["cache_store"].as_str().map(str::to_owned));
     matches!(store.as_deref(), Some("redis_cache_store" | "ha_store" | "zonal_redis_cache_store"))
+}
+
+/// `Rails.cache.write(key, today)`: a `Marshal70WithFallback` entry (mark byte,
+/// then `Marshal.dump([value])`, as `Entry#pack` drops a nil expiry) of a UTC
+/// `ActiveSupport::TimeWithZone`, which dumps `[utc, "UTC", time]`.
+fn last_sent_entry(at: NaiveDateTime) -> Vec<u8> {
+    use chrono::{Datelike, Timelike};
+    let p = 1u32 << 31
+        | 1 << 30
+        | (at.year() as u32 - 1900) << 14
+        | at.month0() << 10
+        | at.day() << 5
+        | at.hour();
+    let s = at.minute() << 26 | at.second() << 20 | at.and_utc().timestamp_subsec_micros();
+    let packed = [p.to_le_bytes(), s.to_le_bytes()].concat();
+    [
+        TWZ_HEAD,
+        &packed,
+        b"\x06:\tzoneI\"\x08UTC\x06:\x06EFI\"\x08UTC\x06;\x08TIu;\x06\r",
+        &packed,
+        b"\x06;\x07@\x08",
+    ]
+    .concat()
+}
+
+const TWZ_HEAD: &[u8] = b"\x00\x04\x08[\x06U: ActiveSupport::TimeWithZone[\x08Iu:\tTime\r";
+
+/// The UTC time a `last_sent_entry` (Rails' or ours) holds. Anything else is
+/// a miss, as Rails reads an undecodable entry as nil.
+fn last_sent(entry: &[u8]) -> Option<NaiveDateTime> {
+    let packed = entry.strip_prefix(TWZ_HEAD)?.get(..8)?;
+    let p = u32::from_le_bytes(packed[..4].try_into().ok()?);
+    let s = u32::from_le_bytes(packed[4..].try_into().ok()?);
+    chrono::NaiveDate::from_ymd_opt(1900 + ((p >> 14) & 0xffff) as i32, ((p >> 10) & 0xf) + 1, (p >> 5) & 0x1f)?
+        .and_hms_micro_opt(p & 0x1f, (s >> 26) & 0x3f, (s >> 20) & 0x3f, s & 0xfffff)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn last_sent_matches_rails_bytes() {
+        // Rails 8.0 wrote this for Time.zone.now.beginning_of_day on 2026-12-19.
+        let rails = b"\x00\x04\x08[\x06U: ActiveSupport::TimeWithZone[\x08Iu:\tTime\r`\xae\x1f\xc0\x00\x00\x00\x00\x06:\tzoneI\"\x08UTC\x06:\x06EFI\"\x08UTC\x06;\x08TIu;\x06\r`\xae\x1f\xc0\x00\x00\x00\x00\x06;\x07@\x08";
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 19).unwrap().and_hms_opt(0, 0, 0).unwrap();
+        assert_eq!(super::last_sent_entry(day), rails.to_vec());
+        assert_eq!(super::last_sent(rails), Some(day));
+    }
 }

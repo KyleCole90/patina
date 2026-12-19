@@ -178,84 +178,35 @@ async fn preview_page(req: Req, raw: String) -> Result<Response, Fallback> {
     page::render(&req, &shell, page).await
 }
 
-fn fixture(raw: &'static str, cell: &'static std::sync::OnceLock<Value>) -> &'static Value {
-    cell.get_or_init(|| serde_json::from_str(raw).expect("brand fixture"))
+/// The process's [`Theme`](canvas_migrate::brand::Theme), with
+/// `Canvas::Cdn.config`'s host. Rails memoizes `variables_map` and
+/// `variables_map_with_image_urls` per process; so does this, once it loads.
+async fn theme() -> Result<&'static canvas_migrate::brand::Theme, Fallback> {
+    static THEME: std::sync::OnceLock<canvas_migrate::brand::Theme> = std::sync::OnceLock::new();
+    if let Some(theme) = THEME.get() {
+        return Ok(theme);
+    }
+    let environment = crate::api::outgoing_mail::rails_env();
+    let host = canvas_migrate::cdn::host(&environment).await;
+    match host.and_then(|host| canvas_migrate::brand::Theme::load(&environment, &host)) {
+        Ok(theme) => Ok(THEME.get_or_init(|| theme)),
+        Err(e) => Err(Fallback::raised("RuntimeError", e.to_string())),
+    }
 }
 
-/// `BrandableCSS.all_brand_variable_values(BrandConfig.new)`, dumped from Rails.
-fn base_variables() -> &'static Value {
-    static V: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    fixture(include_str!("brand_base_variables.json"), &V)
-}
-
-/// `BrandableCSS.all_brand_variable_values`. The default fixture already
-/// contains the resolved asset URLs. Follow references before computing
-/// shades so an inherited primary color also changes the primary button.
-fn brand_values(config: Option<&Value>) -> Value {
-    let mut values = base_variables().clone();
-    let Some(vars) = config.and_then(|c| c["variables"].as_object()) else {
-        return values;
-    };
-    let definitions = variables_map().as_object().expect("brand variable map");
-    for (key, definition) in definitions {
-        let source = definition["default"].as_str().and_then(|s| s.strip_prefix('$'));
-        if let Some(value) = vars.get(key).filter(|v| !v.as_str().is_some_and(|s| s.trim().is_empty())) {
-            values[key] = value.clone();
-        } else if let Some(source) = source {
-            values[key] = values[source].clone();
-        }
-    }
-    for key in base_variables().as_object().expect("brand base variables").keys() {
-        if definitions.contains_key(key) {
-            continue;
-        }
-        let Some((name, percent)) = key.rsplit_once('-') else { continue };
-        let Some((name, operation)) = name.rsplit_once('-') else { continue };
-        let amount = percent.parse::<f64>().expect("computed color percentage") / 100.0;
-        values[key] = json!(shade(&values[name], operation == "lightened", amount));
-    }
-    values
-}
-
-/// `CanvasColor::Color.parse`, `lighten` and `darken`. The adjustment
-/// truncates each channel's delta before applying it. Alpha is unchanged.
-fn shade(color: &Value, lighten: bool, amount: f64) -> String {
-    static COLORS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    let named = fixture(include_str!("brand_named_colors.json"), &COLORS);
-    let mut rgba = [255u8; 4];
-    if let Some(gray) = color.as_i64() {
-        rgba[..3].fill(gray.clamp(0, 255) as u8);
-    } else if let Some(s) = color.as_str() {
-        let s = named.get(s).and_then(Value::as_str).unwrap_or(s);
-        let hex = s.split(|c: char| !c.is_ascii_hexdigit()).find(|part| part.len() >= 3).unwrap_or("");
-        let len = hex.len().min(8);
-        let width = if len <= 4 { 1 } else { 2 };
-        if matches!(len, 3 | 4 | 6 | 8) {
-            for (i, channel) in rgba.iter_mut().take(len / width).enumerate() {
-                let n = u8::from_str_radix(&hex[i * width..(i + 1) * width], 16).expect("hex channel");
-                *channel = if width == 1 { n * 17 } else { n };
-            }
-        }
-    }
-    for channel in &mut rgba[..3] {
-        if lighten {
-            *channel += (f64::from(255 - *channel) * amount) as u8;
-        } else {
-            *channel -= (f64::from(*channel) * amount) as u8;
-        }
-    }
-    let [r, g, b, a] = rgba;
-    let mut result = format!("#{r:02X}{g:02X}{b:02X}");
-    if a != 255 {
-        result.push_str(&format!("{a:02X}"));
-    }
-    result
-}
-
-/// `BrandableCSS.variables_map`, dumped from Rails.
-fn variables_map() -> &'static Value {
-    static V: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    fixture(include_str!("brand_variable_defaults.json"), &V)
+/// `BrandableCSS.all_brand_variable_values(base_brand_config)` through the
+/// shared theme. A CDN host without a scheme raises, as in Rails.
+async fn brand_values(config: Option<&Value>) -> Result<Value, Fallback> {
+    let theme = theme().await?;
+    let chosen = config
+        .and_then(|c| c["variables"].as_object())
+        .map(|vars| vars.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
+        .unwrap_or_default();
+    let files = theme.render(&chosen).map_err(|e| match e.to_string() {
+        m if m == canvas_migrate::brand::PROTOCOL_ERROR => Fallback::raised("NoMethodError", m),
+        m => Fallback::raised("RuntimeError", m),
+    })?;
+    serde_json::from_str(&files.json).map_err(|e| Fallback::raised("JSON::ParserError", e.to_string()))
 }
 
 /// `BrandConfig#as_json(include_root: false)` from `row_to_json`.
@@ -314,30 +265,39 @@ async fn index_page(mut req: Req, raw: String) -> Result<Response, Fallback> {
         m.insert("brand_config".into(), match bc { Some(raw) => config_json(&raw)?, None => Value::Null });
         shared.push(Value::Object(m));
     }
-    let mut env = Map::new();
-    env.insert(
-        "brandConfigStuff".into(),
-        json!({
-            "baseBrandableVariables": brand_values(base.as_ref()),
-            "brandableVariableDefaults": variables_map(),
-            "accountID": account.id.to_string(),
-            "sharedBrandConfigs": shared,
-            "activeBrandConfig": active,
-        }),
-    );
     let l = shell.locale.as_str();
     let themes = crate::i18n::t_inferred(l, "Themes", &[]);
     let title = crate::i18n::join_title(l, &[&themes, account.name.as_deref().unwrap_or("")]);
-    let page = ctx.page(Page {
-        title: Some(title),
-        crumbs: vec![page::Crumb::text(themes)],
+    let layout = |env| Page {
+        title: Some(title.clone()),
+        crumbs: vec![page::Crumb::text(themes.clone())],
         css_bundles: vec!["brand_config_index"],
         js_bundles: vec!["brand_configs"],
         active_tab: Some("brand_configs".into()),
         instui_topnav: true,
         env,
         ..Page::default()
-    });
+    };
+    // `@page_title` and the bundles are set when `js_env`'s argument raises
+    let base_values = match brand_values(base.as_ref()).await {
+        Ok(values) => values,
+        Err(e) => {
+            crate::after_write::note_page(ctx.page(layout(Map::new())));
+            return Err(e);
+        }
+    };
+    let mut env = Map::new();
+    env.insert(
+        "brandConfigStuff".into(),
+        json!({
+            "baseBrandableVariables": base_values,
+            "brandableVariableDefaults": theme().await?.variables_map,
+            "accountID": account.id.to_string(),
+            "sharedBrandConfigs": shared,
+            "activeBrandConfig": active,
+        }),
+    );
+    let page = ctx.page(layout(env));
     page::render(&req, &shell, page).await
 }
 
@@ -376,7 +336,7 @@ async fn call_gate(
 
 /// `process_variables` filters out unknown and blank values before validating
 /// textarea content. The editor also sends image URLs as ordinary strings.
-fn process_variables(input: Option<&Param>) -> Result<Param, Fallback> {
+fn process_variables(input: Option<&Param>, variables_map: &Map<String, Value>) -> Result<Param, Fallback> {
     let mut vars = indexmap::IndexMap::new();
     let values = match input {
         None | Some(Param::Null | Param::Bool(false)) => return Ok(Param::Hash(vars)),
@@ -387,7 +347,7 @@ fn process_variables(input: Option<&Param>) -> Result<Param, Fallback> {
         if value.blank() || matches!(value, Param::Bool(false)) {
             continue;
         }
-        let Some(conf) = variables_map().get(key) else { continue };
+        let Some(conf) = variables_map.get(key) else { continue };
         let clean = if conf["type"] == "textarea" {
             let Param::Str(text) = value else {
                 return Err(Fallback::no_method_on("match?", value));
@@ -431,7 +391,7 @@ async fn create_action(call: Call, raw: String, lang: Option<String>) -> Outcome
     let parent = parent_config(&call.ctx, account.id).await?;
     let parent_md5 = parent.as_ref().and_then(|p| p["md5"].as_str());
     crate::after_write::note_error_at(ErrorAt::new("Account", account.id, Some("brand_configs")));
-    let variables = process_variables(call.params.value("brand_config").and_then(|b| b.get("variables")))?;
+    let variables = process_variables(call.params.value("brand_config").and_then(|b| b.get("variables")), &theme().await?.variables_map)?;
     // ActiveRecord casts the four override columns to strings before hashing.
     let overrides = OVERRIDES.map(|k| match call.params.value(k) {
         None | Some(Param::Null) => None,
