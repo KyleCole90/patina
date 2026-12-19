@@ -90,6 +90,7 @@ async fn send(
         ..Default::default()
     };
     store::finish_conversation_batch(pool, batch.id, "sending", &sent.join(","), env.now()).await?;
+    let mut cc_author = true;
     for chunk in recipients.chunks(25) {
         for &id in chunk {
             if !found.contains(&id) {
@@ -112,7 +113,7 @@ async fn send(
             )
             .await
             .map_err(job_error)?;
-            let message = conversations::add_message_to_conversation(
+            let message = conversations::add_message_cc(
                 &call,
                 pool,
                 &conversation,
@@ -126,10 +127,12 @@ async fn send(
                 &tags,
                 false,
                 None,
+                cc_author,
                 env.now(),
             )
             .await
             .map_err(job_error)?;
+            cc_author = false;
             sent.push(message.id.to_string());
         }
         if update_progress {

@@ -2076,7 +2076,7 @@ impl TopicBroadcast {
     }
 
     pub async fn send(
-        self,
+        mut self,
         pool: &canvas_db::PgPool,
         base: &str,
         topic_id: i64,
@@ -2084,6 +2084,12 @@ impl TopicBroadcast {
         message: Option<&str>,
         now: chrono::NaiveDateTime,
     ) -> Result<(), Fallback> {
+        // `DelayedNotification#process` reads the users and their policies when
+        // the broadcast runs, after the save's own writes (the stream item's
+        // `touch_all` moves the users the plan walks in heap order)
+        if let Some(item) = plan_context(pool, "New Discussion Topic", &self.users, self.root_account_id, self.course.as_slice()).await? {
+            self.item = item;
+        }
         let (n, p) = &self.item;
         let rendered = if p.deliveries.is_empty() {
             Vec::new()
@@ -3723,4 +3729,87 @@ pub async fn send_instructor_notice(
     )
     .await?;
     Ok(())
+}
+
+/// The author block of the conversation and discussion email templates
+/// (`avatar_enabled?` picks the table layout).
+#[allow(clippy::too_many_arguments)]
+pub fn author_card_html(
+    avatars_enabled: bool,
+    author_short_name: &str,
+    author_avatar_url: Option<&str>,
+    author_email: Option<&str>,
+    include_email: bool,
+    link_href: Option<&str>,
+    no_reply_suffix: bool,
+) -> String {
+    let name_html = if no_reply_suffix {
+        format!(
+            "<b>{} Please do not reply to this email, it will not be delivered.</b>",
+            html_escape(author_short_name)
+        )
+    } else {
+        format!("<b>{}</b>", html_escape(author_short_name))
+    };
+    let email_val = author_email.unwrap_or_default();
+    let email_href = match link_href {
+        Some(href) => html_escape(href),
+        None => format!("mailto:{}", html_escape(email_val)),
+    };
+    if avatars_enabled {
+        let src = author_avatar_url.unwrap_or("");
+        let email_row = if include_email {
+            format!(
+                "\n          <tr>\n            <td valign=\"top\" align=\"left\">\n              <a href=\"{email_href}\">\n                {}\n              </a>\n            </td>\n          </tr>",
+                html_escape(email_val)
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "  <table border=\"0\" style=\"border-collapse: collapse\">\n    <tr height=\"30px\">\n      <td></td>\n    </tr>\n    <tr >\n      <td align=\"left\" width=\"50\" style=\"width: 50px\"><img style=\"border-radius: 50px; height: 50px; width: 50px;\" height=\"50\" width=\"50\" src=\"{}\" alt=\"{}\"> </td>\n      <td width=\"10\"></td>\n      <td>\n        <table border=\"0\" style=\"font-size: 14px; color: #444444; background-color: #ffffff; font-family: 'Open Sans', 'Lucida Grande', 'Segoe UI', Arial, Verdana, 'Lucida Sans Unicode', Tahoma, 'Sans Serif';\" valign=\"top\" align=\"left\">\n          <tr>\n            <td valign=\"bottom\" align=\"left\">\n              {name_html}\n            </td>\n          </tr>{email_row}\n        </table>\n      </td>\n    </tr>\n  </table>",
+            html_escape(src),
+            html_escape(author_short_name),
+        )
+    } else if include_email {
+        format!(
+            "  <p height=\"30px\"></p>\n  <p>\n    {name_html}\n    <br/>\n    <a href=\"{email_href}\">\n      {}\n    </a>\n  </p>",
+            html_escape(email_val)
+        )
+    } else {
+        format!("  <p height=\"30px\"></p>\n  <p>\n    {name_html}\n  </p>")
+    }
+}
+
+/// `Attachment#readable_size`.
+pub fn readable_size(size: Option<i64>) -> String {
+    let bytes = size.unwrap_or(0).max(0) as f64;
+    if bytes < 1024.0 {
+        let n = bytes as i64;
+        return if n == 1 {
+            "1 Byte".into()
+        } else {
+            format!("{n} Bytes")
+        };
+    }
+    let units = ["KB", "MB", "GB", "TB"];
+    let mut val = bytes / 1024.0;
+    let mut idx = 0;
+    while val >= 1024.0 && idx + 1 < units.len() {
+        val /= 1024.0;
+        idx += 1;
+    }
+    let formatted = if val >= 100.0 {
+        format!("{val:.0}")
+    } else if val >= 10.0 {
+        format!("{val:.1}")
+    } else {
+        format!("{val:.2}")
+    };
+    let trimmed = if formatted.contains('.') {
+        formatted.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        formatted.as_str()
+    };
+    format!("{trimmed} {}", units[idx])
 }

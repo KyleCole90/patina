@@ -98,25 +98,7 @@ pub(super) fn outgoing_config_default_name() -> Option<String> {
 }
 
 pub(super) fn reply_to_enabled() -> bool {
-    let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
-    let env_name = outgoing_mail::rails_env();
-    let text = std::fs::read_to_string(std::path::Path::new(&root).join("config/outgoing_mail.yml"))
-        .unwrap_or_default();
-    let doc = yaml_rust2::YamlLoader::load_from_str(&text)
-        .ok()
-        .and_then(|d| d.into_iter().next());
-    let disabled = doc
-        .as_ref()
-        .and_then(|d| {
-            let s = &d[env_name.as_str()];
-            if s.is_badvalue() || s.is_null() {
-                None
-            } else {
-                Some(&s["reply_to_disabled"])
-            }
-        })
-        .is_some_and(|v| matches!(v, yaml_rust2::Yaml::Boolean(true)) || v.as_str() == Some("true"));
-    !disabled
+    outgoing_mail::config().reply_to_enabled
 }
 
 pub(super) async fn single(env: &Env<'_>, call: &Call) -> Result<(), JobError> {

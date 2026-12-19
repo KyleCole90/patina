@@ -666,6 +666,9 @@ async fn participant_with_conversation(
     let pool = req.call.ctx.app.db.default_pool();
     let mut parts = idb::conversation_participants(pool, conv.id).await.map_err(db_err)?;
     if fresh_single {
+        // The new conversation's participants as `add_message` loaded them,
+        // in insert order, before its updates moved the sender's row
+        parts.sort_by_key(|p| p.id);
         for p in &mut parts {
             p.workflow_state = "read".into();
         }

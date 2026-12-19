@@ -98,21 +98,6 @@ pub async fn stage_bounce(
     .await
 }
 
-pub async fn reply_recipients(pool: &PgPool, conversation: i64, message: i64, author: i64) -> Result<Vec<i64>, Error> {
-    sqlx::query_scalar(
-        "SELECT DISTINCT p.user_id FROM conversation_participants p
-         JOIN conversation_message_participants m ON m.user_id = p.user_id AND m.conversation_message_id = $2
-         JOIN stream_items s ON s.asset_type = 'Conversation' AND s.asset_id = p.conversation_id
-         JOIN stream_item_instances i ON i.stream_item_id = s.id AND i.user_id = p.user_id
-         WHERE p.conversation_id = $1 AND p.user_id <> $3 AND p.subscribed IS NOT FALSE ORDER BY p.user_id",
-    )
-    .bind(conversation)
-    .bind(message)
-    .bind(author)
-    .fetch_all(pool)
-    .await
-}
-
 pub async fn complete_bounce(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), Error> {
     let mut scope = crate::shards::WriteScope::for_parent(pool, id).await?;
     sqlx::query("UPDATE messages SET workflow_state = 'sent', sent_at = $2, updated_at = $2, dispatch_at = $2 WHERE id = $1 AND workflow_state = 'staged'")

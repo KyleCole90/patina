@@ -1753,7 +1753,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     }
     // `refresh_subtopics`: each group's child topic copies a few of the root's attributes
     if let Some(groups) = &sub_groups {
-        refresh_subtopics(pool, topic_id, group_category_id, groups, now)
+        refresh_subtopics(req, pool, topic_id, group_category_id, groups, now)
             .await
             .map_err(crate::api::Fallback::after_write)?;
     }
@@ -1910,7 +1910,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         }
         // the required-replies `update!` saves the topic, refreshing its children
         if let Some(groups) = &sub_groups {
-            refresh_subtopics(pool, topic_id, group_category_id, groups, now)
+            refresh_subtopics(req, pool, topic_id, group_category_id, groups, now)
                 .await
                 .map_err(crate::api::Fallback::after_write)?;
         }
@@ -2538,6 +2538,17 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
                 .await
                 .map_err(Fallback::after_write)?;
         }
+    }
+    // A deleted entry's save: `clear_stream_items_on_destroy` ->
+    // `StreamItem#regenerate!` on the topic's stream item
+    if entry.deleted() {
+        let short_name = match &ctx.course {
+            Some(c) if topic.context_type == "Course" => gw12::course_short_name(pool, c.id).await.map_err(db_err)?,
+            _ => ctx.group.as_ref().and_then(|g| g.name.clone()),
+        };
+        regenerate_topic_stream_item(pool, topic.id, short_name.as_deref().unwrap_or(""), crate::routes::graphql::StreamTimes::Loaded, now)
+            .await
+            .map_err(db_err)?;
     }
     if touch_topic {
         gw7::ensure_materialized_view(pool, topic.id, now)
@@ -4018,7 +4029,7 @@ pub(super) async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     }
     if let Some(groups) = &sub_groups {
         gw12::set_topic_group_category(pool, topic.id, final_group_category).await.map_err(db_err)?;
-        refresh_subtopics(pool, topic.id, final_group_category, groups, now).await.map_err(crate::api::Fallback::after_write)?;
+        refresh_subtopics(req, pool, topic.id, final_group_category, groups, now).await.map_err(crate::api::Fallback::after_write)?;
     }
     // `update_associated_content_tags`: module items follow the title
     if guards.has_content_tags && Some(&title) != topic.title.as_ref() {
@@ -4442,7 +4453,7 @@ pub(super) async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     }
     // the checkpoint services' topic saves refresh the children again
     if let (Some(groups), true) = (&sub_groups, update_checkpoints.is_some() || delete_checkpoints || graded_remove.as_ref().is_some_and(|p| p.checkpointed)) {
-        refresh_subtopics(pool, topic.id, final_group_category, groups, now).await.map_err(crate::api::Fallback::after_write)?;
+        refresh_subtopics(req, pool, topic.id, final_group_category, groups, now).await.map_err(crate::api::Fallback::after_write)?;
     }
     let assignment_json = match (&graded, &graded_remove) {
         _ if graded_create.is_some() => {
@@ -4602,6 +4613,7 @@ fn truncate_text(text: &str, max_length: usize) -> String {
 /// takes the root's copied attributes (created when missing), and the rest
 /// are deleted.
 async fn refresh_subtopics(
+    req: &GqlRequest,
     pool: &canvas_db::PgPool,
     topic_id: i64,
     group_category_id: Option<i64>,
@@ -4689,6 +4701,20 @@ async fn refresh_subtopics(
                 canvas_db::checkpoint_writes::set_reply_to_entry_required_count(pool, child.0, root.reply_to_entry_required_count, now)
                     .await
                     .map_err(db_err)?;
+            }
+            // The new child's own save broadcasts to its group (`new_discussion_topic`)
+            if child.1 && root.workflow_state == "active" && root.context_type == "Course"
+                && let course = root.context_id
+                && gw7::has_any_notification(pool, &["New Discussion Topic"]).await.map_err(db_err)?
+                && canvas_db::notify_store::course_available(pool, course).await.map_err(db_err)?
+                && let Some(b) = crate::notifications::plan_new_group_topic(
+                    pool, *gid, course, root.root_account_id, author, root.message.as_deref(),
+                ).await.map_err(Fallback::after_write)?
+            {
+                let base = crate::notifications::base_url(&req.call.ctx);
+                b.send(pool, &base, child.0, &child_title, root.message.as_deref(), now)
+                    .await
+                    .map_err(Fallback::after_write)?;
             }
             kept.push(child.0);
         }

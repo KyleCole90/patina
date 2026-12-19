@@ -2,6 +2,7 @@
 //! rust/crates/web-users/src/routes/inbox.rs.
 
 pub mod address_book;
+pub mod broadcast;
 pub mod conversations;
 pub mod serialize;
 pub mod stream_items;

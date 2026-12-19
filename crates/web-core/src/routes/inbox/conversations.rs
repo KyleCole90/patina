@@ -503,7 +503,8 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
 
         let mut cp_ids: Vec<i64> = Vec::with_capacity(recipients.len());
         let mut created_msg_ids: Vec<String> = Vec::with_capacity(recipients.len());
-        for rec in &recipients {
+        // `ConversationBatch#deliver` copies the author on the first message only
+        for (i, rec) in recipients.iter().enumerate() {
             let mut uids = vec![me];
             if rec.id != me {
                 uids.push(rec.id);
@@ -520,7 +521,7 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
                 now,
             )
             .await?;
-            let msg = add_message_to_conversation(
+            let msg = add_message_cc(
                 &call,
                 pool,
                 &conv,
@@ -534,6 +535,7 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
                 &tags,
                 false, // update_for_sender: false
                 None,  // only_users: None
+                i == 0,
                 now,
             )
             .await.map_err(Fallback::after_write)?;
@@ -651,7 +653,7 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
         now,
     )
     .await?;
-    let msg = add_message_to_conversation(
+    let msg = add_message_cc(
         &call,
         pool,
         &conv,
@@ -665,6 +667,7 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
         &tags,
         false, // update_for_sender: false
         None,
+        true,
         now,
     )
     .await.map_err(Fallback::after_write)?;
@@ -2182,6 +2185,33 @@ pub async fn add_message_to_conversation(
     only_users: Option<&[i64]>,
     now: NaiveDateTime,
 ) -> Result<ConversationMessageRow, Fallback> {
+    Box::pin(add_message_cc(
+        call, pool, conv, author_id, body, generated, automated, root_account_id, forwarded_message_ids, extras,
+        input_tags, update_for_sender, only_users, false, now,
+    ))
+    .await
+}
+
+/// `Conversation#add_message` with its `cc_author` option (the author gets
+/// a "Conversation Created" copy).
+#[allow(clippy::too_many_arguments)]
+pub async fn add_message_cc(
+    call: &Call,
+    pool: &PgPool,
+    conv: &ConversationRow,
+    author_id: i64,
+    body: &str,
+    generated: bool,
+    automated: bool,
+    root_account_id: i64,
+    forwarded_message_ids: Option<&str>,
+    extras: &MessageMediaExtras,
+    input_tags: &[String],
+    update_for_sender: bool,
+    only_users: Option<&[i64]>,
+    cc_author: bool,
+    now: NaiveDateTime,
+) -> Result<ConversationMessageRow, Fallback> {
     let snapshot = message_snapshot(call, author_id, root_account_id).await?;
     // `add_message_to_participants` and `update_participants` work on
     // `conversation_participants.shard(self)`: the login shard's rows only
@@ -2389,7 +2419,9 @@ pub async fn add_message_to_conversation(
         .await?;
         inbox_store::reset_unread_counts_for_users(pool, &all_uids).await?;
     }
-    // `after_participants_created_broadcast` -> `queue_create_stream_items`
+    // `after_participants_created_broadcast`: `broadcast_notifications`,
+    // then `queue_create_stream_items`
+    super::broadcast::broadcast(call, pool, conv.id, &msg, cc_author).await.map_err(Fallback::after_write)?;
     let participants = match cached_participants {
         Some(users) => users,
         None => inbox_store::preload_participants(pool, &[conv.id]).await?,

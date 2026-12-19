@@ -706,7 +706,11 @@ pub async fn upsert_discussion_topic_stream_item(
         .execute(&mut *scope.tx)
         .await?;
 
-        sqlx::query("UPDATE users SET updated_at = $1 WHERE id = ANY($2)")
+        // `User.where(id:).touch_all`: rows locked and updated in id order
+        sqlx::query(
+            "UPDATE users SET updated_at = $1 WHERE id IN \
+             (SELECT id FROM users WHERE id = ANY($2) ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)",
+        )
             .bind(now)
             .bind(&stored_uids)
             .execute(&mut *scope.tx)
@@ -900,7 +904,11 @@ pub async fn upsert_discussion_entry_stream_item(
         .execute(&mut *scope.tx)
         .await?;
 
-        sqlx::query("UPDATE users SET updated_at = $1 WHERE id = ANY($2)")
+        // `User.where(id:).touch_all`: rows locked and updated in id order
+        sqlx::query(
+            "UPDATE users SET updated_at = $1 WHERE id IN \
+             (SELECT id FROM users WHERE id = ANY($2) ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)",
+        )
             .bind(now)
             .bind(&stored_uids)
             .execute(&mut *scope.tx)

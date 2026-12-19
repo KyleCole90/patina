@@ -350,7 +350,7 @@ async fn reply_conversation(
     } else {
         text
     };
-    let message = Box::pin(conversations::add_message_to_conversation(
+    Box::pin(conversations::add_message_to_conversation(
         call,
         pool,
         &conv,
@@ -367,139 +367,7 @@ async fn reply_conversation(
         now,
     ))
     .await?;
-    notify_conversation(call, pool, &conv, message.id, user, root, body)
-        .await
-        .map_err(Fallback::after_write)?;
     Ok(None)
-}
-
-async fn notify_conversation(
-    call: &WebCall,
-    pool: &PgPool,
-    conv: &inbox_store::ConversationRow,
-    message: i64,
-    author: i64,
-    root: i64,
-    text: &str,
-) -> Result<(), Fallback> {
-    use canvas_db::notify_store::Rendered;
-    use canvas_web_core::notifications as n;
-    use std::collections::HashMap;
-    let users = db::reply_recipients(pool, conv.id, message, author).await?;
-    let tags = serialize::parse_context_tags(conv.tags.as_deref());
-    let courses: Vec<i64> = tags
-        .iter()
-        .filter_map(|t| t.strip_prefix("course_")?.parse().ok())
-        .collect();
-    let Some((notification, plan)) =
-        n::plan_context(pool, "Conversation Message", &users, root, &courses).await?
-    else {
-        return Ok(());
-    };
-    let mut ids = users;
-    ids.push(author);
-    let codes = serialize::user_conversation_context_codes(pool, &ids, false).await?;
-    let name = canvas_db::users_rows::user_basics(pool, author)
-        .await?
-        .and_then(|u| u.short_name.or(u.name))
-        .unwrap_or_else(|| "Unknown User".into());
-    let mut labels = HashMap::new();
-    for user in n::recipients(&plan) {
-        let shared = if let (Some(kind), Some(id)) = (&conv.context_type, conv.context_id) {
-            vec![format!("{}_{id}", kind.to_lowercase())]
-        } else {
-            codes
-                .get(&author)
-                .into_iter()
-                .flatten()
-                .filter(|tag| {
-                    (tags.is_empty() || tags.contains(tag))
-                        && codes.get(&user).is_some_and(|c| c.contains(tag))
-                })
-                .take(2)
-                .cloned()
-                .collect()
-        };
-        let mut names = Vec::new();
-        for tag in shared {
-            let Some((kind, id)) = tag.split_once('_') else {
-                continue;
-            };
-            let Ok(id) = id.parse::<i64>() else {
-                continue;
-            };
-            let rows = match kind {
-                "course" => inbox_store::course_names(pool, &[id]).await?,
-                "group" => inbox_store::group_names(pool, &[id]).await?,
-                _ => continue,
-            };
-            names.extend(rows.into_iter().map(|(_, name)| name));
-        }
-        let label = if names.is_empty() {
-            name.clone()
-        } else {
-            format!("{name} ({})", names.join(" and "))
-        };
-        labels.insert(user, label);
-    }
-    let base = n::base_url(&call.ctx);
-    let link = format!("{base}/conversations/{}", conv.id);
-    let body = match conv.subject.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(subject) => format!("Subject: {subject}\n\n{text}\n"),
-        None => text.to_owned(),
-    };
-    let html_heading = match conv.subject.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(subj) => format!("<h4> {} </h4>\n", canvas_web_core::redirect::html_escape(subj)),
-        None => String::new(),
-    };
-    let html_inner = format!(
-        "{html_heading}<p> {} </p>\n<p height=\"30px\"></p>\n<p>\n  <b>{}</b>\n  <br/>\n  <a href=\"mailto:\">\n  </a>\n</p>\n<p>You can reply to this message in Canvas by replying directly to this email. If you need to include an attachment, please log in to Canvas and reply through the Inbox.</p>",
-        canvas_web_core::redirect::html_escape(text),
-        canvas_web_core::redirect::html_escape(&name),
-    );
-    let html_footer = format!(
-        "<a href=\"{}\">\n    View this message in Conversations\n  </a>",
-        canvas_web_core::redirect::html_escape(&link)
-    );
-    let subject = |uid: i64| format!("{} just sent you a message in Canvas.", labels[&uid]);
-    let rendered = plan
-        .deliveries
-        .iter()
-        .map(|d| Rendered {
-            subject: subject(d.user_id),
-            body: n::with_footer(
-                &base,
-                &format!(
-                    "{body}\n\nYou can reply to this message in Canvas by replying directly to this email, or by clicking this link: {link}.  If you need to include an attachment, please log in to Canvas and reply through the Inbox."
-                ),
-            ),
-            html_body: n::layout(&base, &html_inner, Some(&html_footer)),
-            url: Some(link.clone()),
-            from_name: Some(name.clone()),
-            reply_to_name: Some(format!("{name} via Canvas Notifications")),
-        })
-        .collect::<Vec<_>>();
-    n::write_notice(
-        pool,
-        &notification,
-        &plan,
-        ("ConversationMessage", message),
-        Some(root),
-        &rendered,
-        call.ctx.clock.now_naive(),
-        |uid| {
-            (
-                subject(uid),
-                Some(link.clone()),
-                format!(
-                    "\n{} just sent you a message in Canvas:\n\n{}",
-                    labels[&uid],
-                    n::truncate_text(&body, 200)
-                ),
-            )
-        },
-    )
-    .await
 }
 
 async fn reply_discussion(

@@ -87,6 +87,7 @@ pub mod graphql_people;
 pub mod groups_collab_store;
 pub mod groups_slm;
 pub mod google_drive_rows;
+pub mod inbox_broadcast;
 pub mod inbox_store;
 pub mod k5_rows;
 pub mod pg_raw;

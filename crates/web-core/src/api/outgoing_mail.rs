@@ -24,6 +24,9 @@ pub struct Config {
     pub enable_starttls_auto: bool,
     pub openssl_verify_mode: Option<String>,
     pub tls: bool,
+    /// `IncomingMailProcessor::MailboxAccount.reply_to_enabled`:
+    /// `reply_to_disabled.blank?`.
+    pub reply_to_enabled: bool,
 }
 
 fn section_value<'a>(section: &'a yaml_rust2::Yaml, key: &str) -> Option<&'a yaml_rust2::Yaml> {
@@ -64,6 +67,11 @@ pub fn config() -> &'static Config {
             enable_starttls_auto: get("enable_starttls_auto").is_none_or(|v| !matches!(v, yaml_rust2::Yaml::Boolean(false) | yaml_rust2::Yaml::Null)),
             openssl_verify_mode: str_of("openssl_verify_mode"),
             tls: ["tls", "ssl"].iter().any(|k| get(k).is_some_and(|v| !matches!(v, yaml_rust2::Yaml::Boolean(false) | yaml_rust2::Yaml::Null))),
+            reply_to_enabled: get("reply_to_disabled").is_none_or(|v| match v {
+                yaml_rust2::Yaml::Null | yaml_rust2::Yaml::Boolean(false) => true,
+                yaml_rust2::Yaml::String(s) => s.trim().is_empty(),
+                _ => false,
+            }),
         }
     })
 }
