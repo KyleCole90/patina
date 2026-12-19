@@ -173,9 +173,10 @@ fn no_cache(res: &mut Response) {
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
 }
 
-/// `render_unauthorized_action` for a JSON request.
+/// `render_unauthorized_action` for a JSON request, from
+/// `authorized_action` inside the action.
 pub fn unauthorized(call: &Call) -> Response {
-    let mut res = render_json_unauthorized(call);
+    let mut res = crate::session_sync::Filters::Ran.mark(render_json_unauthorized(call));
     no_cache(&mut res);
     res
 }

@@ -1496,7 +1496,7 @@ async fn immersive_view_action(
             js_bundles: vec!["not_found_index"],
             css_bundles: vec!["not_found_index"],
             skip_translation_preload: true,
-            content: format!("<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{nf_h1}</h1>\n</div>\n</div>"),
+            content: crate::page::error_pages::not_found_content(&nf_h1, ""),
             ..Default::default()
         };
         p.env.insert("SENTRY_BOOT_MESSAGE".into(), json!("Invalid authenticity token on post"));

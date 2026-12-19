@@ -187,5 +187,10 @@ pub fn login_redirect(req: &Req, cookie: Option<&str>, warning: bool) -> Result<
     let mut res = crate::redirect::found(&location);
     res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
     res.extensions_mut().insert(page::FlashSwept);
+    // `require_user` is a before_action; `render_unauthorized_action`
+    // answers from `authorized_action`, inside the action
+    if warning {
+        res = crate::session_sync::Filters::Halted.mark(res);
+    }
     Ok(res)
 }

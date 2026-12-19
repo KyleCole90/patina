@@ -1746,16 +1746,16 @@ async fn profile_pics_action(call: Call, user_id_raw: String) -> Outcome {
         Err(res) => return Ok(res),
     };
     let pool = call.ctx.app.db.default_pool();
-    // ProfileController's `require_registered_user`
+    // ProfileController's `require_registered_user` and
+    // `reject_student_view_student` before_actions halt the chain
     if db::find_user(pool, me).await?.is_none_or(|u| u.workflow_state != "registered") {
-        return Ok(call.error(ApiError::Json(
+        return Ok(crate::session_sync::Filters::Halted.mark(call.error(ApiError::Json(
             StatusCode::UNAUTHORIZED,
             json!({ "status": "unauthorized", "message": "You need to confirm your email address before you can view this page" }),
-        )));
+        ))));
     }
-    // `reject_student_view_student`
     if crate::auth::is_fake_student(pool, me).await? {
-        return Ok(unauthorized(&call));
+        return Ok(crate::session_sync::Filters::Halted.mark(unauthorized(&call)));
     }
     let target_id = super::api_find_user(&call.ctx, &user_id_raw).await?;
     if db::find_user(pool, target_id).await?.is_none() {

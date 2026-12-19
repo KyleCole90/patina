@@ -176,11 +176,13 @@ async fn load_account_for_terms_api(
     if crate::api::locale::settled_locale(call, None).await?.is_none() {
         check_english(call, lang).await?;
     }
+    // `require_root_account` and `require_account_access` are
+    // before_actions: their refusals halt the chain
     if !is_root_account(&account) {
-        return Ok(Err(call.error(ApiError::Json(
+        return Ok(Err(crate::session_sync::Filters::Halted.mark(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
             json!({"message": "Terms only belong to root_accounts."}),
-        ))));
+        )))));
     }
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {
@@ -200,7 +202,7 @@ async fn load_account_for_terms_api(
         })
         .await?;
     if !can_read {
-        return Ok(Err(unauthorized_with_no_cache(call)));
+        return Ok(Err(crate::session_sync::Filters::Halted.mark(unauthorized_with_no_cache(call))));
     }
     Ok(Ok((account, read_sis, manage_sis)))
 }

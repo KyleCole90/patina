@@ -640,7 +640,7 @@ impl ResolvedContext {
 
 fn require_user(call: &Call) -> Result<Option<Response>, Fallback> {
     match &call.ctx.login {
-        None => Ok(Some(call.error(ApiError::Unauthenticated))),
+        None => Ok(Some(crate::session_sync::Filters::Halted.mark(call.error(ApiError::Unauthenticated)))),
         Some(l) if l.pseudonym.is_none() => Err(Fallback::LOGIN_REQUIRED),
         Some(_) => Ok(None),
     }

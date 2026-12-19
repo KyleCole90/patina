@@ -56,7 +56,7 @@ pub(crate) fn not_found(call: &Call) -> Response {
 pub(crate) fn require_user(call: &Call) -> Result<i64, Response> {
     match call.ctx.login.as_ref() {
         Some(l) => Ok(l.user.id),
-        None => Err(call.error(ApiError::Unauthenticated)),
+        None => Err(crate::session_sync::Filters::Halted.mark(call.error(ApiError::Unauthenticated))),
     }
 }
 

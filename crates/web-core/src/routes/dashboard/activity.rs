@@ -577,7 +577,7 @@ pub async fn render_activity_stream(
                 let Some(Value::Object(mut json)) = sub_json.get(&sid).cloned() else {
                     return Err(Fallback::nil_method("assignment"));
                 };
-                json.remove("id");
+                json.shift_remove("id");
                 for (k, v) in json {
                     h.insert(k, v);
                 }

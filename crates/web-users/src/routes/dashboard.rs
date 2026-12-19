@@ -165,7 +165,7 @@ pub fn routes() -> Router<AppState> {
 /// `Ok(Err(401))` when anonymous, or `Err(Fallback)` when pseudonym is absent.
 pub(crate) async fn require_user(call: &Call) -> Result<Result<i64, Response>, Fallback> {
     let Some(login) = &call.ctx.login else {
-        return Ok(Err(call.error(ApiError::Unauthenticated)));
+        return Ok(Err(crate::session_sync::Filters::Halted.mark(call.error(ApiError::Unauthenticated))));
     };
     if login.pseudonym.is_none() {
         return Err(Fallback::LOGIN_REQUIRED);

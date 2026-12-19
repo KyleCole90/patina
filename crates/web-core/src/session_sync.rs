@@ -194,10 +194,28 @@ pub struct NoUserIdHeader;
 /// `before_action` that answered halts the chain, so no after_action
 /// (`discard_flash_if_xhr`) runs; an action that renders a 4xx still runs
 /// them.
+///
+/// The after_actions decide the session's flash, `set_response_headers`'
+/// CSP and context meta, and `log_page_view`. With no marker a 4xx or 5xx
+/// counts as halted for the session and page views; the CSP layer treats
+/// only `Halted` as halted.
 #[derive(Clone, Copy)]
 pub enum Filters {
     Halted,
     Ran,
+}
+
+impl Filters {
+    /// Marks who answered `res`: a `before_action` ([`Filters::Halted`]) or
+    /// the action ([`Filters::Ran`]).
+    pub fn mark(self, mut res: Response) -> Response {
+        res.extensions_mut().insert(self);
+        res
+    }
+
+    pub fn of(res: &Response) -> Option<Filters> {
+        res.extensions().get::<Filters>().copied()
+    }
 }
 
 /// The session a handler wrote, as Rails commits it: `session_id` first,
@@ -237,14 +255,23 @@ fn text(s: &str) -> Value {
     Value::Str(std::rc::Rc::new(RString { bytes: s.as_bytes().to_vec(), encoding: Encoding::Utf8 }))
 }
 
-/// `Shard.default.id * 10**13`, read once.
+static GLOBAL_BASE: Mutex<Option<i64>> = Mutex::new(None);
+
+/// `Shard.default.id * 10**13`, cached like Switchman's `Shard.default`
+/// until [`forget_global_base`].
 pub async fn global_base(pool: &canvas_db::PgPool) -> Result<i64, canvas_db::Error> {
-    static BASE: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    if let Some(b) = BASE.get() {
-        return Ok(*b);
+    if let Some(b) = *GLOBAL_BASE.lock().unwrap_or_else(|e| e.into_inner()) {
+        return Ok(b);
     }
     let b = canvas_db::default_shard_id(pool).await? * canvas_core::id::IDS_PER_SHARD;
-    Ok(*BASE.get_or_init(|| b))
+    *GLOBAL_BASE.lock().unwrap_or_else(|e| e.into_inner()) = Some(b);
+    Ok(b)
+}
+
+/// `X-Canvas-Test-Reset` drops the shard cache, the default shard included
+/// (docs/test-mode-contract.md).
+pub fn forget_global_base() {
+    *GLOBAL_BASE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) -> Response {

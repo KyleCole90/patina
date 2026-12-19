@@ -523,7 +523,11 @@ pub(crate) async fn find_group_category(
 /// none, and `check_group_authorization` then calls `grants_any_right?` on
 /// nil: Rails answers its 500 with an `ErrorReport` (the HTML 500 page
 /// outside `/api/`).
+/// `get_category_context`'s `@context = @group_category.context`.
 pub(crate) async fn category_context(call: &Call, cat: &GroupCategoryRow) -> Result<ContextObj, Fallback> {
+    if let (Some(slot), Some(ct), Some(cid)) = (&call.ctx.page_view, cat.context_type.as_deref(), cat.context_id) {
+        slot.set_context(ct, cid);
+    }
     let ctx = match (cat.context_type.as_deref(), cat.context_id) {
         (Some(ct), Some(cid)) => load_context_obj(call, ct, cid).await?,
         _ => None,

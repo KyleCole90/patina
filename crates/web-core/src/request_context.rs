@@ -65,7 +65,8 @@ impl RequestContext {
         self.with(|i| i.log_session_id.clone())
     }
 
-    /// Parameter parsing can raise before controller callbacks run.
+    /// Parameter parsing, or a prepended filter (`load_user`), can stop the
+    /// request before controller callbacks run.
     pub fn skip_action_meta(&self) {
         self.with(|i| i.request_meta = true);
     }
@@ -128,11 +129,13 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
             rc.add_meta("tid", v);
         }
     }
-    // `set_response_headers`' `HostUrl.context_hosts` for an API response
-    let api_host = req.uri().path().starts_with("/api/").then(|| {
-        req.headers().get("x-canvas-test-host").and_then(|v| v.to_str().ok()).filter(|_| app.test_mode)
-            .unwrap_or("localhost").to_string()
-    });
+    if app.test_mode && req.headers().contains_key("x-canvas-test-reset") {
+        crate::session_sync::forget_global_base();
+    }
+    // `set_response_headers`' `HostUrl.context_hosts`
+    let csp_host = req.headers().get("x-canvas-test-host").and_then(|v| v.to_str().ok()).filter(|_| app.test_mode)
+        .unwrap_or("localhost").to_string();
+    let api = req.uri().path().starts_with("/api/");
     req.extensions_mut().insert(rc.clone());
     let mut res = canvas_db::shards::with_base_write_pool(
         app.db.default_pool().clone(),
@@ -143,10 +146,13 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         rc.with(|i| (i.id.clone(), std::mem::take(&mut i.meta), i.session_id.clone(), i.request_meta));
     // the routing 404 commits no cookie
     let routing_error = res.extensions().get::<crate::proxy::RoutingError>().is_some();
-    let halted = matches!(res.extensions().get::<crate::session_sync::Filters>(), Some(crate::session_sync::Filters::Halted));
+    let halted = matches!(crate::session_sync::Filters::of(&res), Some(crate::session_sync::Filters::Halted));
+    // a page renders its own CSP (or none when `@embeddable`); a redirect
+    // the action issued gets the after_action's
+    let csp = !halted && (api || res.status().is_redirection());
     let hs = res.headers_mut();
     if controller || routing_error {
-        controller_headers(hs, api_host.as_deref().filter(|_| !halted));
+        controller_headers(hs, Some(csp_host.as_str()).filter(|_| csp));
     }
     if let Some(sid) = &sid {
         if let Ok(v) = HeaderValue::from_str(sid) {
@@ -172,8 +178,8 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
 /// What every controller response carries in Rails, unless the action set
 /// its own: `config.action_dispatch.default_headers` (config/application.rb
 /// drops `X-Frame-Options` and sets `Referrer-Policy`), and for an API
-/// response `set_response_headers`' `frame-ancestors` CSP, which
-/// `rescue_exception` also adds, so only a halted chain
+/// response or a redirect `set_response_headers`' `frame-ancestors` CSP,
+/// which `rescue_exception` also adds, so only a halted chain
 /// ([`crate::session_sync::Filters::Halted`]) lacks it. Static files and throttle rejections never
 /// reach a controller and get neither.
 fn controller_headers(hs: &mut axum::http::HeaderMap, csp_host: Option<&str>) {

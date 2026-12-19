@@ -52,22 +52,43 @@ pub fn jobs_list_segment(segment: &str) -> bool {
 /// dynamic ones across both tables (ties prefer the suite table), as Rails'
 /// routes list the specific route first.
 pub fn find(method: &str, path: &str) -> Option<(&'static str, &'static str)> {
+    route(method, path).map(|(r, _)| (r.controller, r.action))
+}
+
+/// [`find`] with the route's dynamic segments (`request.path_parameters`
+/// without `controller`/`action`): `("course_id", "1")`.
+pub fn find_with_params(method: &str, path: &str) -> Option<(&'static str, &'static str, Vec<(&'static str, String)>)> {
+    let (r, segs) = route(method, path)?;
+    let params = r
+        .segments
+        .iter()
+        .zip(&segs)
+        .filter_map(|(p, s)| {
+            let (prefix, name) = p.split_once(':')?;
+            Some((name, s[prefix.len()..].to_string()))
+        })
+        .collect();
+    Some((r.controller, r.action, params))
+}
+
+fn route(method: &str, path: &str) -> Option<(&'static Route, Vec<String>)> {
     let path = path.strip_suffix(".json").or_else(|| path.strip_suffix(".zip")).unwrap_or(path);
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     let [suite, full] = tables();
-    match (find_in(suite, method, &segs), find_in(full, method, &segs)) {
-        (Some((ls, rs)), Some((lf, rf))) => Some(if lf > ls { rf } else { rs }),
-        (Some((_, rs)), None) => Some(rs),
-        (None, Some((_, rf))) => Some(rf),
-        (None, None) => None,
-    }
+    let r = match (find_in(suite, method, &segs), find_in(full, method, &segs)) {
+        (Some((ls, rs)), Some((lf, rf))) => if lf > ls { rf } else { rs },
+        (Some((_, rs)), None) => rs,
+        (None, Some((_, rf))) => rf,
+        (None, None) => return None,
+    };
+    Some((r, segs.into_iter().map(str::to_string).collect()))
 }
 
 fn find_in(
     table: &'static [Route],
     method: &str,
     segs: &[&str],
-) -> Option<(usize, (&'static str, &'static str))> {
+) -> Option<(usize, &'static Route)> {
     table
         .iter()
         .filter(|r| r.method == method)
@@ -94,7 +115,7 @@ fn find_in(
                     return None;
                 }
             }
-            Some((literals, (r.controller, r.action)))
+            Some((literals, r))
         })
         .max_by_key(|(l, _)| *l)
 }

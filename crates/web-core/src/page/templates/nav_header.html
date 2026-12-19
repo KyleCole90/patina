@@ -1,3 +1,8 @@
+
+
+
+
+
 <header id="mobile-header" class="no-print">
   <button type="button" class="Button Button--icon-action-rev Button--large mobile-header-hamburger">
     <i class="icon-solid icon-hamburger"></i>
@@ -17,38 +22,23 @@
 {%- endif %}
 
   <div id="nutrition_facts_mobile_container"></div>
-{%- if immersive_reader %}
-  <div id="immersive_reader_mobile_mount_point"></div>
-{%- endif %}
-{%- if student_view_href %}
-  <a class="Button Button--icon-action-rev Button--large mobile-header-student-view" id="mobile-student-view" aria-label="{{ student_view_text }}" role="button" rel="nofollow" data-method="post" href="{{ student_view_href }}">
-    <i class="icon-student-view"></i>
-</a>
-{%- else %}
-    <div class="mobile-header-space"></div>
-{%- endif %}
-{%- if show_notebook %}
-    <div id="notebook_mobile_mount_point"></div>
-{%- endif %}
-{%- if show_study_assist %}
-    <div id="study_assist_mobile_mount_point"></div>
-{%- endif %}
-{%- if top_nav %}
-    <div id="mobile-top-nav-tools-mount-point"></div>
-{%- endif %}
-{%- if blueprint_button %}
-    <button class="mobile-header-blueprint-button Button Button--icon-action-rev Button--large" aria-label="{{ t("Open Blueprint Sidebar") }}">
+
+{% if immersive_reader %}    <div id="immersive_reader_mobile_mount_point"></div>
+{% endif %}
+{% if student_view_href %}    <a class="Button Button--icon-action-rev Button--large mobile-header-student-view" id="mobile-student-view" aria-label="{{ student_view_text }}" role="button" rel="nofollow" data-method="post" href="{{ student_view_href }}">
+      <i class="icon-student-view"></i>
+</a>{% else %}    <div class="mobile-header-space"></div>
+{% endif %}{% if show_notebook %}    <div id="notebook_mobile_mount_point"></div>
+{% endif %}{% if show_study_assist %}    <div id="study_assist_mobile_mount_point"></div>
+{% endif %}{% if top_nav %}    <div id="mobile-top-nav-tools-mount-point"></div>
+{% endif %}{% if blueprint_button %}    <button class="mobile-header-blueprint-button Button Button--icon-action-rev Button--large" aria-label="{{ t("Open Blueprint Sidebar") }}">
       <i class="icon-blueprint"></i>
     </button>
-{%- endif %}
-{%- if crumbs %}
-    <button type="button" class="Button Button--icon-action-rev Button--large mobile-header-arrow" aria-label="{{ t("Navigation Menu") }}">
+{% endif %}{% if crumbs %}    <button type="button" class="Button Button--icon-action-rev Button--large mobile-header-arrow" aria-label="{{ t("Navigation Menu") }}">
       <i class="icon-arrow-open-down" id="mobileHeaderArrowIcon"></i>
     </button>
-{%- else %}
-    <div class="mobile-header-space"></div>
-{%- endif %}
-</header>
+{% else %}    <div class="mobile-header-space"></div>
+{% endif %}</header>
 <nav id="mobileContextNavContainer"></nav>
 
 <header id="header" class="ic-app-header no-print {% if anonymous %}no-user{% endif %}" aria-label="{{ t("Global Header") }}">
@@ -168,9 +158,9 @@
         </a>
       </li>
 {%- endif %}
-{%- for t in global_nav_tools %}
-      <li id="context_external_tool_{{ t.id }}_menu_item" data-tool-id="{{ t.tool_id | safe }}" class="globalNavExternalTool menu-item ic-app-header__menu-list-item{% if t.active %} ic-app-header__menu-list-item--active{% endif %}">
-        <a class='ic-app-header__menu-list-link' href="{{ t.path | safe }}" target="{% if t.new_tab %}_blank{% endif %}">
+{% if not anonymous %}        
+{% for t in global_nav_tools %}    <li id="context_external_tool_{{ t.id }}_menu_item" data-tool-id="{{ t.tool_id | safe }}" class="globalNavExternalTool menu-item ic-app-header__menu-list-item{% if t.active %} ic-app-header__menu-list-item--active{% endif %}">
+      <a class='ic-app-header__menu-list-link' href="{{ t.path | safe }}" target="{% if t.new_tab %}_blank{% endif %}">
 {%- if t.svg_path is not none %}
           <svg version="1.1" class="ic-icon-svg ic-icon-svg--lti menu-item__icon" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 64 64">
             <path d="{{ t.svg_path | safe }}"/>
@@ -178,14 +168,13 @@
 {%- else %}
           <img src="{{ t.icon_url | safe }}" alt="{{ t.name | safe }}" class="lti_tool_icon_large"/>
 {%- endif %}
-          <div class="menu-item__text">
-            {{ t.label | safe }}
-          </div>
-        </a>
-      </li>
-{%- endfor %}
-
-      <li class="ic-app-header__menu-list-item">
+        <div class="menu-item__text">
+          {{ t.label | safe }}
+        </div>
+      </a>
+    </li>
+{% endfor %}
+{% endif %}      <li class="ic-app-header__menu-list-item">
         <a id="global_nav_help_link" role="button" class="ic-app-header__menu-list-link" data-track-category="help system" data-track-label="help button" href="#">
           <div class="menu-item-icon-container" role="presentation">
               {{ svg.help }}
@@ -228,3 +217,4 @@
   <div id="global_nav_tray_container"></div>
   <div id="global_nav_tour"></div>
 </header>
+

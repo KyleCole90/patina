@@ -159,7 +159,8 @@ async fn show_settings(call: Call, raw_course_id: String) -> Outcome {
         .context_grants_any(&ctx, me, &["manage_grades", "view_all_grades"])
         .await?
     {
-        return Ok(unauthorized(&call));
+        // the `authorize` before_action
+        return Ok(crate::session_sync::Filters::Halted.mark(unauthorized(&call)));
     }
     if !perm
         .course_feature_enabled(course.id, "outcome_gradebook")
@@ -211,7 +212,8 @@ async fn update_settings(call: Call, raw_course_id: String) -> Outcome {
         .context_grants_any(&ctx, me, &["manage_grades", "view_all_grades"])
         .await?
     {
-        return Ok(unauthorized(&call));
+        // the `authorize` before_action
+        return Ok(crate::session_sync::Filters::Halted.mark(unauthorized(&call)));
     }
     if !perm
         .course_feature_enabled(course.id, "outcome_gradebook")

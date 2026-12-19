@@ -144,8 +144,14 @@ pub async fn load_context(call: &Call, which: Which, raw: &str) -> Result<Option
 }
 
 /// `render_json_unauthorized`: 403 with a user, else 401 (with
-/// `WWW-Authenticate` on an API request).
+/// `WWW-Authenticate` on an API request). Its callers are before_actions
+/// (`require_user`, `check_read_rights`, `require_manage_grades_for_course`),
+/// so the chain halts.
 pub fn render_json_unauthorized(call: &Call) -> Response {
+    crate::session_sync::Filters::Halted.mark(json_unauthorized_body(call))
+}
+
+fn json_unauthorized_body(call: &Call) -> Response {
     if call.ctx.login.is_some() {
         return call.error(ApiError::Json(
             StatusCode::FORBIDDEN,

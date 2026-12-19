@@ -201,10 +201,7 @@ pub(super) async fn question_banks_action_not_found(
             title: Some(title),
             js_bundles: vec!["not_found_index"],
             css_bundles: vec!["not_found_index"],
-            content: format!(
-                "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{}</h1>\n</div>\n</div>",
-                crate::page::nav::esc(&heading)
-            ),
+            content: crate::page::error_pages::not_found_content(&crate::page::nav::esc(&heading), ""),
             skip_translation_preload: true,
             js_env_from_view: false,
             legacy_math: true,

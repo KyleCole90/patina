@@ -587,6 +587,15 @@ impl CourseOrSection {
     }
 }
 
+/// `get_course_from_section`'s `api_find(CourseSection, ...)` raised
+/// before `get_context` set `@context`.
+fn section_not_found(call: &Call) -> axum::response::Response {
+    if let Some(slot) = &call.ctx.page_view {
+        slot.no_context();
+    }
+    call.error(ApiError::NotFound)
+}
+
 pub(crate) async fn resolve_course_or_section(
     call: &Call,
     raw_course: Option<&str>,
@@ -603,13 +612,13 @@ pub(crate) async fn resolve_course_or_section(
             )
             .await?
             else {
-                return Ok(Err(call.error(ApiError::NotFound)));
+                return Ok(Err(section_not_found(call)));
             };
             sec
         } else {
             let sid = parse_local_id(sec_raw)?;
             let Some(sec) = sdb::section_by_id(pool, sid).await? else {
-                return Ok(Err(call.error(ApiError::NotFound)));
+                return Ok(Err(section_not_found(call)));
             };
             sec
         };

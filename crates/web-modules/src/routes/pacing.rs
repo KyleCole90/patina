@@ -378,6 +378,15 @@ impl PaceContext {
     }
 }
 
+/// `load_context`'s `Enrollment.find` / `CourseSection.find` raised before
+/// any `@context` was set.
+fn load_context_not_found(call: &Call) -> axum::response::Response {
+    if let Some(slot) = &call.ctx.page_view {
+        slot.no_context();
+    }
+    call.error(ApiError::NotFound)
+}
+
 /// `load_context` and `load_course`.
 pub(crate) async fn load_context(call: &Call, raw_course: &str) -> Result<Result<(CourseRow, PaceContext), Response>, Fallback> {
     let given = |k: &str| call.params.value(k).filter(|v| !matches!(v, Param::Null | Param::Bool(false)));
@@ -402,7 +411,7 @@ pub(crate) async fn load_context(call: &Call, raw_course: &str) -> Result<Result
                     None => false,
                 };
                 if !found {
-                    return Ok(Err(call.error(ApiError::NotFound)));
+                    return Ok(Err(load_context_not_found(call)));
                 }
             }
             return Err(Fallback::raised(
@@ -414,7 +423,7 @@ pub(crate) async fn load_context(call: &Call, raw_course: &str) -> Result<Result
             Some(id) => db::find_enrollment(pool, id).await?,
             None => None,
         };
-        let Some(e) = e else { return Ok(Err(call.error(ApiError::NotFound))) };
+        let Some(e) = e else { return Ok(Err(load_context_not_found(call))) };
         crate::after_write::note_context(&e.kind, e.id);
         (e.course_id, PaceContext::Enrollment { kind: e.kind, user_id: e.user_id })
     } else if let Some(v) = given("course_section_id") {
@@ -425,7 +434,7 @@ pub(crate) async fn load_context(call: &Call, raw_course: &str) -> Result<Result
                     None => false,
                 };
                 if !found {
-                    return Ok(Err(call.error(ApiError::NotFound)));
+                    return Ok(Err(load_context_not_found(call)));
                 }
             }
             return Err(Fallback::raised(
@@ -437,7 +446,7 @@ pub(crate) async fn load_context(call: &Call, raw_course: &str) -> Result<Result
             Some(id) => db::find_section(pool, id).await?,
             None => None,
         };
-        let Some(sec) = sec else { return Ok(Err(call.error(ApiError::NotFound))) };
+        let Some(sec) = sec else { return Ok(Err(load_context_not_found(call))) };
         crate::after_write::note_context("CourseSection", sec.id);
         (sec.course_id, PaceContext::Section(sec.id))
     } else {
@@ -885,25 +894,25 @@ async fn new_action(call: Call, raw_course: String) -> Outcome {
 
     let resolved = if let Some(raw_enr) = call.params.get("enrollment_id").filter(|s| !s.is_empty()) {
         let Some(eid) = local_id(raw_enr)? else {
-            return Ok(call.error(ApiError::NotFound));
+            return Ok(load_context_not_found(&call));
         };
         let Some(enr) = db::find_enrollment(pool, eid).await? else {
-            return Ok(call.error(ApiError::NotFound));
+            return Ok(load_context_not_found(&call));
         };
         let Some(course) = db::find_course(pool, enr.course_id).await? else {
-            return Ok(call.error(ApiError::NotFound));
+            return Ok(load_context_not_found(&call));
         };
         crate::api::locale::english(&call.ctx, crate::api::locale::Context::Course(course.locale.as_deref(), course.account_id)).await?;
         Ctx::Enrollment { course, user_id: enr.user_id, section_id: enr.course_section_id }
     } else if let Some(raw_sec) = call.params.get("course_section_id").filter(|s| !s.is_empty()) {
         let Some(sid) = local_id(raw_sec)? else {
-            return Ok(call.error(ApiError::NotFound));
+            return Ok(load_context_not_found(&call));
         };
         let Some(sec) = db::find_section(pool, sid).await? else {
-            return Ok(call.error(ApiError::NotFound));
+            return Ok(load_context_not_found(&call));
         };
         let Some(course) = db::find_course(pool, sec.course_id).await? else {
-            return Ok(call.error(ApiError::NotFound));
+            return Ok(load_context_not_found(&call));
         };
         crate::api::locale::english(&call.ctx, crate::api::locale::Context::Course(course.locale.as_deref(), course.account_id)).await?;
         Ctx::Section { course, section_id: sec.id }

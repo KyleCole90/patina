@@ -40,6 +40,8 @@ struct Inner {
     user: Option<User>,
     /// `@context`, when it is one of `PageView::CONTEXT_TYPES`.
     context: Option<(&'static str, i64)>,
+    /// A before_action raised before `get_context` set `@context`.
+    no_context: bool,
     /// `disable_page_views`.
     disabled: bool,
     /// `params[:page_view_token]` and `params[:interaction_seconds]`.
@@ -74,6 +76,7 @@ impl Slot {
             started: Instant::now(),
             user: None,
             context: None,
+            no_context: false,
             disabled: false,
             interaction: None,
             put_override: false,
@@ -102,7 +105,20 @@ impl Slot {
             "UserProfile" => "UserProfile",
             _ => return,
         };
-        self.with(|s| s.context = Some((t, id)));
+        self.with(|s| {
+            if !s.no_context {
+                s.context = Some((t, id));
+            }
+        });
+    }
+
+    /// A before_action raised (a 404) before `get_context` ran, so
+    /// `@context` stays nil whatever the path names.
+    pub fn no_context(&self) {
+        self.with(|s| {
+            s.context = None;
+            s.no_context = true;
+        });
     }
 
     /// `@context` from its asset string (`course_1`, `user_2`).
@@ -122,7 +138,7 @@ impl Slot {
     /// A context `get_context` would set, unless the handler named one.
     pub fn default_context(&self, context_type: &'static str, id: i64) {
         self.with(|s| {
-            if s.context.is_none() {
+            if s.context.is_none() && !s.no_context {
                 s.context = Some((context_type, id));
             }
         });
@@ -191,6 +207,7 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         started: s.started,
         user: s.user.take(),
         context: s.context,
+        no_context: s.no_context,
         disabled: s.disabled,
         interaction: s.interaction.take(),
         put_override: s.put_override,
@@ -198,33 +215,42 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     if let Some(rc) = &rc {
         rc.store_request_meta(method.as_str(), &path);
     }
-    // the `after_action`s: a filter that rendered or an exception (Rust's
-    // 4xx and 5xx answers) skips them
+    // the `after_action`s: a filter that rendered or an exception skip
+    // them; an unmarked 4xx or 5xx is one of those, and an action that
+    // rendered one (`authorized_action` refusing) is marked `Ran`
+    let filters = crate::session_sync::Filters::of(&res);
     let failed = res.status().is_client_error() || res.status().is_server_error();
+    let ran = match filters {
+        Some(crate::session_sync::Filters::Halted) => false,
+        Some(crate::session_sync::Filters::Ran) => true,
+        None => !failed,
+    };
     let pool = app.db.default_pool();
     // `@context`: the action's own, else the page's or `get_context`'s
-    let own = if failed { None } else { action_context(pool, route, &path, st.user.as_ref()).await };
+    let own = if ran { action_context(pool, route, &path, st.user.as_ref()).await } else { None };
     // `set_response_headers`: `store_context_meta(@context)` (a new profile
     // has no id yet). `rescue_exception` calls it too, and an action that
     // rendered a 4xx ran its after_actions, so only a halted chain skips it.
-    let halted = matches!(res.extensions().get::<crate::session_sync::Filters>(), Some(crate::session_sync::Filters::Halted));
+    let halted = matches!(filters, Some(crate::session_sync::Filters::Halted));
     if let Some(rc) = rc.as_ref().filter(|_| !halted) {
         let meta = match own {
             Some(Context::Profile(user_id)) => {
                 Some(("UserProfile", page_views::existing_user_profile_id(pool, user_id).await.ok().flatten()))
             }
             Some(Context::Row(t, id)) => Some((t, Some(id))),
-            None => st.context
-                .or_else(|| api_group_context(&path))
-                .or_else(|| api_account_context(&path))
-                .map(|(t, id)| (t, Some(id))),
+            None => match st.context {
+                Some(c) => Some(c),
+                None if st.no_context => None,
+                None => route_context(pool, method.as_str(), &path, st.user.as_ref(), res.status()).await,
+            }
+            .map(|(t, id)| (t, Some(id))),
         };
         if let Some((t, id)) = meta {
             rc.add_meta("t", t);
             rc.add_meta("i", id.map(|i| i.to_string()).unwrap_or_default());
         }
     }
-    if failed {
+    if !ran {
         return res;
     }
     let Some(u) = st.user else { return res };
@@ -297,7 +323,13 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         let context = match own {
             Some(Context::Profile(user_id)) => page_views::user_profile_id(pool, user_id).await.ok().map(|id| ("UserProfile", id)),
             Some(Context::Row(t, id)) => Some((t, id)),
-            None => st.context.or_else(|| api_group_context(&path)),
+            None => match st.context {
+                Some(c) => Some(c),
+                None if st.no_context => None,
+                None => route_context(pool, method.as_str(), &path, Some(&u), res.status())
+                    .await
+                    .filter(|(t, _)| matches!(*t, "Course" | "Account" | "Group" | "User")),
+            },
         };
         let pv = NewPageView {
             request_id: &st.request_id,
@@ -361,6 +393,7 @@ async fn action_context(
     path: &str,
     u: Option<&User>,
 ) -> Option<Context> {
+    let path = path.strip_suffix(".json").unwrap_or(path);
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     let me = u.map(|u| u.user_id);
     match (route?, segs.as_slice()) {
@@ -397,21 +430,71 @@ struct Updated {
     asset_user_access_id: Option<i64>,
 }
 
-/// `get_context`'s group for a group-scoped API route
-/// (`/api/v1/groups/:group_id/...`), when nothing else named `@context`.
-fn api_group_context(path: &str) -> Option<(&'static str, i64)> {
-    let rest = path.strip_prefix("/api/v1/groups/")?;
-    let (id, sub) = rest.split_once('/')?;
-    (!sub.is_empty()).then_some(())?;
-    id.parse().ok().map(|id| ("Group", id))
+/// Actions that run `get_context` or set `@context` themselves, from
+/// Rails' callback chains (`docs/get-context.tsv`, written by
+/// `scripts/get-context/generate.rb`).
+fn runs_get_context(controller: &str, action: &str) -> bool {
+    static SET: std::sync::OnceLock<std::collections::HashSet<(&'static str, &'static str)>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        include_str!("../../../docs/get-context.tsv")
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_once('\t'))
+            .collect()
+    })
+    .contains(&(controller, action))
 }
 
-/// `get_context`'s account for an `/api/v1/accounts/:account_id/...` route
-/// when nothing else named `@context`; it runs before the action's own
-/// authorization, so a 403 or 404 the action renders carries it too.
-fn api_account_context(path: &str) -> Option<(&'static str, i64)> {
-    let mut segs = path.strip_prefix("/api/v1/accounts/")?.split('/');
-    segs.next()?.parse().ok().map(|id| ("Account", id))
+/// `get_context`'s `@context` for an action that runs it, from the route's
+/// path parameters in its order: `course_id`, `account_id` (an accounts
+/// action's `id`), `group_id`, `user_id` (a users action's `id`),
+/// `course_section_id`, else the viewer on its user paths. A 404 is
+/// `api_find` failing, which leaves no `@context`, unless the row exists.
+async fn route_context(
+    pool: &canvas_db::PgPool,
+    method: &str,
+    path: &str,
+    u: Option<&User>,
+    status: axum::http::StatusCode,
+) -> Option<(&'static str, i64)> {
+    let (controller, action, params) = crate::route_actions::find_with_params(method, path)?;
+    if !runs_get_context(controller, action) {
+        return None;
+    }
+    let get = |k: &str| params.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+    let own_id = |c: &str| (controller == c).then(|| get("id")).flatten();
+    let me = u.map(|u| u.user_id);
+    let (t, id) = if let Some(c) = get("course_id") {
+        ("Course", c.parse().ok()?)
+    } else if let Some(a) = get("account_id").or_else(|| own_id("accounts")) {
+        let id = match a {
+            "self" => u.map(|u| u.account_id)?,
+            "site_admin" => canvas_db::accounts::special(pool, "site_admin").await.ok()??.id,
+            a => a.parse().ok()?,
+        };
+        ("Account", id)
+    } else if let Some(g) = get("group_id") {
+        ("Group", g.parse().ok()?)
+    } else if let Some(id) = get("user_id").or_else(|| own_id("users")) {
+        ("User", if id == "self" { me? } else { id.parse().ok()? })
+    } else if let Some(s) = get("course_section_id").or_else(|| own_id("sections")) {
+        ("CourseSection", s.parse().ok()?)
+    } else if path.starts_with("/profile")
+        || path == "/"
+        || path.starts_with("/dashboard/files")
+        || path.starts_with("/calendar")
+        || path.starts_with("/assignments")
+        || path.starts_with("/files")
+        || path == "/api/v1/calendar_events/visible_contexts"
+    {
+        ("User", me?)
+    } else {
+        return None;
+    };
+    if status == axum::http::StatusCode::NOT_FOUND && !page_views::context_exists(pool, t, id).await.unwrap_or(false) {
+        return None;
+    }
+    Some((t, id))
 }
 
 /// `add_interaction_seconds`'s `find_for_update`, `do_update` and save for a

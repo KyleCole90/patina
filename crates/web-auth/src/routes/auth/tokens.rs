@@ -199,17 +199,17 @@ async fn password_session(call: &Call, rq: &Rq) -> Result<Option<Response>, Fall
 /// `require_registered_user`, `get_context`.
 async fn load_token_ctx(call: &Call, raw_user_id: &str) -> Result<Result<(i64, i64, i64), Response>, Fallback> {
     let Some(login) = &call.ctx.login else {
-        return Ok(Err(call.error(ApiError::Unauthenticated)));
+        return Ok(Err(crate::session_sync::Filters::Halted.mark(call.error(ApiError::Unauthenticated))));
     };
     if login.user.workflow_state != "registered" {
         // `require_registered_user`'s JSON answer
-        return Ok(Err(call.enc.render(
+        return Ok(Err(crate::session_sync::Filters::Halted.mark(call.enc.render(
             axum::http::StatusCode::UNAUTHORIZED,
             serde_json::json!({
                 "status": "unauthorized",
                 "message": "You need to confirm your email address before you can view this page",
             }),
-        )));
+        ))));
     }
     let current_user_id = login.user.id;
     let logged_in_user_id = login.real.as_ref().map_or(current_user_id, |r| r.user.id);

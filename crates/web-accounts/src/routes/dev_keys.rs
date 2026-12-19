@@ -73,7 +73,7 @@ macro_rules! handler {
             let response = api::$serve(app, req, move |call| async move {
                 // ApplicationController's `require_user`
                 if call.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()).is_none() {
-                    return Ok(call.error(ApiError::Unauthenticated));
+                    return Ok(crate::session_sync::Filters::Halted.mark(call.error(ApiError::Unauthenticated)));
                 }
                 let e = Env::new(&call, during_action).await?;
                 $action(&e, params).await
@@ -120,6 +120,11 @@ impl<'a> Env<'a> {
 
     fn render(&self, e: ApiError) -> Outcome {
         Ok(self.call.error(e))
+    }
+
+    /// A before_action's refusal (`require_manage_developer_keys`).
+    fn halt(&self, e: ApiError) -> Outcome {
+        Ok(crate::session_sync::Filters::Halted.mark(self.call.error(e)))
     }
 
     /// `api_find(Account.active, raw)`.
@@ -347,7 +352,7 @@ async fn index_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     };
     let ac = e.account_context(&context).await?;
     if let Some(err) = e.require(ac.id, "manage_developer_keys").await? {
-        return e.render(err);
+        return e.halt(err);
     }
     if !is_root(&context) {
         return e.render(ApiError::NotFound);
@@ -410,7 +415,7 @@ async fn create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     };
     let ac = e.account_context(&context).await?;
     if let Some(err) = e.require(ac.id, "manage_developer_keys").await? {
-        return e.render(err);
+        return e.halt(err);
     }
     if e.read_only(&ac).await? {
         return e.render(read_only_error());
@@ -719,7 +724,7 @@ async fn lookup_utids_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
     };
     let ac = e.account_context(&context).await?;
     if let Some(err) = e.require(ac.id, "manage_developer_keys").await? {
-        return e.render(err);
+        return e.halt(err);
     }
     // `params.require(:redirect_uris)`; every error renders the same 400
     let result = match e.call.params.require("redirect_uris") {

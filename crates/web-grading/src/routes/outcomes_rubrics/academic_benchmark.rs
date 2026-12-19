@@ -15,6 +15,7 @@ use canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope;
 use serde_json::json;
 
 use super::common::{Outcome, Perm, parse_id, unauthorized};
+use crate::session_sync::Filters;
 use crate::AppState;
 use crate::api::{self, Call, Fallback, Param};
 
@@ -374,18 +375,19 @@ async fn list_of_available_guids(api: &Api) -> Result<serde_json::Value, Raised>
     Ok(serde_json::Value::Array(out))
 }
 
+/// The `can_manage_global_outcomes` and `has_api_config` before_actions.
 async fn check_global_and_config(call: &Call) -> Result<Result<Config, Response>, Fallback> {
     let Some(login) = &call.ctx.login else {
-        return Ok(Err(unauthorized(call)));
+        return Ok(Err(Filters::Halted.mark(unauthorized(call))));
     };
     let pool = call.ctx.app.db.default_pool();
     let site_admin = crate::site_admin::account(&call.ctx).await?;
     if !grants_global_outcomes(call, site_admin.id, login.user.id).await? {
-        return Ok(Err(unauthorized(call)));
+        return Ok(Err(Filters::Halted.mark(unauthorized(call))));
     }
     let cfg = Config::load(pool).await?;
     if let Some(err) = cfg.check() {
-        return Ok(Err(call.json(json!({ "error": format!("The AcademicBenchmark API is not configured {err}") }))));
+        return Ok(Err(Filters::Halted.mark(call.json(json!({ "error": format!("The AcademicBenchmark API is not configured {err}") })))));
     }
     Ok(Ok(cfg))
 }

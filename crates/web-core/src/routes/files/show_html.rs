@@ -305,7 +305,7 @@ pub async fn not_found(req: &Req, context: Option<(Owner, i64)>) -> Result<Respo
         css_bundles: vec!["not_found_index"],
         // FilesController's `before_action { |c| c.active_tab = "files" }`
         active_tab: Some("files".into()),
-        content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>".into(),
+        content: crate::page::error_pages::not_found_content("Page Not Found", ""),
         ..Default::default()
     };
     // `js_env(SENTRY_BOOT_MESSAGE: ...) if ActionController::InvalidAuthenticityToken` (always true)

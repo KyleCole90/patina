@@ -21,7 +21,7 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Outcome, Perms, load_course, not_found, parse_id, str_to_bool, strip_json_ext, unauthorized,
+    Outcome, Perms, load_course, not_found, parse_id, str_to_bool, strip_json_ext,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
@@ -29,6 +29,12 @@ use crate::routes::courses::view;
 use crate::routes::submissions::{SubPerm, sub_encryption_key, sub_jwt_key};
 
 const DEFAULT_GRADER_NAME: &str = "Graded on submission";
+
+
+/// Every refusal here is the `require_manage_grades` before_action's.
+fn unauthorized(call: &Call) -> axum::response::Response {
+    crate::session_sync::Filters::Halted.mark(super::unauthorized(call))
+}
 
 pub async fn days(
     State(app): State<AppState>,

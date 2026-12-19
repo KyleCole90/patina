@@ -50,9 +50,10 @@ impl<'a> Perm<'a> {
     }
 }
 
+/// `require_user`, a before_action: its refusal halts the chain.
 pub fn require_user(call: &Call) -> Result<Option<Response>, Fallback> {
     match &call.ctx.login {
-        None => Ok(Some(call.error(ApiError::Unauthenticated))),
+        None => Ok(Some(crate::session_sync::Filters::Halted.mark(call.error(ApiError::Unauthenticated)))),
         Some(l) if l.pseudonym.is_none() => Err(Fallback::LOGIN_REQUIRED),
         Some(_) => Ok(None),
     }
@@ -76,13 +77,13 @@ pub async fn require_site_admin_permission(call: &Call, permission: &'static str
     if !allowed {
         // `require_site_admin_with_permission` calls `render_json_unauthorized`
         // (no `set_no_cache_headers`, unlike `render_unauthorized_action`).
-        return Ok(Some(call.error(ApiError::Json(
+        return Ok(Some(crate::session_sync::Filters::Halted.mark(call.error(ApiError::Json(
             axum::http::StatusCode::FORBIDDEN,
             serde_json::json!({
                 "status": "unauthorized",
                 "errors": [{"message": "user not authorized to perform that action"}]
             }),
-        ))));
+        )))));
     }
     Ok(None)
 }

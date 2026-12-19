@@ -100,6 +100,30 @@ pub async fn groups(
     api::serve(app, req, move |call| groups_action(call, id, lang)).await
 }
 
+/// `get_appointment_group`'s `@context = @group.contexts_for_user(@current_user).first`
+/// (`context_codes_for_user`: the group's contexts the user can reserve in
+/// or manage), which x-canvas-meta and the page view log.
+async fn note_context(call: &Call, ag_id: i64, viewer_id: i64) -> Result<(), Fallback> {
+    let Some(slot) = &call.ctx.page_view else { return Ok(()) };
+    let pool = call.ctx.app.db.default_pool();
+    let contexts = cdb::appointment_group_contexts_for_groups(pool, &[ag_id]).await?;
+    if contexts.is_empty() {
+        return Ok(());
+    }
+    let manageable = user_manageable_appointment_context_codes(call, viewer_id).await?;
+    let own = user_appointment_context_codes(pool, viewer_id, true).await?;
+    let mine = |code: &str| {
+        own.primary.iter().chain(&manageable.full).chain(&manageable.limited).any(|c| c == code)
+    };
+    let course = contexts.iter().find_map(|c| {
+        (c.context_type.as_deref() == Some("Course") && c.context_code.as_deref().is_some_and(mine)).then_some(c.context_id?)
+    });
+    if let Some(id) = course {
+        slot.set_context("Course", id);
+    }
+    Ok(())
+}
+
 // ============================================================================
 // index
 // ============================================================================
@@ -297,6 +321,7 @@ async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcom
     let Some(ag) = cdb::appointment_group_by_id(pool, id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
+    note_context(&call, ag.id, viewer_id).await?;
 
     let mut includes = param_strings(&call.params, "include");
     if !includes.iter().any(|s| s == "appointments") {
@@ -1464,6 +1489,7 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
     let Some(ag) = cdb::appointment_group_by_id(pool, id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
+    note_context(&call, ag.id, viewer_id).await?;
     let (data, _perm) = load_render_data(&call, &[], &[ag.id], Some(viewer_id), &[]).await?;
     if !data.ag_rights.get(&ag.id).is_some_and(|r| r.read) {
         return Ok(unauthorized(&call));
@@ -1629,6 +1655,7 @@ async fn groups_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     let Some(ag) = cdb::appointment_group_by_id(pool, id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
+    note_context(&call, ag.id, viewer_id).await?;
     let (data, _perm) = load_render_data(&call, &[], &[ag.id], Some(viewer_id), &[]).await?;
     if !data.ag_rights.get(&ag.id).is_some_and(|r| r.read) {
         return Ok(unauthorized(&call));

@@ -29,6 +29,15 @@ impl ApiError {
     }
 
     pub fn render(self, enc: Encoding) -> Response {
+        // `authorized_action` refuses inside the action, whose after_actions
+        // (`log_page_view`) run; a before_action's refusal marks itself
+        // `Filters::Halted`
+        let refusal = matches!(self, ApiError::Unauthenticated | ApiError::Unauthorized);
+        let res = self.render_body(enc);
+        if refusal { crate::session_sync::Filters::Ran.mark(res) } else { res }
+    }
+
+    fn render_body(self, enc: Encoding) -> Response {
         match self {
             ApiError::Unauthenticated => {
                 let mut res = enc.render(

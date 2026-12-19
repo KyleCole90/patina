@@ -193,6 +193,10 @@ async fn user_index_inner(
             Ok(a) => a,
             Err(r) => return Ok(r),
         };
+        // `require_account_admin` -> `require_account_context` -> `get_context`
+        if let Some(slot) = &call.ctx.page_view {
+            slot.set_context("Account", account.id);
+        }
         english_account(&call, account.id).await?;
         let scope = GroupScope {
             users: vec![UserId(me)],

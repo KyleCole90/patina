@@ -418,6 +418,10 @@ async fn render_events_for_user(
 ) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let viewer_id = call.ctx.login.as_ref().map(|l| l.user.id);
+    // `get_options`' `@context ||= user` (the observee, else the viewer)
+    if let (Some(slot), Some(uid)) = (&call.ctx.page_view, target_user_id) {
+        slot.default_context("User", uid);
+    }
 
     // Resolve request timezone (`current_user.time_zone || root_account.default_time_zone || UTC`)
     let viewer_user = match viewer_id {

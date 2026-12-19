@@ -2041,7 +2041,7 @@ pub async fn teacher_todo_and_coming_up_in(
                     );
                     let dt_str = crate::i18n::datetime_string_event(locale, start_at.with_clock(zone.utc_to_local(start_at.representative)), zone.utc_to_local(now));
                     out.push_str(&format!(
-                        "    <li style=\"{hidden_style}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{href}\"\n  >\n    <i class=\"icon-calendar-day\" aria-label=\"Event\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n        <p>{}</p>\n      <p>\n          {}\n      </p>\n    </div>\n  </a>\n</li>\n",
+                        "      \n<li style=\"{hidden_style}\" class=\"event\">\n\n\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{href}\"\n  >\n    <i class=\"icon-calendar-day\" aria-label=\"Event\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n        <p>{}</p>\n      <p>\n          {}\n      </p>\n    </div>\n  </a>\n\n\n</li>\n\n",
                         erb_escape(title),
                         ctx_arg(show_context || assignments.is_some(), ctx_name),
                         erb_escape(&dt_str),
@@ -2068,7 +2068,7 @@ pub async fn teacher_todo_and_coming_up_in(
                         String::new()
                     };
                     out.push_str(&format!(
-                        "    <li style=\"{hidden_style}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{href}\"\n  >\n    <i class=\"{icon_class}\" aria-label=\"{icon_aria}\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n        <p>{}</p>\n      <p>\n          {pts_html}{}\n      </p>\n    </div>\n  </a>\n</li>\n",
+                        "      \n<li style=\"{hidden_style}\" class=\"event\">\n\n\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{href}\"\n  >\n    <i class=\"{icon_class}\" aria-label=\"{icon_aria}\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n        <p>{}</p>\n      <p>\n          {pts_html}{}\n      </p>\n    </div>\n  </a>\n\n\n</li>\n\n",
                         erb_escape(title),
                         ctx_arg(show_context || assignments.is_some(), ctx_name),
                         erb_escape(due_label),
@@ -2084,7 +2084,7 @@ pub async fn teacher_todo_and_coming_up_in(
                 format!("{more} more in the next week")
             };
             out.push_str(&format!(
-                "    <li>\n      <a href=\"#\" class=\"more_link\">\n        {more_txt}\n        &hellip;</a>\n    </li>\n"
+                "    <li>\n      <a href=\"#\" class=\"more_link\">\n            {more_txt}\n        &hellip;</a>\n    </li>\n"
             ));
         }
     }
@@ -2154,7 +2154,7 @@ pub async fn feedback_item(
         })
     };
     out.push_str(&format!(
-        "    <li style=\"{hidden_attr}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent feedback\"\n    class=\"recent_feedback_icon\" href=\"{url}\"\n  >\n    <i class=\"{icon_class}\"></i>\n    <div class=\"event-details\">\n"
+        "      \n<li style=\"{hidden_attr}\" class=\"event\">\n\n\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent feedback\"\n    class=\"recent_feedback_icon\" href=\"{url}\"\n  >\n    <i class=\"{icon_class}\"></i>\n    <div class=\"event-details\">\n"
     ));
     // `comment.media_comment?`: a Kaltura thumbnail, through a
     // `CanvasKaltura::ClientV3.new` that raises on a nil config
@@ -2204,6 +2204,6 @@ pub async fn feedback_item(
         );
         out.push_str(&format!("        <p>\"{}\"</p>\n", erb_escape(&text)));
     }
-    out.push_str("    </div>\n    <div class=\"clear\"></div>\n  </a>\n  <div class=\"clear\"></div>\n</li>\n");
+    out.push_str("    </div>\n    <div class=\"clear\"></div>\n  </a>\n  <div class=\"clear\"></div>\n\n</li>\n\n");
     Ok(out)
 }

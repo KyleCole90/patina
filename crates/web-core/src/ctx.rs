@@ -342,7 +342,7 @@ impl Ctx {
         parts: &'a Parts,
         params: Option<&'a crate::api::Params>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Ctx, CtxError>> + Send + 'a>> {
-        Box::pin(Self::build_with_params_inner(app, parts, params, None))
+        Box::pin(Self::load(app, parts, params, None))
     }
 
     pub(crate) fn build_for_api<'a>(
@@ -351,7 +351,24 @@ impl Ctx {
         params: &'a crate::api::Params,
         body: &'a [u8],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Ctx, CtxError>> + Send + 'a>> {
-        Box::pin(Self::build_with_params_inner(app, parts, Some(params), Some(body)))
+        Box::pin(Self::load(app, parts, Some(params), Some(body)))
+    }
+
+    async fn load(
+        app: &AppState,
+        parts: &Parts,
+        params: Option<&crate::api::Params>,
+        body: Option<&[u8]>,
+    ) -> Result<Ctx, CtxError> {
+        let ctx = Self::build_with_params_inner(app, parts, params, body).await;
+        // `load_user` is prepended: refusing the token halts the chain
+        // before `set_pre_response_headers` stores the controller and action
+        if let Err(CtxError::Unauthorized { .. }) = &ctx
+            && let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>()
+        {
+            rc.skip_action_meta();
+        }
+        ctx
     }
 
     async fn build_with_params_inner(

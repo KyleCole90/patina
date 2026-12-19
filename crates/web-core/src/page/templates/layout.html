@@ -4,21 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="{{ theme_color }}">
-{%- if meta_description %}
-  <meta name="description" content="{{ meta_description }}">
-{%- endif %}
-{%- if not allow_robot_indexing %}
-  <meta name="robots" content="noindex,nofollow" />
-{%- endif %}
-{%- if meta_tags %}
-  {{ meta_tags }}
-{%- endif %}
+  {% if meta_description %}<meta name="description" content="{{ meta_description }}">{% endif %}
+  {% if not allow_robot_indexing %}<meta name="robots" content="noindex,nofollow" />{% endif %}
+  {% if meta_tags %}{{ meta_tags }}{% endif %}
+  
   <title>{{ title }}</title>
 
-{%- for f in font_preloads %}
-  <link rel="preload" href="{{ f }}" as="font" type="font/woff2" crossorigin="anonymous">
-{%- endfor %}
-  <link rel="stylesheet" href="{{ fonts_css }}" media="screen" />
+{% for f in font_preloads %}  <link rel="preload" href="{{ f }}" as="font" type="font/woff2" crossorigin="anonymous">
+{% endfor %}  <link rel="stylesheet" href="{{ fonts_css }}" media="screen" />
   <link rel="stylesheet" href="{{ brand_css }}" media="all" />
 {%- if head_js_env %}
   <script type="text/javascript">
@@ -29,12 +22,10 @@
   {% for c in css_bundles %}<link rel="stylesheet" href="{{ c }}" media="screen" />{% endfor %}
   <link rel="apple-touch-icon" href="{{ apple_touch_icon }}" />
   <link rel="icon" type="image/x-icon" href="{{ favicon }}" />
-  {{ head_extra }}
-{%- if global_includes and account_css %}
-{%- for url in account_css %}
-  <link rel="stylesheet" href="{{ url }}" media="all" />
-{%- endfor %}
-{%- endif %}
+{% if head_extra %}  {{ head_extra }}{% endif %}
+  {% if global_includes %}{% for url in account_css %}<link rel="stylesheet" href="{{ url }}" media="all" />{% if not loop.last %}
+{% endif %}{% endfor %}{% endif %}
+  
   <script>if (navigator.userAgent.match(/(MSIE|Trident\/)/)) location.replace('/ie-is-not-supported.html')</script>
   <script>
     INST = {{ inst }};
@@ -54,10 +45,7 @@
 {% endfor %}//]]>
 </script>
 {%- endif %}
-  {{ prefetches }}
-{%- if include_recaptcha %}
-  <script src="https://www.google.com/recaptcha/api.js?render=explicit&hl={{ locale }}" async></script>
-{%- endif %}
+  {{ prefetches }}{% if include_recaptcha %}<script src="https://www.google.com/recaptcha/api.js?render=explicit&hl={{ locale }}" async></script>{% endif %}
 </head>
 
 <body class="{{ body_class }}">
@@ -70,23 +58,15 @@
 {%- endif %}
   </div>
 {%- endif %}
-
-{%- if not content_only %}
-{% include "static_notices.html" %}
-{%- endif %}
+{% if not content_only %}{% include "static_notices.html" %}{% endif %}
 
 <div id="flash_message_holder"></div>
 <div id="flash_screenreader_holder"></div>
-{% if top_nav and not content_only %}
-  <div id="drawer-layout-mount-point"></div>
-{%- endif %}
-{%- if show_study_assist %}
-  <div id="study_assist_drawer_layout_mount_point"></div>
-{%- endif %}
-<div id="application" class="ic-app {% if content_only %}content-only{% endif %}">
-{%- if not no_headers and not content_only %}
-{% include "nav_header.html" %}
-{%- endif %}
+
+{% if top_nav and not content_only %}  <div id="drawer-layout-mount-point"></div>
+{% endif %}{% if show_study_assist %}  <div id="study_assist_drawer_layout_mount_point"></div>
+{% endif %}<div id="application" class="ic-app {% if content_only %}content-only{% endif %}">
+  {% if not no_headers and not content_only %}{% include "nav_header.html" %}{% endif %}
 
   <div id="instructure_ajax_error_box">
     <div style="text-align: {{ dir_right }}; background-color: #fff;"><a href="#" class="close_instructure_ajax_error_box_link">{{ t("Close", key="layouts.application.links.close") }}</a></div>
@@ -189,6 +169,7 @@
 {%- endif %}
       <div id="not_right_side" class="ic-app-main-content">
         <div id="content-wrapper" class="ic-Layout-contentWrapper">
+          
           <div id="content" class="ic-Layout-contentMain" role="main">
             {{ content }}
           </div>
@@ -212,7 +193,9 @@
 </footer>
 {%- endif %}
   </div>
-{%- if show_fixed_bottom and masquerade %}
+
+
+{% if show_fixed_bottom and masquerade %}    
 <div id="fixed_bottom">
 {%- if masquerade.student_view_course %}
     <div id="masquerade_bar" class="ic-alert-masquerade-student-view">
@@ -250,10 +233,9 @@
     </div>
 {%- endif %}
 </div>
-{%- endif %}
 
-{%- if wizard_box %}
-    <div id="wizard_box" tabindex="-1">
+{% endif %}
+{% if wizard_box %}    <div id="wizard_box" tabindex="-1">
       <div class="wizard_content">
         <div class="links">
           <a href="#" class="close_wizard_link"><i class="icon-x"></i><span class="screenreader-only">{{ t("Close", key="layouts.application.links.close") }}</span></a>
@@ -261,16 +243,13 @@
         {{ wizard_box }}
       </div>
     </div>
-{%- endif %}
-{%- if keyboard_navigation %}
-    <div id="keyboard_navigation">
+{% endif %}{% if keyboard_navigation %}    <div id="keyboard_navigation">
       {{ keyboard_navigation }}
       <div class='hidden-readable' tabindex='0'>
         {{ t("Press comma to close this dialog", key="layouts.application.keyboard_navigation.close") }}
       </div>
     </div>
-{%- endif %}
-    <div style="display:none;"><!-- Everything inside of this should always stay hidden -->
+{% endif %}    <div style="display:none;"><!-- Everything inside of this should always stay hidden -->
 {%- if page_view_id %}
         <div id="page_view_id">{{ page_view_id }}</div>
 {%- endif %}
@@ -281,36 +260,31 @@
   <div class="NewUserTutorialTray__Container"></div>
 {%- endif %}
   <div id="react-router-portals"></div>
-{%- if microfrontend_overrides %}
-{% include "microfrontend_override_indicator.html" %}
-{%- endif %}
 
-{%- if forwarding_frame %}
-  <iframe src="{{ forwarding_url }}" name="post_message_forwarding" title="post_message_forwarding" id="post_message_forwarding" sandbox="allow-scripts allow-same-origin" style="display:none;"></iframe>
-{%- endif %}
+{% if microfrontend_overrides %}    {% include "microfrontend_override_indicator.html" %}
+{% endif %}
+  
 
-{%- if head_js_env %}
-  <script>
+{% if forwarding_frame %}  <iframe src="{{ forwarding_url }}" name="post_message_forwarding" title="post_message_forwarding" id="post_message_forwarding" sandbox="allow-scripts allow-same-origin" style="display:none;"></iframe>
+{% endif %}
+
+{% if head_js_env %}  <script>
     Object.assign(
       ENV,
       {}
     )
   </script>
-{%- endif %}
-{%- for p in foot_preloads %}
-<link rel="preload" href="{{ p }}" as="script" type="text/javascript">
-{%- endfor %}
-{%- if foot_bundles %}
-<script>
+{% endif %}
+{% for p in foot_preloads %}<link rel="preload" href="{{ p }}" as="script" type="text/javascript">{% endfor %}{% if foot_bundles %}<script>
 //<![CDATA[
 {% for b in foot_bundles %}({{ b.container }} || ({{ b.container }} = [])).push('{{ b.name }}');
 {% endfor %}//]]>
-</script>
-{%- endif %}
-{%- if include_js %}
-{% for url in account_js %}<script src="{{ url }}" defer="defer"></script>{% endfor %}
-{%- endif %}
+</script>{% endif %}
+{% if include_js %}{% for url in account_js %}<script src="{{ url }}" defer="defer"></script>{% if not loop.last %}
+{% endif %}{% endfor %}{% endif %}
+
 
 </div> <!-- #application -->
 </body>
 </html>
+

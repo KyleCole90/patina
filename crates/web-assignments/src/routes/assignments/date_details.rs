@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
+use crate::session_sync::Filters;
 use canvas_db::assignments_store as store;
 use canvas_db::serializer_assignment_rows as adb;
 use canvas_policy::coursework_facts::CourseworkScope;
@@ -808,7 +809,8 @@ async fn show_assignment_action(
         .ask(|p| p.grants(&p.facts.coursework.assignments[&asg_id], me.map(UserId), "manage_assign_to"))
         .await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        // `check_authorized_action`, a before_action
+        return Ok(Filters::Halted.mark(unauthorized(&call)));
     }
 
     let route = format!("{}/api/v1/courses/{}/assignments/{}/date_details", call.origin, canvas_core::id::GlobalId(course.id).to_param(), canvas_core::id::GlobalId(asg_id).to_param());
@@ -852,7 +854,8 @@ async fn show_page_action(
     let now = call.ctx.clock.now_naive();
     let allowed = check_wiki_page_manage_assign_to(&call, course.id, page.wiki_id, page.id, me).await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        // `check_authorized_action`, a before_action
+        return Ok(Filters::Halted.mark(unauthorized(&call)));
     }
     let scope = GroupScope {
         users: me.map(UserId).into_iter().collect(),
@@ -972,7 +975,8 @@ async fn show_discussion_action(
         })
         .await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        // `check_authorized_action`, a before_action
+        return Ok(Filters::Halted.mark(unauthorized(&call)));
     }
 
     let route = format!(
@@ -1117,7 +1121,8 @@ async fn show_quiz_action(
         })
         .await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        // `check_authorized_action`, a before_action
+        return Ok(Filters::Halted.mark(unauthorized(&call)));
     }
 
     let route = format!("{}/api/v1/courses/{}/quizzes/{}/date_details", call.origin, crate::shard::to_param(course.id), crate::shard::to_param(quiz.id));
@@ -1223,7 +1228,8 @@ async fn update_page_action(
     let now = call.ctx.clock.now_naive();
     let allowed = check_wiki_page_manage_assign_to(&call, course.id, page.wiki_id, page.id, me).await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        // `check_authorized_action`, a before_action
+        return Ok(Filters::Halted.mark(unauthorized(&call)));
     }
 
     if let Some(asg_id) = page.assignment_id {
@@ -1420,7 +1426,8 @@ async fn update_quiz_action(
         })
         .await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        // `check_authorized_action`, a before_action
+        return Ok(Filters::Halted.mark(unauthorized(&call)));
     }
 
     let cmeta = store::course_write_meta(pool, course.id).await?;
@@ -1934,7 +1941,8 @@ async fn convert_tag_overrides_assignment_action(
         .ask(|p| p.grants(&p.facts.coursework.assignments[&asg_id], me.map(UserId), "manage_assign_to"))
         .await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        // `check_authorized_action`, a before_action
+        return Ok(Filters::Halted.mark(unauthorized(&call)));
     }
     if asg.has_sub_assignments {
         let root = asg.root_account_id.unwrap_or(course.root_account_id);
@@ -2001,7 +2009,8 @@ async fn convert_tag_overrides_discussion_action(
         })
         .await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        // `check_authorized_action`, a before_action
+        return Ok(Filters::Halted.mark(unauthorized(&call)));
     }
 
     if let Some(aid) = topic.assignment_id {
@@ -2066,7 +2075,8 @@ async fn convert_tag_overrides_page_action(
     let now = call.ctx.clock.now_naive();
     let allowed = check_wiki_page_manage_assign_to(&call, course.id, page.wiki_id, page.id, me).await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        // `check_authorized_action`, a before_action
+        return Ok(Filters::Halted.mark(unauthorized(&call)));
     }
 
     run_convert_tag_overrides(
@@ -2124,7 +2134,8 @@ async fn convert_tag_overrides_quiz_action(
         })
         .await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        // `check_authorized_action`, a before_action
+        return Ok(Filters::Halted.mark(unauthorized(&call)));
     }
 
     run_convert_tag_overrides(
@@ -2213,7 +2224,8 @@ async fn file_action(call: Call, raw_course: String, raw_file: String, is_put: b
         })
         .await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        // `check_authorized_action`, a before_action
+        return Ok(Filters::Halted.mark(unauthorized(&call)));
     }
 
     if !is_put {
@@ -2402,7 +2414,8 @@ async fn show_module_action(call: Call, raw_course: String, raw_module: String, 
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "manage_course_content_edit"))
         .await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        // `check_authorized_action`, a before_action
+        return Ok(Filters::Halted.mark(unauthorized(&call)));
     }
     let scope = GroupScope {
         users: me.map(UserId).into_iter().collect(),

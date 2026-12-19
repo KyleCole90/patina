@@ -1659,12 +1659,13 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
                 "\n<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>{heading}</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{cal_url}'\n      >\n        {view}\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          {empty}\n      </small>\n    </li>\n  </ul>\n</div>\n"
             )
         };
+        // two indented `<%= render %>` lines: the to-do list, then the event list
         if !has_any {
-            Some(empty_upcoming())
+            Some(format!("  \n  {}\n", empty_upcoming()))
         } else {
             let parts = teacher_todo_and_coming_up_in(l, None, &call, me, root_id, &cids, now, end_at, TodoScope::Dashboard { render_both, has_student_enrollment: facts.has_student_enrollment }).await?;
             let upcoming = if prepare_upcoming { parts.coming_up } else { empty_upcoming() };
-            Some(format!("{}{}", parts.todo, upcoming))
+            Some(format!("  {}\n  {}\n", parts.todo, upcoming))
         }
     } else {
         None
@@ -1768,7 +1769,7 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
                 };
                 let more_txt = erb_escape(&crate::i18n::t(l, key, default, &[("count_of_events", &more.to_string())]));
                 out.push_str(&format!(
-                    "    <li>\n      <a href=\"#\" class=\"more_link\">\n        {more_txt}\n        &hellip;</a>\n    </li>\n"
+                    "    <li>\n      <a href=\"#\" class=\"more_link\">\n            {more_txt}\n        &hellip;</a>\n    </li>\n"
                 ));
             }
             out.push_str("  </ul>\n</div>\n");
@@ -1825,29 +1826,34 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
         can_manage_vis = vis;
     }
 
-    let mut html = String::new();
+    // the template's leading blank line
+    let mut html = String::from("\n");
     if planner_enabled && render_student_todo {
-        html.push_str("\n  <div class=\"Sidebar__TodoListContainer\"></div>\n");
+        html.push_str("  <div class=\"Sidebar__TodoListContainer\"></div>\n");
     }
     if let Some(tt_html) = teacher_todo_and_coming_up_html {
         html.push_str(&tt_html);
     }
     if let Some(rf_html) = recent_feedback_html {
         html.push_str(&rf_html);
+        html.push('\n');
     }
+    html.push('\n');
     if !instui_header {
-        html.push_str("\n\n<div>\n\n");
+        html.push_str("<div>\n");
         if show_create_btn {
             let start = translate("users.dashboard_sidebar.start_new_course", "Start a New Course");
             html.push_str(&format!("    <button type=\"button\"\n            id=\"start_new_course\"\n            class=\"element_toggler element_toggler_inst_focus_ring btn button-sidebar-wide\"\n            aria-controls=\"new_course_form\">{start}</button>\n"));
             if subacct_picker {
                 html.push_str("      <div id=\"create_course_modal_container\"></div>\n");
             } else {
+                // `      <%= render :partial => 'shared/new_course_form' %>`, whose first line is blank
+                html.push_str("      \n");
                 html.push_str(&render_sidebar_new_course_form_in(l, &call.ctx.csrf.token, can_manage_vis));
             }
         }
         let grades = erb_escape(&crate::i18n::t_inferred(l, "View Grades", &[]));
-        html.push_str(&format!("  <a href=\"/grades\" class=\"Button button-sidebar-wide element_toggler_inst_focus_ring\">\n  {grades}\n  </a>\n</div>\n"));
+        html.push_str(&format!("\n  <a href=\"/grades\" class=\"Button button-sidebar-wide element_toggler_inst_focus_ring\">\n  {grades}\n  </a>\n</div>\n"));
     }
     if let Some(logo) = sidebar_logo {
         // `image_tag`: a bare name is an image asset
@@ -1860,11 +1866,8 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
             "<div class=\"ic-sidebar-logo\">\n  <img class=\"ic-sidebar-logo__image\" alt=\"Canvas by Instructure\" src=\"{}\" />\n</div>\n",
             erb_escape(&src)
         );
-        // after the template's leading blank line, which each part above opens with
-        match html.strip_prefix('\n') {
-            Some(rest) => html = format!("\n{block}{rest}"),
-            None => html = format!("\n{block}{html}"),
-        }
+        // after the template's leading blank line
+        html.insert_str(1, &block);
     }
 
     let mut res = (StatusCode::OK, html).into_response();

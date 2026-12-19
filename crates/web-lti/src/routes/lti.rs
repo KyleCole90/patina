@@ -495,7 +495,7 @@ pub fn routes() -> Router<AppState> {
 
 pub(crate) fn require_user(call: &Call) -> Option<Response> {
     if call.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()).is_none() {
-        Some(ims_services::with_no_store(call.error(ApiError::Unauthenticated)))
+        Some(ims_services::with_no_store(crate::session_sync::Filters::Halted.mark(call.error(ApiError::Unauthenticated))))
     } else {
         None
     }

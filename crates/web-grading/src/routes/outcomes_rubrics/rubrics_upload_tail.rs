@@ -386,7 +386,7 @@ pub async fn root_assessment_questions_no_context(
             title: Some("Page Not Found".into()),
             js_bundles: vec!["not_found_index"],
             css_bundles: vec!["not_found_index"],
-            content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>".into(),
+            content: crate::page::error_pages::not_found_content("Page Not Found", ""),
             ..Default::default()
         };
         p.env.insert(

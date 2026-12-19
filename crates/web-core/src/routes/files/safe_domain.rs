@@ -411,11 +411,13 @@ pub async fn safe_domain_file_url(call: &Call, u: SafeUrl<'_>) -> Result<String,
             );
         }
     }
-    claims.insert("attachment_id".into(), json!(u.att.id.to_string()));
+    // `AccessVerifier.generate`: every id is a global id
+    let base = crate::session_sync::global_base(pool).await?;
+    claims.insert("attachment_id".into(), json!((base + u.att.id).to_string()));
     claims.insert("permission".into(), json!(u.permission));
     claims.insert(
         "root_account_id".into(),
-        json!(call.ctx.domain_root_account.id.to_string()),
+        json!((base + call.ctx.domain_root_account.id).to_string()),
     );
     claims.insert("oauth_host".into(), json!(request_host(call)));
     claims.insert("return_url".into(), json!(u.return_url));

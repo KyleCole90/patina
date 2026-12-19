@@ -1199,52 +1199,43 @@ async fn submission_users_index_action(
         "{}/api/v1/courses/{}/quizzes/{}/submission_users",
         call.origin, crate::shard::to_param(course.id), crate::shard::to_param(quiz.id)
     );
-    let build_page_url = |page_str: &str| -> String {
-        let mut qs_parts: Vec<String> = Vec::new();
-        for inc in &includes {
-            qs_parts.push(format!(
-                "include%5B%5D={}",
-                form_urlencoded::byte_serialize(inc.as_bytes()).collect::<String>()
-            ));
-        }
-        qs_parts.push(format!("page={page_str}"));
-        qs_parts.push(format!("per_page={per_page}"));
-        if let Some(s) = submitted_param {
-            let b = if parse_bool_str(Some(s)) { "true" } else { "false" };
-            qs_parts.push(format!("submitted={b}"));
-        }
-        format!("{base_url}?{}", qs_parts.join("&"))
-    };
+    // `Api.jsonapi_paginate(@users, self, index_base_url, params)`:
+    // `index_base_url` keeps `submitted`, then `build_links_hash` appends
+    // the request's query (sorted, without the paging keys)
+    let mut base = base_url;
+    if let Some(s) = submitted_param {
+        base.push_str(if parse_bool_str(Some(s)) { "?submitted=true" } else { "?submitted=false" });
+    }
+    base.push(if base.contains('?') { '&' } else { '?' });
+    let query = call.params.to_query(&["page", "per_page", "access_token", "api_key"]);
+    if !query.is_empty() {
+        base.push_str(&query);
+        base.push('&');
+    }
+    let url = |n: usize| format!("{base}page={n}&per_page={per_page}");
     let last_page = page_count.max(1);
-    let cur_url = build_page_url(&page_num.to_string());
-    let first_url = build_page_url("1");
-    let last_url = build_page_url(&last_page.to_string());
-    let template = build_page_url("{page}");
-
+    let next = (page_num < last_page).then(|| page_num + 1);
+    let prev = (page_num > 1).then(|| page_num - 1);
+    // `LINK_PRIORITY` order in the meta, `PAGINATION_PARAMS` in the header
+    let by_priority = [("next", next), ("last", Some(last_page)), ("prev", prev), ("current", Some(page_num)), ("first", Some(1))];
     let mut pag = Map::new();
     pag.insert("per_page".into(), Value::Number(per_page.into()));
+    for (rel, n) in by_priority {
+        if let Some(n) = n {
+            pag.insert(rel.into(), Value::String(url(n)));
+        }
+    }
+    let current = url(page_num);
     pag.insert("page".into(), Value::Number(page_num.into()));
-    pag.insert("template".into(), Value::String(template));
-    pag.insert("page_count".into(), Value::Number(page_count.into()));
+    pag.insert("template".into(), Value::String(current.replacen(&format!("page={page_num}"), "page={page}", 1)));
     pag.insert("count".into(), Value::Number(total_count.into()));
-    pag.insert("current".into(), Value::String(cur_url.clone()));
-    pag.insert("first".into(), Value::String(first_url.clone()));
-    pag.insert("last".into(), Value::String(last_url.clone()));
-    let mut link_parts = vec![format!("<{cur_url}>; rel=\"current\"")];
-    if page_num < last_page {
-        let next_url = build_page_url(&(page_num + 1).to_string());
-        pag.insert("next".into(), Value::String(next_url.clone()));
-        link_parts.push(format!("<{next_url}>; rel=\"next\""));
-    }
-    if page_num > 1 {
-        let prev_url = build_page_url(&(page_num - 1).to_string());
-        pag.insert("prev".into(), Value::String(prev_url.clone()));
-        link_parts.push(format!("<{prev_url}>; rel=\"prev\""));
-    }
-    link_parts.push(format!("<{first_url}>; rel=\"first\""));
-    link_parts.push(format!("<{last_url}>; rel=\"last\""));
+    pag.insert("page_count".into(), Value::Number(page_count.into()));
+    let link_parts: Vec<String> = [("current", Some(page_num)), ("next", next), ("prev", prev), ("first", Some(1)), ("last", Some(last_page))]
+        .into_iter()
+        .filter_map(|(rel, n)| n.map(|n| format!("<{}>; rel=\"{rel}\"", url(n))))
+        .collect();
 
-    // AMS ArraySerializer#as_json order: root, sideloads, then meta.
+    // `ActiveModel::Serializable#as_json`: the root, the sideloads, then meta
     let mut root = Map::new();
     root.insert("users".into(), Value::Array(users_out));
     if inc_qs {

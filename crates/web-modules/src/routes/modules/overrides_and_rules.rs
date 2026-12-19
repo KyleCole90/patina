@@ -15,10 +15,17 @@ use serde_json::{Map, Value, json};
 
 use super::{
     ModPerm, Outcome, accept_language, bad_request_err, bad_request_msg, check_english,
-    find_course, no_content, parse_id, require_user, ruby_array, unauthorized,
+    find_course, no_content, parse_id, require_user, ruby_array,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
+
+/// Every refusal here comes from a before_action
+/// (`check_authorized_action`, `require_course_view_permissions` and the
+/// like), which halts the chain.
+fn unauthorized(call: &Call) -> axum::response::Response {
+    crate::session_sync::Filters::Halted.mark(super::unauthorized(call))
+}
 
 pub(crate) async fn overrides_index(
     State(app): State<AppState>,
@@ -1499,7 +1506,7 @@ async fn stats_students_per_range_action(
         .get("trigger_assignment")
         .filter(|s| !s.is_empty())
     else {
-        return Ok(bad_request_msg(&call, "trigger_assignment required"));
+        return Ok(crate::session_sync::Filters::Halted.mark(bad_request_msg(&call, "trigger_assignment required")));
     };
     let trig_id = parse_id(raw_trig)?;
 
@@ -1686,7 +1693,7 @@ async fn stats_student_details_action(
         .get("trigger_assignment")
         .filter(|s| !s.is_empty())
     else {
-        return Ok(bad_request_msg(&call, "trigger_assignment required"));
+        return Ok(crate::session_sync::Filters::Halted.mark(bad_request_msg(&call, "trigger_assignment required")));
     };
     let trig_id = parse_id(raw_trig)?;
 

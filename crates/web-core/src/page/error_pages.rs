@@ -693,10 +693,9 @@ pub async fn render_not_found_with_message(
             css_bundles: vec!["not_found_index"],
             active_tab: nf.active_tab.map(Into::into),
             env: nf.env,
-            content: format!(
-                "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{}</h1>\n{}{banner}</div>\n</div>\n",
-                crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[])),
-                message.map_or_else(String::new, |m| format!("    <p>{}</p>\n", crate::redirect::html_escape(m)))
+            content: not_found_content(
+                &crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[])),
+                &format!("{}{banner}", message.map_or_else(String::new, |m| format!("    <p>{}</p>\n", crate::redirect::html_escape(m)))),
             ),
             js_env_from_view: non_html,
             force_html_format: non_html,
@@ -779,9 +778,9 @@ pub async fn render_404_message_with(
         title: Some(crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[])),
         js_bundles,
         css_bundles,
-        content: format!(
-            "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{heading}</h1>\n{}{banner}</div>\n</div>",
-            message.map_or_else(String::new, |m| format!("    <p>{}</p>\n", crate::redirect::html_escape(m)))
+        content: not_found_content(
+            &heading,
+            &format!("{}{banner}", message.map_or_else(String::new, |m| format!("    <p>{}</p>\n", crate::redirect::html_escape(m)))),
         ),
         ..p
     };
@@ -1086,6 +1085,20 @@ impl ErrorAt {
 /// page; anyone else gets `shared/unauthorized` in `at`'s context (or the
 /// viewer's, with none).
 pub async fn render_unauthorized(
+    req: crate::page::Req,
+    headers: &axum::http::HeaderMap,
+    at: ErrorAt,
+) -> Result<Response, Fallback> {
+    // `authorized_action` refuses inside the action: its after_actions
+    // (`log_page_view`, `set_response_headers`) run
+    let res = unauthorized_page(req, headers, at).await?;
+    Ok(match crate::session_sync::Filters::of(&res) {
+        Some(_) => res,
+        None => crate::session_sync::Filters::Ran.mark(res),
+    })
+}
+
+async fn unauthorized_page(
     mut req: crate::page::Req,
     headers: &axum::http::HeaderMap,
     at: ErrorAt,
@@ -1788,4 +1801,10 @@ pub fn json_unauthorized_headers(mut res: Response) -> Response {
     h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
+}
+
+/// `shared/errors/404_message.html.erb`'s body, two leading blank lines
+/// included: `heading` is escaped HTML, `extra` the `<p>` lines under it.
+pub fn not_found_content(heading: &str, extra: &str) -> String {
+    format!("\n\n<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{heading}</h1>\n{extra}</div>\n</div>\n")
 }

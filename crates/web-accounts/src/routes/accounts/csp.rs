@@ -16,10 +16,17 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Outcome, Perm, accept_language, english, english_account, param_to_bool, require_user,
-    resolve_account, status_json, strip_json, unauthorized,
+    resolve_account, status_json, strip_json,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
+
+
+/// Every refusal here is a before_action's (`require_read_permissions`,
+/// `require_permissions`).
+fn unauthorized(call: &Call) -> Response {
+    crate::session_sync::Filters::Halted.mark(super::unauthorized(call))
+}
 
 pub async fn get_account_csp(
     State(app): State<AppState>,

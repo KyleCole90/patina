@@ -2421,10 +2421,8 @@ pub async fn export_course_students(
     pool: &PgPool,
     course_id: i64,
 ) -> Result<Vec<ExportStudentRow>, Error> {
-    // `@context.participating_students`: active_by_date StudentEnrollments (note: future course works because
-    // `participating_students` uses `enrollments.active` which is `workflow_state = 'active'`!).
-    // Wait: let's match `Course#participating_students`:
-    // `User.joins(:enrollments).where(enrollments: { course_id:, type: 'StudentEnrollment', workflow_state: 'active' })`
+    // `@context.participating_students ... .order("users.sortable_name")`:
+    // the database collation, ties in id order
     sqlx::query_as(
         "SELECT u.id, u.sortable_name, \
                 MAX(e.sis_pseudonym_id) AS sis_pseudonym_id, \
@@ -2435,7 +2433,7 @@ pub async fn export_course_students(
            AND e.workflow_state = 'active' \
            AND u.workflow_state <> 'deleted' \
          GROUP BY u.id, u.sortable_name \
-         ORDER BY u.id ASC",
+         ORDER BY u.sortable_name, u.id",
     )
     .bind(course_id)
     .fetch_all(pool)

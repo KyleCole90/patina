@@ -196,6 +196,20 @@ pub async fn existing_user_profile_id(pool: &PgPool, user_id: i64) -> Result<Opt
         .await
 }
 
+/// Whether `get_context`'s `api_find` finds the context: `Course.active`,
+/// `Account.active`, `Group.active`, `User.active`, any `CourseSection`.
+pub async fn context_exists(pool: &PgPool, context_type: &str, id: i64) -> Result<bool, sqlx::Error> {
+    let sql = match context_type {
+        "Course" => "SELECT EXISTS(SELECT 1 FROM courses WHERE id = $1 AND workflow_state <> 'deleted')",
+        "Account" => "SELECT EXISTS(SELECT 1 FROM accounts WHERE id = $1 AND workflow_state <> 'deleted')",
+        "Group" => "SELECT EXISTS(SELECT 1 FROM groups WHERE id = $1 AND workflow_state <> 'deleted')",
+        "User" => "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND workflow_state <> 'deleted')",
+        "CourseSection" => "SELECT EXISTS(SELECT 1 FROM course_sections WHERE id = $1)",
+        _ => return Ok(false),
+    };
+    sqlx::query_scalar(sql).bind(id).fetch_one(pool).await
+}
+
 /// `do_update` then `store`'s save: the columns an interaction update
 /// changes (`cap_interaction_seconds` caps the seconds at 10 minutes).
 pub async fn update_interaction(

@@ -109,7 +109,7 @@ pub(super) async fn context_required(State(app): State<AppState>, req: Request) 
             title: Some("Page Not Found".into()),
             js_bundles: vec!["not_found_index"],
             css_bundles: vec!["not_found_index"],
-            content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>".into(),
+            content: crate::page::error_pages::not_found_content("Page Not Found", ""),
             js_env_from_view: json_request,
             ..Default::default()
         };
