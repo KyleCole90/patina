@@ -156,13 +156,14 @@ fn manifest_preserves_escaped_references_and_rejects_modules() {
         title: "A < B & C".into(),
         rights: "CC".into(),
         date: "2026-01-01".into(),
+        organizations: String::new(),
         resources: vec![Resource {
             id: "page".into(),
             kind: "webcontent".into(),
             href: "a&b.html".into(),
             files: vec!["a&b.html".into()],
             dependencies: vec!["other".into()],
-            variant: None,
+            ..Default::default()
         }],
     };
     let xml = m.xml();

@@ -12,6 +12,10 @@ pub async fn boot() -> Result<canvas_web::AppState, String> {
         .map_err(|e| format!("database: {e}"))?;
 
     let test_mode = env::var("CANVAS_TEST_SERVER_MODE").as_deref() == Ok("1");
+    if test_mode {
+        // jobs read account time zones too, not only the web app
+        canvas_web::use_test_mode_defaults();
+    }
     // Rails reads the secret once at boot, from the env or else this row,
     // which it writes when missing (`config/initializers/session_store.rb`).
     // The spec harness deletes settings rows, so test mode takes only the env.

@@ -1,6 +1,11 @@
 //! Common Cartridge, QTI, and course content export/conversion/import pipeline.
 pub mod academic_benchmark;
 pub mod blueprint;
+mod bx;
+mod cc_assignment;
+mod cc_course;
+mod cc_qti;
+mod cc_topic;
 pub mod convert;
 pub mod epub;
 pub mod export;

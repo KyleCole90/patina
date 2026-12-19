@@ -47,7 +47,7 @@ impl Version {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Default)]
 pub struct Resource {
     pub id: String,
     pub kind: String,
@@ -55,6 +55,11 @@ pub struct Resource {
     pub files: Vec<String>,
     pub dependencies: Vec<String>,
     pub variant: Option<(String, String)>,
+    /// `type` before `identifier` (how `add_file_to_manifest` orders them)
+    pub type_first: bool,
+    pub intendeduse: Option<String>,
+    /// raw `<metadata>` block, already indented
+    pub metadata: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -64,6 +69,8 @@ pub struct Manifest {
     pub title: String,
     pub date: String,
     pub rights: String,
+    /// module `<item>`s under `LearningModules`, already indented
+    pub organizations: String,
     pub resources: Vec<Resource>,
 }
 
@@ -103,9 +110,7 @@ impl Manifest {
                 id: attr(node, "identifier")?.into(),
                 kind: attr(node, "type")?.into(),
                 href: node.attribute("href").unwrap_or_default().into(),
-                files: vec![],
-                dependencies: vec![],
-                variant: None,
+                ..Default::default()
             };
             for item in node.children().filter(Node::is_element) {
                 match item.tag_name().name() {
@@ -136,6 +141,7 @@ impl Manifest {
                 .text()
                 .unwrap_or_default()
                 .into(),
+            organizations: String::new(),
             rights: path("metadata/lom/rights/description/string")?
                 .text()
                 .unwrap_or_default()
@@ -147,17 +153,21 @@ impl Manifest {
     pub fn xml(&self) -> String {
         let mut resources = String::new();
         for r in &self.resources {
-            write!(
-                resources,
-                r#"    <resource identifier="{}" type="{}""#,
-                html_escape(&r.id),
-                html_escape(&r.kind)
-            )
-            .unwrap();
+            if r.type_first {
+                write!(resources, r#"    <resource type="{}" identifier="{}""#, html_escape(&r.kind), html_escape(&r.id)).unwrap();
+            } else {
+                write!(resources, r#"    <resource identifier="{}" type="{}""#, html_escape(&r.id), html_escape(&r.kind)).unwrap();
+            }
             if !r.href.is_empty() {
                 write!(resources, r#" href="{}""#, html_escape(&r.href)).unwrap();
             }
+            if let Some(u) = &r.intendeduse {
+                write!(resources, r#" intendeduse="{}""#, html_escape(u)).unwrap();
+            }
             resources.push_str(">\n");
+            if let Some(m) = &r.metadata {
+                resources.push_str(m);
+            }
             if let Some((id, target)) = &r.variant {
                 writeln!(
                     resources,
@@ -191,6 +201,7 @@ impl Manifest {
             title = html_escape(&self.title),
             date = html_escape(&self.date),
             rights = html_escape(&self.rights),
+            organizations = self.organizations,
             resources = resources
         )
     }
@@ -213,6 +224,7 @@ impl Resource {
             files,
             dependencies: vec![],
             variant: None,
+            ..Default::default()
         }
     }
 
@@ -226,6 +238,7 @@ impl Resource {
             href,
             dependencies: vec![],
             variant: None,
+            ..Default::default()
         }
     }
 
@@ -241,6 +254,7 @@ impl Resource {
                     files: vec![xml],
                     dependencies: vec![],
                     variant: None,
+                    ..Default::default()
                 },
                 Self {
                     id: format!("{id}_fallback"),
@@ -249,6 +263,7 @@ impl Resource {
                     files: vec![href],
                     dependencies: vec![],
                     variant: Some((format!("{id}_variant"), id)),
+                    ..Default::default()
                 },
             ];
         }
@@ -260,6 +275,7 @@ impl Resource {
             files,
             dependencies: vec![],
             variant: None,
+            ..Default::default()
         }]
     }
 }

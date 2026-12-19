@@ -663,7 +663,7 @@ async fn run_cc_worker_inner(
     let conv_opts = ConvertOptions {
         is_discussion_checkpoints_enabled: disc_checkpoints,
         convert_html_to_pages: false,
-        qti_enabled: true,
+        qti_enabled: !super::convert::qti_converter_absent(),
         deletions: settings.get("deletions").cloned(),
         export_folder_path: format!("/tmp/canvas_cc_{}", cm.id),
         selectable_outcomes: true,
@@ -964,7 +964,7 @@ pub async fn perform_course_copy_worker(
         } else {
             None
         };
-        let (ce_id, referenced_file_keys) = match ce_id {
+        let (ce_id, referenced_file_ids) = match ce_id {
             Some(id) => {
                 // `cm.content_export = ce` saves the has_one side
                 sqlx::query("UPDATE content_exports SET content_migration_id=$2, updated_at=$3 WHERE id=$1")
@@ -1091,7 +1091,7 @@ pub async fn perform_course_copy_worker(
                 source_course_id,
                 cm.context_id,
                 cm.root_account_id.unwrap_or_default(),
-                &referenced_file_keys,
+                &referenced_file_ids,
                 &settings,
                 now,
             )
@@ -1167,7 +1167,7 @@ async fn create_and_run_course_copy_export(
     settings: &V,
     for_template: bool,
     job_id: i64,
-) -> Result<(i64, Vec<String>), JobError> {
+) -> Result<(i64, Vec<i64>), JobError> {
     let now = env.now();
     let export_type = if for_template {
         "course_template_copy"
@@ -1222,20 +1222,8 @@ async fn create_and_run_course_copy_export(
         )
         .await?
     };
-    let mut referenced_keys: Vec<String> = Vec::new();
-    for att_id in exp_out.referenced_file_ids {
-        if let Ok(Some(mid)) = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT migration_id FROM attachments WHERE id=$1",
-        )
-        .bind(att_id)
-        .fetch_optional(&src_pool)
-        .await
-        {
-            referenced_keys.push(
-                mid.unwrap_or_else(|| super::manifest::key(&format!("attachment_{att_id}"), "", true)),
-            );
-        }
-    }
+    // `ce.referenced_files.each_value { |att| ... att.export_id }`
+    let referenced_keys = exp_out.referenced_file_keys;
     // `ce.selected_content["attachments"] ||= {}` with each referenced file's export id
     let (ce_state, ce_raw): (String, Option<String>) =
         sqlx::query_as("SELECT workflow_state, settings FROM content_exports WHERE id=$1")
@@ -1263,7 +1251,7 @@ async fn create_and_run_course_copy_export(
             .execute(&src_pool)
             .await?;
     }
-    Ok((canvas_db::shards::relative_to(ce_id, src, cur)?, referenced_keys))
+    Ok((canvas_db::shards::relative_to(ce_id, src, cur)?, exp_out.referenced_file_ids))
 }
 
 /// A Hash stored into a HashWithIndifferentAccess: nested hashes convert too,
@@ -1305,7 +1293,7 @@ async fn copy_course_attachments(
     source_course_id: i64,
     dest_course_id: i64,
     root_account_id: i64,
-    referenced_keys: &[String],
+    referenced_ids: &[i64],
     settings: &V,
     now: NaiveDateTime,
 ) -> Result<(), JobError> {
@@ -1316,7 +1304,7 @@ async fn copy_course_attachments(
     let selected_atts = copy_opts
         .and_then(|c| c.get("attachments"))
         .and_then(V::as_object);
-    if !copy_all && selected_atts.is_none() && referenced_keys.is_empty() {
+    if !copy_all && selected_atts.is_none() && referenced_ids.is_empty() {
         return Ok(());
     }
 
@@ -1351,7 +1339,7 @@ async fn copy_course_attachments(
             .clone()
             .unwrap_or_else(|| super::manifest::key(&format!("attachment_{}", att.id), "", true));
         let selected = copy_all
-            || referenced_keys.iter().any(|k| k == &mig_key)
+            || referenced_ids.contains(&att.id)
             || selected_atts.is_some_and(|m| is_truthy(m.get(&mig_key)));
         if !selected {
             continue;
@@ -2304,6 +2292,8 @@ async fn import_course_content(
             .and_then(|c| c.get("syllabus_body"))
             .and_then(V::as_str)
         {
+            let syl = sanitize_html(syl);
+            let syl = syl.as_str();
             if let Some(mctx) = state.master_ctx.as_mut() {
                 if mctx
                     .import_master_syllabus(env, course_id, syl, state.user_id, now)
@@ -3683,6 +3673,8 @@ async fn import_assignment_groups(
             continue;
         }
         let title = g.get("title").and_then(V::as_str).unwrap_or("Assignments");
+        // `generate_default_values`: `name.singularize` (en)
+        let default_name = canvas_web_core::routes::assignments::singularize_en(title);
         let position = g.get("position").and_then(V::as_i64).map(|p| p as i32);
         let weight = g.get("group_weight").and_then(V::as_f64);
         let mut rules_str = String::new();
@@ -3708,7 +3700,7 @@ async fn import_assignment_groups(
             sqlx::query(
                 "UPDATE assignment_groups
                  SET name=$2, position=COALESCE($3, position), group_weight=$4,
-                     rules=NULLIF($5, ''), updated_at=$6
+                     rules=NULLIF($5, ''), updated_at=$6, default_assignment_name=$7
                  WHERE id=$1",
             )
             .bind(id)
@@ -3717,6 +3709,7 @@ async fn import_assignment_groups(
             .bind(weight)
             .bind(&rules_str)
             .bind(state.now)
+            .bind(&default_name)
             .execute(pool)
             .await?;
             id
@@ -3726,7 +3719,7 @@ async fn import_assignment_groups(
                  (context_type, context_id, context_code, root_account_id, name,
                   default_assignment_name, migration_id, position, group_weight, rules,
                   workflow_state, created_at, updated_at)
-                 VALUES ('Course', $1, $2, $3, $4, 'Assignment', $5, $6, $7, NULLIF($8, ''),
+                 VALUES ('Course', $1, $2, $3, $4, $10, $5, $6, $7, NULLIF($8, ''),
                          'available', $9, $9) RETURNING id",
             )
             .bind(state.context_id)
@@ -3738,6 +3731,7 @@ async fn import_assignment_groups(
             .bind(weight)
             .bind(&rules_str)
             .bind(state.now)
+            .bind(&default_name)
             .fetch_one(pool)
             .await?
         };
@@ -3770,7 +3764,7 @@ async fn ensure_default_assignment_group(pool: &PgPool, state: &mut ImportState)
         "INSERT INTO assignment_groups
          (context_type, context_id, context_code, root_account_id, name,
           default_assignment_name, position, workflow_state, created_at, updated_at)
-         VALUES ('Course', $1, $2, $3, 'Imported Assignments', 'Assignment', 1, 'available', $4, $4)
+         VALUES ('Course', $1, $2, $3, 'Imported Assignments', 'Imported Assignment', 1, 'available', $4, $4)
          RETURNING id",
     )
     .bind(state.context_id)
@@ -3865,12 +3859,21 @@ async fn import_grading_standards(
             .get("title")
             .and_then(V::as_str)
             .unwrap_or("Grading Standard");
-        let data_str = gs.get("data").and_then(V::as_str).unwrap_or("[]");
-        let version = gs
+        let src_version = gs
             .get("version")
             .and_then(V::as_str)
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(1);
+        // `item.data = GradingStandard.upgrade_data(JSON.parse(data), version)`;
+        // a parse failure is rescued and leaves data unset.
+        let data_yaml = gs
+            .get("data")
+            .and_then(V::as_str)
+            .and_then(|d| grading_standard_data_yaml(d, src_version));
+        let (data_str, version) = match &data_yaml {
+            Some(y) => (Some(y.as_str()), Some(2)),
+            None => (None, None),
+        };
         let points_based = gs.get("points_based").and_then(V::as_bool).unwrap_or(false);
         let scaling = gs
             .get("scaling_factor")
@@ -3889,7 +3892,7 @@ async fn import_grading_standards(
         let gsid = if let Some(id) = existing {
             sqlx::query(
                 "UPDATE grading_standards
-                 SET title=$2, data=$3, version=$4, points_based=$5, scaling_factor=$6, updated_at=$7
+                 SET title=$2, data=COALESCE($3, data), version=COALESCE($4, version), points_based=$5, scaling_factor=$6, updated_at=$7
                  WHERE id=$1",
             )
             .bind(id)
@@ -3907,13 +3910,13 @@ async fn import_grading_standards(
                 "INSERT INTO grading_standards
                  (context_type, context_id, context_code, user_id, title, data, version,
                   points_based, scaling_factor, workflow_state, migration_id, root_account_id,
-                  created_at, updated_at)
-                 VALUES ('Course', $1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $10, $11, $11)
+                  created_at, updated_at, usage_count)
+                 VALUES ('Course', $1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $10, $11, $11, 0)
                  RETURNING id",
             )
             .bind(state.context_id)
             .bind(&ctx_code)
-            .bind(state.user_id)
+            .bind(None::<i64>)
             .bind(title)
             .bind(data_str)
             .bind(version)
@@ -3929,6 +3932,51 @@ async fn import_grading_standards(
         state.record_imported("GradingStandard", gsid);
     }
     Ok(())
+}
+
+/// `GradingStandard.upgrade_data` to version 2, then `data=` rounds each
+/// bound to 4 places; serialized as YAML.
+fn grading_standard_data_yaml(json: &str, version: i32) -> Option<String> {
+    use canvas_core::yaml::Value as Y;
+    let rows: Vec<(String, V)> = serde_json::from_str::<Vec<(String, V)>>(json).ok()?;
+    let mut rows: Vec<(String, Y)> = rows
+        .into_iter()
+        .map(|(n, v)| {
+            let y = match v.as_i64() {
+                Some(i) if !v.is_f64() => Y::Int(i),
+                _ => Y::Float(v.as_f64().unwrap_or(0.0)),
+            };
+            (n, y)
+        })
+        .collect();
+    let num = |y: &Y| match y {
+        Y::Int(i) => *i as f64,
+        Y::Float(f) => *f,
+        _ => 0.0,
+    };
+    match version {
+        2 => {}
+        1 if !rows.is_empty() => {
+            for i in 0..rows.len() - 1 {
+                rows[i].1 = Y::Float(num(&rows[i + 1].1) + 0.01);
+            }
+            let last = rows.len() - 1;
+            rows[last].1 = Y::Int(0);
+        }
+        1 => {}
+        _ => return None,
+    }
+    let out = rows
+        .into_iter()
+        .map(|(n, y)| {
+            let y = match y {
+                Y::Float(f) => Y::Float((f * 10000.0).round() / 10000.0),
+                other => other,
+            };
+            Y::Array(vec![Y::Str(n), y])
+        })
+        .collect();
+    Some(canvas_core::yaml::encode(&Y::Array(out)))
 }
 
 async fn import_external_tools(
@@ -4235,7 +4283,8 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
             .or_else(|| q.get("quiz_name"))
             .and_then(V::as_str)
             .unwrap_or("Unnamed Quiz");
-        let desc = q.get("description").and_then(V::as_str);
+        let desc = q.get("description").and_then(V::as_str).map(sanitize_html);
+        let desc = desc.as_deref();
         let quiz_type = q
             .get("quiz_type")
             .and_then(V::as_str)
@@ -4671,7 +4720,7 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
                 .await?;
                 aid
             } else {
-                let uuid = canvas_web_core::routes::assignments::random_uuid_v4()
+            let uuid = canvas_web_core::routes::assignments::random_uuid_v4()
                     .map_err(|e| JobError::new(e.0))?;
                 let mut tx = pool.begin().await?;
                 let created_id = assignments_store::create_assignment_in(
@@ -4776,7 +4825,8 @@ async fn import_discussions_and_announcements(
                 continue;
             }
             let title = t.get("title").and_then(V::as_str).unwrap_or("Topic");
-            let message = t.get("description").and_then(V::as_str).unwrap_or_default();
+            let message = sanitize_html(t.get("description").and_then(V::as_str).unwrap_or_default());
+            let message = message.as_str();
             let topic_type = if is_ann { Some("Announcement") } else { None };
             let wf = t
                 .get("workflow_state")
@@ -5305,7 +5355,8 @@ async fn import_wiki_pages(
             .filter(|s| !s.is_empty())
             .map(String::from)
             .unwrap_or_else(|| slugify_url(title));
-        let body = w.get("text").and_then(V::as_str);
+        let body = w.get("text").and_then(V::as_str).map(sanitize_html);
+        let body = body.as_deref();
         let wf = w
             .get("workflow_state")
             .and_then(V::as_str)
@@ -5506,6 +5557,27 @@ async fn import_wiki_pages(
     Ok(())
 }
 
+/// `Assignment#allowed_extensions=` from an imported string: split on
+/// commas and whitespace, drop a leading dot, downcase, serialize as an
+/// Array. The importer skips the setter only when the value is nil.
+/// `sanitize_field ..., CanvasSanitize::SANITIZE`: the model cleans the
+/// HTML on its first save, before link placeholders are resolved.
+fn sanitize_html(html: &str) -> String {
+    canvas_web_core::user_content::sanitize(html).unwrap_or_else(|_| html.to_string())
+}
+
+pub(super) fn allowed_extensions_yaml(raw: Option<&V>) -> Option<String> {
+    use canvas_core::yaml::Value as Y;
+    let s = raw.and_then(V::as_str)?;
+    let exts = s
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .map(|t| Y::Str(t.trim().trim_start_matches('.').to_lowercase()))
+        .collect::<Vec<_>>();
+    // an empty Array dumps as NULL
+    (!exts.is_empty()).then(|| canvas_core::yaml::encode(&Y::Array(exts)))
+}
+
 async fn import_assignments(
     pool: &PgPool,
     state: &mut ImportState,
@@ -5527,7 +5599,8 @@ async fn import_assignments(
             continue;
         }
         let title = a.get("title").and_then(V::as_str).unwrap_or("Assignment");
-        let desc = a.get("description").and_then(V::as_str);
+        let desc = a.get("description").and_then(V::as_str).map(sanitize_html);
+        let desc = desc.as_deref();
         let mut ag_id_opt = a
             .get("assignment_group_migration_id")
             .and_then(V::as_str)
@@ -5685,6 +5758,7 @@ async fn import_assignments(
             .await?;
             eid
         } else {
+            let allowed_exts = allowed_extensions_yaml(a.get("allowed_extensions"));
             let uuid = canvas_web_core::routes::assignments::random_uuid_v4()
                 .map_err(|e| JobError::new(e.0))?;
             let mut tx = pool.begin().await?;
@@ -5720,10 +5794,7 @@ async fn import_assignments(
                     group_category_id: None,
                     grade_group_students_individually: flag("grade_group_students_individually"),
                     allowed_attempts: num("allowed_attempts"),
-                    allowed_extensions: a
-                        .get("allowed_extensions")
-                        .and_then(V::as_str)
-                        .filter(|s| !s.is_empty()),
+                    allowed_extensions: allowed_exts.as_deref(),
                     important_dates: false,
                     sis_source_id: None,
                     integration_id: None,
@@ -5771,6 +5842,10 @@ async fn import_assignments(
             )
             .await?;
             tx.commit().await?;
+            // `after_save :update_grading_standard`
+            if let Some(g) = gs_id {
+                assignments_store::save_grading_standard_usage(pool, g, state.now).await?;
+            }
             if let Some(mctx) = state.master_ctx.as_mut() {
                 mctx.ensure_child_tag(pool, "Assignment", id, Some(mig_id), state.now)
                     .await?;
@@ -6273,7 +6348,8 @@ async fn import_calendar_events(
             continue;
         }
         let title = e.get("title").and_then(V::as_str).unwrap_or("Event");
-        let desc = e.get("description").and_then(V::as_str);
+        let desc = e.get("description").and_then(V::as_str).map(sanitize_html);
+        let desc = desc.as_deref();
         let raw_start = parse_ts(e.get("start_at").and_then(V::as_str));
         let start_at = state.shift(raw_start);
         let end_at = state.shift(parse_ts(e.get("end_at").and_then(V::as_str)));

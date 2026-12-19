@@ -179,6 +179,7 @@ impl Destination {
         {
             return Err(JobError::new("unsupported assignment settings"));
         }
+        let allowed_exts = super::importer::allowed_extensions_yaml(item.get("allowed_extensions"));
         let uuid = canvas_web_core::routes::assignments::random_uuid_v4()
             .map_err(|e| JobError::new(e.0))?;
         let id = assignments::create_assignment_in(
@@ -214,9 +215,7 @@ impl Destination {
                 group_category_id: None,
                 grade_group_students_individually: flag("grade_group_students_individually"),
                 allowed_attempts: number("allowed_attempts"),
-                allowed_extensions: item["allowed_extensions"]
-                    .as_str()
-                    .filter(|s| !s.is_empty()),
+                allowed_extensions: allowed_exts.as_deref(),
                 important_dates: false,
                 sis_source_id: None,
                 integration_id: None,

@@ -3,6 +3,7 @@ mod activity;
 mod grades;
 mod outcome_export;
 mod outcomes;
+pub(crate) use outcomes::resolve_host;
 mod parameters;
 mod runners;
 mod sis;

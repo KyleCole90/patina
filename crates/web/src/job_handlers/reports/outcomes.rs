@@ -102,7 +102,7 @@ pub(super) fn default_host_from_domain_yml() -> Option<String> {
     let root = std::path::PathBuf::from(std::env::var_os("CANVAS_ROOT").unwrap_or_else(|| ".".into()));
     let path = root.join("config/domain.yml");
     let raw = std::fs::read_to_string(path).ok()?;
-    let env = std::env::var("RAILS_ENV").unwrap_or_else(|_| "development".into());
+    let env = canvas_web_core::api::outgoing_mail::rails_env();
     let parsed = canvas_core::yaml::decode(&raw).ok()?.as_json().ok()?;
     parsed[&env]["domain"]
         .as_str()
@@ -110,7 +110,7 @@ pub(super) fn default_host_from_domain_yml() -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn resolve_host(pool: &PgPool, root: i64) -> String {
+pub(crate) async fn resolve_host(pool: &PgPool, root: i64) -> String {
     db::auth_admin_rows::active_account_domain_hosts(pool, root)
         .await
         .into_iter()

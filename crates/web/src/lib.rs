@@ -8,10 +8,15 @@ pub mod job_handlers;
 
 use axum::Router;
 
+/// Defaults the Rails test harness sets (`rails_test_mode.rb`).
+pub fn use_test_mode_defaults() {
+    canvas_serializers::account::use_utc_default_time_zone();
+}
+
 pub fn app(state: AppState) -> Router {
     let _ = canvas_web_core::routes::TABLE.set(routes::table);
     if state.test_mode {
-        canvas_serializers::account::use_utc_default_time_zone();
+        use_test_mode_defaults();
     }
     routes::table()
         .fallback(proxy::unmatched)

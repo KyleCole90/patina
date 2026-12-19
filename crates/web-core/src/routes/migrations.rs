@@ -202,6 +202,22 @@ pub fn cc_create_key(asset_string: &str, prepend: &str, global: bool) -> String 
     format!("{prefix}{}", md5_hex(input.as_bytes()))
 }
 
+/// `CC::CCHelper.create_key(asset_string, global: true)` globalizes the
+/// asset string's trailing id on the active shard before hashing.
+pub fn cc_create_key_on(asset_string: &str, prepend: &str, global: bool, shard_id: i64) -> String {
+    if global {
+        if let Some((head, id)) = asset_string.rsplit_once('_') {
+            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = id.parse::<i64>() {
+                    let gid = canvas_db::shards::global_id(shard_id, n);
+                    return cc_create_key(&format!("{head}_{gid}"), prepend, true);
+                }
+            }
+        }
+    }
+    cc_create_key(asset_string, prepend, global)
+}
+
 pub fn collection_name(key: &str) -> String {
     match key {
         "modules" => "context_modules".into(),
@@ -241,6 +257,7 @@ pub fn process_copy_params(
     for_content_export: bool,
     return_asset_strings: bool,
     global_identifiers: bool,
+    shard_id: i64,
 ) -> Vec<(RubyValue, RubyValue)> {
     let mut out = Vec::new();
     for (raw_key, val) in map {
@@ -253,7 +270,7 @@ pub fn process_copy_params(
                         if return_asset_strings {
                             sk.clone()
                         } else {
-                            cc_create_key(sk, "", global_identifiers)
+                            cc_create_key_on(sk, "", global_identifiers, shard_id)
                         }
                     } else if let Some(stripped) = sk.strip_prefix("id_") {
                         stripped.to_string()
@@ -280,7 +297,7 @@ pub fn process_copy_params(
                             let k = if return_asset_strings {
                                 asset_str
                             } else {
-                                cc_create_key(&asset_str, "", global_identifiers)
+                                cc_create_key_on(&asset_str, "", global_identifiers, shard_id)
                             };
                             sub_entries.push((RubyValue::Str(k), RubyValue::Str("1".into())));
                         }

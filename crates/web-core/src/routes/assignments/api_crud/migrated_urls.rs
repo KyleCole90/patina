@@ -87,7 +87,7 @@ pub async fn import(
     }
     let Some(source) = source else { return Ok(None) };
     let params = ids.into_iter().map(|(k, v)| (k, Param::List(v))).collect();
-    let copy = migrations::process_copy_params(&params, false, false, global).into_iter().map(|(k, v)| {
+    let copy = migrations::process_copy_params(&params, false, false, global, 0).into_iter().map(|(k, v)| {
         (k, match v { Y::Hash(h) => Y::HashWithIndifferentAccess(h), other => other })
     }).collect();
     let copy = Y::HashWithIndifferentAccess(copy);

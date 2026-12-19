@@ -158,8 +158,17 @@ async fn account_feature_enabled(
     root_account_id: i64,
     feature: &str,
 ) -> Result<bool, JobError> {
+    feature_enabled(env, canvas_db::feature_flags::ContextRef::Account(account_id), root_account_id, feature).await
+}
+
+/// `context.feature_enabled?(feature)` from a job.
+pub(super) async fn feature_enabled(
+    env: &Env<'_>,
+    ctx: canvas_db::feature_flags::ContextRef,
+    root_account_id: i64,
+    feature: &str,
+) -> Result<bool, JobError> {
     let fenv = flag_env(env, root_account_id).await?;
-    let ctx = canvas_db::feature_flags::ContextRef::Account(account_id);
     if let Some(target) = canvas_flags::Target::load(&fenv, ctx)
         .await
         .map_err(|e| JobError::new(format!("flag load: {e:?}")))?

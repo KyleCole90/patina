@@ -570,6 +570,7 @@ pub(super) async fn create_export(
             true,
             export_type == "zip",
             global_identifiers,
+            canvas_db::shards::default_shard_id(pool).await?,
         ))
     } else {
         match export_type {

@@ -58,7 +58,10 @@ pub struct ExportRow {
 pub struct ExportResult {
     pub workflow_state: String,
     pub attachment_id: Option<i64>,
+    /// referenced files in the order the HTML first named them
     pub referenced_file_ids: Vec<i64>,
+    /// each referenced file's `export_id` (`create_key`), same order
+    pub referenced_file_keys: Vec<String>,
 }
 
 pub async fn load_content_export(pool: &PgPool, id: i64) -> Result<Option<ExportRow>, sqlx::Error> {
@@ -99,6 +102,37 @@ fn capture_export_job_id(raw: Option<&str>, job_id: i64) -> String {
     } else {
         encode_ruby(&R::Hash(entries))
     }
+}
+
+/// `selected_content` with every `add_item_to_export` entry set to `true`.
+fn with_added_items(raw: Option<&str>, added: &[(String, String)]) -> Option<String> {
+    if added.is_empty() {
+        return None;
+    }
+    let mut entries = settings::yaml_hash_entries(raw);
+    let mut sc = match settings::hash_get(&entries, "selected_content") {
+        Some(R::Hash(h) | R::HashWithIndifferentAccess(h)) => h.clone(),
+        _ => return None,
+    };
+    for (table, key) in added {
+        let pos = match sc.iter().position(|(k, _)| matches!(k, R::Str(s) | R::Symbol(s) if s == table)) {
+            Some(p) => p,
+            None => {
+                sc.push((R::Str(table.clone()), R::HashWithIndifferentAccess(Vec::new())));
+                sc.len() - 1
+            }
+        };
+        if let R::Hash(sub) | R::HashWithIndifferentAccess(sub) = &mut sc[pos].1 {
+            match sub.iter_mut().find(|(k, _)| matches!(k, R::Str(s) if s == key)) {
+                Some((_, v)) => *v = R::Bool(true),
+                None => sub.push((R::Str(key.clone()), R::Bool(true))),
+            }
+        } else {
+            sc[pos].1 = R::HashWithIndifferentAccess(vec![(R::Str(key.clone()), R::Bool(true))]);
+        }
+    }
+    settings::hash_set_str(&mut entries, "selected_content", R::HashWithIndifferentAccess(sc));
+    Some(settings::encode_settings(entries))
 }
 
 /// `settings[:errors] ||= []`, or `None` when it is already there.
@@ -162,12 +196,15 @@ fn parse_asset_string_id(tag: &str, expected_prefix: &str) -> Option<i64> {
         .and_then(|s| s.parse::<i64>().ok())
 }
 
-struct ExportSelection {
-    is_selective: bool,
+pub(super) struct ExportSelection {
+    pub(super) is_selective: bool,
     /// `selected_content.empty?`
     content_empty: bool,
     selected: HashMap<String, HashSet<String>>,
     all_flags: HashSet<String>,
+    /// `add_item_to_export` calls, in order; Rails writes each back into
+    /// `selected_content` as `true` and saves it with the export.
+    added: Vec<(String, String)>,
 }
 
 impl ExportSelection {
@@ -218,14 +255,15 @@ impl ExportSelection {
             content_empty: sc_entries.is_empty(),
             selected,
             all_flags,
+            added: Vec::new(),
         }
     }
 
-    fn export_symbol(&self, sym: &str) -> bool {
+    pub(super) fn export_symbol(&self, sym: &str) -> bool {
         self.content_empty || self.all_flags.contains(sym) || self.all_flags.contains("everything")
     }
 
-    fn export_object(&self, table: &str, mig_key: &str, is_announcement: bool) -> bool {
+    pub(super) fn export_object(&self, table: &str, mig_key: &str, is_announcement: bool) -> bool {
         if !self.is_selective {
             return true;
         }
@@ -253,6 +291,9 @@ impl ExportSelection {
     }
 
     fn add_item(&mut self, table: &str, mig_key: String) {
+        if !self.content_empty && !self.all_flags.contains("everything") {
+            self.added.push((table.to_string(), mig_key.clone()));
+        }
         if !self.is_selective {
             return;
         }
@@ -263,14 +304,12 @@ impl ExportSelection {
     }
 
     fn add_content_type_item(&mut self, content_type: &str, content_id: i64, global: bool, shard_id: i64) {
-        if !self.is_selective {
-            return;
-        }
         let (table, prefix) = match content_type {
             "WikiPage" => ("wiki_pages", "wiki_page"),
             "Assignment" => ("assignments", "assignment"),
             "DiscussionTopic" => ("discussion_topics", "discussion_topic"),
-            "Announcement" => ("announcements", "discussion_topic"),
+            // `Announcement.table_name`
+            "Announcement" => ("discussion_topics", "discussion_topic"),
             "Attachment" => ("attachments", "attachment"),
             "Quizzes::Quiz" => ("quizzes", "quizzes:quiz"),
             "ContextExternalTool" => ("context_external_tools", "context_external_tool"),
@@ -416,6 +455,7 @@ pub async fn run_content_export_with_master(
                 workflow_state: "failed".into(),
                 attachment_id: None,
                 referenced_file_ids: Vec::new(),
+                referenced_file_keys: Vec::new(),
             })
         }
     }
@@ -961,6 +1001,7 @@ async fn export_zip(
         workflow_state: "exported".into(),
         attachment_id: Some(att_id),
         referenced_file_ids: Vec::new(),
+        referenced_file_keys: Vec::new(),
     })
 }
 
@@ -1040,6 +1081,7 @@ async fn export_user_data(
         workflow_state: "exported".into(),
         attachment_id: Some(att_id),
         referenced_file_ids: Vec::new(),
+        referenced_file_keys: Vec::new(),
     })
 }
 
@@ -1164,15 +1206,124 @@ fn xml_tag(out: &mut String, indent: usize, name: &str, val: &str) {
     if val.is_empty() {
         let _ = writeln!(out, "<{name}/>");
     } else {
-        let _ = writeln!(out, "<{name}>{}</{name}>", html_escape(val));
+        let _ = writeln!(out, "<{name}>{}</{name}>", super::bx::text(val));
     }
+}
+
+/// A serialized YAML array of hashes (`prerequisites`, `completion_requirements`).
+fn yaml_hash_list(raw: Option<&str>) -> Vec<Vec<(R, R)>> {
+    match raw.map(canvas_core::yaml::decode_ruby) {
+        Some(Ok(R::Array(items))) => items
+            .into_iter()
+            .filter_map(|i| match i {
+                R::Hash(h) | R::HashWithIndifferentAccess(h) => Some(h),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `cm.locked_for?(user).present?`: never for a user who can read the course
+/// as an admin; otherwise a module that isn't trivially available and is
+/// still to be unlocked. (Progression-based locks aren't evaluated.)
+async fn module_locked_for(
+    env: &Env<'_>,
+    user_id: Option<i64>,
+    course_id: i64,
+    unlock_at: Option<NaiveDateTime>,
+    workflow_state: &str,
+    has_prereqs: bool,
+    sequential_reqs: bool,
+) -> Result<bool, JobError> {
+    let to_be_unlocked = unlock_at.is_some_and(|u| u > env.now());
+    let active = workflow_state == "active";
+    if active && !to_be_unlocked && !has_prereqs && !sequential_reqs {
+        return Ok(false);
+    }
+    if let Some(uid) = user_id {
+        let admin: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM enrollments WHERE user_id=$1 AND course_id=$2
+                             AND type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment')
+                             AND workflow_state='active')
+                 OR EXISTS(SELECT 1 FROM account_users WHERE user_id=$1 AND workflow_state='active')",
+        )
+        .bind(uid)
+        .bind(course_id)
+        .fetch_one(env.pool)
+        .await?;
+        if admin {
+            return Ok(false);
+        }
+    }
+    Ok(!active || to_be_unlocked)
+}
+
+/// `ContentLicenses.licenses[id]`: readable name and URL, private when unknown.
+fn license_info(id: Option<&str>) -> (&'static str, &'static str) {
+    match id.unwrap_or("") {
+        "public_domain" => ("Public Domain", "http://en.wikipedia.org/wiki/Public_domain"),
+        "cc_by" => ("CC Attribution", "http://creativecommons.org/licenses/by/4.0"),
+        "cc_by_sa" => ("CC Attribution Share Alike", "http://creativecommons.org/licenses/by-sa/4.0"),
+        "cc_by_nc" => ("CC Attribution Non-Commercial", "http://creativecommons.org/licenses/by-nc/4.0"),
+        "cc_by_nc_sa" => ("CC Attribution Non-Commercial Share Alike", "http://creativecommons.org/licenses/by-nc-sa/4.0"),
+        "cc_by_nd" => ("CC Attribution No Derivatives", "http://creativecommons.org/licenses/by-nd/4.0"),
+        "cc_by_nc_nd" => ("CC Attribution Non-Commercial No Derivatives", "http://creativecommons.org/licenses/by-nc-nd/4.0/"),
+        _ => ("Private (Copyrighted)", "http://en.wikipedia.org/wiki/Copyright"),
+    }
+}
+
+/// `"#{course.readable_license} - #{course.license_data[:license_url]}"`
+async fn course_rights(pool: &sqlx::PgPool, course_id: i64) -> Result<String, JobError> {
+    let license: Option<String> = sqlx::query_scalar("SELECT license FROM courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+    let (label, url) = license_info(license.as_deref());
+    Ok(format!("{label} - {url}"))
+}
+
+/// `Lti::ResourcePlacement::PLACEMENTS`
+const LTI_PLACEMENTS: &[&str] = &[
+    "account_navigation", "analytics_hub", "assignment_edit", "assignment_group_menu", "assignment_index_menu",
+    "assignment_menu", "assignment_selection", "assignment_view", "collaboration", "conference_selection",
+    "course_assignments_menu", "course_home_sub_navigation", "course_navigation", "course_settings_sub_navigation",
+    "discussion_topic_index_menu", "discussion_topic_menu", "file_index_menu", "file_menu", "global_navigation",
+    "homework_submission", "link_selection", "migration_selection", "module_group_menu", "module_index_menu",
+    "module_index_menu_modal", "module_menu_modal", "module_menu", "post_grades", "quiz_index_menu", "quiz_menu",
+    "resource_selection", "similarity_detection", "student_context_card", "submission_type_selection",
+    "tool_configuration", "top_navigation", "user_navigation", "wiki_index_menu", "wiki_page_menu",
+    "ActivityAssetProcessor", "ActivityAssetProcessorContribution", "editor_button",
+];
+
+/// `Attachment.shorten_filename`
+fn shorten_filename(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= 180 {
+        return name.to_string();
+    }
+    // String#truncate(175, omission: "...<ext>")
+    let ext = std::path::Path::new(name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let omission = format!("...{ext}");
+    let keep = 175usize.saturating_sub(omission.chars().count());
+    chars[..keep].iter().collect::<String>() + &omission
+}
+
+/// `tag!(name, value)` for a non-nil string: an empty one is `<name></name>`.
+fn xml_full(out: &mut String, indent: usize, name: &str, val: &str) {
+    for _ in 0..indent {
+        out.push(' ');
+    }
+    let _ = writeln!(out, "<{name}>{}</{name}>", super::bx::text(val));
 }
 
 fn html_page(body: &str, title: &str, meta: &[(&str, String)]) -> String {
     let mut out = String::new();
     out.push_str("<html>\n<head>\n<meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"/>\n");
     let _ = writeln!(out, "<title>{}</title>", html_escape(title));
-    for (k, v) in meta {
+    // `next unless v.present?`
+    for (k, v) in meta.iter().filter(|(_, v)| !v.trim().is_empty()) {
         let _ = writeln!(
             out,
             "<meta name=\"{}\" content=\"{}\"/>",
@@ -1372,11 +1523,7 @@ async fn export_course(
     }
 
     let quizzes = sqlx::query(
-        "SELECT id, title, description, quiz_type, points_possible, time_limit, allowed_attempts,
-                shuffle_answers, show_correct_answers, scoring_policy, hide_results, access_code, ip_filter,
-                workflow_state, due_at, lock_at, unlock_at, assignment_group_id, assignment_id,
-                one_question_at_a_time, cant_go_back, created_at, updated_at
-         FROM quizzes WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
+        "SELECT * FROM quizzes WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY lock_at, title, id",
     )
     .bind(course_id)
     .fetch_all(env.pool)
@@ -1445,7 +1592,7 @@ async fn export_course(
         "SELECT id, title, description, start_at, end_at, location_name, location_address, all_day,
                 all_day_date, rrule, series_uuid::text, series_head, blackout_date,
                 created_at, updated_at
-         FROM calendar_events WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
+         FROM calendar_events WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' AND timetable_code IS NULL ORDER BY id",
     )
     .bind(course_id)
     .fetch_all(env.pool)
@@ -1459,8 +1606,8 @@ async fn export_course(
     .fetch_all(env.pool)
     .await?;
 
-    let gstds: Vec<(i64, String, Option<String>, Option<i32>, Option<bool>)> = sqlx::query_as(
-        "SELECT id, title, data, version, points_based FROM grading_standards
+    let gstds: Vec<(i64, String, Option<String>, Option<i32>, Option<bool>, Option<f64>)> = sqlx::query_as(
+        "SELECT id, title, data, version, points_based, scaling_factor::float8 FROM grading_standards
          WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
     )
     .bind(course_id)
@@ -1527,7 +1674,8 @@ async fn export_course(
                 consumer_key, shared_secret, settings, COALESCE(not_selectable, false),
                 tool_id, COALESCE(lti_version, '1.1'), developer_key_id,
                 created_at, updated_at
-         FROM context_external_tools WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY id",
+         FROM context_external_tools WHERE context_type='Course' AND context_id=$1
+           AND workflow_state NOT IN ('deleted', 'disabled') ORDER BY name, id",
     )
     .bind(course_id)
     .fetch_all(env.pool)
@@ -1547,20 +1695,17 @@ async fn export_course(
     let mut text_files: BTreeMap<String, String> = BTreeMap::new();
     let mut bin_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut resources: Vec<Resource> = Vec::new();
+    let mut syllabus_resource: Option<Resource> = None;
+    // `@manifest.weblinks`: module ExternalUrl items, written by `add_web_links`
+    let mut weblinks: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    let mut org_items = String::new();
     let mut settings_files: Vec<String> = Vec::new();
     let course_mig_id = mk_key(&format!("course_{course_id}"), "");
 
     if !qti_only {
         // 1. course_settings/course_settings.xml (only if export_symbol?(:all_course_settings))
         if selection.export_symbol("all_course_settings") {
-            let mut cs_xml = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<course identifier=\"{}\" xmlns=\"{CANVAS_NS}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"{CANVAS_NS} {XSD_URI}\">\n",
-                html_escape(&course_mig_id)
-            );
-            xml_tag(&mut cs_xml, 2, "title", &course_name);
-            xml_tag(&mut cs_xml, 2, "course_code", &course_code);
-            xml_tag(&mut cs_xml, 2, "start_at", &ims_dt(course_row.get("start_at")));
-            xml_tag(&mut cs_xml, 2, "conclude_at", &ims_dt(course_row.get("conclude_at")));
+            let mut tab_json: Option<String> = None;
             if let Some(tc_raw) = course_row.get::<Option<String>, _>("tab_configuration") {
                 if let Ok(R::Array(tabs)) = canvas_core::yaml::decode_ruby(&tc_raw) {
                     let mut tab_objs = Vec::new();
@@ -1597,123 +1742,16 @@ async fn export_course(
                     }
                     if !tab_objs.is_empty() {
                         if let Ok(tc_json) = serde_json::to_string(&tab_objs) {
-                            xml_tag(&mut cs_xml, 2, "tab_configuration", &tc_json);
+                            tab_json = Some(tc_json);
                         }
                     }
                 }
             }
-            for col in [
-                "default_view",
-                "license",
-                "locale",
-                "group_weighting_scheme",
-                "default_wiki_editing_roles",
-                "turnitin_comments",
-                "time_zone",
-            ] {
-                if let Some(v) = course_row.get::<Option<String>, _>(col).filter(|s| !s.is_empty()) {
-                    xml_tag(&mut cs_xml, 2, col, &v);
-                }
+            let cs = super::cc_course::course_settings_xml(env, course_id, &course_mig_id, tab_json, &|a: &str| mk_key(a, "")).await?;
+            if let Some(k) = cs.grading_standard_key {
+                selection.add_item("grading_standards", k);
             }
-            if let Some(sq) = course_row.get::<Option<i64>, _>("storage_quota") {
-                xml_tag(&mut cs_xml, 2, "storage_quota", &sq.to_string());
-            }
-            if let Some(lim) = course_row.get::<Option<i32>, _>("home_page_announcement_limit") {
-                xml_tag(&mut cs_xml, 2, "home_page_announcement_limit", &lim.to_string());
-            }
-            for col in [
-                "is_public",
-                "indexed",
-                "allow_student_wiki_edits",
-                "allow_student_forum_attachments",
-                "allow_student_organized_groups",
-                "open_enrollment",
-                "allow_wiki_comments",
-                "self_enrollment",
-                "restrict_enrollments_to_course_dates",
-                "show_public_context_messages",
-                "show_announcements_on_home_page",
-                "homeroom_course",
-            ] {
-                if let Some(b) = course_row.get::<Option<bool>, _>(col) {
-                    xml_tag(&mut cs_xml, 2, col, if b { "true" } else { "false" });
-                }
-            }
-            if let Some(raw_settings) = course_row.get::<Option<String>, _>("settings") {
-                let entries = settings::yaml_hash_entries(Some(&raw_settings));
-                let course_settings_json = super::importer::ruby_to_json(&R::Hash(entries));
-                if let Some(obj) = course_settings_json.as_object() {
-                    for k in [
-                        "is_public_to_auth_users",
-                        "public_syllabus",
-                        "public_syllabus_to_auth",
-                        "syllabus_course_summary",
-                        "allow_student_assignment_edits",
-                        "lock_all_announcements",
-                        "hide_final_grade",
-                        "filter_speed_grader_by_student_group",
-                        "hide_distribution_graphs",
-                        "allow_student_discussion_topics",
-                        "allow_student_discussion_editing",
-                        "allow_student_discussion_reporting",
-                        "allow_student_anonymous_discussion_topics",
-                        "usage_rights_required",
-                        "restrict_student_future_view",
-                        "restrict_student_past_view",
-                        "restrict_quantitative_data",
-                        "show_total_grade_as_points",
-                        "organize_epub_by_content_type",
-                        "enable_offline_web_export",
-                        "allow_final_grade_override",
-                        "enable_course_paces",
-                        "conditional_release",
-                        "hide_sections_on_course_users_page",
-                    ] {
-                        if let Some(Value::Bool(b)) = obj.get(k) {
-                            xml_tag(&mut cs_xml, 2, k, if *b { "true" } else { "false" });
-                        }
-                    }
-                    for k in [
-                        "course_color",
-                        "alt_name",
-                        "default_due_time",
-                        "image_url",
-                        "banner_image_url",
-                        "overridden_course_visibility",
-                    ] {
-                        if let Some(Value::String(s)) = obj.get(k) {
-                            if !s.is_empty() {
-                                xml_tag(&mut cs_xml, 2, k, s);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(gsid) = course_row.get::<Option<i64>, _>("grading_standard_id") {
-                let gs_mig = mk_key(&format!("grading_standard_{gsid}"), "");
-                xml_tag(&mut cs_xml, 2, "grading_standard_identifier_ref", &gs_mig);
-                xml_tag(&mut cs_xml, 2, "grading_standard_enabled", "true");
-                selection.add_item("grading_standards", gs_mig);
-            }
-            let cs_settings_raw: Option<String> = course_row.get("settings");
-            let cs_entries = settings::yaml_hash_entries(cs_settings_raw.as_deref());
-            if let Some(R::Bool(true)) = settings::hash_get(&cs_entries, "enable_course_paces") {
-                xml_tag(&mut cs_xml, 2, "enable_course_paces", "true");
-            }
-            let default_pp: Option<bool> = sqlx::query_scalar(
-                "SELECT post_manually FROM post_policies WHERE course_id=$1 AND assignment_id IS NULL LIMIT 1",
-            )
-            .bind(course_id)
-            .fetch_optional(env.pool)
-            .await?;
-            if let Some(pp) = default_pp {
-                let _ = writeln!(
-                    cs_xml,
-                    "  <default_post_policy>\n    <post_manually>{pp}</post_manually>\n  </default_post_policy>"
-                );
-            }
-            cs_xml.push_str("</course>\n");
-            text_files.insert("course_settings/course_settings.xml".into(), cs_xml);
+            text_files.insert("course_settings/course_settings.xml".into(), cs.xml);
             settings_files.push("course_settings.xml".into());
         }
 
@@ -1722,7 +1760,9 @@ async fn export_course(
             let mut mm_xml = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<modules xmlns=\"{CANVAS_NS}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"{CANVAS_NS} {XSD_URI}\">\n"
             );
+            let mut module_id_map: HashMap<i64, String> = HashMap::new();
             for (mid, mname, mws, mpos, unlock_at, seq_prog, req_cnt, m_created, m_updated) in &modules {
+                module_id_map.insert(*mid, link_ctx.module_mig_ids[mid].clone());
                 if let Some(m) = master.as_deref_mut() {
                     if !m.should_export(*m_updated, false) {
                         continue;
@@ -1742,7 +1782,7 @@ async fn export_course(
                 let m_mig = &link_ctx.module_mig_ids[mid];
                 let tags: Vec<(i64, Option<i64>, String, Option<String>, Option<String>, String, Option<i32>, Option<bool>, Option<i32>)> = sqlx::query_as(
                     "SELECT id, content_id, content_type, title, url, workflow_state, position, new_tab, indent
-                     FROM content_tags WHERE context_module_id=$1 AND workflow_state<>'deleted' ORDER BY position NULLS LAST, id",
+                     FROM content_tags WHERE context_module_id=$1 AND workflow_state<>'deleted' ORDER BY position, title, id",
                 )
                 .bind(mid)
                 .fetch_all(env.pool)
@@ -1761,12 +1801,50 @@ async fn export_course(
                     }
                     continue;
                 }
-                let _ = writeln!(mm_xml, "  <module identifier=\"{}\">", html_escape(m_mig));
-                xml_tag(&mut mm_xml, 4, "title", mname);
-                xml_tag(&mut mm_xml, 4, "workflow_state", mws);
-                if let Some(p) = mpos {
-                    xml_tag(&mut mm_xml, 4, "position", &p.to_string());
+                let m_extra = sqlx::query(
+                    "SELECT prerequisites, completion_requirements, workflow_state FROM context_modules WHERE id=$1",
+                )
+                .bind(mid)
+                .fetch_one(env.pool)
+                .await?;
+                // `Organization#add_module` (the manifest's module tree)
+                {
+                    let mut org = super::bx::Bx::nested(4);
+                    org.open("item", &[("identifier", m_mig)]);
+                    org.s("title", mname);
+                    for (tid, cid, ctype, title, url, _, _, _, _) in &tags {
+                        let t_key = mk_key(&format!("content_tag_{tid}"), "");
+                        let content_key = |asset: &str| mk_key(&format!("{asset}_{}", cid.unwrap_or(0)), "");
+                        let (ident, iref) = match ctype.as_str() {
+                            "ContextModuleSubHeader" => (t_key, None),
+                            "ExternalUrl" => {
+                                let wl = mk_key(&format!("content_tag_{tid}"), "weblink");
+                                weblinks.push((wl.clone(), title.clone(), url.clone()));
+                                (t_key, Some(wl))
+                            }
+                            "ContextExternalTool" => (mk_key(&format!("content_tag_{tid}"), "module_item"), Some(t_key)),
+                            "Assignment" => (t_key, Some(content_key("assignment"))),
+                            "Quizzes::Quiz" => (t_key, Some(content_key("quizzes:quiz"))),
+                            "WikiPage" => (t_key, Some(content_key("wiki_page"))),
+                            "DiscussionTopic" => (t_key, Some(content_key("discussion_topic"))),
+                            "Attachment" => (t_key, Some(content_key("attachment"))),
+                            other => (t_key, Some(content_key(&canvas_web_core::inflector::underscore(other)))),
+                        };
+                        let mut attrs = vec![("identifier", ident.as_str())];
+                        if let Some(r) = &iref {
+                            attrs.push(("identifierref", r.as_str()));
+                        }
+                        org.open("item", &attrs);
+                        org.tag("title", title.as_deref());
+                        org.close();
+                    }
+                    org.close();
+                    org_items.push_str(&org.finish());
                 }
+                let _ = writeln!(mm_xml, "  <module identifier=\"{}\">", html_escape(m_mig));
+                xml_full(&mut mm_xml, 4, "title", mname);
+                xml_full(&mut mm_xml, 4, "workflow_state", mws);
+                xml_tag(&mut mm_xml, 4, "position", &mpos.map(|p| p.to_string()).unwrap_or_default());
                 if let Some(ua) = unlock_at {
                     xml_tag(&mut mm_xml, 4, "unlock_at", &ims_dt(Some(*ua)));
                 }
@@ -1776,21 +1854,55 @@ async fn export_course(
                 if let Some(rc) = req_cnt {
                     xml_tag(&mut mm_xml, 4, "requirement_count", &rc.to_string());
                 }
+                let prereqs = yaml_hash_list(m_extra.get::<Option<String>, _>("prerequisites").as_deref());
+                let reqs = yaml_hash_list(m_extra.get::<Option<String>, _>("completion_requirements").as_deref());
+                let locked = module_locked_for(
+                    env,
+                    ce.user_id,
+                    course_id,
+                    *unlock_at,
+                    mws,
+                    !prereqs.is_empty(),
+                    !reqs.is_empty() && seq_prog.unwrap_or(false),
+                )
+                .await?;
+                xml_tag(&mut mm_xml, 4, "locked", if locked { "true" } else { "false" });
+                if !prereqs.is_empty() {
+                    mm_xml.push_str("    <prerequisites>\n");
+                    for pr in &prereqs {
+                        let ptype = settings::hash_get(pr, "type").and_then(super::cc_course::rv_s).unwrap_or_default();
+                        let _ = writeln!(mm_xml, "      <prerequisite type=\"{}\">", super::bx::attr(&ptype));
+                        let name = settings::hash_get(pr, "name").and_then(super::cc_course::rv_s);
+                        match name {
+                            Some(n) => xml_full(&mut mm_xml, 8, "title", &n),
+                            None => xml_tag(&mut mm_xml, 8, "title", ""),
+                        }
+                        let pid = settings::hash_get(pr, "id").and_then(super::cc_course::rv_s).and_then(|s| s.parse::<i64>().ok());
+                        let pref = pid.and_then(|p| module_id_map.get(&p).cloned()).unwrap_or_default();
+                        xml_tag(&mut mm_xml, 8, "identifierref", &pref);
+                        mm_xml.push_str("      </prerequisite>\n");
+                    }
+                    mm_xml.push_str("    </prerequisites>\n");
+                }
                 mm_xml.push_str("    <items>\n");
+                let mut ct_id_map: HashMap<i64, String> = HashMap::new();
                 for (tid, cid, ctype, title, url, ws, pos, new_tab, indent) in &tags {
                     let t_mig = mk_key(&format!("content_tag_{tid}"), "");
+                    ct_id_map.insert(*tid, t_mig.clone());
                     if !matches!(ctype.as_str(), "ContextModuleSubHeader" | "ExternalUrl") {
                         if let Some(id) = cid {
                             selection.add_content_type_item(ctype, *id, global, shard_id);
                         }
                     }
                     let _ = writeln!(mm_xml, "      <item identifier=\"{}\">", html_escape(&t_mig));
-                    xml_tag(&mut mm_xml, 8, "content_type", ctype);
-                    xml_tag(&mut mm_xml, 8, "workflow_state", ws);
-                    xml_tag(&mut mm_xml, 8, "title", title.as_deref().unwrap_or(""));
+                    xml_full(&mut mm_xml, 8, "content_type", ctype);
+                    xml_full(&mut mm_xml, 8, "workflow_state", ws);
+                    match title.as_deref() {
+                        Some(t) => xml_full(&mut mm_xml, 8, "title", t),
+                        None => xml_tag(&mut mm_xml, 8, "title", ""),
+                    }
                     if ctype != "ContextModuleSubHeader" {
                         let ref_id = match (ctype.as_str(), cid) {
-                            ("ExternalUrl", _) => mk_key(&format!("content_tag_{tid}"), "weblink"),
                             ("WikiPage", Some(id)) => mk_key(&format!("wiki_page_{id}"), ""),
                             ("Assignment", Some(id)) => link_ctx
                                 .assignment_mig_ids
@@ -1801,39 +1913,71 @@ async fn export_course(
                             ("Attachment", Some(id)) => mk_key(&format!("attachment_{id}"), ""),
                             ("Quizzes::Quiz", Some(id)) => mk_key(&format!("quizzes:quiz_{id}"), ""),
                             ("ContextExternalTool", Some(id)) => mk_key(&format!("context_external_tool_{id}"), ""),
+                            // content_or_self: the tag itself
                             _ => t_mig.clone(),
                         };
                         xml_tag(&mut mm_xml, 8, "identifierref", &ref_id);
                     }
-                    if let Some(u) = url.as_deref().filter(|_| matches!(ctype.as_str(), "ExternalUrl" | "ContextExternalTool")) {
-                        xml_tag(&mut mm_xml, 8, "url", u);
-                        if ctype == "ExternalUrl" {
-                            let wl_id = mk_key(&format!("content_tag_{tid}"), "weblink");
-                            let wl_path = format!("{wl_id}.xml");
-                            let wl_xml = format!(
-                                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<webLink xmlns=\"http://www.imsglobal.org/xsd/imsccv1p1/imswl_v1p1\">\n  <title>{}</title>\n  <url href=\"{}\"/>\n</webLink>\n",
-                                html_escape(title.as_deref().unwrap_or("")),
-                                html_escape(u)
-                            );
-                            text_files.insert(wl_path.clone(), wl_xml);
-                            resources.push(Resource {
-                                id: wl_id,
-                                kind: WEB_LINK.into(),
-                                href: wl_path.clone(),
-                                files: vec![wl_path],
-                                dependencies: vec![],
-                                variant: None,
-                            });
+                    if ctype == "ContextExternalTool" {
+                        xml_tag(&mut mm_xml, 8, "url", url.as_deref().unwrap_or(""));
+                        let extra = sqlx::query(
+                            "SELECT t.context_type, t.context_id, ct.associated_asset_type, rl.lookup_uuid::text AS lookup_uuid
+                             FROM content_tags ct
+                             LEFT JOIN context_external_tools t ON t.id = ct.content_id
+                             LEFT JOIN lti_resource_links rl ON ct.associated_asset_type = 'Lti::ResourceLink' AND rl.id = ct.associated_asset_id
+                             WHERE ct.id = $1",
+                        )
+                        .bind(tid)
+                        .fetch_one(env.pool)
+                        .await?;
+                        let tctx: Option<String> = extra.get("context_type");
+                        let tcid: Option<i64> = extra.get("context_id");
+                        if tctx.is_some() && (tctx.as_deref() != Some("Course") || tcid != Some(course_id)) {
+                            xml_tag(&mut mm_xml, 8, "global_identifierref", &cid.map(|c| c.to_string()).unwrap_or_default());
+                        }
+                        if extra.get::<Option<String>, _>("associated_asset_type").as_deref() == Some("Lti::ResourceLink") {
+                            xml_tag(&mut mm_xml, 8, "lti_resource_link_lookup_uuid", extra.get::<Option<String>, _>("lookup_uuid").as_deref().unwrap_or(""));
                         }
                     }
-                    if let Some(p) = pos {
-                        xml_tag(&mut mm_xml, 8, "position", &p.to_string());
+                    if ctype == "ExternalUrl" {
+                        match url.as_deref() {
+                            Some(u) => xml_full(&mut mm_xml, 8, "url", u),
+                            None => xml_tag(&mut mm_xml, 8, "url", ""),
+                        }
                     }
-                    xml_tag(&mut mm_xml, 8, "new_tab", if new_tab.unwrap_or(false) { "true" } else { "" });
-                    xml_tag(&mut mm_xml, 8, "indent", &indent.unwrap_or(0).to_string());
+                    xml_tag(&mut mm_xml, 8, "position", &pos.map(|p| p.to_string()).unwrap_or_default());
+                    xml_tag(&mut mm_xml, 8, "new_tab", match new_tab { Some(true) => "true", Some(false) => "false", None => "" });
+                    xml_tag(&mut mm_xml, 8, "indent", &indent.map(|i| i.to_string()).unwrap_or_default());
+                    let ls: Option<String> = sqlx::query_scalar("SELECT link_settings FROM content_tags WHERE id=$1")
+                        .bind(tid)
+                        .fetch_one(env.pool)
+                        .await?;
+                    let ls_json = ls
+                        .as_deref()
+                        .and_then(|raw| canvas_core::yaml::decode_ruby(raw).ok())
+                        .map(|v| super::importer::ruby_to_json(&v).to_string())
+                        .unwrap_or_else(|| "null".into());
+                    xml_full(&mut mm_xml, 8, "link_settings_json", &ls_json);
                     mm_xml.push_str("      </item>\n");
                 }
-                mm_xml.push_str("    </items>\n  </module>\n");
+                mm_xml.push_str("    </items>\n");
+                if !reqs.is_empty() {
+                    mm_xml.push_str("    <completionRequirements>\n");
+                    for r in &reqs {
+                        let rtype = settings::hash_get(r, "type").and_then(super::cc_course::rv_s).unwrap_or_default();
+                        let _ = writeln!(mm_xml, "      <completionRequirement type=\"{}\">", super::bx::attr(&rtype));
+                        for k in ["min_score", "min_percentage"] {
+                            if let Some(v) = settings::hash_get(r, k).and_then(super::cc_course::rv_s).filter(|v| !v.trim().is_empty()) {
+                                xml_full(&mut mm_xml, 8, k, &v);
+                            }
+                        }
+                        let rid = settings::hash_get(r, "id").and_then(super::cc_course::rv_s).and_then(|s| s.parse::<i64>().ok());
+                        xml_tag(&mut mm_xml, 8, "identifierref", &rid.and_then(|i| ct_id_map.get(&i).cloned()).unwrap_or_default());
+                        mm_xml.push_str("      </completionRequirement>\n");
+                    }
+                    mm_xml.push_str("    </completionRequirements>\n");
+                }
+                mm_xml.push_str("  </module>\n");
             }
             mm_xml.push_str("</modules>\n");
             text_files.insert("course_settings/module_meta.xml".into(), mm_xml);
@@ -1913,7 +2057,7 @@ async fn export_course(
 
         // 3. external_feeds.xml
         if !feeds.is_empty() {
-            let mut ef_xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<externalFeeds xmlns=\"{CANVAS_NS}\">\n");
+            let mut ef_xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<externalFeeds xmlns=\"{CANVAS_NS}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"{CANVAS_NS} {XSD_URI}\">\n");
             let mut any_feed = false;
             for (fid, title, url, verb, hm) in &feeds {
                 let fmid = mk_key(&format!("external_feed_{fid}"), "");
@@ -1922,17 +2066,21 @@ async fn export_course(
                 }
                 any_feed = true;
                 let _ = writeln!(ef_xml, "  <externalFeed identifier=\"{}\">", html_escape(&fmid));
-                xml_tag(&mut ef_xml, 4, "title", title.as_deref().unwrap_or(""));
-                xml_tag(&mut ef_xml, 4, "url", url);
-                if let Some(v) = verb {
-                    xml_tag(&mut ef_xml, 4, "verbosity", v);
+                if let Some(t) = title.as_deref() {
+                    xml_full(&mut ef_xml, 4, "title", t);
+                }
+                xml_full(&mut ef_xml, 4, "url", url);
+                match verb.as_deref() {
+                    Some(v) => xml_full(&mut ef_xml, 4, "verbosity", v),
+                    None => xml_tag(&mut ef_xml, 4, "verbosity", ""),
                 }
                 if let Some(h) = hm.as_deref().filter(|s| !s.is_empty()) {
                     xml_tag(&mut ef_xml, 4, "header_match", h);
                 }
                 ef_xml.push_str("  </externalFeed>\n");
             }
-            if any_feed || !selection.is_selective {
+            {
+                let _ = any_feed;
                 ef_xml.push_str("</externalFeeds>\n");
                 text_files.insert("course_settings/external_feeds.xml".into(), ef_xml);
                 settings_files.push("external_feeds.xml".into());
@@ -1998,9 +2146,9 @@ async fn export_course(
 
         // 5. grading_standards.xml
         if !gstds.is_empty() {
-            let mut gs_xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gradingStandards xmlns=\"{CANVAS_NS}\">\n");
+            let mut gs_xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gradingStandards xmlns=\"{CANVAS_NS}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"{CANVAS_NS} {XSD_URI}\">\n");
             let mut any_gs = false;
-            for (gsid, title, data, ver, pb) in &gstds {
+            for (gsid, title, data, ver, pb, sf) in &gstds {
                 let gsmid = mk_key(&format!("grading_standard_{gsid}"), "");
                 if !selection.export_object("grading_standards", &gsmid, false) {
                     continue;
@@ -2012,11 +2160,13 @@ async fn export_course(
                     html_escape(&gsmid),
                     ver.unwrap_or(2)
                 );
-                xml_tag(&mut gs_xml, 4, "title", title);
+                if !title.trim().is_empty() {
+                    xml_tag(&mut gs_xml, 4, "title", title);
+                }
                 let data_json = yaml_grading_data_to_json(data.as_deref().unwrap_or(""));
                 xml_tag(&mut gs_xml, 4, "data", &data_json);
                 xml_tag(&mut gs_xml, 4, "points_based", if pb.unwrap_or(false) { "true" } else { "false" });
-                xml_tag(&mut gs_xml, 4, "scaling_factor", "1.0");
+                xml_tag(&mut gs_xml, 4, "scaling_factor", &sf.map(super::bx::rf).unwrap_or_default());
                 gs_xml.push_str("  </gradingStandard>\n");
             }
             if any_gs || !selection.is_selective {
@@ -2132,7 +2282,7 @@ async fn export_course(
                     xml_tag(&mut rb_xml, 4, "public", if b { "true" } else { "false" });
                 }
                 if let Some(p) = pts {
-                    xml_tag(&mut rb_xml, 4, "points_possible", &format!("{p}"));
+                    xml_tag(&mut rb_xml, 4, "points_possible", &super::bx::rf(p));
                 }
                 if let Some(b) = hide_tot {
                     xml_tag(&mut rb_xml, 4, "hide_score_total", if b { "true" } else { "false" });
@@ -2295,8 +2445,10 @@ async fn export_course(
             text_files.insert("course_settings/learning_outcomes.xml".into(), lo_xml);
             settings_files.push("learning_outcomes.xml".into());
         }
+        settings_files.push("files_meta.xml".into());
 
-        // 7b. lti_context_controls.xml
+        // 7b. lti_context_controls.xml (listed after events.xml)
+        let mut lcc_written = false;
         let lti_controls: Vec<(i64, i64, bool)> = sqlx::query_as(
             "SELECT c.id, c.deployment_id, COALESCE(c.available, false)
              FROM lti_context_controls c
@@ -2334,12 +2486,12 @@ async fn export_course(
             }
             lcc_xml.push_str("</lti_context_controls>\n");
             text_files.insert("course_settings/lti_context_controls.xml".into(), lcc_xml);
-            settings_files.push("lti_context_controls.xml".into());
+            lcc_written = true;
         }
 
         // 8. events.xml
         if !events.is_empty() {
-            let mut ev_xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<events xmlns=\"{CANVAS_NS}\">\n");
+            let mut ev_xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<events xmlns=\"{CANVAS_NS}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"{CANVAS_NS} {XSD_URI}\">\n");
             let mut any_ev = false;
             for (
                 eid,
@@ -2347,8 +2499,8 @@ async fn export_course(
                 desc,
                 sa,
                 ea,
-                loc,
-                addr,
+                _loc,
+                _addr,
                 all_day,
                 all_day_date,
                 rrule,
@@ -2381,10 +2533,14 @@ async fn export_course(
                 }
                 any_ev = true;
                 let _ = writeln!(ev_xml, "  <event identifier=\"{}\">", html_escape(&emid));
-                xml_tag(&mut ev_xml, 4, "title", title.as_deref().unwrap_or(""));
-                if let Some(d) = desc {
-                    let rw = link_ctx.rewrite_html(d);
-                    xml_tag(&mut ev_xml, 4, "description", &rw);
+                if let Some(t) = title.as_deref().filter(|t| !t.trim().is_empty()) {
+                    xml_tag(&mut ev_xml, 4, "title", t);
+                }
+                // `html_content` returns a blank description unchanged (nil stays nil)
+                match desc.as_deref() {
+                    None => xml_tag(&mut ev_xml, 4, "description", ""),
+                    Some(d) if d.trim().is_empty() => xml_full(&mut ev_xml, 4, "description", d),
+                    Some(d) => xml_full(&mut ev_xml, 4, "description", &link_ctx.rewrite_html(d)),
                 }
                 if sa.is_some() {
                     xml_tag(&mut ev_xml, 4, "start_at", &ims_dt(*sa));
@@ -2392,23 +2548,17 @@ async fn export_course(
                 if ea.is_some() {
                     xml_tag(&mut ev_xml, 4, "end_at", &ims_dt(*ea));
                 }
-                if let Some(l) = loc.as_deref().filter(|s| !s.is_empty()) {
-                    xml_tag(&mut ev_xml, 4, "location_name", l);
-                }
-                if let Some(a) = addr.as_deref().filter(|s| !s.is_empty()) {
-                    xml_tag(&mut ev_xml, 4, "location_address", a);
-                }
                 if all_day.unwrap_or(false) {
                     xml_tag(&mut ev_xml, 4, "all_day", "true");
                     if all_day_date.is_some() {
                         xml_tag(&mut ev_xml, 4, "all_day_date", &ims_date(*all_day_date));
                     }
                 }
-                if let Some(rr) = rrule.as_deref().filter(|s| !s.is_empty()) {
-                    xml_tag(&mut ev_xml, 4, "rrule", rr);
+                if let Some(rr) = rrule.as_deref() {
+                    xml_full(&mut ev_xml, 4, "rrule", rr);
                 }
-                if let Some(su) = series_uuid.as_deref().filter(|s| !s.is_empty()) {
-                    xml_tag(&mut ev_xml, 4, "series_uuid", su);
+                if let Some(su) = series_uuid.as_deref() {
+                    xml_full(&mut ev_xml, 4, "series_uuid", su);
                 }
                 if series_head.unwrap_or(false) {
                     xml_tag(&mut ev_xml, 4, "series_head", "true");
@@ -2418,11 +2568,15 @@ async fn export_course(
                 }
                 ev_xml.push_str("  </event>\n");
             }
-            if any_ev || !selection.is_selective {
+            {
+                let _ = any_ev;
                 ev_xml.push_str("</events>\n");
                 text_files.insert("course_settings/events.xml".into(), ev_xml);
                 settings_files.push("events.xml".into());
             }
+        }
+        if lcc_written {
+            settings_files.push("lti_context_controls.xml".into());
         }
 
         // 9. late_policy.xml (only if export_symbol?(:all_course_settings))
@@ -2430,23 +2584,23 @@ async fn export_course(
             if let Some((lpid, m_en, m_ded, l_en, l_ded, l_int, min_en, min_pct)) = &late_policy {
                 let lpmid = mk_key(&format!("late_policy_{lpid}"), "");
                 let mut lp_xml = format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<late_policy identifier=\"{}\" xmlns=\"{CANVAS_NS}\">\n",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<late_policy identifier=\"{}\" xmlns=\"{CANVAS_NS}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"{CANVAS_NS} {XSD_URI}\">\n",
                     html_escape(&lpmid)
                 );
                 xml_tag(&mut lp_xml, 2, "missing_submission_deduction_enabled", if *m_en { "true" } else { "false" });
                 if let Some(v) = m_ded {
-                    xml_tag(&mut lp_xml, 2, "missing_submission_deduction", &format!("{v}"));
+                    xml_tag(&mut lp_xml, 2, "missing_submission_deduction", &super::bx::rf(*v));
                 }
                 xml_tag(&mut lp_xml, 2, "late_submission_deduction_enabled", if *l_en { "true" } else { "false" });
                 if let Some(v) = l_ded {
-                    xml_tag(&mut lp_xml, 2, "late_submission_deduction", &format!("{v}"));
+                    xml_tag(&mut lp_xml, 2, "late_submission_deduction", &super::bx::rf(*v));
                 }
                 if let Some(v) = l_int {
                     xml_tag(&mut lp_xml, 2, "late_submission_interval", v);
                 }
                 xml_tag(&mut lp_xml, 2, "late_submission_minimum_percent_enabled", if *min_en { "true" } else { "false" });
                 if let Some(v) = min_pct {
-                    xml_tag(&mut lp_xml, 2, "late_submission_minimum_percent", &format!("{v}"));
+                    xml_tag(&mut lp_xml, 2, "late_submission_minimum_percent", &super::bx::rf(*v));
                 }
                 lp_xml.push_str("</late_policy>\n");
                 text_files.insert("course_settings/late_policy.xml".into(), lp_xml);
@@ -2456,40 +2610,27 @@ async fn export_course(
 
         // 10. context.xml (omitted when for_course_copy)
         if !for_course_copy {
-            let acc: Option<(String, Option<String>)> = sqlx::query_as(
-                "SELECT name, uuid FROM accounts WHERE id=$1",
-            )
-            .bind(root_account_id)
-            .fetch_optional(env.pool)
-            .await?;
-            let (aname, auuid) = acc.unwrap_or_default();
-            let mut ctx_xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<context_info xmlns=\"{CANVAS_NS}\">\n");
-            xml_tag(&mut ctx_xml, 2, "course_id", &course_id.to_string());
-            xml_tag(&mut ctx_xml, 2, "course_name", &course_name);
-            xml_tag(&mut ctx_xml, 2, "root_account_id", &root_account_id.to_string());
-            xml_tag(&mut ctx_xml, 2, "root_account_name", &aname);
-            xml_tag(&mut ctx_xml, 2, "root_account_uuid", auuid.as_deref().unwrap_or(""));
-            xml_tag(&mut ctx_xml, 2, "canvas_domain", "");
-            ctx_xml.push_str("</context_info>\n");
+            let ctx_xml = super::cc_course::context_info_xml(env, course_id, &course_name, root_account_id).await?;
             text_files.insert("course_settings/context.xml".into(), ctx_xml);
             settings_files.push("context.xml".into());
         }
 
         // 11. syllabus.html
         if selection.export_symbol("syllabus_body") || selection.export_symbol("all_syllabus_body") {
-            if let Some(syl) = syllabus_body.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(syl) = syllabus_body.as_deref() {
                 let rw = link_ctx.rewrite_html(syl);
                 text_files.insert(
                     "course_settings/syllabus.html".into(),
                     html_page(&rw, "Syllabus", &[]),
                 );
-                resources.push(Resource {
+                // listed just before the course settings resource
+                syllabus_resource = Some(Resource {
                     id: format!("{course_mig_id}_syllabus"),
                     kind: LOR.into(),
                     href: "course_settings/syllabus.html".into(),
                     files: vec!["course_settings/syllabus.html".into()],
-                    dependencies: vec![],
-                    variant: None,
+                    intendeduse: Some("syllabus".into()),
+                    ..Default::default()
                 });
             }
         }
@@ -2524,45 +2665,122 @@ async fn export_course(
             let body: String = p.get::<Option<String>, _>("body").unwrap_or_default();
             let ws: String = p.get::<Option<String>, _>("workflow_state").unwrap_or_else(|| "active".into());
             let er: String = p.get::<Option<String>, _>("editing_roles").unwrap_or_default();
-            let notify = false;
             let is_front = front_page_url.as_deref() == Some(url.as_str());
             let rw = link_ctx.rewrite_html(&body);
+            // blank and false values are left out (`html_page`)
             let mut meta = vec![
                 ("identifier", pmid.clone()),
                 ("editing_roles", er),
+                // `notify_of_update` is an unset attr_accessor here
                 ("workflow_state", ws),
+                ("front_page", if is_front { "true".into() } else { String::new() }),
             ];
-            if notify {
-                meta.push(("notify_of_update", "true".into()));
-            }
-            if is_front {
-                meta.push(("front_page", "true".into()));
-            }
             if let Some(td) = p.get::<Option<NaiveDateTime>, _>("todo_date") {
-                meta.push(("todo_date", ims_dt(Some(td))));
+                meta.push(("todo_date", td.format("%Y-%m-%d %H:%M:%S UTC").to_string()));
             }
             if let Some(pa) = p.get::<Option<NaiveDateTime>, _>("publish_at") {
-                meta.push(("publish_at", ims_dt(Some(pa))));
+                meta.push(("publish_at", pa.format("%Y-%m-%d %H:%M:%S UTC").to_string()));
             }
             if let Some(ua) = p.get::<Option<NaiveDateTime>, _>("unlock_at") {
-                meta.push(("unlock_at", ims_dt(Some(ua))));
+                meta.push(("unlock_at", ua.format("%Y-%m-%d %H:%M:%S UTC").to_string()));
             }
             if let Some(la) = p.get::<Option<NaiveDateTime>, _>("lock_at") {
-                meta.push(("lock_at", ims_dt(Some(la))));
+                meta.push(("lock_at", la.format("%Y-%m-%d %H:%M:%S UTC").to_string()));
             }
             let rel = format!("wiki_content/{url}.html");
             text_files.insert(rel, html_page(&rw, &title, &meta));
             resources.push(Resource::page(pmid, &url, false));
         }
 
-        // 13. Assignments (CC 1.1 and CC 1.3) — excluding discussion/quiz submittables
-        for a in &all_asgns {
-            let st = a
-                .get::<Option<String>, _>("submission_types")
-                .unwrap_or_default();
-            if st.contains("discussion_topic") || st.contains("online_quiz") {
-                continue;
+        // `add_lti_resource_links`: one imsbasiclti_xmlv1p3 document per link
+        #[derive(sqlx::FromRow)]
+        struct Rl {
+            id: i64,
+            context_type: String,
+            context_id: i64,
+            lookup_uuid: String,
+            url: Option<String>,
+            custom: Option<String>,
+            tool_name: Option<String>,
+            tool_description: Option<String>,
+            tool_url: Option<String>,
+        }
+        let rls: Vec<Rl> = sqlx::query_as(
+            "SELECT rl.id, rl.context_type, rl.context_id, rl.lookup_uuid::text AS lookup_uuid, rl.url, rl.custom::text AS custom,
+                    t.name AS tool_name, t.description AS tool_description, t.url AS tool_url
+             FROM lti_resource_links rl
+             JOIN context_external_tools t ON t.id = rl.context_external_tool_id AND t.workflow_state <> 'deleted'
+             WHERE rl.workflow_state = 'active'
+               AND ((rl.context_type = 'Course' AND rl.context_id = $1)
+                 OR (rl.context_type = 'Assignment' AND rl.context_id IN
+                      (SELECT id FROM assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted')))
+             ORDER BY rl.id",
+        )
+        .bind(course_id)
+        .fetch_all(env.pool)
+        .await?;
+        for rl in &rls {
+            let rl_mid = mk_key(&format!("lti/resource_link_{}", rl.id), "");
+            let asgn_mid = (rl.context_type == "Assignment").then(|| mk_key(&format!("assignment_{}", rl.context_id), ""));
+            if let Some(am) = &asgn_mid {
+                if !selection.export_object("assignments", am, false) && !selection.export_object("lti_resource_links", &rl_mid, false) {
+                    continue;
+                }
             }
+            let mut x = super::bx::Bx::instruct();
+            x.open("cartridge_basiclti_link", &[
+                ("xmlns", "http://www.imsglobal.org/xsd/imslticc_v1p3"),
+                ("xmlns:blti", "http://www.imsglobal.org/xsd/imsbasiclti_v1p0"),
+                ("xmlns:lticm", "http://www.imsglobal.org/xsd/imslticm_v1p0"),
+                ("xmlns:lticp", "http://www.imsglobal.org/xsd/imslticp_v1p0"),
+                ("xmlns:xsi", super::bx::XSI),
+                ("xsi:schemaLocation", "http://www.imsglobal.org/xsd/imslticc_v1p3.xsd http://www.imsglobal.org/xsd/imslticp_v1p0 imslticp_v1p0.xsd http://www.imsglobal.org/xsd/imslticm_v1p0 imslticm_v1p0.xsd http://www.imsglobal.org/xsd/imsbasiclti_v1p0 imsbasiclti_v1p0p1.xsd"),
+            ]);
+            x.opt_s("blti:title", rl.tool_name.as_deref());
+            x.opt_s("blti:description", rl.tool_description.as_deref());
+            match rl.tool_url.as_deref() {
+                Some(u) if u.starts_with("http://") => x.s("blti:launch_url", u),
+                Some(u) if u.starts_with("https://") => x.s("blti:secure_launch_url", u),
+                _ => {}
+            }
+            x.open("blti:custom", &[]);
+            if let Some(serde_json::Value::Object(m)) = rl.custom.as_deref().and_then(|c| serde_json::from_str(c).ok()) {
+                for (k, v) in &m {
+                    let v = match v {
+                        serde_json::Value::String(s) => Some(s.clone()),
+                        serde_json::Value::Null => None,
+                        other => Some(other.to_string()),
+                    };
+                    x.tag_a("lticm:property", &[("name", k)], v.as_deref());
+                }
+            }
+            x.close();
+            x.open("blti:extensions", &[("platform", "canvas.instructure.com")]);
+            x.tag_a("lticm:property", &[("name", "lookup_uuid")], Some(&rl.lookup_uuid));
+            if let Some(u) = &rl.url {
+                x.tag_a("lticm:property", &[("name", "resource_link_url")], Some(u));
+            }
+            if let Some(am) = &asgn_mid {
+                x.tag_a("lticm:property", &[("name", "assignment_migration_id")], Some(am));
+            }
+            x.close();
+            x.close();
+            let rel = format!("lti_resource_links/{rl_mid}.xml");
+            text_files.insert(rel.clone(), x.finish());
+            resources.push(Resource { id: rl_mid, kind: "imsbasiclti_xmlv1p3".into(), href: String::new(), files: vec![rel], dependencies: vec![], variant: None, ..Default::default() });
+        }
+
+        // 13. Assignments (CC 1.1 and CC 1.3): `active_assignments.no_submittables`,
+        // ordered by title, position
+        let asgn_order: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM assignments WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'
+               AND submission_types NOT IN ('online_quiz', 'discussion_topic', 'wiki_page', 'ams')
+             ORDER BY title, position, id",
+        )
+        .bind(course_id)
+        .fetch_all(env.pool)
+        .await?;
+        for a in asgn_order.iter().filter_map(|id| asgn_idx_by_id.get(id)).map(|&i| &all_asgns[i]) {
             let aid: i64 = a.get("id");
             let amid = link_ctx.assignment_mig_ids[&aid].clone();
             if !selection.export_object("assignments", &amid, false) {
@@ -2586,6 +2804,20 @@ async fn export_course(
                     )
                     .await?;
             }
+            // `add_item_to_export(Lti::ToolFinder.from_content_tag(...))`
+            if a.get::<Option<String>, _>("submission_types").as_deref() == Some("external_tool") {
+                let tool: Option<i64> = sqlx::query_scalar(
+                    "SELECT content_id FROM content_tags WHERE context_type = 'Assignment' AND context_id = $1
+                       AND content_type = 'ContextExternalTool' ORDER BY id LIMIT 1",
+                )
+                .bind(aid)
+                .fetch_optional(env.pool)
+                .await?
+                .flatten();
+                if let Some(tid) = tool {
+                    selection.add_item("context_external_tools", mk_key(&format!("context_external_tool_{tid}"), ""));
+                }
+            }
             let title: String = a.get::<Option<String>, _>("title").unwrap_or_default();
             let desc: String = a.get::<Option<String>, _>("description").unwrap_or_default();
             let rw_desc = link_ctx.rewrite_html(&desc);
@@ -2595,18 +2827,7 @@ async fn export_course(
                 html_path.clone(),
                 html_page(&rw_desc, &format!("Assignment: {title}"), &[]),
             );
-            let ra = asgn_rubric_assoc.get(&aid).map(|&idx| &rubric_assocs[idx]);
-            let inner = build_canvas_assignment_inner(
-                env.pool,
-                a,
-                course_id,
-                global,
-                shard_id,
-                &group_keys,
-                &selection,
-                ra,
-                2,
-            )
+            let inner = super::cc_assignment::create_canvas_assignment(env.pool, aid, 1, ce.user_id.is_some(), &selection, &|s: &str| mk_key(s, ""))
             .await?;
 
             if version == Version::V13 {
@@ -2623,7 +2844,7 @@ async fn export_course(
                 text_files.insert(format!("{amid}/assignment.xml"), xml);
             } else {
                 let xml = format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<assignment identifier=\"{}\" xmlns=\"{CANVAS_NS}\">\n{inner}</assignment>\n",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<assignment identifier=\"{}\" xmlns=\"{CANVAS_NS}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"{CANVAS_NS} {XSD_URI}\">\n{inner}</assignment>\n",
                     html_escape(&amid)
                 );
                 text_files.insert(format!("{amid}/assignment_settings.xml"), xml);
@@ -2673,151 +2894,77 @@ async fn export_course(
             let msg: String = t.get::<Option<String>, _>("message").unwrap_or_default();
             let rw_msg = link_ctx.rewrite_html(&msg);
             let mmid = mk_key(&format!("discussion_topic_{tid}"), "meta");
-            let txml = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<topic xmlns=\"http://www.imsglobal.org/xsd/imsccv1p1/imsdt_v1p1\">\n  <title>{}</title>\n  <text texttype=\"text/html\">{}</text>\n</topic>\n",
-                html_escape(&title),
-                html_escape(&rw_msg)
-            );
-            text_files.insert(format!("{tmid}.xml"), txml);
-            let mut mxml = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<topicMeta identifier=\"{}\" xmlns=\"{CANVAS_NS}\">\n",
-                html_escape(&mmid)
-            );
-            xml_tag(&mut mxml, 2, "topic_id", &tmid);
-            xml_tag(&mut mxml, 2, "title", &title);
-            if let Some(dp) = t.get::<Option<NaiveDateTime>, _>("delayed_post_at") {
-                xml_tag(&mut mxml, 2, "delayed_post_at", &ims_dt(Some(dp)));
-            }
-            if let Some(la) = t.get::<Option<NaiveDateTime>, _>("lock_at") {
-                xml_tag(&mut mxml, 2, "lock_at", &ims_dt(Some(la)));
-            }
-            if let Some(p) = t.get::<Option<i32>, _>("position") {
-                xml_tag(&mut mxml, 2, "position", &p.to_string());
-            }
-            if let Some(efid) = t.get::<Option<i64>, _>("external_feed_id") {
-                xml_tag(
-                    &mut mxml,
-                    2,
-                    "external_feed_identifierref",
-                    &mk_key(&format!("external_feed_{efid}"), ""),
-                );
-            }
-            if let Some(att_id) = t.get::<Option<i64>, _>("attachment_id") {
-                xml_tag(
-                    &mut mxml,
-                    2,
-                    "attachment_identifierref",
-                    &mk_key(&format!("attachment_{att_id}"), ""),
-                );
-            }
-            xml_tag(&mut mxml, 2, "type", if is_ann { "announcement" } else { "topic" });
-            xml_tag(&mut mxml, 2, "discussion_type", t.get::<Option<String>, _>("discussion_type").as_deref().unwrap_or("threaded"));
-            if t.get::<Option<bool>, _>("pinned").unwrap_or(false) {
-                xml_tag(&mut mxml, 2, "pinned", "true");
-            }
-            if t.get::<Option<bool>, _>("require_initial_post").unwrap_or(false) {
-                xml_tag(&mut mxml, 2, "require_initial_post", "true");
-            }
-            xml_tag(&mut mxml, 2, "workflow_state", t.get::<Option<String>, _>("workflow_state").as_deref().unwrap_or("active"));
-            for flag in [
-                "allow_rating",
-                "only_graders_can_rate",
-                "sort_by_rating",
-                "sort_order_locked",
-                "expanded",
-                "expanded_locked",
-            ] {
-                if let Some(b) = t.get::<Option<bool>, _>(flag) {
-                    xml_tag(&mut mxml, 2, flag, if b { "true" } else { "false" });
+            let att_href = match t.get::<Option<i64>, _>("attachment_id") {
+                Some(att_id) => {
+                    let r: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                        "SELECT f.full_name, a.filename FROM attachments a LEFT JOIN folders f ON f.id = a.folder_id WHERE a.id=$1",
+                    )
+                    .bind(att_id)
+                    .fetch_optional(env.pool)
+                    .await?;
+                    r.map(|(folder, fname)| {
+                        let folder = folder.unwrap_or_default().replacen("course files", "$IMS-CC-FILEBASE$", 1);
+                        format!("{folder}/{}", super::moodle::cgi_unescape(fname.as_deref().unwrap_or("File")))
+                    })
                 }
-            }
-            if let Some(so) = t.get::<Option<String>, _>("sort_order").filter(|s| !s.is_empty()) {
-                xml_tag(&mut mxml, 2, "sort_order", &so);
-            }
-            if let Some(td) = t.get::<Option<NaiveDateTime>, _>("todo_date") {
-                xml_tag(&mut mxml, 2, "todo_date", &ims_dt(Some(td)));
-            }
-            if t.get::<Option<bool>, _>("locked").unwrap_or(false) {
-                xml_tag(&mut mxml, 2, "locked", "true");
-            }
-            if let Some(rc) = t.get::<Option<i32>, _>("reply_to_entry_required_count") {
-                if rc > 0 {
-                    xml_tag(&mut mxml, 2, "reply_to_entry_required_count", &rc.to_string());
-                }
-            }
+                None => None,
+            };
+            let raw_title: Option<String> = t.get("title");
+            let html = if msg.trim().is_empty() { msg.clone() } else { rw_msg.clone() };
+            text_files.insert(format!("{tmid}.xml"), super::cc_topic::cc_topic_xml(raw_title.as_deref(), &html, att_href.as_deref()));
+            let _ = &title;
+            let mut topic_assignment = None;
+            let mut topic_subs = None;
+            let checkpoints = super::blueprint::feature_enabled(
+                env,
+                canvas_db::feature_flags::ContextRef::Course(course_id),
+                root_account_id,
+                "discussion_checkpoints",
+            )
+            .await?;
             if let Some(aid) = topic_asgn_id {
-                if let Some(&aidx) = asgn_idx_by_id.get(&aid) {
-                    let a_row = &all_asgns[aidx];
-                    let amid = link_ctx.assignment_mig_ids[&aid].clone();
-                    let ra = asgn_rubric_assoc.get(&aid).map(|&idx| &rubric_assocs[idx]);
-                    let a_inner = build_canvas_assignment_inner(
-                        env.pool,
-                        a_row,
-                        course_id,
-                        global,
-                        shard_id,
-                        &group_keys,
-                        &selection,
-                        ra,
-                        4,
-                    )
-                    .await?;
-                    let _ = writeln!(mxml, "  <assignment identifier=\"{}\">", html_escape(&amid));
-                    mxml.push_str(&a_inner);
-                    let subs = sqlx::query(
-                        "SELECT id, title, sub_assignment_tag, points_possible, grading_type, workflow_state,
-                                due_at, lock_at, unlock_at, created_at
-                         FROM assignments
-                         WHERE parent_assignment_id=$1 AND type='SubAssignment' AND workflow_state<>'deleted'
-                         ORDER BY id",
-                    )
-                    .bind(aid)
-                    .fetch_all(env.pool)
-                    .await?;
-                    if !subs.is_empty() {
-                        mxml.push_str("    <sub_assignments>\n");
-                        for sa in &subs {
-                            let sa_id: i64 = sa.get("id");
-                            let sa_tag: String = sa.get::<Option<String>, _>("sub_assignment_tag").unwrap_or_default();
-                            let sa_created: Option<NaiveDateTime> = sa.get("created_at");
-                            let sa_mid = if let Some(m) = master.as_deref_mut() {
-                                m.record_exported(
-                                    env.pool,
-                                    "Assignment",
-                                    "SubAssignment",
-                                    sa_id,
-                                    "sub_assignment",
-                                    sa_created,
-                                    env.now(),
-                                )
-                                .await?
+                if asgn_idx_by_id.contains_key(&aid) {
+                    topic_assignment = Some((aid, link_ctx.assignment_mig_ids[&aid].clone()));
+                    let has_subs: bool = sqlx::query_scalar("SELECT COALESCE(has_sub_assignments, false) FROM assignments WHERE id=$1")
+                        .bind(aid)
+                        .fetch_one(env.pool)
+                        .await?;
+                    if checkpoints && has_subs {
+                        let rows: Vec<(i64, Option<String>, Option<NaiveDateTime>)> = sqlx::query_as(
+                            "SELECT id, sub_assignment_tag, created_at FROM assignments
+                             WHERE parent_assignment_id=$1 AND type='SubAssignment' ORDER BY id",
+                        )
+                        .bind(aid)
+                        .fetch_all(env.pool)
+                        .await?;
+                        let mut subs = Vec::new();
+                        for (sa_id, tag, sa_created) in rows {
+                            let identifier = if let Some(m) = master.as_deref_mut() {
+                                m.record_exported(env.pool, "Assignment", "SubAssignment", sa_id, "sub_assignment", sa_created, env.now())
+                                    .await?
                             } else {
                                 mk_key(&format!("sub_assignment_{sa_id}"), "")
                             };
-                            let _ = writeln!(
-                                mxml,
-                                "      <sub_assignment identifier=\"{}\" tag=\"{}\">",
-                                html_escape(&sa_mid),
-                                html_escape(&sa_tag)
-                            );
-                            xml_tag(&mut mxml, 8, "title", sa.get::<Option<String>, _>("title").as_deref().unwrap_or(&title));
-                            xml_tag(&mut mxml, 8, "due_at", &ims_dt(sa.get("due_at")));
-                            xml_tag(&mut mxml, 8, "lock_at", &ims_dt(sa.get("lock_at")));
-                            xml_tag(&mut mxml, 8, "unlock_at", &ims_dt(sa.get("unlock_at")));
-                            xml_tag(&mut mxml, 8, "workflow_state", sa.get::<Option<String>, _>("workflow_state").as_deref().unwrap_or("published"));
-                            if let Some(pts) = sa.get::<Option<f64>, _>("points_possible") {
-                                xml_tag(&mut mxml, 8, "points_possible", &format!("{pts}"));
-                            }
-                            xml_tag(&mut mxml, 8, "grading_type", sa.get::<Option<String>, _>("grading_type").as_deref().unwrap_or("points"));
-                            xml_tag(&mut mxml, 8, "submission_types", "discussion_topic");
-                            mxml.push_str("      </sub_assignment>\n");
+                            subs.push(super::cc_topic::SubAssignment { id: sa_id, identifier, tag });
                         }
-                        mxml.push_str("    </sub_assignments>\n");
+                        topic_subs = Some(subs);
                     }
-                    mxml.push_str("  </assignment>\n");
                 }
             }
-            mxml.push_str("</topicMeta>\n");
+            let checkpointed = checkpoints && topic_subs.is_some();
+            let mxml = super::cc_topic::canvas_topic_xml(
+                env.pool,
+                tid,
+                &tmid,
+                &mmid,
+                topic_assignment,
+                topic_subs,
+                checkpointed,
+                ce.user_id.is_some(),
+                &selection,
+                &|s: &str| mk_key(s, ""),
+            )
+            .await?;
             text_files.insert(format!("{mmid}.xml"), mxml);
             resources.push(Resource {
                 id: tmid.clone(),
@@ -2826,6 +2973,7 @@ async fn export_course(
                 files: vec![format!("{tmid}.xml")],
                 dependencies: vec![mmid.clone()],
                 variant: None,
+                ..Default::default()
             });
             resources.push(Resource {
                 id: mmid.clone(),
@@ -2834,11 +2982,30 @@ async fn export_course(
                 files: vec![format!("{mmid}.xml")],
                 dependencies: vec![],
                 variant: None,
+                ..Default::default()
             });
         }
     }
 
-    // 15. Classic Quizzes (QTI 1.2 XML + assessment_meta.xml)
+    // `add_web_links`
+    for (wl_id, title, url) in weblinks.drain(..) {
+        let wl_path = format!("{wl_id}.xml");
+        let mut wl = super::bx::Bx::instruct();
+        wl.open("webLink", &[
+            ("xmlns", "http://www.imsglobal.org/xsd/imsccv1p1/imswl_v1p1"),
+            ("xmlns:xsi", super::bx::XSI),
+            ("xsi:schemaLocation", "http://www.imsglobal.org/xsd/imsccv1p1/imswl_v1p1 http://www.imsglobal.org/profile/cc/ccv1p1/ccv1p1_imswl_v1p1.xsd"),
+        ]);
+        wl.opt_s("title", title.as_deref());
+        wl.tag_a("url", &[("href", url.as_deref().unwrap_or(""))], None);
+        wl.close();
+        text_files.insert(wl_path.clone(), wl.finish());
+        resources.push(Resource { id: wl_id, kind: WEB_LINK.into(), files: vec![wl_path], ..Default::default() });
+    }
+
+    // 15. Classic Quizzes (`CC::Qti::QtiGenerator#generate`), then banks
+    let course_banks = super::cc_qti::course_banks(env.pool, course_id).await?;
+    let for_master_migration = ce.export_type == "master_course_copy";
     for q in &quizzes {
         let qid: i64 = q.get("id");
         let qmid = mk_key(&format!("quizzes:quiz_{qid}"), "");
@@ -2856,107 +3023,122 @@ async fn export_course(
                 continue;
             }
             let _ = m
-                .record_exported(
-                    env.pool,
-                    "Quizzes::Quiz",
-                    "Quizzes::Quiz",
-                    qid,
-                    "quizzes:quiz",
-                    q_created,
-                    env.now(),
-                )
+                .record_exported(env.pool, "Quizzes::Quiz", "Quizzes::Quiz", qid, "quizzes:quiz", q_created, env.now())
                 .await?;
         }
-        let qtitle: String = q.get::<Option<String>, _>("title").unwrap_or_default();
-        let qdesc: String = q.get::<Option<String>, _>("description").unwrap_or_default();
-        let alt_mid = mk_key(&format!("quizzes:quiz_{qid}"), "canvas_");
-        let qti_xml = build_quiz_qti_12_xml(env.pool, qid, &qmid, &qtitle, global, shard_id).await?;
-        let cc_qti_path = if qti_only {
-            format!("{qmid}/{qmid}.xml")
-        } else {
-            format!("{qmid}/assessment_qti.xml")
-        };
-        text_files.insert(cc_qti_path.clone(), qti_xml.clone());
-        let non_cc_path = format!("non_cc_assessments/{qmid}.xml.qti");
-        if !qti_only {
-            text_files.insert(non_cc_path.clone(), qti_xml);
-        }
-        let mut meta_xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<quiz identifier=\"{}\" xmlns=\"{CANVAS_NS}\">\n",
-            html_escape(&qmid)
-        );
-        xml_tag(&mut meta_xml, 2, "title", &qtitle);
-        xml_tag(&mut meta_xml, 2, "description", &link_ctx.rewrite_html(&qdesc));
-        xml_tag(&mut meta_xml, 2, "quiz_type", q.get::<Option<String>, _>("quiz_type").as_deref().unwrap_or("assignment"));
-        if let Some(pts) = q.get::<Option<f64>, _>("points_possible") {
-            xml_tag(&mut meta_xml, 2, "points_possible", &format!("{pts}"));
-        }
-        if let Some(tl) = q.get::<Option<i32>, _>("time_limit") {
-            xml_tag(&mut meta_xml, 2, "time_limit", &tl.to_string());
-        }
-        if let Some(aa) = q.get::<Option<i32>, _>("allowed_attempts") {
-            xml_tag(&mut meta_xml, 2, "allowed_attempts", &aa.to_string());
-        }
-        xml_tag(&mut meta_xml, 2, "due_at", &ims_dt(q.get("due_at")));
-        xml_tag(&mut meta_xml, 2, "lock_at", &ims_dt(q.get("lock_at")));
-        xml_tag(&mut meta_xml, 2, "unlock_at", &ims_dt(q.get("unlock_at")));
-        if let Some(sp) = q.get::<Option<String>, _>("scoring_policy") {
-            xml_tag(&mut meta_xml, 2, "scoring_policy", &sp);
-        }
-        if let Some(b) = q.get::<Option<bool>, _>("shuffle_answers") {
-            xml_tag(&mut meta_xml, 2, "shuffle_answers", if b { "true" } else { "false" });
-        }
-        if let Some(b) = q.get::<Option<bool>, _>("show_correct_answers") {
-            xml_tag(&mut meta_xml, 2, "show_correct_answers", if b { "true" } else { "false" });
-        }
-        if let Some(hr) = q.get::<Option<String>, _>("hide_results") {
-            xml_tag(&mut meta_xml, 2, "hide_results", &hr);
-        }
-        if let Some(ac) = q.get::<Option<String>, _>("access_code").filter(|s| !s.is_empty()) {
-            xml_tag(&mut meta_xml, 2, "access_code", &ac);
-        }
-        if let Some(ip) = q.get::<Option<String>, _>("ip_filter").filter(|s| !s.is_empty()) {
-            xml_tag(&mut meta_xml, 2, "ip_filter", &ip);
-        }
-        if let Some(b) = q.get::<Option<bool>, _>("one_question_at_a_time") {
-            xml_tag(&mut meta_xml, 2, "one_question_at_a_time", if b { "true" } else { "false" });
-        }
-        if let Some(b) = q.get::<Option<bool>, _>("cant_go_back") {
-            xml_tag(&mut meta_xml, 2, "cant_go_back", if b { "true" } else { "false" });
-        }
-        xml_tag(&mut meta_xml, 2, "available", if q.get::<Option<String>, _>("workflow_state").as_deref() == Some("available") { "true" } else { "false" });
-        if let Some(agid) = q.get::<Option<i64>, _>("assignment_group_id") {
-            if let Some(agm) = group_keys.get(&agid) {
-                if selection.export_object("assignment_groups", agm, false) {
-                    xml_tag(&mut meta_xml, 2, "assignment_group_identifierref", agm);
+        let qtitle: Option<String> = q.get("title");
+        let time_limit = q.get::<Option<i32>, _>("time_limit").map(i64::from);
+        let allowed_attempts = q.get::<Option<i32>, _>("allowed_attempts").map(i64::from);
+        let mut entries = super::cc_qti::root_entries(env.pool, qid).await?;
+        let mut external: HashMap<i64, Option<String>> = HashMap::new();
+        for e in &entries {
+            if let super::cc_qti::Entry::Group(g) = e {
+                if let Some(bid) = g.get("assessment_question_bank_id").and_then(|v| v.as_i64()) {
+                    if !course_banks.iter().any(|b| b.id == bid) && !external.contains_key(&bid) {
+                        if let Some((id, ctx)) = super::cc_qti::external_bank(env.pool, bid).await? {
+                            external.insert(id, ctx);
+                        }
+                    }
                 }
             }
         }
-        if let Some(aid) = q.get::<Option<i64>, _>("assignment_id") {
-            if let Some(&aidx) = asgn_idx_by_id.get(&aid) {
-                let a_row = &all_asgns[aidx];
-                let amid = link_ctx.assignment_mig_ids[&aid].clone();
-                let ra = asgn_rubric_assoc.get(&aid).map(|&idx| &rubric_assocs[idx]);
-                let a_inner = build_canvas_assignment_inner(
-                    env.pool,
-                    a_row,
-                    course_id,
-                    global,
-                    shard_id,
-                    &group_keys,
-                    &selection,
-                    ra,
-                    4,
-                )
-                .await?;
-                let _ = writeln!(meta_xml, "  <assignment identifier=\"{}\">", html_escape(&amid));
-                meta_xml.push_str(&a_inner);
-                meta_xml.push_str("  </assignment>\n");
+        let (cc_xml, non_cc_xml) = {
+            let mut html = |h: &str| link_ctx.rewrite_html(h);
+            let mut qg = super::cc_qti::Gen {
+                key: &|s: &str| mk_key(s, ""),
+                html: &mut html,
+                for_master: for_master_migration,
+                shard_id,
+                banks: &course_banks,
+                external: &external,
+            };
+            let cc = qg.assessment(qtitle.as_deref(), time_limit, allowed_attempts, &qmid, &mut entries, !qti_only);
+            let non_cc = (!qti_only).then(|| qg.assessment(qtitle.as_deref(), time_limit, allowed_attempts, &qmid, &mut entries, false));
+            (cc, non_cc)
+        };
+        let cc_qti_path = if qti_only { format!("{qmid}/{qmid}.xml") } else { format!("{qmid}/assessment_qti.xml") };
+        text_files.insert(cc_qti_path.clone(), cc_xml);
+        let non_cc_path = format!("non_cc_assessments/{qmid}.xml.qti");
+        if let Some(x) = non_cc_xml {
+            text_files.insert(non_cc_path.clone(), x);
+        }
+
+        // generate_assessment_meta
+        let mut x = super::bx::Bx::instruct();
+        x.open_canvas("quiz", Some(&qmid));
+        x.opt_s("title", qtitle.as_deref());
+        let qdesc: String = q.get::<Option<String>, _>("description").unwrap_or_default();
+        x.s("description", &link_ctx.rewrite_html(&qdesc));
+        for f in ["lock_at", "unlock_at", "due_at"] {
+            if let Some(d) = q.get::<Option<NaiveDateTime>, _>(f) {
+                x.s(f, &ims_dt(Some(d)));
             }
         }
-        meta_xml.push_str("</quiz>\n");
+        if let Some(b) = q.get::<Option<bool>, _>("shuffle_answers") {
+            x.b("shuffle_answers", b);
+        }
+        x.opt_s("scoring_policy", q.get::<Option<String>, _>("scoring_policy").as_deref());
+        x.s("hide_results", &q.get::<Option<String>, _>("hide_results").unwrap_or_default());
+        x.opt_s("quiz_type", q.get::<Option<String>, _>("quiz_type").as_deref());
+        x.opt_f("points_possible", q.get("points_possible"));
+        for f in ["require_lockdown_browser", "require_lockdown_browser_for_results", "require_lockdown_browser_monitor"] {
+            if let Some(b) = q.get::<Option<bool>, _>(f) {
+                x.b(f, b);
+            }
+        }
+        x.opt_s("lockdown_browser_monitor_data", q.get::<Option<String>, _>("lockdown_browser_monitor_data").as_deref());
+        for f in ["access_code", "ip_filter"] {
+            if let Some(v) = q.get::<Option<String>, _>(f).filter(|s| !s.trim().is_empty()) {
+                x.s(f, &v);
+            }
+        }
+        if let Some(b) = q.get::<Option<bool>, _>("show_correct_answers") {
+            x.b("show_correct_answers", b);
+        }
+        for f in ["show_correct_answers_at", "hide_correct_answers_at"] {
+            if let Some(d) = q.get::<Option<NaiveDateTime>, _>(f) {
+                x.s(f, &d.format("%Y-%m-%d %H:%M:%S UTC").to_string());
+            }
+        }
+        for f in ["anonymous_submissions", "could_be_locked"] {
+            if let Some(b) = q.get::<Option<bool>, _>(f) {
+                x.b(f, b);
+            }
+        }
+        if let Some(t) = time_limit {
+            x.i("time_limit", t);
+        }
+        if let Some(b) = q.get::<Option<bool>, _>("disable_timer_autosubmission") {
+            x.b("disable_timer_autosubmission", b);
+        }
+        if let Some(a) = allowed_attempts {
+            x.i("allowed_attempts", a);
+        }
+        for f in ["one_question_at_a_time", "cant_go_back"] {
+            x.b(f, q.get::<Option<bool>, _>(f).unwrap_or(false));
+        }
+        x.b("available", q.get::<Option<String>, _>("workflow_state").as_deref() == Some("available"));
+        for f in ["one_time_results", "show_correct_answers_last_attempt", "only_visible_to_overrides"] {
+            x.b(f, q.get::<Option<bool>, _>(f).unwrap_or(false));
+        }
+        // locked_by_module_item? never holds for the course admins who export
+        x.b("module_locked", false);
+        if let Some(aid) = q.get::<Option<i64>, _>("assignment_id").filter(|aid| asgn_idx_by_id.contains_key(aid)) {
+            let amid = link_ctx.assignment_mig_ids[&aid].clone();
+            x.open("assignment", &[("identifier", &amid)]);
+            let inner = super::cc_assignment::create_canvas_assignment(env.pool, aid, 2, ce.user_id.is_some(), &selection, &|s: &str| mk_key(s, "")).await?;
+            x.raw(&inner);
+            x.close();
+        }
+        if let Some(agid) = q.get::<Option<i64>, _>("assignment_group_id") {
+            x.s("assignment_group_identifierref", &mk_key(&format!("assignment_group_{agid}"), ""));
+        }
+        super::cc_assignment::noop_overrides(&mut x, env.pool, "quiz_id = $1", qid).await?;
+        x.close();
         let meta_path = format!("{qmid}/assessment_meta.xml");
-        text_files.insert(meta_path.clone(), meta_xml);
+        text_files.insert(meta_path.clone(), x.finish());
+
+        let alt_mid = mk_key(&format!("quizzes:quiz_{qid}"), "canvas_");
         resources.push(Resource {
             id: qmid.clone(),
             kind: if qti_only { QTI_ASSESSMENT_TYPE } else { ASSESSMENT_TYPE }.into(),
@@ -2964,19 +3146,37 @@ async fn export_course(
             files: vec![cc_qti_path],
             dependencies: vec![alt_mid.clone()],
             variant: None,
+            ..Default::default()
         });
         let mut meta_files = vec![meta_path.clone()];
         if !qti_only {
             meta_files.push(non_cc_path);
         }
-        resources.push(Resource {
-            id: alt_mid,
-            kind: LOR.into(),
-            href: meta_path,
-            files: meta_files,
-            dependencies: vec![],
-            variant: None,
-        });
+        resources.push(Resource { id: alt_mid, kind: LOR.into(), href: meta_path, files: meta_files, dependencies: vec![], variant: None, ..Default::default() });
+    }
+    // generate_banks (qti-only exports skip them without the new-quizzes bank flag)
+    if !qti_only {
+        for bank in &course_banks {
+            let bmid = mk_key(&format!("assessment_question_bank_{}", bank.id), "");
+            if !selection.export_object("assessment_question_banks", &bmid, false) {
+                continue;
+            }
+            let xml = {
+                let mut html = |h: &str| link_ctx.rewrite_html(h);
+                let mut qg = super::cc_qti::Gen {
+                    key: &|s: &str| mk_key(s, ""),
+                    html: &mut html,
+                    for_master: for_master_migration,
+                    shard_id,
+                    banks: &course_banks,
+                    external: &HashMap::new(),
+                };
+                qg.bank(bank, &bmid)
+            };
+            let rel = format!("non_cc_assessments/{bmid}.xml.qti");
+            text_files.insert(rel.clone(), xml);
+            resources.push(Resource { id: bmid, kind: LOR.into(), href: rel.clone(), files: vec![rel], dependencies: vec![], variant: None, ..Default::default() });
+        }
     }
 
     if !qti_only {
@@ -2995,57 +3195,289 @@ async fn export_course(
             .await?;
         }
         // Add every file referenced in exported HTML to selection
-        for &ref_id in &link_ctx.referenced_file_ids {
+        for &ref_id in &link_ctx.referenced_file_order {
             selection.add_item("attachments", mk_key(&format!("attachment_{ref_id}"), ""));
         }
-        let mut fm_xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<fileMeta xmlns=\"{CANVAS_NS}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"{CANVAS_NS} {XSD_URI}\">\n  <folders>\n"
-        );
-        if !selection.is_selective {
-            for (_, _, full, parent, ws, locked) in &folders {
-                if parent.is_none() {
-                    continue;
-                }
-                let rel = full.strip_prefix("course files/").unwrap_or(full);
-                let is_hidden = ws == "hidden";
-                let is_locked = locked.unwrap_or(false);
-                if is_hidden || is_locked {
-                    let _ = writeln!(fm_xml, "    <folder path=\"{}\">", html_escape(rel));
-                    if is_hidden {
-                        fm_xml.push_str("      <hidden>true</hidden>\n");
-                    }
-                    if is_locked {
-                        fm_xml.push_str("      <locked>true</locked>\n");
-                    }
-                    fm_xml.push_str("    </folder>\n");
-                }
-            }
-        }
-        fm_xml.push_str("  </folders>\n</fileMeta>\n");
-        text_files.insert("course_settings/files_meta.xml".into(), fm_xml);
-        settings_files.push("files_meta.xml".into());
-
+        // `add_course_files`: walk the course folder tree like
+        // `ContentZipper#zip_folder` (attachments, then sub folders).
         if !for_course_copy {
-            for att in &atts {
-                let amid = &link_ctx.attachment_mig_ids[&att.id];
-                if !selection.export_object("attachments", amid, false) {
-                    continue;
+            #[derive(sqlx::FromRow)]
+            struct Fd {
+                id: i64,
+                name: Option<String>,
+                parent_folder_id: Option<i64>,
+                workflow_state: String,
+                locked: Option<bool>,
+                lock_at: Option<NaiveDateTime>,
+                unlock_at: Option<NaiveDateTime>,
+            }
+            #[derive(sqlx::FromRow)]
+            struct Fa {
+                id: i64,
+                folder_id: Option<i64>,
+                display_name: Option<String>,
+                filename: Option<String>,
+                locked: Option<bool>,
+                file_state: Option<String>,
+                lock_at: Option<NaiveDateTime>,
+                unlock_at: Option<NaiveDateTime>,
+                category: String,
+                use_justification: Option<String>,
+                legal_copyright: Option<String>,
+                license: Option<String>,
+                has_rights: bool,
+            }
+            let fds: Vec<Fd> = sqlx::query_as(
+                "SELECT id, name, parent_folder_id, workflow_state, locked, lock_at, unlock_at
+                 FROM folders WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted' ORDER BY ctid",
+            )
+            .bind(course_id)
+            .fetch_all(env.pool)
+            .await?;
+            // Rails' folder associations have no order, so rows come in heap
+            // (ctid) order
+            let fas: Vec<Fa> = sqlx::query_as(
+                "SELECT a.id, a.folder_id, a.display_name, a.filename, a.locked, a.file_state, a.lock_at, a.unlock_at,
+                        a.category, ur.use_justification, ur.legal_copyright, ur.license, ur.id IS NOT NULL AS has_rights
+                 FROM attachments a LEFT JOIN usage_rights ur ON ur.id = a.usage_rights_id
+                 WHERE a.context_type='Course' AND a.context_id=$1 AND a.file_state<>'deleted' ORDER BY a.ctid",
+            )
+            .bind(course_id)
+            .fetch_all(env.pool)
+            .await?;
+            let fd_by_id: HashMap<i64, &Fd> = fds.iter().map(|f| (f.id, f)).collect();
+            let folder_hidden = |mut id: Option<i64>| {
+                while let Some(f) = id.and_then(|i| fd_by_id.get(&i)) {
+                    if f.workflow_state == "hidden" {
+                        return true;
+                    }
+                    id = f.parent_folder_id;
                 }
-                if let Some(rel) = link_ctx.attachment_paths.get(&att.id) {
-                    let href = format!("web_resources/{rel}");
-                    if let Ok(bytes) = store.read_attachment(env.pool, att, env.now()).await {
-                        bin_files.insert(href.clone(), bytes);
-                        resources.push(Resource {
-                            id: amid.clone(),
-                            kind: "webcontent".into(),
-                            href: href.clone(),
-                            files: vec![href],
-                            dependencies: vec![],
-                            variant: None,
-                        });
+                false
+            };
+            let mut folder_meta = super::bx::Bx::nested(2);
+            let mut file_meta = super::bx::Bx::nested(2);
+            // `Folder.root_folders(course).first`
+            let mut stack: Vec<(i64, Vec<String>)> = fds
+                .iter()
+                .filter(|f| f.parent_folder_id.is_none())
+                .min_by_key(|f| f.id)
+                .into_iter()
+                .map(|f| (f.id, Vec::new()))
+                .collect();
+            while let Some((fid, names)) = stack.pop() {
+                let f = fd_by_id[&fid];
+                let hidden = folder_hidden(Some(fid));
+                if (hidden || f.locked.unwrap_or(false)) && !names.is_empty() {
+                    // file_or_folder_restricted? && export_symbol?(nil)
+                    if !selection.is_selective {
+                        let dir = names.join("/");
+                        folder_meta.open("folder", &[("path", &dir)]);
+                        if f.locked.unwrap_or(false) {
+                            folder_meta.s("locked", "true");
+                        }
+                        if hidden {
+                            folder_meta.s("hidden", "true");
+                        }
+                        if let Some(d) = f.lock_at {
+                            folder_meta.s("lock_at", &ims_dt(Some(d)));
+                        }
+                        if let Some(d) = f.unlock_at {
+                            folder_meta.s("unlock_at", &ims_dt(Some(d)));
+                        }
+                        folder_meta.close();
                     }
                 }
+                for a in fas.iter().filter(|a| a.folder_id == Some(fid)) {
+                    let amid = &link_ctx.attachment_mig_ids[&a.id];
+                    if !selection.export_object("attachments", amid, false) {
+                        continue;
+                    }
+                    let Some(display) = a.display_name.as_deref().filter(|d| !d.trim().is_empty()) else { continue };
+                    let display = shorten_filename(display);
+                    let unencoded = super::moodle::cgi_unescape(a.filename.as_deref().unwrap_or("File"));
+                    let a_hidden = a.file_state.as_deref() == Some("hidden") || hidden;
+                    let locked = a.locked.unwrap_or(false);
+                    let restricted = a_hidden || locked || a.lock_at.is_some() || a.unlock_at.is_some();
+                    if restricted || a.has_rights || display != unencoded || a.category == "icon_maker_icons" {
+                        file_meta.open("file", &[("identifier", amid)]);
+                        if locked {
+                            file_meta.s("locked", "true");
+                        }
+                        if a_hidden {
+                            file_meta.s("hidden", "true");
+                        }
+                        if let Some(d) = a.lock_at {
+                            file_meta.s("lock_at", &ims_dt(Some(d)));
+                        }
+                        if let Some(d) = a.unlock_at {
+                            file_meta.s("unlock_at", &ims_dt(Some(d)));
+                        }
+                        if display != unencoded {
+                            file_meta.s("display_name", &display);
+                        }
+                        file_meta.s("category", &a.category);
+                        if a.has_rights {
+                            file_meta.open("usage_rights", &[("use_justification", a.use_justification.as_deref().unwrap_or(""))]);
+                            if let Some(c) = a.legal_copyright.as_deref().filter(|c| !c.trim().is_empty()) {
+                                file_meta.s("legal_copyright", c);
+                            }
+                            if let Some(l) = a.license.as_deref().filter(|l| !l.trim().is_empty()) {
+                                file_meta.s("license", l);
+                            }
+                            file_meta.close();
+                        }
+                        file_meta.close();
+                    }
+                    let mut path = names.clone();
+                    path.push(display);
+                    let href = format!("web_resources/{}", path.join("/"));
+                    if let Some(full) = atts.iter().find(|x| x.id == a.id) {
+                        match store.read_attachment(env.pool, full, env.now()).await {
+                            Ok(bytes) => {
+                                bin_files.insert(href.clone(), bytes);
+                            }
+                            // `add_attachment_to_zip`: capture_exception(:content_export, e, :error)
+                            Err(e) => {
+                                let target = full.root_attachment_id.unwrap_or(full.id);
+                                let path = store.full_filename(target, full.filename.as_deref().unwrap_or(""));
+                                let err = if e.kind() == std::io::ErrorKind::NotFound {
+                                    JobError::raised("Errno::ENOENT", format!("No such file or directory @ rb_sysopen - {}", path.display()))
+                                } else {
+                                    JobError::raised("IOError", e.to_string())
+                                };
+                                let fields = canvas_jobs::error_report::with_job_context(vec![(
+                                    canvas_core::yaml::Value::Str("type".into()),
+                                    canvas_core::yaml::Value::Str("content_export".into()),
+                                )]);
+                                canvas_jobs::error_report::log_exception(env.pool, "content_export", &err, fields, env.now()).await?;
+                            }
+                        }
+                    }
+                    // `add_file_to_manifest`
+                    let metadata = (locked || a.has_rights).then(|| {
+                        let mut m = super::bx::Bx::nested(3);
+                        m.open("metadata", &[]);
+                        m.open("lom:lom", &[]);
+                        if locked {
+                            m.open("lom:educational", &[]);
+                            m.open("lom:intendedEndUserRole", &[]);
+                            m.s("lom:source", "IMSGLC_CC_Rolesv1p1");
+                            m.s("lom:value", "Instructor");
+                            m.close();
+                            m.close();
+                        }
+                        if a.has_rights {
+                            m.open("lom:rights", &[]);
+                            m.open("lom:copyrightAndOtherRestrictions", &[]);
+                            m.s("lom:value", if a.license.as_deref() == Some("public_domain") { "no" } else { "yes" });
+                            m.close();
+                            let mut desc: Vec<String> = Vec::new();
+                            if let Some(c) = a.legal_copyright.as_deref().filter(|c| !c.trim().is_empty()) {
+                                desc.push(c.to_string());
+                            }
+                            if a.license.as_deref() != Some("private") {
+                                desc.push(license_info(a.license.as_deref()).0.to_string());
+                            }
+                            m.open("lom:description", &[]);
+                            // Ruby's single-quoted '\n' joins with a literal backslash-n
+                            m.s("lom:string", &desc.join("\\n"));
+                            m.close();
+                            m.close();
+                        }
+                        m.close();
+                        m.close();
+                        m.finish()
+                    });
+                    resources.push(Resource {
+                        id: amid.clone(),
+                        kind: "webcontent".into(),
+                        href: href.clone(),
+                        files: vec![href],
+                        type_first: true,
+                        metadata,
+                        ..Default::default()
+                    });
+                }
+                // depth first, sub folders in query order
+                for sub in fds.iter().rev().filter(|s| s.parent_folder_id == Some(fid)) {
+                    let mut n = names.clone();
+                    n.push(sub.name.clone().unwrap_or_default());
+                    stack.push((sub.id, n));
+                }
             }
+            let folder_xml = folder_meta.finish();
+            let file_xml = file_meta.finish();
+            let mut fm = super::bx::Bx::instruct();
+            fm.open_canvas("fileMeta", None);
+            let mut fm_xml = fm.finish_open();
+            if !folder_xml.is_empty() {
+                fm_xml.push_str("  <folders>\n");
+                fm_xml.push_str(&folder_xml);
+                fm_xml.push_str("  </folders>\n");
+            }
+            if !file_xml.is_empty() {
+                fm_xml.push_str("  <files>\n");
+                fm_xml.push_str(&file_xml);
+                fm_xml.push_str("  </files>\n");
+            }
+            fm_xml.push_str("</fileMeta>\n");
+            text_files.insert("course_settings/files_meta.xml".into(), fm_xml);
+        }
+
+        // `add_media_tracks`: captions of the exported files (and of the
+        // media object attachments behind them), always written.
+        {
+            let mut att_ids: Vec<i64> = Vec::new();
+            for a in &atts {
+                let amid = &link_ctx.attachment_mig_ids[&a.id];
+                if selection.export_object("attachments", amid, false) {
+                    att_ids.push(a.id);
+                }
+            }
+            att_ids.extend(link_ctx.referenced_file_order.iter().copied());
+            let tracks: Vec<(i64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT for_att_id, kind, locale, content FROM (
+                   SELECT *, ROW_NUMBER() OVER (PARTITION BY locale, media_object_id ORDER BY rank) AS row FROM (
+                     SELECT mt.id, mt.kind, mt.locale, mt.content, mt.media_object_id, 0 AS rank, mt.attachment_id AS for_att_id
+                       FROM media_tracks mt WHERE mt.attachment_id = ANY($1)
+                     UNION
+                     SELECT mt.id, mt.kind, mt.locale, mt.content, mt.media_object_id, 1 AS rank, a2.id AS for_att_id
+                       FROM media_tracks mt
+                       JOIN media_objects mo ON mo.id = mt.media_object_id
+                       JOIN attachments a ON a.id = mo.attachment_id
+                       JOIN attachments a2 ON a2.media_entry_id = mo.media_id
+                      WHERE mt.attachment_id = a.id AND a2.id = ANY($1)
+                   ) all_tracks
+                 ) t WHERE row = 1 AND for_att_id IS NOT NULL ORDER BY id",
+            )
+            .bind(&att_ids)
+            .fetch_all(env.pool)
+            .await?;
+            let mut by_file: Vec<(String, Vec<(Option<String>, Option<String>, Option<String>)>)> = Vec::new();
+            for (for_att, kind, locale, content) in tracks {
+                let fmid = mk_key(&format!("attachment_{for_att}"), "");
+                match by_file.iter_mut().find(|(k, _)| *k == fmid) {
+                    Some((_, v)) => v.push((kind, locale, content)),
+                    None => by_file.push((fmid, vec![(kind, locale, content)])),
+                }
+            }
+            let mut x = super::bx::Bx::instruct();
+            x.open_canvas("media_tracks", None);
+            for (fmid, list) in &by_file {
+                x.open("media", &[("identifierref", fmid)]);
+                for (kind, locale, content) in list {
+                    let tref = mk_key(content.as_deref().unwrap_or(""), "");
+                    x.tag_a(
+                        "track",
+                        &[("kind", kind.as_deref().unwrap_or("")), ("locale", locale.as_deref().unwrap_or("")), ("identifierref", &tref)],
+                        content.as_deref(),
+                    );
+                }
+                x.close();
+            }
+            x.close();
+            text_files.insert("course_settings/media_tracks.xml".into(), x.finish());
         }
 
         // 17. External tools (BLTI)
@@ -3059,7 +3491,7 @@ async fn export_course(
             consumer_key,
             shared_secret,
             tool_settings_raw,
-            not_selectable,
+            _not_selectable,
             tool_id,
             lti_version,
             developer_key_id,
@@ -3087,150 +3519,231 @@ async fn export_course(
                     )
                     .await?;
             }
-            let mut bxml = String::from(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<cartridge_basiclti_link xmlns=\"http://www.imsglobal.org/xsd/imslticc_v1p0\" xmlns:blti=\"http://www.imsglobal.org/xsd/imsbasiclti_v1p0\" xmlns:lticm=\"http://www.imsglobal.org/xsd/imslticm_v1p0\">\n",
-            );
-            let _ = writeln!(bxml, "  <blti:title>{}</blti:title>", html_escape(name));
-            let _ = writeln!(
-                bxml,
-                "  <blti:description>{}</blti:description>",
-                html_escape(desc.as_deref().unwrap_or(""))
-            );
-            if let Some(u) = url.as_deref().filter(|s| !s.is_empty()) {
-                if u.contains("https://") {
-                    let _ = writeln!(
-                        bxml,
-                        "  <blti:secure_launch_url>{}</blti:secure_launch_url>",
-                        html_escape(u)
-                    );
-                } else {
-                    let _ = writeln!(bxml, "  <blti:launch_url>{}</blti:launch_url>", html_escape(u));
+            // `create_blti_link`; `settings` is a HashWithIndifferentAccess, so
+            // the symbol `extension_exclusions` never match its string keys.
+            let tool_settings = settings::yaml_hash_entries(tool_settings_raw.as_deref());
+            let sget = |k: &str| -> Option<&R> {
+                tool_settings.iter().find_map(|(key, v)| match key {
+                    R::Str(s) | R::Symbol(s) if s == k => Some(v),
+                    _ => None,
+                })
+            };
+            let hash_of = |v: Option<&R>| -> Option<Vec<(R, R)>> {
+                match v {
+                    Some(R::Hash(h) | R::HashWithIndifferentAccess(h)) => Some(h.clone()),
+                    _ => None,
+                }
+            };
+            let key_s = |k: &R| super::cc_course::rv_s(k).unwrap_or_default();
+            let prop = |x: &mut super::bx::Bx, name: &str, v: Option<&R>| {
+                let text = v.and_then(super::cc_course::rv_s);
+                x.tag_a("lticm:property", &[("name", name)], text.as_deref());
+            };
+            let mut x = super::bx::Bx::instruct();
+            x.open("cartridge_basiclti_link", &[
+                ("xmlns", "http://www.imsglobal.org/xsd/imslticc_v1p0"),
+                ("xmlns:blti", "http://www.imsglobal.org/xsd/imsbasiclti_v1p0"),
+                ("xmlns:lticm", "http://www.imsglobal.org/xsd/imslticm_v1p0"),
+                ("xmlns:lticp", "http://www.imsglobal.org/xsd/imslticp_v1p0"),
+                ("xmlns:xsi", super::bx::XSI),
+                ("xsi:schemaLocation", "http://www.imsglobal.org/xsd/imslticc_v1p0 http://www.imsglobal.org/xsd/lti/ltiv1p0/imslticc_v1p0.xsd\n                          http://www.imsglobal.org/xsd/imsbasiclti_v1p0 http://www.imsglobal.org/xsd/lti/ltiv1p0/imsbasiclti_v1p0p1.xsd\n                          http://www.imsglobal.org/xsd/imslticm_v1p0 http://www.imsglobal.org/xsd/lti/ltiv1p0/imslticm_v1p0.xsd\n                          http://www.imsglobal.org/xsd/imslticp_v1p0 http://www.imsglobal.org/xsd/lti/ltiv1p0/imslticp_v1p0.xsd"),
+            ]);
+            x.s("blti:title", name);
+            x.opt_s("blti:description", desc.as_deref());
+            match url.as_deref() {
+                Some(u) if u.contains("http://") => x.s("blti:launch_url", u),
+                Some(u) if u.contains("https://") => x.s("blti:secure_launch_url", u),
+                Some(u) if !u.trim().is_empty() && !u.contains(char::is_whitespace) => x.s("blti:launch_url", u),
+                _ => {}
+            }
+            if let Some(icon) = sget("icon_url").and_then(super::cc_course::rv_s) {
+                x.s("blti:icon", &icon);
+            }
+            x.open("blti:vendor", &[]);
+            x.s("lticp:code", "unknown");
+            x.s("lticp:name", "unknown");
+            x.close();
+            if let Some(cf) = hash_of(sget("custom_fields")) {
+                x.open("blti:custom", &[]);
+                for (k, v) in &cf {
+                    prop(&mut x, &key_s(k), Some(v));
+                }
+                x.close();
+            }
+            x.open("blti:extensions", &[("platform", "canvas.instructure.com")]);
+            if let Some(t) = tool_id.as_deref() {
+                x.tag_a("lticm:property", &[("name", "tool_id")], Some(t));
+            }
+            x.tag_a("lticm:property", &[("name", "privacy_level")], ws.as_deref());
+            if let Some(d) = domain.as_deref().filter(|d| !d.trim().is_empty()) {
+                x.tag_a("lticm:property", &[("name", "domain")], Some(d));
+            }
+            x.tag_a("lticm:property", &[("name", "lti_version")], Some(lti_version));
+            for k in ["selection_width", "selection_height"] {
+                if let Some(v) = sget(k).filter(|v| super::cc_course::rv_s(v).is_some_and(|s| !s.trim().is_empty())) {
+                    prop(&mut x, k, Some(v));
                 }
             }
-            let settings_json = tool_settings_raw
-                .as_deref()
-                .map(|raw| super::importer::ruby_to_json(&R::Hash(settings::yaml_hash_entries(Some(raw)))));
-            if let Some(cf) = settings_json
-                .as_ref()
-                .and_then(|s| s.get("custom_fields"))
-                .and_then(Value::as_object)
-            {
-                if !cf.is_empty() {
-                    bxml.push_str("  <blti:custom>\n");
-                    for (k, v) in cf {
-                        let vs = match v {
-                            Value::String(s) => s.clone(),
-                            Value::Bool(b) => b.to_string(),
-                            Value::Number(n) => n.to_string(),
-                            _ => continue,
-                        };
-                        let _ = writeln!(
-                            bxml,
-                            "    <lticm:property name=\"{}\">{}</lticm:property>",
-                            html_escape(k),
-                            html_escape(&vs)
-                        );
-                    }
-                    bxml.push_str("  </blti:custom>\n");
-                }
-            }
-            bxml.push_str("  <blti:extensions platform=\"canvas.instructure.com\">\n");
-            if let Some(tid) = tool_id.as_deref().filter(|s| !s.is_empty()) {
-                let _ = writeln!(
-                    bxml,
-                    "    <lticm:property name=\"tool_id\">{}</lticm:property>",
-                    html_escape(tid)
-                );
-            }
-            let _ = writeln!(
-                bxml,
-                "    <lticm:property name=\"privacy_level\">{}</lticm:property>",
-                html_escape(ws.as_deref().unwrap_or("anonymous"))
-            );
-            if let Some(d) = domain.as_deref().filter(|s| !s.is_empty()) {
-                let _ = writeln!(
-                    bxml,
-                    "    <lticm:property name=\"domain\">{}</lticm:property>",
-                    html_escape(d)
-                );
-            }
-            let _ = writeln!(
-                bxml,
-                "    <lticm:property name=\"lti_version\">{}</lticm:property>",
-                html_escape(lti_version)
-            );
             if let Some(dk_id) = developer_key_id {
-                let _ = writeln!(
-                    bxml,
-                    "    <lticm:property name=\"client_id\">{dk_id}</lticm:property>"
-                );
-            }
-            if *not_selectable {
-                bxml.push_str("    <lticm:property name=\"not_selectable\">true</lticm:property>\n");
+                let gid = canvas_db::shards::global_id(shard_id, *dk_id).to_string();
+                x.tag_a("lticm:property", &[("name", "client_id")], Some(&gid));
             }
             if for_course_copy {
-                let _ = writeln!(
-                    bxml,
-                    "    <lticm:property name=\"consumer_key\">{}</lticm:property>",
-                    html_escape(consumer_key)
-                );
-                let _ = writeln!(
-                    bxml,
-                    "    <lticm:property name=\"shared_secret\">{}</lticm:property>",
-                    html_escape(shared_secret)
-                );
+                x.tag_a("lticm:property", &[("name", "consumer_key")], Some(consumer_key));
+                x.tag_a("lticm:property", &[("name", "shared_secret")], Some(shared_secret));
             }
-            if let Some(obj) = settings_json.as_ref().and_then(Value::as_object) {
-                for (k, v) in obj {
-                    if matches!(
-                        k.as_str(),
-                        "custom_fields" | "vendor_extensions" | "icon_url" | "client_id"
-                    ) {
-                        continue;
-                    }
-                    match v {
-                        Value::String(s) if !s.is_empty() => {
-                            let _ = writeln!(
-                                bxml,
-                                "    <lticm:property name=\"{}\">{}</lticm:property>",
-                                html_escape(k),
-                                html_escape(s)
-                            );
-                        }
-                        Value::Bool(b) => {
-                            let _ = writeln!(
-                                bxml,
-                                "    <lticm:property name=\"{}\">{b}</lticm:property>",
-                                html_escape(k)
-                            );
-                        }
-                        Value::Number(n) => {
-                            let _ = writeln!(
-                                bxml,
-                                "    <lticm:property name=\"{}\">{n}</lticm:property>",
-                                html_escape(k)
-                            );
-                        }
-                        _ => {}
+            if let Some(cm) = hash_of(sget("content_migration")) {
+                x.open("lticm:options", &[("name", "content_migration")]);
+                for k in ["export_start_url", "import_start_url", "export_format", "import_format"] {
+                    let v = cm.iter().find(|(key, _)| key_s(key) == k).map(|(_, v)| v);
+                    if v.and_then(super::cc_course::rv_s).is_some_and(|s| !s.trim().is_empty()) {
+                        prop(&mut x, k, v);
                     }
                 }
+                x.close();
             }
-            bxml.push_str("  </blti:extensions>\n</cartridge_basiclti_link>\n");
+            for (k, v) in &tool_settings {
+                if !matches!(v, R::Hash(_) | R::HashWithIndifferentAccess(_) | R::Array(_)) {
+                    prop(&mut x, &key_s(k), Some(v));
+                }
+            }
+            for placement in LTI_PLACEMENTS {
+                let Some(p) = hash_of(sget(placement)) else { continue };
+                x.open("lticm:options", &[("name", placement)]);
+                for (k, v) in p.iter().filter(|(k, _)| !matches!(key_s(k).as_str(), "labels" | "custom_fields")) {
+                    prop(&mut x, &key_s(k), Some(v));
+                }
+                let pget = |name: &str| p.iter().find(|(k, _)| key_s(k) == name).map(|(_, v)| v);
+                if let Some(labels) = hash_of(pget("labels")) {
+                    x.open("lticm:options", &[("name", "labels")]);
+                    for (lang, text) in &labels {
+                        prop(&mut x, &key_s(lang), Some(text));
+                    }
+                    x.close();
+                }
+                if let Some(cf) = hash_of(pget("custom_fields")) {
+                    x.open("blti:custom", &[]);
+                    for (k, v) in &cf {
+                        prop(&mut x, &key_s(k), Some(v));
+                    }
+                    x.close();
+                }
+                x.close();
+            }
+            x.close();
+            if let Some(R::Array(exts)) = sget("vendor_extensions") {
+                for ext in exts {
+                    let (R::Hash(e) | R::HashWithIndifferentAccess(e)) = ext else { continue };
+                    let eget = |name: &str| e.iter().find(|(k, _)| key_s(k) == name).map(|(_, v)| v);
+                    let platform = eget("platform").and_then(super::cc_course::rv_s).unwrap_or_default();
+                    x.open("blti:extensions", &[("platform", &platform)]);
+                    for (k, v) in hash_of(eget("custom_fields")).unwrap_or_default() {
+                        prop(&mut x, &key_s(&k), Some(&v));
+                    }
+                    x.close();
+                }
+            }
+            x.close();
+            let bxml = x.finish();
             let path = format!("{bmid}.xml");
             text_files.insert(path.clone(), bxml);
             resources.push(Resource {
                 id: bmid,
                 kind: BASIC_LTI.into(),
-                href: path.clone(),
                 files: vec![path],
                 dependencies: vec![],
                 variant: None,
+                ..Default::default()
             });
+        }
+
+        // `create_blueprint_settings` (not listed in the manifest)
+        if selection.export_symbol("all_blueprint_settings") {
+            let tpl: Option<(bool, Option<String>, Option<String>, i64)> = sqlx::query_as(
+                "SELECT use_default_restrictions_by_type, default_restrictions, default_restrictions_by_type, id
+                 FROM master_courses_master_templates
+                 WHERE course_id = $1 AND full_course AND workflow_state = 'active' ORDER BY id LIMIT 1",
+            )
+            .bind(course_id)
+            .fetch_optional(env.pool)
+            .await?;
+            if let Some((by_type, defaults, defaults_by_type, tpl_id)) = tpl {
+                fn restriction_attrs(content_type: &str, raw: &[(R, R)]) -> Vec<(String, String)> {
+                    let mut out = vec![("content_type".to_string(), content_type.to_string())];
+                    for (k, v) in raw {
+                        let (R::Symbol(k) | R::Str(k)) = k else { continue };
+                        let v = match v {
+                            R::Bool(b) => b.to_string(),
+                            R::Str(s) | R::Symbol(s) => s.clone(),
+                            R::Int(i) => i.to_string(),
+                            R::Nil => String::new(),
+                            _ => continue,
+                        };
+                        out.push((k.clone(), v));
+                    }
+                    out
+                }
+                fn put(x: &mut super::bx::Bx, attrs: &[(String, String)]) {
+                    let refs: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    x.tag_a("restriction", &refs, None);
+                }
+                let mut x = super::bx::Bx::instruct();
+                x.open_canvas("blueprint_settings", None);
+                x.b("use_default_restrictions_by_type", by_type);
+                x.open("restrictions", &[]);
+                put(&mut x, &restriction_attrs("default", &settings::yaml_hash_entries(defaults.as_deref())));
+                for (t, r) in settings::yaml_hash_entries(defaults_by_type.as_deref()) {
+                    let (R::Str(t) | R::Symbol(t)) = t else { continue };
+                    let (R::Hash(r) | R::HashWithIndifferentAccess(r)) = r else { continue };
+                    put(&mut x, &restriction_attrs(&t, &r));
+                }
+                x.close();
+                x.open("restricted_items", &[]);
+                let tags: Vec<(String, i64, Option<String>, Option<bool>)> = sqlx::query_as(
+                    "SELECT content_type, content_id, restrictions, use_default_restrictions
+                     FROM master_courses_master_content_tags WHERE master_template_id = $1 ORDER BY id",
+                )
+                .bind(tpl_id)
+                .fetch_all(env.pool)
+                .await?;
+                for (ct, cid, raw, use_default) in tags {
+                    let r = settings::yaml_hash_entries(raw.as_deref());
+                    if r.is_empty() {
+                        continue;
+                    }
+                    let (asset, kind) = match ct.as_str() {
+                        "Assignment" => ("assignment", "assignments"),
+                        "Quizzes::Quiz" => ("quizzes:quiz", "quizzes"),
+                        "DiscussionTopic" => ("discussion_topic", "discussion_topics"),
+                        "WikiPage" => ("wiki_page", "wiki_pages"),
+                        "Attachment" => ("attachment", "attachments"),
+                        "ContextExternalTool" => ("context_external_tool", "context_external_tools"),
+                        _ => continue,
+                    };
+                    let key = mk_key(&format!("{asset}_{cid}"), "");
+                    if !selection.export_object(kind, &key, false) {
+                        continue;
+                    }
+                    x.open("item", &[("identifierref", &key)]);
+                    put(&mut x, &restriction_attrs(&ct, &r));
+                    match use_default {
+                        Some(b) => x.b("use_default_restrictions", b),
+                        None => x.tag("use_default_restrictions", None),
+                    }
+                    x.close();
+                }
+                x.close();
+                x.close();
+                text_files.insert("course_settings/blueprint.xml".into(), x.finish());
+            }
         }
 
         text_files.insert("course_settings/canvas_export.txt".into(), PANDA_JOKE.into());
         let settings_refs: Vec<&str> = settings_files.iter().map(String::as_str).collect();
         resources.insert(0, Resource::course_settings(course_mig_id, &settings_refs));
+        if let Some(r) = syllabus_resource.take() {
+            resources.insert(0, r);
+        }
     }
 
     let manifest = Manifest {
@@ -3238,7 +3751,8 @@ async fn export_course(
         id: mk_key(&format!("course_{course_id}"), "common_cartridge_"),
         title: course_name.clone(),
         date: env.now().format("%Y-%m-%d").to_string(),
-        rights: "Private (Copyrighted) - http://en.wikipedia.org/wiki/Copyright".into(),
+        rights: course_rights(env.pool, course_id).await?,
+        organizations: org_items,
         resources,
     };
     text_files.insert("imsmanifest.xml".into(), manifest.xml());
@@ -3279,12 +3793,23 @@ async fn export_course(
         {
             let mut zip = ZipWriter::new(&mut buf);
             let opts = SimpleFileOptions::default();
+            // `copy_all_to_zip` adds the export dir's folders as entries too
+            // (web_resources/ goes straight into the zip, so has none).
+            let dirs: std::collections::BTreeSet<&str> = text_files
+                .keys()
+                .flat_map(|n| n.match_indices('/').map(move |(i, _)| &n[..=i]))
+                .collect();
+            for d in dirs {
+                zip.add_directory(d, opts).map_err(|e| JobError::new(e.to_string()))?;
+            }
             for (name, content) in &text_files {
                 zip.start_file(name, opts).map_err(|e| JobError::new(e.to_string()))?;
                 zip.write_all(content.as_bytes()).map_err(|e| JobError::new(e.to_string()))?;
             }
+            // `add_attachment_to_zip` streams files in, so rubyzip gives each a
+            // ZIP64 extra field (sizes unknown up front); match its layout.
             for (name, bytes) in &bin_files {
-                zip.start_file(name, opts).map_err(|e| JobError::new(e.to_string()))?;
+                zip.start_file(name, opts.large_file(true)).map_err(|e| JobError::new(e.to_string()))?;
                 zip.write_all(bytes).map_err(|e| JobError::new(e.to_string()))?;
             }
             zip.finish().map_err(|e| JobError::new(e.to_string()))?;
@@ -3298,6 +3823,18 @@ async fn export_course(
         (buf.into_inner(), name, "application/zip")
     };
 
+    // `add_item_to_export` saves its additions into `selected_content`
+    let current: Option<String> = sqlx::query_scalar("SELECT settings FROM content_exports WHERE id=$1")
+        .bind(ce.id)
+        .fetch_one(env.pool)
+        .await?;
+    if let Some(updated) = with_added_items(current.as_deref(), &selection.added) {
+        sqlx::query("UPDATE content_exports SET settings=$2 WHERE id=$1")
+            .bind(ce.id)
+            .bind(&updated)
+            .execute(env.pool)
+            .await?;
+    }
     let att_id = save_export_attachment(
         env,
         store,
@@ -3318,71 +3855,16 @@ async fn export_course(
     } else {
         "exported"
     };
-    let mut ref_ids: Vec<i64> = link_ctx.referenced_file_ids.into_iter().collect();
-    ref_ids.sort_unstable();
+    let ref_ids = link_ctx.referenced_file_order;
+    let ref_keys = ref_ids.iter().map(|id| mk_key(&format!("attachment_{id}"), "")).collect();
     Ok(ExportResult {
         workflow_state: final_state.into(),
         attachment_id: Some(att_id),
         referenced_file_ids: ref_ids,
+        referenced_file_keys: ref_keys,
     })
 }
 
-async fn build_quiz_qti_12_xml(
-    pool: &PgPool,
-    quiz_id: i64,
-    quiz_mig_id: &str,
-    title: &str,
-    global: bool,
-    shard_id: i64,
-) -> Result<String, sqlx::Error> {
-    let qs: Vec<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT id, question_data FROM quiz_questions WHERE quiz_id=$1 AND workflow_state<>'deleted' ORDER BY position NULLS LAST, id",
-    )
-    .bind(quiz_id)
-    .fetch_all(pool)
-    .await?;
-    let mut xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<questestinterop xmlns=\"http://www.imsglobal.org/xsd/ims_qtiasiv1p2\">\n  <assessment ident=\"{}\" title=\"{}\">\n    <section ident=\"root_section\">\n",
-        html_escape(quiz_mig_id),
-        html_escape(title)
-    );
-    for (qq_id, raw_data) in qs {
-        let qmid = key_on_shard(&format!("quizzes:quiz_question_{qq_id}"), "", global, shard_id);
-        let parsed = raw_data
-            .as_deref()
-            .and_then(|s| canvas_core::yaml::decode_ruby(s).ok());
-        let get_str = |k: &str| -> String {
-            match &parsed {
-                Some(R::Hash(h) | R::HashWithIndifferentAccess(h)) => h
-                    .iter()
-                    .find(|(hk, _)| matches!(hk, R::Symbol(s) | R::Str(s) if s == k))
-                    .map(|(_, v)| match v {
-                        R::Str(s) => s.clone(),
-                        R::Int(n) => n.to_string(),
-                        R::Float(f) => f.to_string(),
-                        _ => String::new(),
-                    })
-                    .unwrap_or_default(),
-                _ => String::new(),
-            }
-        };
-        let qname = get_str("question_name");
-        let qtype = get_str("question_type");
-        let qtext = get_str("question_text");
-        let pts = get_str("points_possible");
-        let _ = writeln!(
-            xml,
-            "      <item ident=\"{}\" title=\"{}\">\n        <itemmetadata>\n          <qtimetadata>\n            <qtimetadatafield><fieldlabel>question_type</fieldlabel><fieldentry>{}</fieldentry></qtimetadatafield>\n            <qtimetadatafield><fieldlabel>points_possible</fieldlabel><fieldentry>{}</fieldentry></qtimetadatafield>\n          </qtimetadata>\n        </itemmetadata>\n        <presentation>\n          <material><mattext texttype=\"text/html\">{}</mattext></material>\n        </presentation>\n      </item>",
-            html_escape(&qmid),
-            html_escape(&qname),
-            html_escape(if qtype.is_empty() { "essay_question" } else { &qtype }),
-            html_escape(if pts.is_empty() { "1" } else { &pts }),
-            html_escape(&qtext)
-        );
-    }
-    xml.push_str("    </section>\n  </assessment>\n</questestinterop>\n");
-    Ok(xml)
-}
 
 fn yaml_grading_data_to_json(raw: &str) -> String {
     let Ok(val) = canvas_core::yaml::decode_ruby(raw) else {
@@ -3402,159 +3884,6 @@ fn yaml_grading_data_to_json(raw: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn build_canvas_assignment_inner(
-    pool: &PgPool,
-    a: &sqlx::postgres::PgRow,
-    course_id: i64,
-    global: bool,
-    shard_id: i64,
-    group_keys: &HashMap<i64, String>,
-    selection: &ExportSelection,
-    rubric_assoc: Option<&sqlx::postgres::PgRow>,
-    indent: usize,
-) -> Result<String, JobError> {
-    let aid: i64 = a.get("id");
-    let title: String = a.get::<Option<String>, _>("title").unwrap_or_default();
-    let mut inner = String::new();
-    xml_tag(&mut inner, indent, "title", &title);
-    if let Some(tze) = a
-        .get::<Option<String>, _>("time_zone_edited")
-        .filter(|s| !s.is_empty())
-    {
-        xml_tag(&mut inner, indent, "time_zone_edited", &tze);
-    }
-    xml_tag(&mut inner, indent, "due_at", &ims_dt(a.get("due_at")));
-    xml_tag(&mut inner, indent, "lock_at", &ims_dt(a.get("lock_at")));
-    xml_tag(&mut inner, indent, "unlock_at", &ims_dt(a.get("unlock_at")));
-    if let Some(pr_due) = a.get::<Option<NaiveDateTime>, _>("peer_reviews_due_at") {
-        xml_tag(&mut inner, indent, "peer_reviews_due_at", &ims_dt(Some(pr_due)));
-    }
-    if let Some(agid) = a.get::<Option<i64>, _>("assignment_group_id") {
-        if let Some(agm) = group_keys.get(&agid) {
-            if selection.export_object("assignment_groups", agm, false) {
-                xml_tag(&mut inner, indent, "assignment_group_identifierref", agm);
-            }
-        }
-    }
-    if let Some(gsid) = a.get::<Option<i64>, _>("grading_standard_id") {
-        let gsm = key_on_shard(&format!("grading_standard_{gsid}"), "", global, shard_id);
-        if selection.export_object("grading_standards", &gsm, false) {
-            xml_tag(&mut inner, indent, "grading_standard_identifierref", &gsm);
-        }
-    }
-    xml_tag(
-        &mut inner,
-        indent,
-        "workflow_state",
-        a.get::<Option<String>, _>("workflow_state")
-            .as_deref()
-            .unwrap_or("unpublished"),
-    );
-    if let Some(ra) = rubric_assoc {
-        let rid: i64 = ra.get("rubric_id");
-        let rmid = key_on_shard(&format!("rubric_{rid}"), "", global, shard_id);
-        xml_tag(&mut inner, indent, "rubric_identifierref", &rmid);
-        let r_ctx_type: Option<String> = ra.get("r_ctx_type");
-        let r_ctx_id: Option<i64> = ra.get("r_ctx_id");
-        if r_ctx_type.as_deref() != Some("Course") || r_ctx_id != Some(course_id) {
-            xml_tag(&mut inner, indent, "rubric_external_identifier", &rid.to_string());
-        }
-        let ufg = ra.get::<Option<bool>, _>("use_for_grading").unwrap_or(false);
-        let hp = ra.get::<Option<bool>, _>("hide_points").unwrap_or(false);
-        let hor = ra
-            .get::<Option<bool>, _>("hide_outcome_results")
-            .unwrap_or(false);
-        let hst = ra
-            .get::<Option<bool>, _>("hide_score_total")
-            .unwrap_or(false);
-        xml_tag(&mut inner, indent, "rubric_use_for_grading", if ufg { "true" } else { "false" });
-        xml_tag(&mut inner, indent, "rubric_hide_points", if hp { "true" } else { "false" });
-        xml_tag(&mut inner, indent, "rubric_hide_outcome_results", if hor { "true" } else { "false" });
-        xml_tag(&mut inner, indent, "rubric_hide_score_total", if hst { "true" } else { "false" });
-    }
-    if let Some(pts) = a.get::<Option<f64>, _>("points_possible") {
-        xml_tag(&mut inner, indent, "points_possible", &format!("{pts}"));
-    }
-    xml_tag(
-        &mut inner,
-        indent,
-        "grading_type",
-        a.get::<Option<String>, _>("grading_type")
-            .as_deref()
-            .unwrap_or("points"),
-    );
-    xml_tag(
-        &mut inner,
-        indent,
-        "submission_types",
-        a.get::<Option<String>, _>("submission_types")
-            .as_deref()
-            .unwrap_or("none"),
-    );
-    if let Some(pos) = a.get::<Option<i32>, _>("position") {
-        xml_tag(&mut inner, indent, "position", &pos.to_string());
-    }
-    if let Some(ext) = a
-        .get::<Option<String>, _>("allowed_extensions")
-        .filter(|s| !s.is_empty())
-    {
-        xml_tag(&mut inner, indent, "allowed_extensions", &ext);
-    }
-    if let Some(att) = a.get::<Option<i32>, _>("allowed_attempts") {
-        xml_tag(&mut inner, indent, "allowed_attempts", &att.to_string());
-    }
-    if let Some(prc) = a.get::<Option<i32>, _>("peer_review_count") {
-        xml_tag(&mut inner, indent, "peer_review_count", &prc.to_string());
-    }
-    for flag in [
-        "peer_reviews",
-        "automatic_peer_reviews",
-        "anonymous_peer_reviews",
-        "freeze_on_copy",
-        "grade_group_students_individually",
-        "omit_from_final_grade",
-        "hide_in_gradebook",
-        "intra_group_peer_reviews",
-        "only_visible_to_overrides",
-        "post_to_sis",
-        "moderated_grading",
-        "anonymous_grading",
-    ] {
-        if let Some(b) = a.get::<Option<bool>, _>(flag) {
-            xml_tag(&mut inner, indent, flag, if b { "true" } else { "false" });
-        }
-    }
-    let ext_tag: Option<(Option<String>, Option<bool>)> = sqlx::query_as(
-        // has_one :external_tool_tag (any tag whose context is the assignment)
-        "SELECT url, new_tab FROM content_tags
-         WHERE context_type='Assignment' AND context_id=$1
-         ORDER BY id LIMIT 1",
-    )
-    .bind(aid)
-    .fetch_optional(pool)
-    .await?;
-    if let Some((Some(url), new_tab)) = ext_tag.filter(|(u, _)| u.as_deref().is_some_and(|s| !s.is_empty())) {
-        xml_tag(&mut inner, indent, "external_tool_url", &url);
-        if new_tab.unwrap_or(false) {
-            xml_tag(&mut inner, indent, "external_tool_new_tab", "true");
-        }
-    }
-    let asgn_pp: Option<bool> = sqlx::query_scalar(
-        "SELECT post_manually FROM post_policies WHERE assignment_id=$1 LIMIT 1",
-    )
-    .bind(aid)
-    .fetch_optional(pool)
-    .await?;
-    if let Some(pp) = asgn_pp {
-        let pad = " ".repeat(indent);
-        let _ = writeln!(
-            inner,
-            "{pad}<post_policy>\n{pad}  <post_manually>{pp}</post_manually>\n{pad}</post_policy>"
-        );
-    }
-    Ok(inner)
-}
-
 async fn build_learning_outcomes_xml(
     pool: &PgPool,
     course_id: i64,
@@ -3663,7 +3992,12 @@ async fn build_learning_outcomes_xml(
         if let Some(vg) = r.get::<Option<String>, _>("vendor_guid").filter(|s| !s.is_empty()) {
             xml_tag(out, indent + 2, "vendor_guid", &vg);
         }
-        xml_tag(out, indent + 2, "copied_from_outcome_id", &lo_id.to_string());
+        let global_lo = if shard_id > 0 && lo_id < canvas_core::id::IDS_PER_SHARD {
+            shard_id * canvas_core::id::IDS_PER_SHARD + lo_id
+        } else {
+            lo_id
+        };
+        xml_tag(out, indent + 2, "copied_from_outcome_id", &global_lo.to_string());
 
         let lct: Option<String> = r.get("context_type");
         let lcid: Option<i64> = r.get("context_id");
@@ -3676,6 +4010,32 @@ async fn build_learning_outcomes_xml(
                 if is_global_out { "true" } else { "false" },
             );
             xml_tag(out, indent + 2, "external_identifier", &lo_id.to_string());
+        }
+        let aligns: Vec<(Option<String>, Option<i64>, Option<String>, Option<f64>, Option<i32>)> = sqlx::query_as(
+            "SELECT content_type, content_id, tag, mastery_score, position FROM content_tags
+             WHERE learning_outcome_id=$1 AND tag_type='learning_outcome' AND workflow_state<>'deleted'
+               AND context_type='Course' AND context_id=$2
+             ORDER BY id",
+        )
+        .bind(lo_id)
+        .bind(course_id)
+        .fetch_all(pool)
+        .await?;
+        if !aligns.is_empty() {
+            let apad = " ".repeat(indent + 2);
+            let _ = writeln!(out, "{apad}<alignments>");
+            for (ct, cid, tag, score, pos) in &aligns {
+                let ct = ct.as_deref().unwrap_or("");
+                let asset = format!("{}_{}", canvas_web_core::inflector::underscore(ct).replace('/', ":"), cid.unwrap_or(0));
+                let _ = writeln!(out, "{apad}  <alignment>");
+                xml_tag(out, indent + 6, "content_type", ct);
+                xml_tag(out, indent + 6, "content_id", &key_on_shard(&asset, "", global, shard_id));
+                xml_tag(out, indent + 6, "mastery_type", tag.as_deref().unwrap_or(""));
+                xml_tag(out, indent + 6, "mastery_score", &score.map(super::bx::rf).unwrap_or_default());
+                xml_tag(out, indent + 6, "position", &pos.map(|p| p.to_string()).unwrap_or_default());
+                let _ = writeln!(out, "{apad}  </alignment>");
+            }
+            let _ = writeln!(out, "{apad}</alignments>");
         }
 
         if let Some(raw_yaml) = r.get::<Option<String>, _>("data") {
@@ -3695,7 +4055,7 @@ async fn build_learning_outcomes_xml(
                     let val_s = |v: &R| match v {
                         R::Str(s) | R::Symbol(s) => s.clone(),
                         R::Int(n) => n.to_string(),
-                        R::Float(f) => f.to_string(),
+                        R::Float(f) => super::bx::rf(*f),
                         _ => String::new(),
                     };
                     if let Some(pp) = cget("points_possible").filter(|v| !matches!(v, R::Nil)) {
@@ -3821,10 +4181,10 @@ async fn build_learning_outcomes_xml(
             }
             let child_links: Vec<i64> = sqlx::query_scalar(
                 "SELECT content_id FROM content_tags
-                 WHERE context_type='LearningOutcomeGroup' AND context_id=$1
+                 WHERE associated_asset_type='LearningOutcomeGroup' AND associated_asset_id=$1
                    AND tag_type='learning_outcome_association' AND content_type='LearningOutcome'
                    AND workflow_state<>'deleted' AND content_id IS NOT NULL
-                 ORDER BY position NULLS LAST, id",
+                 ORDER BY id",
             )
             .bind(group_id)
             .fetch_all(pool)

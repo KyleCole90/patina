@@ -776,7 +776,7 @@ async fn finish_update_migration(
             None
         }),
     ) {
-        let copy_opts = process_copy_params(sel_map, true, false, global_ids);
+        let copy_opts = process_copy_params(sel_map, true, false, global_ids, canvas_db::shards::default_shard_id(pool).await?);
         let copy_val = RubyValue::HashWithIndifferentAccess(copy_opts);
         hash_set_str(
             &mut ms,
@@ -785,7 +785,7 @@ async fn finish_update_migration(
         );
         hash_set_str(&mut ms, "copy_options", copy_val);
     } else if let Some(Param::Hash(copy_map)) = call.params.value("copy") {
-        let copy_opts = process_copy_params(copy_map, false, false, global_ids);
+        let copy_opts = process_copy_params(copy_map, false, false, global_ids, 0);
         let copy_val = RubyValue::HashWithIndifferentAccess(copy_opts);
         hash_set_str(
             &mut ms,

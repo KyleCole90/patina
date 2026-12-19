@@ -24,6 +24,8 @@ pub struct ExportLinkContext {
     pub module_mig_ids: HashMap<i64, String>,
     pub page_urls: HashMap<i64, String>,
     pub referenced_file_ids: HashSet<i64>,
+    /// the same ids in the order the HTML first referenced them
+    pub referenced_file_order: Vec<i64>,
 }
 
 impl ExportLinkContext {
@@ -31,6 +33,19 @@ impl ExportLinkContext {
         if html.is_empty() {
             return String::new();
         }
+        if html.trim().is_empty() {
+            return html.to_string();
+        }
+        // `translate_content`: `add_lazy_loading` re-serializes the fragment
+        // before the link replacements; `html_content` then parses it again.
+        let staged = canvas_a11y::user_content::prepare_with_ids(html, "courses", self.course_id, |s| s.parse().ok())
+            .map(|(s, _, _)| s)
+            .unwrap_or_else(|_| html.to_string());
+        let out = self.rewrite_links(&staged);
+        canvas_a11y::user_content::fragment_to_html(&out).unwrap_or(out)
+    }
+
+    fn rewrite_links(&mut self, html: &str) -> String {
         let prefix = format!("/courses/{}/", self.course_id);
         let mut out = html.to_string();
         // Rewrite href="..." and src="..." pointing into /courses/{course_id}/...
@@ -66,7 +81,9 @@ impl ExportLinkContext {
         match segs.as_slice() {
             ["files", id_str, ..] => {
                 if let Ok(fid) = id_str.parse::<i64>() {
-                    self.referenced_file_ids.insert(fid);
+                    if self.referenced_file_ids.insert(fid) {
+                        self.referenced_file_order.push(fid);
+                    }
                     if let Some(rel_path) = self.attachment_paths.get(&fid) {
                         let encoded = rel_path
                             .split('/')
