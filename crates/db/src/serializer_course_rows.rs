@@ -191,12 +191,15 @@ pub async fn templated_accounts(
 }
 
 /// The courses with an active blueprint template (`is_master_course?`).
+/// Rails runs `where(course_id:)` on `Shard.current`, the login shard, so a
+/// remote course's own template doesn't count.
 pub async fn blueprints(pool: &PgPool, course_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT course_id FROM master_courses_master_templates
-         WHERE course_id = ANY($1) AND workflow_state = 'active'",
+         WHERE course_id = ANY($1) AND workflow_state = 'active' AND id < $2",
     )
     .bind(course_ids)
+    .bind(canvas_core::id::IDS_PER_SHARD)
     .fetch_all(pool)
     .await
 }

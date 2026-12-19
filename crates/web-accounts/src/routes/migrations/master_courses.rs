@@ -1033,7 +1033,12 @@ async fn link_syllabus_template(
 ) -> Result<(), canvas_db::Error> {
     let mut entries = yaml_hash_entries(child_course.settings.as_deref());
     match template_id {
-        Some(tid) => hash_set_sym(&mut entries, "syllabus_master_template_id", RubyValue::Int(tid)),
+        // `add_setting` casts with `val.to_s`; the id as the child's shard stores it
+        Some(tid) => {
+            let login = canvas_db::default_shard_id(pool).await?;
+            let stored = canvas_db::shards::stored_key(tid, login, child_course.id);
+            hash_set_sym(&mut entries, "syllabus_master_template_id", RubyValue::Str(stored.to_string()))
+        }
         None => hash_remove(&mut entries, "syllabus_master_template_id"),
     }
     let yaml = encode_sym_hash(entries);

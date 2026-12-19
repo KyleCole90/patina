@@ -93,6 +93,18 @@ impl ContextKind {
     }
 }
 
+/// `Lti::InstallTemplateRegistrationService` for a developer key binding
+/// (`bind_inherited_lti_key`): `(call, account, template registration,
+/// binding state)`, `Err` the response Rails renders. web-lti owns the
+/// service and sets this; web-accounts owns the binding route.
+pub type InstallTemplateFn = for<'a> fn(
+    &'a Call,
+    i64,
+    i64,
+    &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Result<(), Response>, Fallback>> + Send + 'a>>;
+pub static INSTALL_TEMPLATE: std::sync::OnceLock<InstallTemplateFn> = std::sync::OnceLock::new();
+
 pub struct Env<'a> {
     pub call: &'a Call,
     pub pool: &'a PgPool,

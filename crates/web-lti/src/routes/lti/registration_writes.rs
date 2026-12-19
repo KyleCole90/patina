@@ -492,6 +492,31 @@ action!(destroy, Action::Destroy, |e, ctx, _p| {
 
 /// `Lti::InstallTemplateRegistrationService.new`'s `ArgumentError`s for a
 /// template in a root account.
+/// `DeveloperKeyAccountBindingsController#bind_inherited_lti_key`: its
+/// `ArgumentError`s render 422 `{errors:}`; a failed `create!` raises.
+pub(super) fn install_for_key_binding<'a>(
+    call: &'a crate::api::Call,
+    account: i64,
+    template: i64,
+    state: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Result<(), Response>, Fallback>> + Send + 'a>> {
+    Box::pin(async move {
+        let e = Env::new(call).await?;
+        let acc = canvas_db::lti_rows::find_account(e.pool, account).await?.ok_or(Fallback::NOT_FOUND)?;
+        let template = canvas_db::lti_reg_rows::registration_full_any_state(e.pool, template)
+            .await?
+            .ok_or(Fallback::NOT_FOUND)?;
+        if let Some(msg) = template_error(&e, &template).await? {
+            return Ok(Err(call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({ "errors": msg }))));
+        }
+        let user = e.user_id().ok_or(Fallback::NOT_FOUND)?;
+        match reg_services::install_template_registration(&e, &acc, &template, user, state, true).await? {
+            reg_services::InstallOutcome::Ok(_) => Ok(Ok(())),
+            reg_services::InstallOutcome::Invalid(_) => Err(Fallback::raised("ActiveRecord::RecordInvalid", "Validation failed".into())),
+        }
+    })
+}
+
 async fn template_error(e: &Env<'_>, template: &RegistrationFull) -> Result<Option<&'static str>, Fallback> {
     if template.workflow_state != "active" {
         return Ok(Some("template registration is off"));

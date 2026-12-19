@@ -720,7 +720,7 @@ impl<'a> ModuleView<'a> {
                 let cid = tag.content_id.ok_or(ProjectionError::Missing("quiz tag missing content_id"))?;
                 Some(format!(
                     "{}/api/v1/courses/{}/quizzes/{}",
-                    self.origin, cm.context_id, cid
+                    self.origin, canvas_core::id::GlobalId(cm.context_id).to_param(), canvas_core::id::GlobalId(cid).to_param()
                 ))
             }
             "DiscussionTopic" => {
@@ -729,7 +729,7 @@ impl<'a> ModuleView<'a> {
                     .ok_or(ProjectionError::Missing("discussion tag missing content_id"))?;
                 Some(format!(
                     "{}/api/v1/courses/{}/discussion_topics/{}",
-                    self.origin, cm.context_id, cid
+                    self.origin, canvas_core::id::GlobalId(cm.context_id).to_param(), canvas_core::id::GlobalId(cid).to_param()
                 ))
             }
             "Assignment" => {
@@ -738,7 +738,7 @@ impl<'a> ModuleView<'a> {
                     .ok_or(ProjectionError::Missing("assignment tag missing content_id"))?;
                 Some(format!(
                     "{}/api/v1/courses/{}/assignments/{}",
-                    self.origin, cm.context_id, cid
+                    self.origin, canvas_core::id::GlobalId(cm.context_id).to_param(), canvas_core::id::GlobalId(cid).to_param()
                 ))
             }
             "WikiPage" => {
@@ -754,13 +754,13 @@ impl<'a> ModuleView<'a> {
                     .ok_or(ProjectionError::Missing("attachment tag missing content_id"))?;
                 Some(format!(
                     "{}/api/v1/courses/{}/files/{}",
-                    self.origin, cm.context_id, cid
+                    self.origin, canvas_core::id::GlobalId(cm.context_id).to_param(), canvas_core::id::GlobalId(cid).to_param()
                 ))
             }
             "ContextExternalTool" => {
                 let base = format!(
                     "{}/api/v1/courses/{}/external_tools/sessionless_launch",
-                    self.origin, cm.context_id
+                    self.origin, canvas_core::id::GlobalId(cm.context_id).to_param()
                 );
                 let tool = tag
                     .content_id

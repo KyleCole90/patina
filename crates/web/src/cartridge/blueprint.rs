@@ -2483,10 +2483,11 @@ impl MasterImportContext {
         let old_blank = old_body.as_deref().is_none_or(|s| s.trim().is_empty());
         if syl_tpl_id.is_none() && old_blank {
             syl_tpl_id = Some(self.master_template_id);
+            // `add_setting` casts with `val.to_s`
             entry_set_sym(
                 &mut settings_entries,
                 "syllabus_master_template_id",
-                R::Int(self.master_template_id),
+                R::Str(self.master_template_id.to_string()),
             );
         }
 

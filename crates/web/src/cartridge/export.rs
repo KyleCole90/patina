@@ -101,6 +101,23 @@ fn capture_export_job_id(raw: Option<&str>, job_id: i64) -> String {
     }
 }
 
+/// `settings[:errors] ||= []`, or `None` when it is already there.
+fn with_empty_errors(raw: Option<&str>) -> Option<String> {
+    let mut entries = settings::yaml_hash_entries(raw);
+    if settings::hash_get(&entries, "errors").is_some() {
+        return None;
+    }
+    let hwia = raw
+        .is_some_and(|s| s.starts_with("--- !ruby/hash:ActiveSupport::HashWithIndifferentAccess"));
+    if hwia {
+        settings::hash_set_str(&mut entries, "errors", R::Array(Vec::new()));
+        Some(settings::encode_settings(entries))
+    } else {
+        entries.push((R::Symbol("errors".into()), R::Array(Vec::new())));
+        Some(encode_ruby(&R::Hash(entries)))
+    }
+}
+
 fn add_export_error_to_settings(raw: Option<&str>, message: &str, err: &str) -> String {
     let mut entries = settings::yaml_hash_entries(raw);
     let hwia = raw
@@ -359,6 +376,20 @@ pub async fn run_content_export_with_master(
             .execute(env.pool)
             .await?;
             if is_course_export {
+                // the manifest reads `error_messages` (`settings[:errors] ||= []`)
+                let current: Option<String> = sqlx::query_scalar("SELECT settings FROM content_exports WHERE id=$1")
+                    .bind(ce.id)
+                    .fetch_one(env.pool)
+                    .await?;
+                if let Some(updated) = with_empty_errors(current.as_deref()) {
+                    sqlx::query("UPDATE content_exports SET settings=$2 WHERE id=$1")
+                        .bind(ce.id)
+                        .bind(&updated)
+                        .execute(env.pool)
+                        .await?;
+                }
+            }
+            if is_course_export {
                 let _ = super::epub::enqueue_mark_exported_for_content_export(env, ce.id, None).await;
             }
             Ok(res)
@@ -430,6 +461,7 @@ async fn save_export_attachment(
     workflow_state: &str,
     bytes: &[u8],
 ) -> Result<i64, JobError> {
+    let (root_account_id, namespace) = job_root_account(env, root_account_id).await?;
     let filename = fs::sanitize_filename(display_name);
     let md5 = fs::md5_hex(bytes);
     let row = files::insert_attachment_at_position(
@@ -448,7 +480,7 @@ async fn save_export_attachment(
             file_state: "available",
             workflow_state,
             category: "uncategorized",
-            namespace: Some(&format!("account_{root_account_id}")),
+            namespace: Some(&namespace),
             size: Some(bytes.len() as i64),
             md5: Some(&md5),
             now: env.now(),
@@ -464,6 +496,24 @@ async fn save_export_attachment(
         return Err(JobError::new(e.to_string()));
     }
     Ok(row.id)
+}
+
+/// `Attachment.current_root_account`, which a job sets to `job.account`
+/// (`Account.default` here), and its `file_namespace` on the shard the
+/// export runs on: `account_<local id>` on the default shard, the global
+/// asset string elsewhere. Without a default account, the context's.
+async fn job_root_account(env: &Env<'_>, context_root: i64) -> Result<(i64, String), JobError> {
+    let login = env.login_pool();
+    let Some(default) = canvas_db::accounts::special(&login, "default").await? else {
+        return Ok((context_root, format!("account_{context_root}")));
+    };
+    let login_shard = canvas_db::default_shard_id(&login).await?;
+    let id = if env.current_shard_id().await? == login_shard {
+        default.id
+    } else {
+        canvas_db::shards::relative_to(default.id, login_shard, 0)?
+    };
+    Ok((id, format!("account_{id}")))
 }
 
 async fn context_root_account_id(pool: &PgPool, ctx_type: &str, ctx_id: i64) -> Result<i64, sqlx::Error> {
@@ -885,7 +935,7 @@ async fn export_zip(
     }
     let zip_bytes = buf.into_inner();
     let zip_md5 = fs::md5_hex(&zip_bytes);
-    let zip_ns = format!("account_{root_account_id}");
+    let (_, zip_ns) = job_root_account(env, root_account_id).await?;
     let dedup_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM attachments WHERE md5=$1 AND namespace=$2 AND workflow_state<>'deleted')",
     )
@@ -1158,7 +1208,8 @@ async fn export_course(
     );
     let qti_only = ce.export_type == "qti";
     let global = ce.global_identifiers;
-    let shard_id = canvas_db::default_shard_id(env.pool).await?;
+    // Global keys use the shard the export runs on (`shard.activate`).
+    let shard_id = env.current_shard_id().await?;
     let master_key_cfg: Option<(i64, String, i64)> = master
         .as_deref()
         .map(|m| (m.shard_id, m.shard_label.clone(), m.master_template_id));
@@ -2930,6 +2981,19 @@ async fn export_course(
 
     if !qti_only {
         // 16. Course files (web_resources/ + files_meta.xml) — runs AFTER all HTML rewriting
+        // `Folder.media_folder` (add_course_files, not for course copy) and
+        // `Folder.root_folders` (add_media_tracks) create the course's
+        // folders, touching the course.
+        let course_ra = context_root_account_id(env.pool, "Course", course_id).await?;
+        if for_course_copy {
+            files::get_or_create_root_folder(env.pool, "Course", course_id, course_ra, env.now())
+                .await?;
+        } else {
+            files::get_or_create_unique_folder(
+                env.pool, "Course", course_id, course_ra, "media", "Uploaded Media", env.now(),
+            )
+            .await?;
+        }
         // Add every file referenced in exported HTML to selection
         for &ref_id in &link_ctx.referenced_file_ids {
             selection.add_item("attachments", mk_key(&format!("attachment_{ref_id}"), ""));

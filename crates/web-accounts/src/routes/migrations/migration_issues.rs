@@ -140,7 +140,7 @@ async fn index_action(call: Call, kind: &str, ctx_raw: String, cm_raw: String) -
         .collect();
     let url = format!(
         "{}/api/v1/courses/{}/content_migrations/{}/migration_issues",
-        call.origin, ctx.id(), migration.id
+        call.origin, canvas_core::id::GlobalId(ctx.id()).to_param(), canvas_core::id::GlobalId(migration.id).to_param()
     );
     Ok(with_links(&call, call.json(Value::Array(items)), &url, total))
 }

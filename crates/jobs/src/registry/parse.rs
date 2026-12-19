@@ -79,4 +79,33 @@ impl Call {
     pub fn field(&self, name: &str) -> Option<&R> {
         field(&self.payload, name)
     }
+
+    /// Jobs whose Rails body runs on its record's shard: inst-jobs loads the
+    /// record by global id and the method activates its shard
+    /// (`ContentExport#export`: `shard.activate`; `CourseCopyWorker`:
+    /// `cm.shard.activate`). Rewrites that id to the record's local id and
+    /// returns the shard to run on, when it names another shard.
+    pub fn retarget_to_record_shard(&mut self) -> Option<i64> {
+        let id = match self.tag.as_str() {
+            "ContentExport#export" => match &mut self.receiver {
+                R::ActiveRecord { id, .. } => id,
+                _ => return None,
+            },
+            "Canvas::Migration::Worker::CourseCopyWorker#perform" => {
+                let R::Struct { fields, .. } = &mut self.payload else { return None };
+                match fields.iter_mut().rev().find(|(k, _)| text(k) == Some("migration_id")) {
+                    Some((_, R::Int(id))) => id,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let global = canvas_core::id::GlobalId(*id);
+        let shard = global.shard();
+        if shard == 0 {
+            return None;
+        }
+        *id = global.local();
+        Some(shard)
+    }
 }

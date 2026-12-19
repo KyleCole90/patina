@@ -473,6 +473,15 @@ async fn store_cm_attachment(
     Ok(row.id)
 }
 
+/// Ruby's `Errno` message for an `io::Error`.
+fn ruby_errno_message(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "No such file or directory".into(),
+        std::io::ErrorKind::PermissionDenied => "Permission denied".into(),
+        _ => e.to_string(),
+    }
+}
+
 async fn load_cm_archive_bytes(
     env: &Env<'_>,
     store: &fs::LocalStore,
@@ -480,11 +489,28 @@ async fn load_cm_archive_bytes(
     settings: &V,
 ) -> Result<(Vec<u8>, String), JobError> {
     if let Some(att_id) = cm.attachment_id {
-        let att = files::attachment_by_id(env.pool, att_id)
+        let (att_pool, att_local, _) = record_home(env, att_id).await?;
+        let mut att = files::attachment_by_id(&att_pool, att_local)
             .await?
             .ok_or_else(|| JobError::not_found("Attachment"))?;
+        if att_local != att_id {
+            // Another shard's attachment: attachment_fu builds its local path
+            // from `id` under this shard, the global id, not where it was written.
+            att.id = att_id;
+            if att.instfs_uuid.is_none() && att.root_attachment_id.is_none() {
+                let name = att.filename.clone().unwrap_or_default();
+                return match store.read(att_id, &name) {
+                    Ok(bytes) => Ok((bytes, name)),
+                    Err(e) => Err(JobError::new(format!(
+                        "Error identifying package type: {} @ rb_sysopen - {}",
+                        ruby_errno_message(&e),
+                        store.full_filename(att_id, &name).display()
+                    ))),
+                };
+            }
+        }
         let bytes = store
-            .read_attachment(env.pool, &att, env.now())
+            .read_attachment(&att_pool, &att, env.now())
             .await
             .map_err(|e| JobError::new(e.to_string()))?;
         return Ok((bytes, att.filename.unwrap_or_default()));
@@ -628,8 +654,10 @@ async fn run_cc_worker_inner(
         || cm.migration_type.as_deref() == Some("course_copy_importer");
     let no_archive_file = is_truthy(settings.get("no_archive_file"));
     let explicit_converter = settings.get("converter_class").and_then(V::as_str);
+    // `update_conversion_progress`: conversion is the first half of an immediate import
+    let conversion = |pct: f64| if import_immediately { pct * 0.5 } else { pct };
 
-    set_cm_progress(env.pool, cm.id, pid, 1.0, now).await?;
+    set_cm_progress(env.pool, cm.id, pid, conversion(1.0), now).await?;
 
     let disc_checkpoints = discussion_checkpoints_enabled(env, cm).await.unwrap_or(false);
     let conv_opts = ConvertOptions {
@@ -715,7 +743,7 @@ async fn run_cc_worker_inner(
         now,
     )
     .await?;
-    set_cm_progress(env.pool, cm.id, pid, 95.0, now).await?;
+    set_cm_progress(env.pool, cm.id, pid, conversion(95.0), now).await?;
 
     // Upload exported_data_cm_<id>.zip attachment
     let exp_zip = convert::build_exported_data_zip(&result).map_err(JobError::new)?;
@@ -918,10 +946,11 @@ pub async fn perform_course_copy_worker(
         .ok_or_else(|| JobError::new("Missing source_course_id for CourseCopyWorker"))?;
 
     let run = async {
-        // `cm.source_course || Course.find(source_course_id)`
+        // `cm.source_course || Course.find(source_course_id)`, on its shard
+        let (src_pool, src_local, _) = record_home(env, source_course_id).await?;
         let source: Option<i64> = sqlx::query_scalar("SELECT id FROM courses WHERE id=$1")
-            .bind(source_course_id)
-            .fetch_optional(env.pool)
+            .bind(src_local)
+            .fetch_optional(&src_pool)
             .await?;
         if source.is_none() {
             return Err(JobError::raised(
@@ -964,12 +993,15 @@ pub async fn perform_course_copy_worker(
             }
         };
 
+        let (ce_pool, ce_local, ce_shard) = record_home(env, ce_id).await?;
         let (ce_state, ce_att_id): (String, Option<i64>) = sqlx::query_as(
             "SELECT workflow_state, attachment_id FROM content_exports WHERE id=$1",
         )
-        .bind(ce_id)
-        .fetch_one(env.pool)
+        .bind(ce_local)
+        .fetch_one(&ce_pool)
         .await?;
+        let cur = env.current_shard_id().await?;
+        let ce_att_id = ce_att_id.map(|a| canvas_db::shards::relative_to(a, ce_shard, cur)).transpose()?;
 
         if ce_state != "exported_for_course_copy" {
             let err_settings = update_yaml_settings(
@@ -1016,9 +1048,9 @@ pub async fn perform_course_copy_worker(
                 Some(&updated_settings),
                 &[(
                     "migration_ids_to_import",
-                    R::Hash(vec![(
-                        R::Symbol("copy".into()),
-                        R::Hash(vec![(R::Symbol("everything".into()), R::Bool(true))]),
+                    R::HashWithIndifferentAccess(vec![(
+                        R::Str("copy".into()),
+                        R::HashWithIndifferentAccess(vec![(R::Str("everything".into()), R::Bool(true))]),
                     )]),
                 )],
             );
@@ -1033,7 +1065,8 @@ pub async fn perform_course_copy_worker(
             .bind(now)
             .execute(env.pool)
             .await?;
-            perform_cc_worker(env, cm.id, job_id).await?;
+            // CCWorker#perform rescues into `cm.fail_with_error!`; the copy reloads cm
+            let _ = perform_cc_worker(env, cm.id, job_id).await;
         }
 
         let current_state: String =
@@ -1141,11 +1174,21 @@ async fn create_and_run_course_copy_export(
     } else {
         "course_copy"
     };
+    // `ce.selected_content = cm.copy_options` on the export's indifferent-access settings
     let mut ce_settings_entries = Vec::new();
     if let Some(copy_opts) = settings.get("copy_options") {
-        ce_settings_entries.push((R::Symbol("selected_content".into()), json_to_ruby(copy_opts)));
+        ce_settings_entries.push((R::Str("selected_content".into()), indifferent(json_to_ruby(copy_opts))));
     }
-    let ce_settings_yaml = encode_ruby(&R::Hash(ce_settings_entries));
+    let ce_settings_yaml = yaml_settings::encode_settings(ce_settings_entries);
+    // `ce.shard = source.shard`, then `source.shard.activate { ce.export }`:
+    // the export lives and runs on the source course's shard.
+    let cur = env.current_shard_id().await?;
+    let src = match canvas_core::id::GlobalId(source_course_id).shard() {
+        0 => cur,
+        s => s,
+    };
+    let src_pool = if src == cur { env.pool.clone() } else { record_shard_pool(env, src).await? };
+    let rel = |id: i64| canvas_db::shards::relative_to(id, cur, src);
     let ce_id: i64 = sqlx::query_scalar(
         "INSERT INTO content_exports
          (context_type, context_id, user_id, content_migration_id, export_type,
@@ -1159,23 +1202,33 @@ async fn create_and_run_course_copy_export(
            $6, $6)
          RETURNING id",
     )
-    .bind(source_course_id)
-    .bind(cm.user_id)
-    .bind(cm.id)
+    .bind(rel(source_course_id)?)
+    .bind(cm.user_id.map(rel).transpose()?)
+    .bind(rel(cm.id)?)
     .bind(export_type)
     .bind(&ce_settings_yaml)
     .bind(now)
-    .fetch_one(env.pool)
+    .fetch_one(&src_pool)
     .await?;
 
-    let exp_out = export::run_content_export(env, ce_id, Some(job_id), Version::V11, None).await?;
-    let mut referenced_keys = Vec::new();
+    let exp_out = if src == cur {
+        export::run_content_export(env, ce_id, Some(job_id), Version::V11, None).await?
+    } else {
+        let src_env = Env { pool: &src_pool, flags: env.flags, local: env.local, now: env.now };
+        canvas_jobs::worker::on_shard(
+            env.login_pool(),
+            src,
+            export::run_content_export(&src_env, ce_id, Some(job_id), Version::V11, None),
+        )
+        .await?
+    };
+    let mut referenced_keys: Vec<String> = Vec::new();
     for att_id in exp_out.referenced_file_ids {
         if let Ok(Some(mid)) = sqlx::query_scalar::<_, Option<String>>(
             "SELECT migration_id FROM attachments WHERE id=$1",
         )
         .bind(att_id)
-        .fetch_optional(env.pool)
+        .fetch_optional(&src_pool)
         .await
         {
             referenced_keys.push(
@@ -1183,7 +1236,66 @@ async fn create_and_run_course_copy_export(
             );
         }
     }
-    Ok((ce_id, referenced_keys))
+    // `ce.selected_content["attachments"] ||= {}` with each referenced file's export id
+    let (ce_state, ce_raw): (String, Option<String>) =
+        sqlx::query_as("SELECT workflow_state, settings FROM content_exports WHERE id=$1")
+            .bind(ce_id)
+            .fetch_one(&src_pool)
+            .await?;
+    if ce_state == "exported_for_course_copy" {
+        let mut entries = yaml_settings::yaml_hash_entries(ce_raw.as_deref());
+        let mut selected = match yaml_settings::hash_get(&entries, "selected_content") {
+            Some(R::HashWithIndifferentAccess(e) | R::Hash(e)) => e.clone(),
+            _ => Vec::new(),
+        };
+        let mut atts = match yaml_settings::hash_get(&selected, "attachments") {
+            Some(R::HashWithIndifferentAccess(e) | R::Hash(e)) => e.clone(),
+            _ => Vec::new(),
+        };
+        for key in &referenced_keys {
+            yaml_settings::hash_set_str(&mut atts, key, R::Bool(true));
+        }
+        yaml_settings::hash_set_str(&mut selected, "attachments", R::HashWithIndifferentAccess(atts));
+        yaml_settings::hash_set_str(&mut entries, "selected_content", R::HashWithIndifferentAccess(selected));
+        sqlx::query("UPDATE content_exports SET settings=$2 WHERE id=$1")
+            .bind(ce_id)
+            .bind(yaml_settings::encode_settings(entries))
+            .execute(&src_pool)
+            .await?;
+    }
+    Ok((canvas_db::shards::relative_to(ce_id, src, cur)?, referenced_keys))
+}
+
+/// A Hash stored into a HashWithIndifferentAccess: nested hashes convert too,
+/// with string keys.
+fn indifferent(v: R) -> R {
+    match v {
+        R::Hash(entries) | R::HashWithIndifferentAccess(entries) => R::HashWithIndifferentAccess(
+            entries
+                .into_iter()
+                .map(|(k, v)| (if let R::Symbol(s) = k { R::Str(s) } else { k }, indifferent(v)))
+                .collect(),
+        ),
+        R::Array(items) => R::Array(items.into_iter().map(indifferent).collect()),
+        other => other,
+    }
+}
+
+/// The pool for another shard's records while a job runs on this one.
+async fn record_shard_pool(env: &Env<'_>, shard: i64) -> Result<PgPool, JobError> {
+    let login = env.login_pool();
+    Ok(canvas_db::shards::shard_pool(&login, shard).await?.unwrap_or(login))
+}
+
+/// `(pool, local id, shard)` for a key stored on the current shard: another
+/// shard's record is global there.
+async fn record_home(env: &Env<'_>, id: i64) -> Result<(PgPool, i64, i64), JobError> {
+    let cur = env.current_shard_id().await?;
+    match canvas_core::id::GlobalId(id).shard() {
+        0 => Ok((env.pool.clone(), id, cur)),
+        s if s == cur => Ok((env.pool.clone(), canvas_core::id::GlobalId(id).local(), cur)),
+        s => Ok((record_shard_pool(env, s).await?, canvas_core::id::GlobalId(id).local(), s)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

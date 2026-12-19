@@ -494,7 +494,7 @@ async fn perform_current_job(
     let tag = row.tag.as_deref().unwrap_or_default();
     let periodic = registered && tag.starts_with("periodic: ");
     let batch = registered && tag == crate::registry::batch::TAG;
-    let call = if registered && !periodic && !batch {
+    let mut call = if registered && !periodic && !batch {
         Some(crate::registry::Call::parse(
             effective_job_id(row.id),
             row.shard_id,
@@ -505,10 +505,23 @@ async fn perform_current_job(
         None
     };
     let expired = row.expires_at.is_some_and(|t| env.now() >= t);
-    let shard_override = match row.shard_id {
+    let job_shard_pool = match row.shard_id {
         Some(sid) if !expired => canvas_db::shards::shard_pool(env.pool, sid).await?,
         _ => None,
     };
+    // The shard the body runs on: the job's, or its record's.
+    let mut run_shard = row.shard_id;
+    let mut shard_override = job_shard_pool.clone();
+    if let Some(Ok(c)) = call.as_mut()
+        && !expired
+        && let Some(sid) = c.retarget_to_record_shard()
+    {
+        run_shard = Some(sid);
+        shard_override = Some(match canvas_db::shards::shard_pool(env.pool, sid).await? {
+            Some(p) => p,
+            None => env.pool.clone(),
+        });
+    }
     let result: Result<usize, JobError> = PERFORM_CONTEXT.scope(effective_job_id(row.id), async {
     if let Some(ref spool) = shard_override {
         let shard_env = Env {
@@ -518,7 +531,7 @@ async fn perform_current_job(
             now: env.now,
         };
         LOGIN_POOL
-            .scope(env.pool.clone(), ACTIVE_SHARD.scope(row.shard_id, async {
+            .scope(env.pool.clone(), ACTIVE_SHARD.scope(run_shard, async {
                 match (&job, &call) {
                     (_, Some(Ok(call))) => call.perform_with_progress(&shard_env).await.map(|()| 1),
                     (_, Some(Err(e))) => Err(JobError::new(e.message.clone())),
@@ -571,7 +584,7 @@ async fn perform_current_job(
             );
             {
                 // `before(:error)`: `(job.current_shard || Shard.default).activate { Canvas::Errors.capture }`
-                let report_pool = shard_override.as_ref().unwrap_or(env.pool);
+                let report_pool = job_shard_pool.as_ref().unwrap_or(env.pool);
                 crate::error_report::job_failed(report_pool, &row, &error, env.now()).await;
             }
             row.last_error = Some(error.last_error());
@@ -592,7 +605,7 @@ async fn perform_current_job(
                         now: env.now,
                     };
                     LOGIN_POOL
-                        .scope(env.pool.clone(), ACTIVE_SHARD.scope(row.shard_id, async {
+                        .scope(env.pool.clone(), ACTIVE_SHARD.scope(run_shard, async {
                             if let Some(job) = &job {
                                 job.on_permanent_failure(&shard_env, &error).await?;
                             } else if let Some(Ok(call)) = &call {

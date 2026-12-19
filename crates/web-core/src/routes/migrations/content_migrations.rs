@@ -255,7 +255,7 @@ pub async fn serialize_content_migrations_core(
         if let Some(p) = progresses.get(&m.id) {
             obj.insert(
                 "progress_url".into(),
-                json!(format!("{origin}/api/v1/progress/{}", p.id)),
+                json!(format!("{origin}/api/v1/progress/{}", canvas_core::id::GlobalId(p.id).to_param())),
             );
         }
 

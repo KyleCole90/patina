@@ -182,14 +182,59 @@ pub async fn find_progress_by_contexts(
         "SELECT DISTINCT ON (context_id) id, context_type, context_id, user_id, tag, \
          completion, delayed_job_id, workflow_state, created_at, updated_at \
          FROM progresses \
-         WHERE context_type = $1 AND context_id = ANY($2) \
+         WHERE context_type = $1 AND context_id = ANY($2) AND id / $3 = context_id / $3 \
          ORDER BY context_id, id ASC",
     )
     .bind(context_type)
     .bind(context_ids)
+    .bind(canvas_core::id::IDS_PER_SHARD)
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(|r| (r.context_id, r)).collect())
+}
+
+/// The progress `create_progress_on_login` saved for a new context.
+pub async fn created_progress(pool: &PgPool, context_type: &str, context_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM progresses WHERE context_type = $1 AND context_id = $2 AND id < $3 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(canvas_core::id::IDS_PER_SHARD)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `ContentExport#initialize_job_progress` for a new export: Rails builds
+/// the `Progress` on `Shard.current` (the login shard), not the export's,
+/// so its own `job_progress` association never finds it again.
+pub async fn create_progress_on_login(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    tag: &str,
+    user_id: Option<i64>,
+    workflow_state: &str,
+    now: NaiveDateTime,
+) -> Result<ProgressRow, sqlx::Error> {
+    let mut tx = crate::shards::begin_write(pool).await?;
+    let row = sqlx::query_as(
+        "INSERT INTO progresses (context_type, context_id, user_id, tag, completion, \
+         workflow_state, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, 0.0, $5, $6, $6) \
+         RETURNING id, context_type, context_id, user_id, tag, completion, delayed_job_id, \
+                   workflow_state, created_at, updated_at",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(user_id)
+    .bind(tag)
+    .bind(workflow_state)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row)
 }
 
 pub async fn reset_or_create_progress(
@@ -862,6 +907,29 @@ pub async fn find_content_export_for_migration(
     source_course_id: Option<i64>,
     attachment_id: Option<i64>,
 ) -> Result<Option<ContentExportRow>, sqlx::Error> {
+    // `Shard.shard_for(source_course_id).activate`: another shard's source
+    // course keeps its course-copy export there.
+    if let Some(src) = source_course_id
+        && canvas_core::id::GlobalId(src).shard() != 0
+    {
+        let shard = canvas_core::id::GlobalId(src).shard();
+        let login = crate::default_shard_id(pool).await?;
+        let rel = |id: i64| crate::shards::relative_to(id, login, shard);
+        let mut tx = crate::shards::read_on(pool, Some(shard)).await?;
+        let sql = format!(
+            "SELECT {CE_COLS} FROM content_exports WHERE content_migration_id = $1 \
+             OR ($2::bigint IS NOT NULL AND context_type = 'Course' AND context_id = $3 AND attachment_id = $2) \
+             ORDER BY content_migration_id = $1 DESC LIMIT 1"
+        );
+        let row: Option<ContentExportRow> = sqlx::query_as(&sql)
+            .bind(rel(migration_id)?)
+            .bind(attachment_id.map(rel).transpose()?)
+            .bind(rel(src)?)
+            .fetch_optional(&mut *tx)
+            .await?;
+        // Callers read its progress and flags, not its ids.
+        return Ok(row);
+    }
     let sql = format!("SELECT {CE_COLS} FROM content_exports WHERE content_migration_id = $1 LIMIT 1");
     if let Some(row) = sqlx::query_as::<_, ContentExportRow>(&sql)
         .bind(migration_id)

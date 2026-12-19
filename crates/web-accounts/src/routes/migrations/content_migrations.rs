@@ -295,7 +295,7 @@ async fn index_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
     });
 
     let items = serialize_content_migrations(&call, &mut perm, &rows, None, &[]).await?;
-    let url = format!("{}/api/v1/courses/{}/content_migrations", call.origin, ctx.id());
+    let url = format!("{}/api/v1/courses/{}/content_migrations", call.origin, canvas_core::id::GlobalId(ctx.id()).to_param());
     Ok(with_links(&call, call.json(Value::Array(items)), &url, total))
 }
 

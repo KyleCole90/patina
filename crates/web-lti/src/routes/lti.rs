@@ -77,6 +77,7 @@ use crate::AppState;
 use crate::api::{ApiError, Call, Fallback};
 
 pub fn routes() -> Router<AppState> {
+    canvas_web_core::routes::lti::INSTALL_TEMPLATE.get_or_init(|| registration_writes::install_for_key_binding);
     Router::new()
         .merge(unregistered::routes())
         // LTI Apps (`lti/lti_apps`)

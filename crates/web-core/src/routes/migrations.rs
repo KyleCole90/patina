@@ -925,7 +925,8 @@ pub async fn queue_migration_attempt(
         let ow_q = ruby_truthy(hash_get(&ms, "overwrite_questions"));
         let ow_qz = ruby_truthy(hash_get(&ms, "overwrite_quizzes"));
         if !has_prepender && (!ow_q || !ow_qz) {
-            hash_set_str(&mut ms, "id_prepender", RubyValue::Int(cm.id));
+            // `id` under the migration's shard: its local id
+            hash_set_str(&mut ms, "id_prepender", RubyValue::Int(canvas_core::id::GlobalId(cm.id).local()));
         }
     }
 

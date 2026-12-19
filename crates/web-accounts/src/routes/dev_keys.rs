@@ -785,9 +785,11 @@ async fn bind_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     // binding (and its state) in step with the key's.
     if let Some(reg_id) = key.lti_registration_id
         && let Some(reg) = canvas_db::dev_keys_lti::registration(e.pool, reg_id).await?
-        && reg.account_id == account.id
     {
-        return bind_lti_key(e, &key, reg_id, &reg, account.id, &state).await;
+        if reg.account_id == account.id {
+            return bind_lti_key(e, &key, reg_id, &reg, account.id, &state).await;
+        }
+        return bind_inherited_lti_key(e, &key, reg_id, account.id, &state).await;
     }
     let is_default = key.name.as_deref() == Some("User-Generated")
         && canvas_db::settings::get(e.pool, "User-Generated_developer_key_id").await?.as_deref()
@@ -859,6 +861,22 @@ async fn bind_lti_key(
     }
     tx.commit().await.map_err(Fallback::after_write)?;
     clear_multi_cache_for_reg(e.call.ctx.app.test_mode, e.shard, reg_id, key.id, None, account_id == e.site_admin);
+    let binding = store::find_binding(e.pool, account_id, key.id).await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)?;
+    let account = e.account(&account_id.to_string()).await.map_err(|_| Fallback::AFTER_WRITE)?.ok_or(Fallback::AFTER_WRITE)?;
+    let opts = e.opts(&account, false, false).await.map_err(|_| Fallback::AFTER_WRITE)?;
+    let body = json::binding_json(&binding, account_id, &opts);
+    let status = if existed { StatusCode::CREATED } else { StatusCode::OK };
+    Ok(e.call.enc.render(status, body))
+}
+
+/// `bind_inherited_lti_key`: `Lti::InstallTemplateRegistrationService`
+/// with the key's registration as the template.
+async fn bind_inherited_lti_key(e: &Env<'_>, key: &Key, reg_id: i64, account_id: i64, state: &str) -> Outcome {
+    let install = canvas_web_core::routes::lti::INSTALL_TEMPLATE.get().ok_or(Fallback::NOT_FOUND)?;
+    let existed = store::find_binding(e.pool, account_id, key.id).await?.is_some();
+    if let Err(response) = install(e.call, account_id, reg_id, state).await? {
+        return Ok(response);
+    }
     let binding = store::find_binding(e.pool, account_id, key.id).await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)?;
     let account = e.account(&account_id.to_string()).await.map_err(|_| Fallback::AFTER_WRITE)?.ok_or(Fallback::AFTER_WRITE)?;
     let opts = e.opts(&account, false, false).await.map_err(|_| Fallback::AFTER_WRITE)?;

@@ -297,7 +297,7 @@ pub(super) async fn serialize_content_exports(
         if let Some(p) = progresses.get(&e.id) {
             obj.insert(
                 "progress_url".into(),
-                json!(format!("{}/api/v1/progress/{}", call.origin, p.id)),
+                json!(format!("{}/api/v1/progress/{}", call.origin, canvas_core::id::GlobalId(p.id).to_param())),
             );
         }
 
@@ -406,7 +406,7 @@ async fn index_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
     .await?;
 
     let items = serialize_content_exports(&call, &rows, &[]).await?;
-    let url = format!("{}/api/v1/{}/{}/content_exports", call.origin, ctx.api_prefix(), ctx.id());
+    let url = format!("{}/api/v1/{}/{}/content_exports", call.origin, ctx.api_prefix(), canvas_core::id::GlobalId(ctx.id()).to_param());
     Ok(with_links(&call, call.json(Value::Array(items)), &url, total))
 }
 
@@ -438,8 +438,21 @@ async fn create_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
     };
     let includes = call.params.array("include");
     let inc_refs: Vec<&str> = includes.iter().map(String::as_str).collect();
+    let export_id = export.id;
     let mut list = serialize_content_exports(&call, &[export], &inc_refs).await.map_err(Fallback::after_write)?;
-    Ok(call.json(list.pop().unwrap()))
+    let mut json = list.pop().unwrap();
+    // `initialize_job_progress` set `job_progress` in memory; for a remote
+    // export it was saved on the login shard, where the association won't look.
+    if let Value::Object(obj) = &mut json
+        && !obj.contains_key("progress_url")
+        && let Some(p) = db::created_progress(call.ctx.app.db.default_pool(), "ContentExport", export_id).await.map_err(Fallback::after_write)?
+    {
+        obj.insert(
+            "progress_url".into(),
+            json!(format!("{}/api/v1/progress/{}", call.origin, canvas_core::id::GlobalId(p).to_param())),
+        );
+    }
+    Ok(call.json(json))
 }
 
 /// `create_content_export_from_api(params, context, current_user)`: the export
@@ -643,7 +656,7 @@ pub(super) async fn create_export(
     )
     .await?;
 
-    db::reset_or_create_progress(
+    db::create_progress_on_login(
         pool,
         "ContentExport",
         export.id,
