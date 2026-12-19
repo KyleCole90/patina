@@ -358,6 +358,9 @@ async fn api_show_action(call: Call, id_raw: String) -> Outcome {
     let mut perm = Perm::load(&call, &pscope).await?;
     // Use the same accounts for the visibility check, permitted includes
     // and serialized permissions. Only membership matters for check_accounts.
+    // `check_accounts` searches the default-shard rows once the user counts
+    // as associated, so the merged-into accounts go in both lists.
+    perm.facts.default_shard_user_accounts.extend(merged.iter().map(|&id| (UserId(target_id), AccountId(id))));
     perm.facts.user_accounts.extend(merged.into_iter().map(|id| (UserId(target_id), AccountId(id), 0)));
     let (can_show, can_manage_details, can_manage_logins) = perm
         .ask(|p| {
