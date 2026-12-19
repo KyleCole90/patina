@@ -1,5 +1,11 @@
 # Patina
 
+> [!WARNING]
+> **Do not use this.** Patina is a personal experiment. It is not
+> supported, endorsed or maintained by Instructure, and it is not ready for
+> any real Canvas install. Use the official
+> [Canvas LMS](https://github.com/instructure/canvas-lms) instead.
+
 Patina is a port of the Canvas LMS Rails backend to Rust. The goal is a
 backend where Rails does no work at all: no requests, no background jobs,
 no operator tooling. Rust takes over, and Rails stays only as the reference
