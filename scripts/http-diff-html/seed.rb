@@ -90,9 +90,13 @@ ev = course.calendar_events.create!(title: "Field Trip", start_at: t0 + 3.days, 
 conv = Conversation.initiate([teacher, student], false)
 conv.add_message(teacher, "Please see me after class")
 
+# w32 http-tail: an eportfolio with its default section and page, for the wizard box
+ep = Eportfolio.create!(user: student, name: "Student Portfolio")
+ep.ensure_defaults
+
 puts({ root: root.id, sub: sub.id, site_admin: site_admin.id, course: course.id, other: other.id,
        teacher: teacher.id, student: student.id, student2: student2.id, admin: admin.id, siteadmin: siteadmin.id,
        teacher_p: teacher.pseudonym.id, student_p: student.pseudonym.id, admin_p: admin.pseudonym.id,
        siteadmin_p: siteadmin.pseudonym.id, asg: asg.id, asg2: asg2.id, topic: topic.id, ann: ann.id,
        page: page.url, mod: mod.id, quiz: quiz.id, att: att.id, uatt: uatt.id, ev: ev.id, conv: conv.id,
-       group: group.id, term: term.id, asg_del: asg_del.id, topic_del: topic_del.id, quiz_del: quiz_del.id }.to_json)
+       group: group.id, term: term.id, asg_del: asg_del.id, topic_del: topic_del.id, quiz_del: quiz_del.id, eportfolio: ep.id }.to_json)

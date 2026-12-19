@@ -91,6 +91,37 @@ def fill_query(q, user):
     return urllib.parse.urlencode(out, safe="[]")
 
 
+# hand-built cases no recorded template reaches: (family, template, users, url(user), accept)
+EXTRA = [
+    # course_paces#load_context: @context is the Enrollment / CourseSection the param names
+    ("extra/course_pacing", "/api/v1/courses/:id/course_pacing/new?enrollment_id=:id", ["teacher", "student"],
+     lambda u: f"/api/v1/courses/{S['course']}/course_pacing/new?enrollment_id={S['enrollment']}", None),
+    ("extra/course_pacing", "/api/v1/courses/:id/course_pacing/new?course_section_id=:id", ["teacher", "student"],
+     lambda u: f"/api/v1/courses/{S['course']}/course_pacing/new?course_section_id={S['section2']}", None),
+    ("extra/course_pacing", "/api/v1/courses/:id/course_pacing/new?enrollment_id=:id (paced)", ["teacher", "admin"],
+     lambda u: f"/api/v1/courses/{S['course2']}/course_pacing/new?enrollment_id={S['enrollment2']}", None),
+    ("extra/course_pacing", "/api/v1/courses/:id/course_pacing/new?course_section_id=:id (paced)", ["teacher", "admin"],
+     lambda u: f"/api/v1/courses/{S['course2']}/course_pacing/new?course_section_id={S['section3']}", None),
+    ("extra/course_pacing", "/courses/:id/course_pacing?course_section_id=:id (paced)", ["teacher", "student"],
+     lambda u: f"/courses/{S['course2']}/course_pacing?course_section_id={S['section3']}", "text/html"),
+    ("extra/course_pacing", "/courses/:id/course_pacing?enrollment_id=:id (paced)", ["teacher"],
+     lambda u: f"/courses/{S['course2']}/course_pacing?enrollment_id={S['enrollment2']}", "text/html"),
+    ("extra/course_pacing", "/courses/:id/course_pacing?course_section_id=:id", ["teacher"],
+     lambda u: f"/courses/{S['course']}/course_pacing?course_section_id={S['section2']}", "text/html"),
+    ("extra/course_pacing", "/courses/:id/course_pacing?enrollment_id=:id", ["teacher", "student"],
+     lambda u: f"/courses/{S['course']}/course_pacing?enrollment_id={S['enrollment']}", "text/html"),
+    ("extra/course_pacing", "/courses/:id/course_pacing?course_section_id=0", ["teacher"],
+     lambda u: f"/courses/{S['course2']}/course_pacing?course_section_id=0", "text/html"),
+    ("extra/course_pacing", "/api/v1/courses/:id/course_pacing/new?enrollment_id=0", ["teacher"],
+     lambda u: f"/api/v1/courses/{S['course2']}/course_pacing/new?enrollment_id=0", None),
+    # users#admin_merge: authorized_action refuses inside the action (page view logged)
+    ("extra/admin_merge", "/users/:id/admin_merge", ["teacher", "student"],
+     lambda u: f"/users/{S['student2']}/admin_merge", None),
+    ("extra/admin_merge", "/users/:id/admin_merge (html)", ["teacher", "student", "admin"],
+     lambda u: f"/users/{S['student2']}/admin_merge", "text/html"),
+]
+
+
 def cases(routes):
     only = set(filter(None, os.environ.get("ONLY", "").split(",")))
     for r in routes:
@@ -104,6 +135,11 @@ def cases(routes):
                     continue
                 qs = fill_query(q, user)
                 yield r, user, path + ("?" + qs if qs else "")
+    for fam, tpl, users, url, accept in EXTRA:
+        if only and fam not in only:
+            continue
+        for user in users:
+            yield {"family": fam, "template": tpl, "accept": accept}, user, url(user)
 
 
 def ip(n):
@@ -112,8 +148,8 @@ def ip(n):
     return r.stdout.split()[0] if r.returncode == 0 and r.stdout.split() else None
 
 
-def send(base, user, url):
-    h = {"Host": HOST, "Accept": "application/json", "X-Canvas-Test-Reset": "1", "X-Canvas-Test-Forgery": "0",
+def send(base, user, url, accept=None):
+    h = {"Host": HOST, "Accept": accept or "application/json", "X-Canvas-Test-Reset": "1", "X-Canvas-Test-Forgery": "0",
          "X-Canvas-Test-Now": NOW, "X-Canvas-Test-Time-Frozen": "1",
          "X-Canvas-Test-Pseudonym": str(S["pseudonyms"][user])}
     req = urllib.request.Request(f"http://{base}:3000{url}", headers=h)
@@ -219,6 +255,19 @@ KNOWN = {
         "QuizSubmissionUserSerializer's hash holds both :id and \"id\", so Rails' to_json writes \"id\" twice; "
         "the parsed JSON is the same"),
 }
+# template prefix -> (JSON paths of lists Rails builds without ORDER BY, reason).
+# Such a list is compared as a set (sorted on both sides); any other diff,
+# including a value inside the list, still counts.
+# Rails replayed against itself (same snapshot, same request sequence)
+# differs on both: the order is the query plan's, not the code's.
+UNORDERED = {
+    "/api/v1/audit/grade_change": ((("linked", "users"),),
+        "Api::V1::GradeChangeEvent#linked_json loads User.where(id: ids) with no ORDER BY; Rust sends the same "
+        "statement. Two Rails runs order linked.users differently (20 of 72 cases in a Rails-vs-Rails replay)"),
+    "/api/v1/courses/:id/assignment_groups": ((("*", "assignments", "*", "assignment_visibility"),),
+        "assignment_visibility is AssignmentVisibilityService's user ids, plucked with no ORDER BY; two Rails runs "
+        "order it differently"),
+}
 SEED_TS = None
 TS = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?")
 
@@ -229,9 +278,34 @@ def mask(row):
                   else m.group(0), row)
 
 
+def unordered_rule(template):
+    return next((v for k, v in UNORDERED.items() if template.startswith(k)), None)
+
+
+def sort_lists(v, path):
+    if not path:
+        return sorted(v, key=lambda x: json.dumps(x, sort_keys=True)) if isinstance(v, list) else v
+    head, rest = path[0], path[1:]
+    if head == "*" and isinstance(v, list):
+        return [sort_lists(x, rest) for x in v]
+    if isinstance(v, dict) and head in v:
+        return {**v, head: sort_lists(v[head], rest)}
+    return v
+
+
+def as_sets(body, paths):
+    try:
+        v = json.loads(strip_guard(body))
+    except Exception:
+        return body
+    for p in paths:
+        v = sort_lists(v, p)
+    return json.dumps(v).encode()
+
+
 def run(base, plan):
     gate_db.restore(f"canvas_test_{SLOT}", open(os.path.join(OUT, f"seed_{SLOT}.sql")).read(), int(SLOT) + 1)
-    res = [send(base, user, url) if url else None for _, user, url in plan]
+    res = [send(base, user, url, r.get("accept")) if url else None for r, user, url in plan]
     return res, gate_db.tables(gate_db.snapshot(f"canvas_test_{SLOT}"))
 
 
@@ -266,6 +340,12 @@ def main():
             if hx.get(k) != hy.get(k):
                 diffs.append((f"header {k}", "", hx.get(k), hy.get(k)))
         d = classify(x[1], y[1])
+        rule = unordered_rule(r["template"])
+        if d and rule:
+            d = classify(as_sets(x[1], rule[0]), as_sets(y[1], rule[0]))
+            if not d:
+                rec["unordered"] = rule[1]
+                diffs = [x for x in diffs if x[0] != "header etag"]
         if d:
             # Rack::ETag digests the body, so a body diff carries its own ETag diff
             diffs = [x for x in diffs if x[0] != "header etag"]
@@ -279,7 +359,8 @@ def main():
         rec["diffs"] = diffs
         out.write(json.dumps(rec, default=str) + "\n")
         f["cases"] += 1
-        f["identical" if not diffs else "known" if known else "differ"] += 1
+        f["identical" if not diffs and "unordered" not in rec else "unordered" if not diffs
+          else "known" if known else "differ"] += 1
         if diffs and not known:
             print(f"DIFF {user:7s} {url} [{x[0]} vs {y[0]}]")
             for kind, p, a, b in diffs:
@@ -289,12 +370,12 @@ def main():
         ra, ua = set(map(mask, rdb.get(t, ("", []))[1])), set(map(mask, udb.get(t, ("", []))[1]))
         if ra != ua:
             dbd.append(f"  table {t}: rails-only {sorted(ra - ua)[:2]} rust-only {sorted(ua - ra)[:2]}")
-    print("\n| family | cases | identical | known | differ | unmapped |\n|---|---:|---:|---:|---:|---:|")
+    print("\n| family | cases | identical | unordered | known | differ | unmapped |\n|---|---:|---:|---:|---:|---:|---:|")
     tot = collections.Counter()
     for fam, c in sorted(fams.items(), key=lambda kv: -kv[1]["cases"]):
-        print(f"| {fam} | {c['cases']} | {c['identical']} | {c['known']} | {c['differ']} | {c['unmapped']} |")
+        print(f"| {fam} | {c['cases']} | {c['identical']} | {c['unordered']} | {c['known']} | {c['differ']} | {c['unmapped']} |")
         tot.update(c)
-    print(f"| total | {tot['cases']} | {tot['identical']} | {tot['known']} | {tot['differ']} | {tot['unmapped']} |")
+    print(f"| total | {tot['cases']} | {tot['identical']} | {tot['unordered']} | {tot['known']} | {tot['differ']} | {tot['unmapped']} |")
     print("DB end state:", "same" if not dbd else "DIFFERS\n" + "\n".join(dbd))
     return 1 if tot["differ"] or dbd else 0
 

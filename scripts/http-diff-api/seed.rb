@@ -115,6 +115,12 @@ col = course.custom_gradebook_columns.create!(title: "W31 notes", position: 1)
 col.custom_gradebook_column_data.create!(user_id: student.id, content: "row note")
 progress = Progress.create!(context: course, tag: "w31_tag", workflow_state: "completed", completion: 100)
 
+# w32 http-tail: a paced course with its own section and student enrollment
+course2.enable_course_paces = true
+course2.save!
+section3 = course2.course_sections.create!(name: "W31 paced section")
+se2 = course2.student_enrollments.find_by!(user_id: student.id)
+
 out = {
   account: root.id, sub_account: sub_account.id, term: term.id, gps: gps.id,
   course: course.id, course2: course2.id, section: section.id, section2: section2.id,
@@ -126,7 +132,8 @@ out = {
   module: mod.id, module2: mod2.id, module_item: mi_a.id,
   folder: root_folder.id, sub_folder: sub_folder.id, file: att.id, user_folder: user_root.id, group_folder: group_root.id,
   group_category: gc.id, group: group.id, calendar_event: ev.id, appointment_group: apg.id, planner_note: note.id,
-  conversation: conv.id, custom_column: col.id, progress: progress.id
+  conversation: conv.id, custom_column: col.id, progress: progress.id,
+  section3: section3.id, enrollment2: se2.id
 }
 File.write(ARGV[0], JSON.pretty_generate(out))
 puts out.to_json
