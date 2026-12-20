@@ -42,6 +42,22 @@ pub(super) fn supported(kind: &str, f: &Sel) -> bool {
         ("ExternalTool", "settings") => {
             f.sub
                 && f.children.iter().all(|c| {
+                    if c.name == "homeworkSubmission" {
+                        return c.args.is_empty()
+                            && c.children.iter().all(|k| {
+                                !k.sub
+                                    && k.args.is_empty()
+                                    && matches!(
+                                        k.name.as_str(),
+                                        "__typename"
+                                            | "canvasIconClass"
+                                            | "iconUrl"
+                                            | "messageType"
+                                            | "text"
+                                            | "url"
+                                    )
+                            });
+                    }
                     !c.sub
                         && matches!(
                             c.name.as_str(),
@@ -738,6 +754,13 @@ async fn attributes(req: &GqlRequest, kind: &str, id: i64, sel: &Sel) -> Result<
                 "graded":false,"canDuplicate":false,"canUnpublish":true,
                 "settings":{"__typename":"ExternalToolSettings","text":config.get("text"),"iconUrl":config.get("icon_url"),
                     "selectionWidth":config.get("selection_width"),"selectionHeight":config.get("selection_height")}});
+            if let Some(homework) = config.get("homework_submission").filter(|v| v.is_object()) {
+                v["settings"]["homeworkSubmission"] = json!({
+                    "__typename":"ExternalToolPlacements", "canvasIconClass":homework.get("canvas_icon_class"),
+                    "iconUrl":homework.get("icon_url"), "messageType":homework.get("message_type"),
+                    "text":homework.get("text"), "url":homework.get("url")
+                });
+            }
             if wants("placements") {
                 let lang =
                     crate::api::locale::infer(&req.call.ctx, crate::api::locale::Context::None)

@@ -36,6 +36,27 @@ pub(in super::super) fn supported(kind: &str, f: &Sel) -> bool {
     if kind == "Assignment" && assignment_fields::supported(f) {
         return true;
     }
+    if kind == "AssignmentGroup" && name == "gradesConnection" {
+        let grade = |f: &Sel| {
+            f.children.iter().all(|c| {
+                plain(c)
+                    && matches!(
+                        c.name.as_str(),
+                        "__typename" | "currentScore" | "finalScore" | "overrideScore"
+                    )
+            })
+        };
+        return f.args.iter().all(|(k, _)| PAGING.contains(&k.as_str()))
+            && f.children.iter().all(|c| match c.name.as_str() {
+                "nodes" => grade(c),
+                "edges" => c
+                    .children
+                    .iter()
+                    .all(|e| plain(e) || e.name == "node" && grade(e)),
+                "__typename" | "pageInfo" => true,
+                _ => false,
+            });
+    }
     if connection_type(kind, name).is_some() {
         return f.sub && f.args.iter().all(|(k, _)| PAGING.contains(&k.as_str())) && typename_only(f);
     }
@@ -181,6 +202,31 @@ pub(in super::super) fn supported(kind: &str, f: &Sel) -> bool {
                     )
             }),
             ("Rubric", "criteria") => f.children.iter().all(|c| {
+                if c.name == "outcome" {
+                    return c.args.is_empty()
+                        && c.children.iter().all(|k| {
+                            plain(k)
+                                && matches!(
+                                    k.name.as_str(),
+                                    "__typename" | "id" | "_id" | "title" | "displayName"
+                                )
+                        });
+                }
+                if c.name == "ratings" {
+                    return c.args.is_empty()
+                        && c.children.iter().all(|k| {
+                            plain(k)
+                                && matches!(
+                                    k.name.as_str(),
+                                    "__typename"
+                                        | "_id"
+                                        | "description"
+                                        | "longDescription"
+                                        | "points"
+                                        | "rubricId"
+                                )
+                        });
+                }
                 plain(c)
                     && matches!(
                         c.name.as_str(),
@@ -1233,9 +1279,17 @@ pub(super) async fn project(
             if let Some(criteria) = attrs["criteria"].as_array_mut() {
                 for c in criteria {
                     c["_id"] = c["id"].clone();
+                    if !c["outcome"].is_null()
+                        && let Some(oid) = c["learningOutcomeId"].as_str().map(str::to_owned)
+                    {
+                        c["outcome"]["id"] =
+                            json!(helpers::encode_relay_id("LearningOutcome", &oid));
+                        c["outcome"]["_id"] = json!(oid);
+                    }
                     if let Some(ratings) = c["ratings"].as_array_mut() {
                         for r in ratings {
                             r["_id"] = r["id"].clone();
+                            r["rubricId"] = json!(id.to_string());
                         }
                     }
                 }
@@ -1243,11 +1297,10 @@ pub(super) async fn project(
         }
         _ => (),
     }
-    if kind == "AssignmentGroup" && sel.children.iter().any(|c| c.name == "gradesConnection") {
-        if !req.authenticated {
-            return Err(Fallback::nil_method("[]"));
+    if kind == "AssignmentGroup" {
+        for f in sel.children.iter().filter(|f| f.name == "gradesConnection") {
+            attrs["gradesConnection"] = group_grades(req, op, id, f).await?;
         }
-        attrs["gradesConnection"] = json!({"__typename":"GradesConnection"});
     }
     let mut out = node(kind, id, &attrs, sel);
     if kind == "Assignment" {
@@ -1594,4 +1647,48 @@ async fn assignment_details(req: &GqlRequest, a: &assignments::Assignment, c: &S
         }
         _ => Value::Null,
     })
+}
+
+/// AssignmentGroupType#grades_connection applies enrollment visibility
+/// first, then limits non-graders to their own scores.
+async fn group_grades(req: &GqlRequest, op: &Op, id: i64, f: &Sel) -> Result<Value, Fallback> {
+    if !req.authenticated {
+        return Err(Fallback::nil_method("[]"));
+    }
+    let pool = req.call.ctx.app.db.default_pool();
+    let group = assignments::assignment_groups(pool, &[id])
+        .await
+        .map_err(db_err)?
+        .pop()
+        .ok_or_else(|| unported(f))?;
+    let cid = group.context_id;
+    let course = Course::load(req, cid).await?.ok_or_else(|| unported(f))?;
+    let roster = course.any(req, &["read_roster"]).await?;
+    let grader = course.any(req, &["manage_grades", "read_as_admin"]).await?;
+    let admin = grader
+        || course
+            .any(
+                req,
+                &[
+                    "view_all_grades",
+                    "manage_students",
+                    "allow_course_admin_actions",
+                ],
+            )
+            .await?;
+    let visibility =
+        helpers::EnrollmentVisibility::load(pool, cid, req.user_id, roster, admin).await?;
+    let scores = rows::assignment_group_scores_for_course(
+        pool,
+        cid,
+        &[id],
+        (!grader).then_some(req.user_id),
+    )
+    .await
+    .map_err(db_err)?;
+    let items = scores.into_iter()
+        .filter(|s| visibility.admits(s.course_section_id, &s.enrollment_type, s.limit_privileges_to_course_section, s.user_id))
+        .map(|s| json!({"__typename":"Grades", "currentScore":s.current_score, "finalScore":s.final_score, "overrideScore":s.override_score}))
+        .collect::<Vec<_>>();
+    Ok(super::super::people::page(req, op, "Grades", &items, f))
 }

@@ -304,7 +304,10 @@ pub(super) async fn files(
         admin
     };
     // The scope is lazy. Its SQL only runs when the connection needs rows.
-    if field.children.iter().all(|child| child.name == "__typename") {
+    if field.children.iter().all(|child| {
+        child.name == "__typename"
+            || child.name == "pageInfo" && child.children.iter().all(|c| c.name == "__typename")
+    }) {
         return Ok(Some(Vec::new()));
     }
     if !scoped_admin {

@@ -38,6 +38,13 @@ pub(super) fn supported(kind: &str, field: &Sel) -> bool {
                 .iter()
                 .all(|c| super::supported("InstitutionalTagCategory", c)),
             ("AssignmentGroup", "rules") => field.children.iter().all(|c| {
+                if c.name == "neverDrop" {
+                    return c.args.is_empty()
+                        && c.children.iter().all(|k| {
+                            !k.sub
+                                && matches!(k.name.as_str(), "__typename" | "_id" | "id" | "name")
+                        });
+                }
                 !c.sub
                     && c.args.is_empty()
                     && matches!(c.name.as_str(), "dropLowest" | "dropHighest" | "__typename")
@@ -293,6 +300,18 @@ pub(super) async fn attributes(
                 canvas_serializers::assignment_group::rules_hash(row.rules.as_deref(), false);
             let mut attrs = json!({"name":row.name,"position":row.position,"state":row.workflow_state,"groupWeight":row.group_weight,
                 "sisId":sis.then_some(row.sis_source_id),"rules":{"__typename":"AssignmentGroupRules","dropHighest":rules.get("drop_highest"),"dropLowest":rules.get("drop_lowest")}});
+            if selected("rules")
+                && let Some(ids) = rules.get("never_drop").and_then(Value::as_array)
+            {
+                let ids = ids.iter().filter_map(Value::as_i64).collect::<Vec<_>>();
+                let titles = canvas_db::graphql_grading::assignment_titles_by_ids(pool, &ids)
+                    .await
+                    .map_err(db_err)?;
+                attrs["rules"]["neverDrop"] = Value::Array(ids.into_iter().filter_map(|id| {
+                    let (_, name) = titles.iter().find(|(i, _)| *i == id)?;
+                    Some(json!({"__typename":"Assignment", "id":helpers::encode_relay_id("Assignment", id), "_id":id.to_string(), "name":name}))
+                }).collect());
+            }
             if selected("createdAt") || selected("updatedAt") {
                 let Some((created, updated)) = graphql_rows::assignment_group_timestamps(pool, id)
                     .await
