@@ -2371,7 +2371,8 @@ impl MasterImportContext {
                     "UPDATE attachments
                      SET folder_id=$2, display_name=$3, locked=$4, lock_at=$5, unlock_at=$6,
                          file_state=COALESCE($7, file_state), instfs_uuid=COALESCE($8, instfs_uuid),
-                         updated_at=$9
+                         updated_at=$9,
+                         root_account_id=COALESCE(root_account_id,$10)
                      WHERE id=$1",
                 )
                 .bind(ex.id)
@@ -2383,6 +2384,7 @@ impl MasterImportContext {
                 .bind(&new_file_state)
                 .bind(&att.instfs_uuid)
                 .bind(now)
+                .bind(crate::job_handlers::attachment_root(pool, self.root_account_id).await?)
                 .execute(pool)
                 .await?;
                 ex.id

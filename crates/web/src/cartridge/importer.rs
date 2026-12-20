@@ -1481,7 +1481,8 @@ async fn copy_course_attachments(
             sqlx::query(
                 "UPDATE attachments
                  SET folder_id=$2, display_name=$3, locked=$4, lock_at=$5, unlock_at=$6,
-                     instfs_uuid=COALESCE($7, instfs_uuid), updated_at=$8
+                     instfs_uuid=COALESCE($7, instfs_uuid), updated_at=$8,
+                     root_account_id=COALESCE(root_account_id,$9)
                  WHERE id=$1",
             )
             .bind(eid)
@@ -1492,6 +1493,7 @@ async fn copy_course_attachments(
             .bind(att.unlock_at)
             .bind(&att.instfs_uuid)
             .bind(now)
+            .bind(crate::job_handlers::attachment_root(pool, root_account_id).await?)
             .execute(pool)
             .await?;
             eid
@@ -2919,7 +2921,8 @@ async fn import_files(
                 "UPDATE attachments
                  SET folder_id=$2, display_name=$3, locked=$4, file_state=$5,
                      lock_at=$6, unlock_at=$7, category=$8, size=$9, md5=$10,
-                     migration_id=$11, updated_at=$12
+                     migration_id=$11, updated_at=$12,
+                     root_account_id=COALESCE(root_account_id,$13)
                  WHERE id=$1",
             )
             .bind(eid)
@@ -2934,6 +2937,7 @@ async fn import_files(
             .bind(&md5)
             .bind(mig_id)
             .bind(state.now)
+            .bind(crate::job_handlers::attachment_root(pool, state.root_account_id).await?)
             .execute(pool)
             .await?;
             // Previous migration_id pointing to this attachment is superseded (matches Rails DB lookup)

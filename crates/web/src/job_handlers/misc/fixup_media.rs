@@ -376,12 +376,13 @@ async fn create_mo_main_fix(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
 }
 
 async fn replace_mo_html(
-    pool: &PgPool,
+    env: &Env<'_>,
     ctx_type: &str,
     ctx_id: i64,
     html: &str,
     now: chrono::NaiveDateTime,
-) -> Result<String, sqlx::Error> {
+) -> Result<String, JobError> {
+    let pool = env.pool;
     let lower = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len() + 64);
     let mut cursor = 0usize;
@@ -421,8 +422,8 @@ async fn replace_mo_html(
                     let new_id: i64 = sqlx::query_scalar(
                         "INSERT INTO attachments
                          (context_type, context_id, media_entry_id, filename, display_name, content_type,
-                          file_state, uuid, created_at, updated_at)
-                         VALUES ($1, $2, $3, $3, $3, $4, 'available', $5, $6, $6)
+                          file_state, uuid, created_at, updated_at, root_account_id)
+                         VALUES ($1, $2, $3, $3, $3, $4, 'available', $5, $6, $6, $7)
                          RETURNING id",
                     )
                     .bind(ctx_type)
@@ -431,6 +432,7 @@ async fn replace_mo_html(
                     .bind(&ct_val)
                     .bind(&u)
                     .bind(now)
+                    .bind(crate::job_handlers::job_root_account(env).await?)
                     .fetch_one(pool)
                     .await?;
                     (new_id, Some(ct_val), Some(ctx_type.to_string()), Some(u))
@@ -498,7 +500,7 @@ async fn replace_mo_update_active_records(env: &Env<'_>, call: &Call) -> Result<
         let upd = format!("UPDATE {table} SET {col} = $2, updated_at = $3 WHERE id = $1");
         for (id, body, ct, cid) in rows {
             if let (Some(html), Some(ct), Some(cid)) = (body, ct, cid) {
-                let fixed = replace_mo_html(env.pool, &ct, cid, &html, now).await?;
+                let fixed = replace_mo_html(env, &ct, cid, &html, now).await?;
                 if model == "WikiPage" {
                     let mut conn = env.pool.acquire().await?;
                     sqlx::query(

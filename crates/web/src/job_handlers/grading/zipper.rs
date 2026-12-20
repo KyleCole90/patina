@@ -276,9 +276,19 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     let att = files::attachment_by_id(pool, *id)
         .await?
         .ok_or_else(|| JobError::not_found("Attachment"))?;
-    sqlx::query("UPDATE attachments SET workflow_state='zipping',updated_at=$2 WHERE id=$1")
+    // The initial update_attribute skips validation. Assignment and quiz
+    // exports then call mark_attachment_as_zipping! (save!).
+    let root = if att.root_account_id.is_none()
+        && matches!(att.context_type.as_deref(), Some("Assignment" | "Quizzes::Quiz"))
+    {
+        crate::job_handlers::job_root_account(env).await?
+    } else {
+        None
+    };
+    sqlx::query("UPDATE attachments SET workflow_state='zipping',updated_at=$2,root_account_id=COALESCE(root_account_id,$3) WHERE id=$1")
         .bind(id)
         .bind(now)
+        .bind(root)
         .execute(pool)
         .await?;
     let result=async{

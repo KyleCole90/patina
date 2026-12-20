@@ -30,6 +30,8 @@ pub(super) async fn migrate(env: &Env<'_>, from: i64, to: i64) -> Result<(), Job
     let sources = files(env, from).await?;
     // Match against the original destination list, even after a move.
     let existing = files(env, to).await?;
+    // save_without_broadcasting! still runs Attachment#set_root_account.
+    let root = canvas_db::accounts::special(env.pool, "default").await?.map(|a| a.id);
     for file in sources {
         let path = format!("{}/{}", file.path, file.name).to_lowercase();
         let decoded = canvas_core::cookie::rack_unescape(&path.replace('+', "%2B")).map(|s| s.to_lowercase());
@@ -67,7 +69,8 @@ pub(super) async fn migrate(env: &Env<'_>, from: i64, to: i64) -> Result<(), Job
             file.name
         };
         sqlx::query(
-            "UPDATE attachments SET user_id = $2, context_id = $2, folder_id = $3, display_name = $4, updated_at = $5
+            "UPDATE attachments SET user_id = $2, context_id = $2, folder_id = $3, display_name = $4, updated_at = $5,
+             root_account_id = COALESCE(root_account_id, $7)
              WHERE id = $1 AND context_type = 'User' AND context_id = $6",
         )
         .bind(file.id)
@@ -76,6 +79,7 @@ pub(super) async fn migrate(env: &Env<'_>, from: i64, to: i64) -> Result<(), Job
         .bind(name)
         .bind(env.now())
         .bind(from)
+        .bind(root)
         .execute(env.pool)
         .await?;
     }

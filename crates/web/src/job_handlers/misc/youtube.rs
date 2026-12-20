@@ -858,20 +858,30 @@ async fn update_resource_content(
             .flatten();
             if let Some(html) = body {
                 let updated = replace_youtube_iframe(&html, &embed.src, new_html);
-                let mut conn = pool.acquire().await?;
-                sqlx::query(
-                    "UPDATE wiki_pages SET body = $2, revised_at = $3, updated_at = $3 WHERE id = $1",
+                if updated == html {
+                    return Ok(());
+                }
+                let mut tx = pool.begin().await?;
+                let page = sqlx::query_as::<_, canvas_db::pages_store::WikiPageRow>(
+                    "UPDATE wiki_pages SET body = $2, revised_at = $3, updated_at = $3
+                     WHERE id = $1 RETURNING *",
                 )
                 .bind(embed.id)
                 .bind(&updated)
                 .bind(now)
-                .execute(&mut *conn)
+                .fetch_one(&mut *tx)
                 .await?;
-                let yaml = canvas_core::yaml::encode(&canvas_core::yaml::Value::Hash(vec![
-                    (canvas_core::yaml::Value::Str("id".into()), canvas_core::yaml::Value::Int(embed.id)),
-                    (canvas_core::yaml::Value::Str("body".into()), canvas_core::yaml::Value::Str(updated.clone())),
-                ]));
-                let _ = canvas_db::pages_store::insert_version(&mut conn, embed.id, &yaml, now).await;
+                let yaml = canvas_web_core::routes::pages::json::page_version_yaml(
+                    &mut tx,
+                    &page,
+                    false,
+                    &["context_id", "body", "url", "publish_at", "context_type", "title", "revised_at"],
+                    &canvas_web_core::routes::calendar::tz::CalTz::utc(),
+                )
+                .await
+                .map_err(|e| JobError::new(format!("WikiPage version: {e:?}")))?;
+                canvas_db::pages_store::insert_version(&mut tx, page.id, &yaml, now).await?;
+                tx.commit().await?;
             }
         }
         "Assignment" => {

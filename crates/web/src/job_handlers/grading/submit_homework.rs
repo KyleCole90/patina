@@ -552,7 +552,13 @@ pub(in crate::job_handlers) async fn clone_url(
     let pool = env.pool;
     let now = env.now();
 
-    match clone_url_inner(env, att, exec).await {
+    // Attachment#clone_url saves on both success and failure. Before validation
+    // set_root_account supplies the job account for a legacy attachment.
+    let root = match att.root_account_id {
+        Some(id) => Some(id),
+        None => crate::job_handlers::job_root_account(env).await?,
+    };
+    match clone_url_inner(env, att, exec, root).await {
         Ok(final_att) => Ok(CloneUrlOutcome {
             attachment: final_att,
             errored: false,
@@ -598,13 +604,14 @@ pub(in crate::job_handlers) async fn clone_url(
             let updated: files::AttachmentRow = sqlx::query_as(&format!(
                 "UPDATE attachments \
                  SET file_state = 'errored', workflow_state = 'errored', \
-                     upload_error_message = $2, updated_at = $3 \
+                     upload_error_message = $2, updated_at = $3, root_account_id = COALESCE(root_account_id, $4) \
                  WHERE id = $1 \
                  RETURNING {ATTACHMENT_RETURNING}"
             ))
             .bind(att.id)
             .bind(&upload_error_message)
             .bind(now)
+            .bind(root)
             .fetch_one(pool)
             .await?;
 
@@ -634,6 +641,7 @@ async fn clone_url_inner(
     env: &Env<'_>,
     att: &files::AttachmentRow,
     exec: &CloneUrlExecutor,
+    root: Option<i64>,
 ) -> Result<files::AttachmentRow, CloneErr> {
     let pool = env.pool;
     let now = env.now();
@@ -718,7 +726,7 @@ async fn clone_url_inner(
         sqlx::query_as::<_, files::AttachmentRow>(&format!(
             "UPDATE attachments \
              SET filename = $2, display_name = $3, content_type = $4, size = $5, \
-                 workflow_state = 'processed', updated_at = $6 \
+                 workflow_state = 'processed', updated_at = $6, root_account_id = COALESCE(root_account_id, $7) \
              WHERE id = $1 \
              RETURNING {ATTACHMENT_RETURNING}"
         ))
@@ -728,6 +736,7 @@ async fn clone_url_inner(
         .bind(&content_type)
         .bind(size)
         .bind(now)
+        .bind(root)
         .fetch_one(pool)
         .await
         .map_err(|e| CloneErr::Unexpected {
@@ -791,7 +800,7 @@ async fn clone_url_inner(
             "UPDATE attachments \
              SET filename = $2, display_name = $3, content_type = $4, size = $5, \
                  md5 = $6, root_attachment_id = $7, workflow_state = 'processed', \
-                 modified_at = $8, updated_at = $9 \
+                 modified_at = $8, updated_at = $9, root_account_id = COALESCE(root_account_id, $10) \
              WHERE id = $1 \
              RETURNING {ATTACHMENT_RETURNING}"
         ))
@@ -804,6 +813,7 @@ async fn clone_url_inner(
         .bind(root_att_id)
         .bind(modified_at)
         .bind(now)
+        .bind(root)
         .fetch_one(pool)
         .await
         .map_err(|e| CloneErr::Unexpected {
