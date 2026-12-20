@@ -129,6 +129,10 @@ pub(super) async fn visible(req: &GqlRequest, kind: &str, id: i64) -> Result<boo
 }
 
 pub(super) async fn page(req: &GqlRequest, id: i64) -> Result<bool, Fallback> {
+    page_grants(req,id,"read").await
+}
+
+pub(super) async fn page_grants(req: &GqlRequest, id: i64, right: &'static str) -> Result<bool, Fallback> {
     use canvas_policy::wiki_page::{WikiScope, load_wiki};
     let me = UserId(req.user_id);
     let mut perm = Perm::load(&req.call, &GroupScope::default()).await?;
@@ -149,7 +153,7 @@ pub(super) async fn page(req: &GqlRequest, id: i64) -> Result<bool, Fallback> {
             .wiki
             .wiki_pages
             .get(&id)
-            .map(|page| p.grants(page, Some(me), "read"))
+            .map(|page| p.grants(page, req.viewer_id().map(UserId), right))
     })
     .await?
     .ok_or_else(helpers::missing_module)
@@ -230,7 +234,7 @@ pub(super) async fn entry(req: &GqlRequest, id: i64) -> Result<bool, Fallback> {
             .coursework
             .discussion_entries
             .get(&id)
-            .is_some_and(|e| p.grants(e, Some(me), "read"))
+            .is_some_and(|e| p.grants(e, req.viewer_id().map(UserId), "read"))
     })
     .await
 }
@@ -310,7 +314,6 @@ pub(super) async fn module_item(req: &GqlRequest, id: i64) -> Result<bool, Fallb
     let Some((module, facts, admin)) = super::ops_modules::readable_module(req, mid).await? else {
         return Ok(false);
     };
-    let me = UserId(req.user_id);
     let mut perm = Perm::load(&req.call, &GroupScope::default()).await?;
     perm.facts = facts;
     if !perm
@@ -318,7 +321,7 @@ pub(super) async fn module_item(req: &GqlRequest, id: i64) -> Result<bool, Fallb
             p.facts
                 .courses
                 .get(&CourseId(module.context_id))
-                .is_some_and(|c| p.grants(c, Some(me), "read"))
+                .is_some_and(|c| p.grants(c, req.viewer_id().map(UserId), "read"))
         })
         .await?
     {
@@ -357,7 +360,7 @@ pub(super) async fn module_item(req: &GqlRequest, id: i64) -> Result<bool, Fallb
                     .coursework
                     .assignments
                     .get(&aid)
-                    .is_none_or(|a| p.assignment_visible_to_user(a, Some(me)))
+                    .is_none_or(|a| p.assignment_visible_to_user(a, req.viewer_id().map(UserId)))
             })
             .await;
     }

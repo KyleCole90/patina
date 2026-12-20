@@ -2692,11 +2692,11 @@ fn parse_restrictions_map(raw: Option<&str>) -> HashMap<String, bool> {
     out
 }
 
-fn restrictions_has_any_lock(raw: Option<&str>) -> bool {
+pub(super) fn restrictions_has_any_lock(raw: Option<&str>) -> bool {
     parse_restrictions_map(raw).values().any(|&v| v)
 }
 
-fn serialize_restrictions_json(raw: Option<&str>) -> Value {
+pub(super) fn serialize_restrictions_json(raw: Option<&str>) -> Value {
     let map = parse_restrictions_map(raw);
     let mut obj = Map::new();
     let get = |k: &str| map.get(k).copied().map(Value::Bool).unwrap_or(Value::Null);

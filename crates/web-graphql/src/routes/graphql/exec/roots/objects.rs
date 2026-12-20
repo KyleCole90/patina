@@ -330,7 +330,7 @@ pub(super) async fn attributes(
     }
 }
 
-async fn folder(req: &GqlRequest, id: i64) -> Result<Value, Fallback> {
+pub(super) async fn folder(req: &GqlRequest, id: i64) -> Result<Value, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(row) = files_store::folder_by_id(pool, id).await.map_err(db_err)? else {
         return Ok(Value::Null);
@@ -446,15 +446,23 @@ async fn neighbours(
     course_id: i64,
     id: i64,
 ) -> Result<(Option<i64>, Option<i64>), Fallback> {
+    let ids = sequence(req, context_type, course_id).await?;
+    let Some(ix) = ids.iter().position(|t| *t == id) else {
+        return Ok((None, None));
+    };
+    Ok((ix.checked_sub(1).map(|i| ids[i]), ids.get(ix + 1).copied()))
+}
+
+pub(super) async fn sequence(req: &GqlRequest, context_type: &str, course_id: i64) -> Result<Vec<i64>, Fallback> {
     use canvas_db::modules_rows as mdb;
     use canvas_policy::ids::CourseId;
     use crate::routes::modules::{ModPerm, module_items_visible_to};
     let pool = req.call.ctx.app.db.default_pool();
     if context_type != "Course" {
-        return Ok((None, None));
+        return Ok(vec![]);
     }
     let Some(course) = mdb::find_course(pool, course_id).await.map_err(db_err)? else {
-        return Ok((None, None));
+        return Ok(vec![]);
     };
     let me = req.viewer_id();
     let scope = GroupScope {
@@ -474,10 +482,7 @@ async fn neighbours(
         .into_iter()
         .filter(|t| visible.contains(t))
         .collect();
-    let Some(ix) = ids.iter().position(|t| *t == id) else {
-        return Ok((None, None));
-    };
-    Ok((ix.checked_sub(1).map(|i| ids[i]), ids.get(ix + 1).copied()))
+    Ok(ids)
 }
 
 /// `AbstractAssignment#can_update_rubric_self_assessment?`.

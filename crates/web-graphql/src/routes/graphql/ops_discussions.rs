@@ -354,7 +354,7 @@ fn base36(mut n: u64) -> String {
 
 /// `DiscussionType#message`: `GraphQLHelpers::UserContent.process(object.message,
 /// context: object.context, user: current_user, location: object.asset_string)`.
-async fn topic_message(
+pub(super) async fn topic_message(
     req: &GqlRequest,
     id: i64,
     message: Option<&str>,
@@ -394,7 +394,7 @@ fn collect_mention_ids_from_html(msg: &str, out: &mut HashSet<i64>) {
 /// 1. Nil for deleted entries.
 /// 2. Refresh `@mention` display names when `<span class="mceNonEditable mention"` is present.
 /// 3. Run `UserContent.process` when `rich_content_attachment?` (`associable_links` non-empty).
-async fn resolve_entry_message(
+pub(super) async fn resolve_entry_message(
     req: &GqlRequest,
     entry: &ddb::DiscussionEntryFullRow,
     topic: &ddb::DiscussionTopicFullRow,
@@ -450,7 +450,7 @@ fn entry_message_value(
         .unwrap_or(Value::Null)
 }
 
-fn is_instructor_role(roles: Option<&Vec<String>>) -> bool {
+pub(super) fn is_instructor_role(roles: Option<&Vec<String>>) -> bool {
     roles.is_some_and(|rs| {
         rs.iter().any(|r| {
             matches!(
@@ -513,7 +513,7 @@ fn serialize_post_user(
     Ok(Value::Object(m))
 }
 
-fn serialize_anonymous_author(
+pub(super) fn serialize_anonymous_author(
     participant_id: Option<i64>,
     author_user_id: Option<i64>,
     current_user_id: i64,
@@ -2362,6 +2362,19 @@ pub(super) async fn discussion_node(
     with_typename: bool,
     include_pinned_entries: bool,
 ) -> Result<Option<Map<String, Value>>, Fallback> {
+    discussion_fields(req, vars, raw_id, per_page, with_typename, include_pinned_entries, true).await
+}
+
+/// Only selecting Discussion.participant may create a participant row.
+pub(super) async fn discussion_fields(
+    req: &GqlRequest,
+    vars: &Map<String, Value>,
+    raw_id: &str,
+    per_page: i64,
+    with_typename: bool,
+    include_pinned_entries: bool,
+    include_participant: bool,
+) -> Result<Option<Map<String, Value>>, Fallback> {
     let page_cursor = var_str(vars, "page");
     let search_term = var_str(vars, "searchTerm").filter(|s| !s.is_empty());
     let root_entries_only = var_bool(vars, "rootEntries").unwrap_or(false);
@@ -3344,12 +3357,13 @@ pub(super) async fn discussion_node(
     }
 
     // All fallbacks passed — now safe to create default participant if absent (`DiscussionType#participant`)
-    let participant = match topic_participant_opt.take() {
-        Some(tp) => tp,
-        None => {
+    let participant = match (include_participant, topic_participant_opt.take()) {
+        (_, Some(tp)) => Some(tp),
+        (false, None) => None,
+        (true, None) => {
             let default_sub = topic.user_id == Some(req.user_id) && !sub_hold;
             // write-safety: default topic participant; Rails' rerun finds it
-            ddb::insert_default_topic_participant(
+            Some(ddb::insert_default_topic_participant(
                 pool,
                 topic.id,
                 req.user_id,
@@ -3360,7 +3374,7 @@ pub(super) async fn discussion_node(
                 req.call.ctx.clock.now_naive(),
             )
             .await
-            .map_err(crate::api::Fallback::after_write)?
+            .map_err(crate::api::Fallback::after_write)?)
         }
     };
 
@@ -3414,9 +3428,8 @@ pub(super) async fn discussion_node(
         } else {
             None
         };
-        let sub_part: &ddb::TopicParticipantFullRow =
-            child_part_opt.as_ref().unwrap_or(&participant);
-        match sub_part.subscribed {
+        let sub_part = child_part_opt.as_ref().or(participant.as_ref());
+        match sub_part.and_then(|p| p.subscribed) {
             Some(b) => b,
             None => {
                 let is_poster = topic.user_id == Some(req.user_id)
@@ -3572,45 +3585,48 @@ pub(super) async fn discussion_node(
         Value::Null
     };
 
-    // `participant`
-    let posted = ddb::user_has_top_level_entry_in_topic(pool, topic.id, req.user_id)
-        .await
-        .map_err(crate::api::Fallback::after_write)?;
-    let eff_sort_order = if topic.sort_order_locked {
-        topic.sort_order.as_str()
-    } else {
-        match participant.sort_order.as_str() {
-            "asc" => "asc",
-            "desc" => "desc",
-            "inherit" => topic.sort_order.as_str(),
-            _ => "desc",
-        }
-    };
-    let eff_expanded = if topic.expanded_locked {
-        topic.expanded
-    } else {
-        participant.expanded.unwrap_or(topic.expanded)
-    };
     let mut part_m = Map::new();
-    part_m.insert(
-        "id".into(),
-        Value::String(encode_relay_id("DiscussionParticipant", participant.id)),
-    );
-    part_m.insert(
-        "sortOrder".into(),
-        Value::String(eff_sort_order.to_string()),
-    );
-    part_m.insert("expanded".into(), Value::Bool(eff_expanded));
-    part_m.insert(
-        "summaryEnabled".into(),
-        Value::Bool(participant.summary_enabled),
-    );
-    part_m.insert(
-        "preferredLanguage".into(),
-        preferred_language_enum(participant.preferred_language.as_deref()),
-    );
-    part_m.insert("posted".into(), Value::Bool(posted));
-    add_typename(&mut part_m, with_typename, "DiscussionParticipant");
+    if let Some(participant) = participant {
+        // `participant`
+        let posted = ddb::user_has_top_level_entry_in_topic(pool, topic.id, req.user_id)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
+        let eff_sort_order = if topic.sort_order_locked {
+            topic.sort_order.as_str()
+        } else {
+            match participant.sort_order.as_str() {
+                "asc" => "asc",
+                "desc" => "desc",
+                "inherit" => topic.sort_order.as_str(),
+                _ => "desc",
+            }
+        };
+        let eff_expanded = if topic.expanded_locked {
+            topic.expanded
+        } else {
+            participant.expanded.unwrap_or(topic.expanded)
+        };
+        part_m.insert(
+            "id".into(),
+            Value::String(encode_relay_id("DiscussionParticipant", participant.id)),
+        );
+        part_m.insert(
+            "sortOrder".into(),
+            Value::String(eff_sort_order.to_string()),
+        );
+        part_m.insert("expanded".into(), Value::Bool(eff_expanded));
+        part_m.insert(
+            "summaryEnabled".into(),
+            Value::Bool(participant.summary_enabled),
+        );
+        part_m.insert(
+            "preferredLanguage".into(),
+            preferred_language_enum(participant.preferred_language.as_deref()),
+        );
+        part_m.insert("posted".into(), Value::Bool(posted));
+        add_typename(&mut part_m, with_typename, "DiscussionParticipant");
+
+    }
 
     // `entryCounts`
     let mut ec_m = Map::new();
@@ -5552,6 +5568,14 @@ pub(super) async fn topic_node_rights(
     req: &GqlRequest,
     topic: &ddb::DiscussionTopicFullRow,
 ) -> Result<(ResolvedContext, bool, bool), Fallback> {
+    topic_grants(req, topic, "read_as_admin").await
+}
+
+pub(super) async fn topic_grants(
+    req: &GqlRequest,
+    topic: &ddb::DiscussionTopicFullRow,
+    right: &'static str,
+) -> Result<(ResolvedContext, bool, bool), Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let ctx = resolve_topic_context(pool, topic).await?;
     let scope = GroupScope {
@@ -5575,20 +5599,20 @@ pub(super) async fn topic_node_rights(
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
-    let (can_read, can_read_as_admin) = flags
+    let (can_read, granted) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let Some(dt) = facts.coursework.discussion_topics.get(&topic.id) else {
                 return (false, false);
             };
             (
-                p.grants(dt, Some(UserId(req.user_id)), "read"),
-                p.grants(dt, Some(UserId(req.user_id)), "read_as_admin"),
+                p.grants(dt, req.viewer_id().map(UserId), "read"),
+                p.grants(dt, req.viewer_id().map(UserId), right),
             )
         })
         .await
         .map_err(db_err)?;
-    Ok((ctx, can_read, can_read_as_admin))
+    Ok((ctx, can_read, granted))
 }
 
 async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcome {

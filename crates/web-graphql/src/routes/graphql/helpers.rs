@@ -251,7 +251,7 @@ async fn file_visible(req: &super::GqlRequest, kind: &str, id: i64) -> Result<bo
         scope.folders.push(id);
     }
     let mut perm = crate::routes::files::FilePerm::load(&req.call, scope).await?;
-    let viewer = Some(UserId(req.user_id));
+    let viewer = req.viewer_id().map(UserId);
     if kind == "File" {
         perm.ask(|p| p.facts.files.attachments.get(&id).map(|a| a.file_state != "deleted" && p.grants(a, viewer, "read")))
             .await?.ok_or_else(|| crate::api::Fallback::nil_method("deleted?"))

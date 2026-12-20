@@ -912,3 +912,76 @@ pub async fn course_lti_quizzes(
     }
     q.fetch_all(pool).await
 }
+
+#[derive(FromRow)]
+pub struct PageNode {
+    pub title: Option<String>,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub todo_date: Option<crate::civil_date::WideTime>,
+    pub front_page: bool,
+}
+
+pub async fn page_node(pool: &PgPool, id: i64) -> Result<Option<PageNode>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.title, p.workflow_state, p.created_at, p.updated_at, p.todo_date,
+                EXISTS (SELECT 1 FROM wikis w WHERE w.id = p.wiki_id
+                        AND NOT COALESCE(w.has_no_front_page, false)
+                        AND COALESCE(w.front_page_url, 'front-page') = p.url) AS front_page
+         FROM wiki_pages p WHERE p.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn file_metadata(pool: &PgPool, id: i64) -> Result<(Option<i32>, Option<NaiveDateTime>), sqlx::Error> {
+    sqlx::query_as("SELECT word_count, viewed_at FROM attachments WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn topic_position(pool: &PgPool, id: i64) -> Result<Option<i32>, sqlx::Error> {
+    sqlx::query_scalar("SELECT position FROM discussion_topics WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn content_module_ids(pool: &PgPool, kind: &str, id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT context_module_id FROM content_tags
+         WHERE content_type = $1 AND content_id = $2 AND tag_type = 'context_module'
+           AND workflow_state <> 'deleted' AND context_module_id IS NOT NULL ORDER BY id",
+    )
+    .bind(kind)
+    .bind(id)
+    .fetch_all(pool)
+    .await
+}
+
+/// FolderType uses the two active associations after read_contents.
+pub async fn folder_children(pool: &PgPool, id: i64, files: bool) -> Result<Vec<i64>, sqlx::Error> {
+    let sql = if files {
+        "SELECT id FROM attachments WHERE folder_id = $1 AND file_state <> 'deleted'"
+    } else {
+        "SELECT id FROM folders WHERE parent_folder_id = $1 AND workflow_state <> 'deleted'"
+    };
+    sqlx::query_scalar(sql).bind(id).fetch_all(pool).await
+}
+
+/// The course and migration key used by ModuleItemInterface's blueprint check.
+pub async fn blueprint_item(pool: &PgPool, kind: &str, id: i64) -> Result<Option<(i64, Option<String>)>, sqlx::Error> {
+    let table = match kind {
+        "WikiPage" => "wiki_pages",
+        "DiscussionTopic" => "discussion_topics",
+        "Attachment" => "attachments",
+        _ => return Ok(None),
+    };
+    sqlx::query_as(&format!("SELECT context_id, migration_id FROM {table} WHERE id = $1 AND context_type = 'Course'"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}

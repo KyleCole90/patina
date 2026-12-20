@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod coverage;
 mod audit;
+mod content;
 mod course;
 mod grading_settings;
 mod learning;
@@ -49,7 +50,8 @@ struct Root<'a> {
 const ANONYMOUS_KINDS: &[&str] = &[
     "Course", "CourseBySis", "Account", "AccountBySis", "User", "Assignment", "AssignmentGroup",
     "AssignmentGroupBySis", "Term", "TermBySis", "Section", "Group", "InternalSetting",
-    "InternalSettingByName",
+    "InternalSettingByName", "Module", "ModuleItem", "Discussion", "DiscussionEntry", "Page",
+    "File", "Folder", "MediaObject", "LearningOutcome", "LearningOutcomeGroup",
 ];
 
 /// Scalars a root resolves without reading the viewer.
@@ -91,7 +93,7 @@ fn supported(kind: &str, field: &Sel) -> bool {
     if kind == "LearningOutcome" {
         return learning::supported(field);
     }
-    if outcomes::supported(kind, field) || objects::supported(kind, field) {
+    if content::supported(kind, field) || outcomes::supported(kind, field) || objects::supported(kind, field) {
         return true;
     }
     if field.sub || !field.args.is_empty() {
@@ -311,7 +313,9 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel, anonymous:
         }
         let course_field = kind == "Course" && course::supported(f, anonymous);
         if anonymous {
-            complete &= anonymous_supported(kind, f)
+            complete &= (matches!(kind, "Module" | "ModuleItem" | "LearningOutcome" | "LearningOutcomeGroup")
+                && supported(kind, f))
+                || anonymous_supported(kind, f)
                 || course_field
                 || (kind == "Course" && outcomes::supported(kind, f));
         } else if !supported(kind, f) && !course_field {
@@ -488,6 +492,9 @@ async fn resolve(
             if !complete {
                 return Err(unported(field));
             }
+            if field.children.iter().any(|c| applies(c, kind) && content::supported(kind, c)) {
+                return Box::pin(content::project(req, op, kind, id, field)).await;
+            }
             if kind == "LearningOutcomeGroup" {
                 return outcome_groups::resolve(req, op, id, field, errors).await;
             }
@@ -531,7 +538,7 @@ async fn resolve(
                     course_ctx = course::Course::load(req, id).await?;
                 }
                 match course_ctx.as_mut() {
-                    Some(course) => course::resolve(req, op, course, child, errors).await?,
+                    Some(course) => Box::pin(course::resolve(req, op, course, child, errors)).await?,
                     None => Value::Null,
                 }
             }

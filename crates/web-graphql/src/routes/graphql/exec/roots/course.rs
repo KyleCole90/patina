@@ -147,13 +147,16 @@ fn node_supported(kind: &str, f: &Sel) -> bool {
         // `GradingStandard.default_instance` has no id to encode
         return plain(f) && !(kind == "GradingStandard" && f.name == "id");
     }
+    if super::content::supported(kind, f) {
+        return true;
+    }
     match kind {
         // only ever empty or `nil` here: the type's own fields never resolve
         "GroupSet" | "Group" | "User" | "Enrollment" | "PostPolicy" | "Submission" | "File" => true,
         "Page" | "Discussion" => plain(f) && matches!(f.name.as_str(), "title" | "published"),
         "Quiz" => plain(f) && matches!(f.name.as_str(), "title" | "pointsPossible" | "published"),
         "Assignment" => plain(f) && matches!(f.name.as_str(), "name" | "pointsPossible" | "published"),
-        "Module" | "AssignmentGroup" | "Folder" | "Term" => objects::supported(kind, f),
+        "Module" | "ModuleItem" | "AssignmentGroup" | "Folder" | "Term" => objects::supported(kind, f),
         "Section" | "ExternalTool" => plain(f) && f.name == "name",
         "Rubric" => plain(f) && matches!(f.name.as_str(), "title" | "pointsPossible"),
         "CustomGradeStatus" => plain(f) && matches!(f.name.as_str(), "name" | "color"),
@@ -171,12 +174,12 @@ fn rendered(kind: &str, f: &Sel) -> bool {
     if matches!(f.name.as_str(), "__typename" | "_id" | "id") {
         return plain(f);
     }
+    if kind == "File" { return super::content::supported(kind, f); }
     plain(f)
         && match kind {
             "User" | "Group" | "GroupSet" => f.name == "name",
             "PostPolicy" => f.name == "postManually",
             "Enrollment" => matches!(f.name.as_str(), "type" | "state"),
-            "File" => f.name == "displayName",
             _ => false,
         }
 }
@@ -247,7 +250,7 @@ fn id_list(v: Option<&Value>, kind: &str, field: &Sel) -> Result<Option<Vec<i64>
     raw.iter().map(|r| helpers::parse_relay_or_legacy_id(r, kind).map_err(|_| unported(field))).collect::<Result<_, _>>().map(Some)
 }
 
-fn connection_supported(kind: &str, f: &Sel) -> bool {
+pub(super) fn connection_supported(kind: &str, f: &Sel) -> bool {
     f.sub
         && f.args.iter().all(|(k, _)| PAGING.contains(&k.as_str()) || connection_args(kind).contains(&k.as_str()))
         && f.children.iter().all(|c| {
@@ -420,8 +423,16 @@ async fn attributes(req: &GqlRequest, kind: &str, id: i64, sel: &Sel, attrs: Val
     Ok(attrs)
 }
 
+async fn connection_node(req: &GqlRequest, op: &Op, kind: &str, id: i64, sel: &Sel, attrs: &Value) -> Result<Value, Fallback> {
+    if kind == "ModuleItem" || sel.children.iter().any(|c| super::content::supported(kind, c)) {
+        return Box::pin(super::content::project(req, op, kind, id, sel)).await;
+    }
+    let attrs = attributes(req, kind, id, sel, attrs.clone()).await?;
+    Ok(node(kind, id, &attrs, sel))
+}
+
 /// A `graphql-ruby` array connection over `items` (`id`, attributes).
-async fn connection(
+pub(super) async fn connection(
     req: &GqlRequest,
     op: &Op,
     kind: &str,
@@ -448,8 +459,7 @@ async fn connection(
             "nodes" => {
                 let mut nodes = Vec::new();
                 for (_, (id, attrs)) in &page.edges {
-                    let attrs = attributes(req, kind, *id, c, attrs.clone()).await?;
-                    nodes.push(node(kind, *id, &attrs, c));
+                    nodes.push(Box::pin(connection_node(req, op, kind, *id, c, attrs)).await?);
                 }
                 Value::Array(nodes)
             }
@@ -462,8 +472,7 @@ async fn connection(
                             "__typename" => json!(format!("{kind}Edge")),
                             "cursor" => json!(helpers::encode_cursor(*index)),
                             _ => {
-                                let attrs = attributes(req, kind, *id, e, attrs.clone()).await?;
-                                node(kind, *id, &attrs, e)
+                                Box::pin(connection_node(req, op, kind, *id, e, attrs)).await?
                             }
                         };
                         edge.insert(e.key.clone(), v);
