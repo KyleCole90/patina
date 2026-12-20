@@ -145,6 +145,7 @@ pub struct AssignmentRows {
     pub needs_grading_counts: HashMap<i64, i64>,
     pub needs_grading_by_section: HashMap<i64, Vec<(i64, i64)>>,
     pub course_students: HashMap<i64, Vec<i64>>,
+    pub visible_students: HashMap<i64, Vec<i64>>,
     pub profile_pics: HashMap<i64, Vec<adb::ProfilePicAttachment>>,
     pub peer_review_subs: HashMap<i64, i64>,
     pub sub_assignments: HashMap<i64, Vec<i64>>,
@@ -758,7 +759,16 @@ impl AssignmentRows {
         // 11. Assignment visibility student list.
         if need.include_visibility {
             for &cid in &course_ids {
-                r.course_students.insert(cid, adb::course_student_ids(pool, cid).await?);
+                let students = adb::course_student_ids(pool, cid).await?;
+                let ids: Vec<_> = asgs
+                    .iter()
+                    .filter(|a| a.context_id == cid && !r.assignment_visible_to_everyone(a))
+                    .map(|a| a.id)
+                    .collect();
+                for (aid, uid) in canvas_db::modules_rows::assignment_student_pairs(pool, cid, &students, &ids).await? {
+                    r.visible_students.entry(aid).or_default().push(uid);
+                }
+                r.course_students.insert(cid, students);
             }
         }
 
@@ -1535,7 +1545,7 @@ impl AssignmentView<'_> {
             );
         }
         if can_manage {
-            hash.insert("has_overrides".into(), self.assignment_has_overrides(a).into());
+            hash.insert("has_overrides".into(), self.rows.assignment_has_overrides(a).into());
         }
 
         if a.submission_types.as_deref() == Some("external_tool") {
@@ -1847,19 +1857,22 @@ impl AssignmentView<'_> {
             hash.insert("unpublishable".into(), can_unpublish.into());
         }
         hash.insert("only_visible_to_overrides".into(), a.only_visible_to_overrides.into());
-        hash.insert("visible_to_everyone".into(), self.assignment_visible_to_everyone(a).into());
+        let everyone = self.rows.assignment_visible_to_everyone(a);
+        hash.insert("visible_to_everyone".into(), everyone.into());
 
         if args.include_visibility {
-            let mut vis_ids: Vec<Value> = Vec::new();
-            if !(args.empty_visibility_when_everyone && self.assignment_visible_to_everyone(a)) {
-                if let Some(students) = self.rows.course_students.get(&course_id) {
-                    for &uid in students {
-                        if self.assignment_visible_to_student(a, uid, args.visibility_requires_published) {
-                            vis_ids.push(Value::String(uid.to_string()));
-                        }
-                    }
-                }
-            }
+            // The group index supplies [] for everyone. Without a preloaded
+            // visibility, students_with_visibility can return the whole roster.
+            let students = if (everyone && args.empty_visibility_when_everyone)
+                || (args.visibility_requires_published && a.workflow_state != "published")
+            {
+                None
+            } else if everyone {
+                self.rows.course_students.get(&course_id)
+            } else {
+                self.rows.visible_students.get(&a.id)
+            };
+            let vis_ids = students.into_iter().flatten().map(|uid| Value::String(uid.to_string())).collect();
             hash.insert("assignment_visibility".into(), Value::Array(vis_ids));
         }
 
@@ -2179,20 +2192,23 @@ impl AssignmentView<'_> {
         self.rows.modulable_tags(a)
     }
 
+}
+
+impl AssignmentRows {
     fn assignment_module_ids(&self, a: &adb::Assignment) -> Vec<i64> {
-        let (ct, cid) = if let Some(q) = self.rows.quizzes.get(&a.id) {
+        let (ct, cid) = if let Some(q) = self.quizzes.get(&a.id) {
             ("Quizzes::Quiz", q.id)
-        } else if let Some(dt) = self.rows.discussion_topics.get(&a.id) {
+        } else if let Some(dt) = self.discussion_topics.get(&a.id) {
             ("DiscussionTopic", dt.id)
-        } else if let Some(&wp) = self.rows.wiki_pages.get(&a.id) {
+        } else if let Some(&wp) = self.wiki_pages.get(&a.id) {
             ("WikiPage", wp)
         } else {
             ("Assignment", a.id)
         };
         let mut out = Vec::new();
-        if let Some(tags) = self.rows.module_tags.get(&(ct.to_string(), cid)) {
+        if let Some(tags) = self.module_tags.get(&(ct.to_string(), cid)) {
             for t in tags {
-                if self.rows.context_modules.contains_key(&t.context_module_id) && !out.contains(&t.context_module_id) {
+                if self.context_modules.contains_key(&t.context_module_id) && !out.contains(&t.context_module_id) {
                     out.push(t.context_module_id);
                 }
             }
@@ -2202,7 +2218,7 @@ impl AssignmentView<'_> {
 
     fn all_active_overrides_for(&self, a: &adb::Assignment) -> Vec<&adb::AssignmentOverride> {
         let mod_ids = self.assignment_module_ids(a);
-        self.rows
+        self
             .overrides
             .iter()
             .filter(|o| {
@@ -2217,7 +2233,7 @@ impl AssignmentView<'_> {
         !self.all_active_overrides_for(a).is_empty()
     }
 
-    pub(crate) fn assignment_visible_to_everyone(&self, a: &adb::Assignment) -> bool {
+    fn assignment_visible_to_everyone(&self, a: &adb::Assignment) -> bool {
         let ovs = self.all_active_overrides_for(a);
         if ovs.iter().any(|o| o.set_type.as_deref() == Some("Course")) {
             return true;
@@ -2233,7 +2249,9 @@ impl AssignmentView<'_> {
             .iter()
             .any(|m| !ovs.iter().any(|o| o.context_module_id == Some(*m)))
     }
+}
 
+impl AssignmentView<'_> {
     fn append_master_course_restriction_data(
         &self,
         hash: &mut Map<String, Value>,
@@ -2356,7 +2374,7 @@ impl AssignmentView<'_> {
         if a.workflow_state == "deleted" {
             return false;
         }
-        if self.assignment_visible_to_everyone(a) {
+        if self.rows.assignment_visible_to_everyone(a) {
             return true;
         }
         self.assignment_visible_to_student_overrides(a, uid)
@@ -2382,7 +2400,7 @@ impl AssignmentView<'_> {
         if matches!(a.workflow_state.as_str(), "deleted" | "unpublished") {
             return false;
         }
-        if self.assignment_visible_to_everyone(a) {
+        if self.rows.assignment_visible_to_everyone(a) {
             return true;
         }
         user_id.is_some_and(|uid| self.assignment_visible_to_student_overrides(a, uid))
@@ -2409,7 +2427,7 @@ impl AssignmentView<'_> {
         if student_secs.is_empty() {
             return false;
         }
-        let all_ovs = self.all_active_overrides_for(a);
+        let all_ovs = self.rows.all_active_overrides_for(a);
         let mut visible = all_ovs.iter().any(|o| {
             o.set_type.as_deref() == Some("Group")
                 && !o.unassign_item
@@ -2670,7 +2688,7 @@ impl AssignmentView<'_> {
         let Some(uid) = user else {
             return (a.unlock_at, a.lock_at, a.due_at);
         };
-        let all_ovs = self.all_active_overrides_for(a);
+        let all_ovs = self.rows.all_active_overrides_for(a);
         if all_ovs.is_empty() {
             return (a.unlock_at, a.lock_at, a.due_at);
         }
@@ -2811,7 +2829,7 @@ impl AssignmentView<'_> {
     /// when `multiple_due_dates_apply_to?` and `dates_hash_visible_to` has more than one
     /// date, else `single_due_at`'s date (`None`: "No Due Date").
     pub fn due_at_label_date(&self, a: &adb::Assignment) -> Result<DueAtLabel, ProjectionError> {
-        let all = self.all_active_overrides_for(a);
+        let all = self.rows.all_active_overrides_for(a);
         let uid = self.view.viewer;
         let multiple = match uid {
             Some(u) if self.user_has_been_student(a.context_id, u) => false,
@@ -2906,7 +2924,7 @@ impl AssignmentView<'_> {
         uid: i64,
     ) -> Option<Vec<&adb::AssignmentOverride>> {
         let a = self.rows.assignments.get(&assignment_id)?;
-        let all = self.all_active_overrides_for(a);
+        let all = self.rows.all_active_overrides_for(a);
         let is_admin = (self.user_has_been_admin(a.context_id, uid) || self.user_has_no_enrollments(a.context_id, uid))
             && self.view.course_can(a.context_id, "read_as_admin");
         let cw = &self.view.p.facts.coursework;
@@ -3314,7 +3332,7 @@ impl AssignmentView<'_> {
 
     /// `DatesOverridable#dates_hash_visible_to(user)`.
     fn dates_hash_visible_to(&self, a: &adb::Assignment) -> Result<Vec<Value>, ProjectionError> {
-        let all_ovs = self.all_active_overrides_for(a);
+        let all_ovs = self.rows.all_active_overrides_for(a);
         let observed = self.view.viewer.filter(|&uid| !self.user_has_been_admin(a.context_id, uid))
             .map(|uid| self.observed_students(a.context_id, uid)).unwrap_or_default();
         let mut student_for_group = HashMap::new();

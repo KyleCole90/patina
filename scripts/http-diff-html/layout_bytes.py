@@ -9,7 +9,10 @@ compares the layout around it: `head` (up to the content div) and `tail`
 document matched too.
 Session cases log in through the server's own POST (masquerade, student
 view) and send its session cookie on the GET.
-Usage: layout_bytes.py RAILS_URL RUST_URL SEED_JSON [-v] [-k CASE]"""
+Usage: layout_bytes.py RAILS_URL RUST_URL SEED_JSON [-v] [-k CASE] [--restore]
+--restore snapshots canvas_test_$SLOT before replay and restores it for
+each server. Mount metrics.yml as config/dynamic_settings.yml on both
+servers for the consent and classic LAYOUT_VARIANT seeds."""
 import difflib, http.cookies, json, os, re, sys, urllib.error, urllib.request
 
 args = [a for a in sys.argv[1:] if not a.startswith("-")]
@@ -75,6 +78,9 @@ def cases():
     c, S, T, A = ids["course"], "student", "teacher", "admin"
     missing = f"/courses/{c}/assignments/999999"
     out = [
+        ("keyboard", T, None, f"/courses/{c}/assignments"),
+        ("profile", T, None, "/profile/settings"),
+        ("missing template", A, None, "/styleguide?format=json"),
         ("footer: dashboard", S, None, "/"),
         ("footer: dashboard", T, None, "/"),
         ("footer: dashboard", A, None, "/"),
@@ -101,25 +107,75 @@ def fetch(base, who, setup, path):
     return st, mask(body)
 
 
+plan = [case for case in cases() if not only or only in f"{case[0]} [{case[1]}] {case[3]}"]
+restore = "--restore" in sys.argv
+if restore:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    import gate_db
+    slot = int(os.environ["SLOT"])
+    db = f"canvas_test_{slot}"
+    seed = gate_db.snapshot(db)
+
+
+def replay(base):
+    if restore:
+        gate_db.restore(db, seed, slot + 1)
+    pages = [fetch(base, who, setup, path) for _, who, setup, path in plan]
+    rows = gate_db.tables(gate_db.snapshot(db)) if restore else {}
+    return pages, rows
+
+
+left, left_db = replay(rails)
+right, right_db = replay(rust)
+if restore:
+    for table in sorted(left_db.keys() | right_db.keys()):
+        columns, lhs = left_db.get(table, ("", []))
+        _, rhs = right_db.get(table, ("", []))
+        if lhs != rhs:
+            changed = {column for x, y in zip(lhs, rhs)
+                       for column, a, b in zip(columns.split(", "), x.split("\t"), y.split("\t")) if a != b}
+            print(f"DB diff {table} ({len(lhs)}/{len(rhs)} rows): {sorted(changed)}")
 bad = 0
-for name, who, setup, path in cases():
+for (name, who, setup, path), (sa, a), (sb, b) in zip(plan, left, right):
     label = f"{name} [{who}] {path}"
-    if only and only not in label:
-        continue
-    (sa, a), (sb, b) = fetch(rails, who, setup, path), fetch(rust, who, setup, path)
     if os.environ.get("DUMP"):
         stem = os.path.join(os.environ["DUMP"], re.sub(r"\W+", "_", f"{name}_{who}").strip("_"))
         open(stem + ".rails.html", "w").write(a)
         open(stem + ".rust.html", "w").write(b)
     pa, pb = parts(a), parts(b)
     diff = [k for k in ("head", "tail") if pa[k] != pb[k]]
+    if name == "missing template" and (sa != 500 or a != b):
+        diff.append("document")
+    if name == "profile":
+        links = r'<a id="ot-sdk-link"[^>]*>.*?</a>'
+        images = r'<img [^>]*src="([^"]*(?:delete|google_drive_icon|diigo_icon)[^"]*)"'
+        if re.findall(images, a) != re.findall(images, b):
+            diff.append("profile images")
+        if re.findall(links, a) != re.findall(links, b):
+            diff.append("profile consent")
+    required = []
+    if name == "keyboard":
+        required.append('id="keyboard_navigation"')
+    if name.startswith(("masquerade:", "student view:")):
+        required.append('id="fixed_bottom"')
+    if name == "wizard: eportfolio (owner)":
+        required.append('id="wizard_box"')
+    if ids.get("variant") and name == "footer: dashboard" and who == "teacher":
+        required.extend(["Open Source LMS", '"PENDO_APP_ID"'])
+        if ids["variant"] == "classic":
+            required.append('"EXPECTED_USAGE_METRICS_BEHAVIOR":"track_usage"')
+        else:
+            required.append('class="ot-sdk-show-settings"')
+    if ids.get("variant") == "consent" and name == "profile":
+        required.append('class="ot-sdk-show-settings btn button-sidebar-wide"')
+    diff.extend(marker for marker in required if marker not in a or marker not in b)
     if sa != sb:
         diff.insert(0, "status")
     bad += bool(diff)
     print(("ok   " if not diff else "DIFF ") + f"{label} ({sa}/{sb}) full={'same' if a == b else 'differs'}"
           + (f" differ: {','.join(diff)}" if diff else ""))
     for k in diff:
-        if k == "status":
+        if k not in pa:
             continue
         d = list(difflib.unified_diff(pa[k].splitlines(), pb[k].splitlines(), "rails", "rust", n=1, lineterm=""))
         for line in d[2:(None if VERBOSE else 30)]:

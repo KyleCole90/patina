@@ -985,7 +985,7 @@ async fn classic_view(
             for service in &services {
                 let name = esc(&service_title(&service.service));
                 let link = esc(&service_link(service));
-                let src = esc(&service_icon(&service.service));
+                let src = esc(&service_icon(&req.scheme, &service.service));
                 right.push_str(&format!("<a href=\"{link}\" title=\"{name}\" class=\"no-hover\"><img alt=\"{name}\" src=\"{src}\" /></a>\n"));
             }
         } else {

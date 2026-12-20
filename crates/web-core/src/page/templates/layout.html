@@ -65,7 +65,8 @@
 {% endfor %}//]]>
 </script>
 {%- endif %}
-  {{ prefetches }}{% if include_recaptcha %}<script src="https://www.google.com/recaptcha/api.js?render=explicit&hl={{ locale }}" async></script>{% endif %}
+{% if prefetches %}    {{ prefetches }}
+{% endif %}  {% if include_recaptcha %}<script src="https://www.google.com/recaptcha/api.js?render=explicit&hl={{ locale }}" async></script>{% endif %}
 </head>
 
 <body class="{{ body_class }}">
@@ -130,26 +131,15 @@
             <div id='observer-picker-mountpoint' style="margin: 3px;"></div>
 {%- endif %}
 {%- if student_view_href %}
-            <a class="btn btn-top-nav" id="easy_student_view" aria-label="{{ student_view_text }}" rel="nofollow" data-method="post" href="{{ student_view_href }}">
-              <i class="icon-student-view"></i> {{ student_view_text }}
-</a>
-{%- endif %}
-{%- if show_notebook %}
-              <div id="notebook_mount_point"></div>
-{%- endif %}
-{%- if show_study_assist %}
-              <div id="study_assist_mount_point"></div>
-{%- endif %}
-{%- if immersive_reader %}
-              <div id="immersive_reader_mount_point"></div>
-{%- endif %}
-{%- if top_nav %}
-              <div id="top-nav-tools-mount-point"></div>
-{%- endif %}
-{%- if tutorials_enabled %}
-              <div class="TutorialToggleHolder"></div>
-{%- endif %}
-            <div id="ai-information-mount"></div>
+              <a class="btn btn-top-nav" id="easy_student_view" aria-label="{{ student_view_text }}" rel="nofollow" data-method="post" href="{{ student_view_href }}">
+                <i class="icon-student-view"></i> {{ student_view_text }}
+</a>{% else %}
+{% endif %}{% if show_notebook %}              <div id="notebook_mount_point"></div>
+{% endif %}{% if show_study_assist %}              <div id="study_assist_mount_point"></div>
+{% endif %}{% if immersive_reader %}              <div id="immersive_reader_mount_point"></div>
+{% endif %}{% if top_nav %}              <div id="top-nav-tools-mount-point"></div>
+{% endif %}{% if tutorials_enabled %}              <div class="TutorialToggleHolder"></div>
+{% endif %}            <div id="ai-information-mount"></div>
           </div>
 
         </div>

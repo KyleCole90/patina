@@ -93,14 +93,16 @@ def fill_query(q, user):
 
 # hand-built cases no recorded template reaches: (family, template, users, url(user), accept)
 EXTRA = [
+    ("extra/visibility", "/api/v1/courses/:id/assignment_groups", ["admin", "teacher"],
+     lambda u: f"/api/v1/courses/{S['course2']}/assignment_groups?include[]=assignments&include[]=assignment_visibility", None),
     # course_paces#load_context: @context is the Enrollment / CourseSection the param names
     ("extra/course_pacing", "/api/v1/courses/:id/course_pacing/new?enrollment_id=:id", ["teacher", "student"],
      lambda u: f"/api/v1/courses/{S['course']}/course_pacing/new?enrollment_id={S['enrollment']}", None),
     ("extra/course_pacing", "/api/v1/courses/:id/course_pacing/new?course_section_id=:id", ["teacher", "student"],
      lambda u: f"/api/v1/courses/{S['course']}/course_pacing/new?course_section_id={S['section2']}", None),
-    ("extra/course_pacing", "/api/v1/courses/:id/course_pacing/new?enrollment_id=:id (paced)", ["teacher", "admin"],
+    ("extra/course_pacing", "/api/v1/courses/:id/course_pacing/new?enrollment_id=:id (paced)", ["teacher", "admin", "student"],
      lambda u: f"/api/v1/courses/{S['course2']}/course_pacing/new?enrollment_id={S['enrollment2']}", None),
-    ("extra/course_pacing", "/api/v1/courses/:id/course_pacing/new?course_section_id=:id (paced)", ["teacher", "admin"],
+    ("extra/course_pacing", "/api/v1/courses/:id/course_pacing/new?course_section_id=:id (paced)", ["teacher", "admin", "student"],
      lambda u: f"/api/v1/courses/{S['course2']}/course_pacing/new?course_section_id={S['section3']}", None),
     ("extra/course_pacing", "/courses/:id/course_pacing?course_section_id=:id (paced)", ["teacher", "student"],
      lambda u: f"/courses/{S['course2']}/course_pacing?course_section_id={S['section3']}", "text/html"),
@@ -115,7 +117,7 @@ EXTRA = [
     ("extra/course_pacing", "/api/v1/courses/:id/course_pacing/new?enrollment_id=0", ["teacher"],
      lambda u: f"/api/v1/courses/{S['course2']}/course_pacing/new?enrollment_id=0", None),
     # users#admin_merge: authorized_action refuses inside the action (page view logged)
-    ("extra/admin_merge", "/users/:id/admin_merge", ["teacher", "student"],
+    ("extra/admin_merge", "/users/:id/admin_merge", ["teacher", "student", "admin"],
      lambda u: f"/users/{S['student2']}/admin_merge", None),
     ("extra/admin_merge", "/users/:id/admin_merge (html)", ["teacher", "student", "admin"],
      lambda u: f"/users/{S['student2']}/admin_merge", "text/html"),

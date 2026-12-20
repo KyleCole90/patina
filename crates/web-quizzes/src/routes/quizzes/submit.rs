@@ -1248,8 +1248,8 @@ pub async fn regrade_quiz(
     let Some((id, first)) = qdb::current_regrade_run(pool, quiz.id, version).await? else {
         return Ok(());
     };
-    let host = crate::routes::modules::default_host(ctx).unwrap_or_default();
-    let origin = format!("http://{host}");
+    // Quiz Regrade Finished uses Message#default_url_options.
+    let origin = crate::notifications::base_url(ctx);
     let tags = module_action::load_tags(pool, quiz.id, quiz.assignment_id).await?;
     let assignment = match quiz.assignment_id {
         Some(id) => qdb::assignment_is_online_quiz(pool, id).await?,

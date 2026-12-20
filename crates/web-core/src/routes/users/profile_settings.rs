@@ -686,9 +686,9 @@ pub fn service_link(s: &db::UserServiceRow) -> String {
     }
 }
 
-pub fn service_icon(name: &str) -> String {
+pub fn service_icon(scheme: &str, name: &str) -> String {
     let path = format!("images/{name}_icon.png");
-    assets::get().ok().and_then(|a| a.url_for(&path)).unwrap_or_else(|| format!("/{path}"))
+    assets::get().ok().and_then(|a| a.url_for_tag(scheme, &path)).unwrap_or_else(|| format!("/{path}"))
 }
 
 pub fn service_title(name: &str) -> String {
@@ -1277,18 +1277,11 @@ pub async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum:
 
     // Image assets
     let asset_manifest = assets::get().map_err(Fallback)?;
-    let delete_img = asset_manifest
-        .url_for("images/delete.png")
-        .unwrap_or_else(|| "/images/delete.png".to_string());
-    let delete_circle_img = asset_manifest
-        .url_for("images/delete_circle.png")
-        .unwrap_or_else(|| "/images/delete_circle.png".to_string());
-    let gdrive_img = asset_manifest
-        .url_for("images/google_drive_icon.png")
-        .unwrap_or_else(|| "/images/google_drive_icon.png".to_string());
-    let diigo_img = asset_manifest
-        .url_for("images/diigo_icon.png")
-        .unwrap_or_else(|| "/images/diigo_icon.png".to_string());
+    let delete_img = asset_manifest.tag_path(&req.scheme, "images/delete.png");
+    let delete_circle_img = asset_manifest.tag_path(&req.scheme, "images/delete_circle.png");
+    let gdrive_img = asset_manifest.tag_path(&req.scheme, "images/google_drive_icon.png");
+    let diigo_img = asset_manifest.tag_path(&req.scheme, "images/diigo_icon.png");
+    let usage = page::env::UsageMetrics::load(&req, &shell).await?;
 
     // ---- Right side ----
     let right_side = if is_registered {
@@ -1657,6 +1650,10 @@ pub async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum:
     <a href="#" class="edit_settings_link btn button-sidebar-wide"><i class="icon-edit" aria-hidden="true"></i> ⟦profile.profile.links.edit_settings⟧Edit Settings⟦/⟧</a>
 "##),
         );
+        if req.html_format && usage.onetrust_domain_id.is_some() {
+            rs.push_str(&translated(l, r##"    <a id="ot-sdk-link" class="ot-sdk-show-settings btn button-sidebar-wide" href="#">⟦profile.profile.cookie_consent_settings⟧Consent Settings⟦/⟧</a>
+"##));
+        }
         if mfa_level > 0 {
             let mfa_label = if has_otp {
                 translated(l, "⟦profile.profile.links.reconfigure_mfa⟧Reconfigure Multi-Factor Authentication⟦/⟧")
@@ -2513,7 +2510,8 @@ to access the Canvas site on your behalf:⟦/⟧"#);
         // `known_user` is a `MessageableUser` record: `js_env` stringifies ids
         // only in hashes, so its `as_json` keeps the integer id
         raw_env_keys: vec!["PROFILE.known_user"],
-        title: Some(format!("\n  {}\n", crate::i18n::t_inferred(l, "User Settings", &[]))),
+        usage_metrics: Some(Box::new(usage)),
+        title: Some(format!("  {}\n", crate::i18n::t_inferred(l, "User Settings", &[]))),
         deferred_js_bundles,
         js_bundles,
         css_bundles,

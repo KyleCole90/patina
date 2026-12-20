@@ -478,7 +478,10 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         user_top_navigation_tools(req, shell).await?.insert(&mut page.env);
     }
     let asset_host = crate::cdn::asset_host(&req.scheme);
-    let usage = env::UsageMetrics::load(req, page.initial_env_shell.as_deref().unwrap_or(shell)).await?;
+    let usage = match page.usage_metrics.take() {
+        Some(usage) => *usage,
+        None => env::UsageMetrics::load(req, page.initial_env_shell.as_deref().unwrap_or(shell)).await?,
+    };
     let mut js_env = env::base(&Inputs {
         session_timezone: req.params.get("session_timezone"),
         shell: page.initial_env_shell.as_deref().unwrap_or(shell),

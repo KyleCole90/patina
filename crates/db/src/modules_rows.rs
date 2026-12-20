@@ -1091,7 +1091,37 @@ async fn assignment_visibility_ids(
     if user_ids.is_empty() {
         return Ok(HashSet::new());
     }
-    let ids: Vec<i64> = sqlx::query_scalar(
+    let projection = if assignment_id.is_some() { "vis.user_id" } else { "vis.id" };
+    let sql = assignment_visibility_sql(projection);
+    let ids: Vec<i64> = sqlx::query_scalar(&sql)
+        .bind(user_ids)
+        .bind(course_id)
+        .bind(assignment_id.as_ref().map(std::slice::from_ref))
+        .fetch_all(pool)
+        .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// AssignmentVisibilityService.users_with_visibility_by_assignment, in one query per course.
+pub async fn assignment_student_pairs(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+    assignment_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if user_ids.is_empty() || assignment_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(&assignment_visibility_sql("vis.id, vis.user_id"))
+        .bind(user_ids)
+        .bind(course_id)
+        .bind(assignment_ids)
+        .fetch_all(pool)
+        .await
+}
+
+fn assignment_visibility_sql(projection: &'static str) -> String {
+    format!(
         "WITH user_enr AS (
            SELECT e.user_id, e.course_id, e.course_section_id
            FROM enrollments e
@@ -1133,7 +1163,7 @@ async fn assignment_visibility_ids(
              ON ao.context_module_id = am.module_id AND ao.workflow_state = 'active'
            WHERE o.context_type = 'Course' AND o.context_id = $2
              AND o.workflow_state NOT IN ('deleted', 'unpublished')
-             AND ($3::bigint IS NULL OR o.id = $3)
+             AND ($3::bigint[] IS NULL OR o.id = ANY($3))
              AND o.only_visible_to_overrides = FALSE
              AND (am.module_id IS NULL OR ao.context_module_id IS NULL)
            UNION
@@ -1146,7 +1176,7 @@ async fn assignment_visibility_ids(
              AND ao.workflow_state = 'active'
            WHERE o.context_type = 'Course' AND o.context_id = $2
              AND o.workflow_state NOT IN ('deleted', 'unpublished')
-             AND ($3::bigint IS NULL OR o.id = $3)
+             AND ($3::bigint[] IS NULL OR o.id = ANY($3))
            UNION
            -- Section override (assignment or module)
            SELECT o.id, e.user_id
@@ -1159,7 +1189,7 @@ async fn assignment_visibility_ids(
              AND ao.workflow_state = 'active' AND ao.unassign_item = FALSE
            WHERE o.context_type = 'Course' AND o.context_id = $2
              AND o.workflow_state NOT IN ('deleted', 'unpublished')
-             AND ($3::bigint IS NULL OR o.id = $3)
+             AND ($3::bigint[] IS NULL OR o.id = ANY($3))
            UNION
            -- Group override (assignment or module)
            SELECT o.id, e.user_id
@@ -1174,7 +1204,7 @@ async fn assignment_visibility_ids(
            JOIN group_memberships gm ON gm.group_id = g.id AND gm.user_id = e.user_id AND gm.workflow_state = 'accepted'
            WHERE o.context_type = 'Course' AND o.context_id = $2
              AND o.workflow_state NOT IN ('deleted', 'unpublished')
-             AND ($3::bigint IS NULL OR o.id = $3)
+             AND ($3::bigint[] IS NULL OR o.id = ANY($3))
            UNION
            -- ADHOC override (assignment or module)
            SELECT o.id, e.user_id
@@ -1189,7 +1219,7 @@ async fn assignment_visibility_ids(
              ON aos.assignment_override_id = ao.id AND aos.user_id = e.user_id AND aos.workflow_state <> 'deleted'
            WHERE o.context_type = 'Course' AND o.context_id = $2
              AND o.workflow_state NOT IN ('deleted', 'unpublished')
-             AND ($3::bigint IS NULL OR o.id = $3)
+             AND ($3::bigint[] IS NULL OR o.id = ANY($3))
          ),
          unassigned AS (
            SELECT o.id, e.user_id
@@ -1211,15 +1241,9 @@ async fn assignment_visibility_ids(
                ))
              )
          )
-         SELECT DISTINCT CASE WHEN $3::bigint IS NULL THEN vis.id ELSE vis.user_id END FROM vis
-         WHERE NOT EXISTS (SELECT 1 FROM unassigned u WHERE u.id = vis.id AND u.user_id = vis.user_id)",
+         SELECT DISTINCT {projection} FROM vis
+         WHERE NOT EXISTS (SELECT 1 FROM unassigned u WHERE u.id = vis.id AND u.user_id = vis.user_id)"
     )
-    .bind(user_ids)
-    .bind(course_id)
-    .bind(assignment_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(ids.into_iter().collect())
 }
 
 /// Visible wiki page IDs for students in a course.

@@ -121,6 +121,10 @@ course2.save!
 section3 = course2.course_sections.create!(name: "W31 paced section")
 se2 = course2.student_enrollments.find_by!(user_id: student.id)
 
+# A section-only assignment exercises nonempty visibility in the group index.
+restricted = course2.assignments.create!(title: "Section only", workflow_state: "published", only_visible_to_overrides: true)
+restricted.assignment_overrides.create!(set: se2.course_section)
+
 out = {
   account: root.id, sub_account: sub_account.id, term: term.id, gps: gps.id,
   course: course.id, course2: course2.id, section: section.id, section2: section2.id,

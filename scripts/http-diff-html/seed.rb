@@ -25,6 +25,22 @@ t0 = Time.zone.parse("2026-12-01 12:00:00")
 site_admin = Account.site_admin
 root = Account.default
 root.update!(name: "Root Account", default_time_zone: "America/Denver")
+if ENV["LAYOUT_VARIANT"]
+  Setting.set("show_opensource_linkback", "true")
+  case ENV.fetch("LAYOUT_VARIANT")
+  when "consent"
+    root.settings[:onetrust_consent_domain_id] = "layout-test"
+    root.save!
+    root.enable_feature!(:send_usage_metrics_after_consent)
+    root.enable_feature!(:cookie_consent_necessary)
+  when "classic"
+    root.settings[:enable_usage_metrics] = true
+    root.save!
+    root.enable_feature!(:send_usage_metrics)
+  else
+    raise "Unknown layout variant"
+  end
+end
 sub = root.sub_accounts.create!(name: "Sub Account")
 term = root.enrollment_terms.create!(name: "Fall", start_at: t0 - 30.days, end_at: t0 + 90.days)
 
@@ -94,7 +110,11 @@ conv.add_message(teacher, "Please see me after class")
 ep = Eportfolio.create!(user: student, name: "Student Portfolio")
 ep.ensure_defaults
 
-puts({ root: root.id, sub: sub.id, site_admin: site_admin.id, course: course.id, other: other.id,
+# Both student-view sessions should use the same stored UUID and usage metrics id.
+course.student_view_student
+root.manually_created_courses_account
+
+puts({ variant: ENV["LAYOUT_VARIANT"], root: root.id, sub: sub.id, site_admin: site_admin.id, course: course.id, other: other.id,
        teacher: teacher.id, student: student.id, student2: student2.id, admin: admin.id, siteadmin: siteadmin.id,
        teacher_p: teacher.pseudonym.id, student_p: student.pseudonym.id, admin_p: admin.pseudonym.id,
        siteadmin_p: siteadmin.pseudonym.id, asg: asg.id, asg2: asg2.id, topic: topic.id, ann: ann.id,

@@ -1,0 +1,7 @@
+# Mount as config/dynamic_settings.yml on both test servers for LAYOUT_VARIANT.
+test:
+  private:
+    canvas:
+      pendo_app_id: layout-classic
+      pendo_regional_app_id: layout-regional
+      pendo_regional_app_env: io

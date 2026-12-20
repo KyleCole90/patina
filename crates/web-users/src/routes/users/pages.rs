@@ -197,13 +197,23 @@ async fn admin_merge_page(mut req: Req, user_id_raw: String) -> Result<Response,
         }
         return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { no_context: true, ..Default::default() }));
     }
-    if !req.html_format {
-        // `render html:` with `layout: true` finds no JSON layout; not ported
-        return Err(Fallback::UNKNOWN_FORMAT);
-    }
     // `@context = @domain_root_account`
     if let Some(slot) = &req.ctx.page_view {
         slot.set_context("Account", root_id);
+    }
+
+    let merge_title = crate::i18n::t_inferred(shell.locale.as_str(), "Merge Users", &[]);
+    if !req.html_format {
+        // `render html: ..., layout: true` sets the response type, then
+        // ActionView raises ArgumentError looking up the requested layout.
+        crate::after_write::note_context("Account", root_id);
+        crate::after_write::note_error_at(page::error_pages::ErrorAt {
+            ctx: Some(("Account", root_id)),
+            before_format: true,
+            ..Default::default()
+        });
+        crate::after_write::note_page(Page { title: Some(merge_title), instui_topnav: true, ..Page::default() });
+        return Err(Fallback::raised("ArgumentError", "There was no default layout for UsersController".into()));
     }
 
     let mut options: Vec<(i64, String)> = Vec::new();
@@ -233,7 +243,6 @@ async fn admin_merge_page(mut req: Req, user_id_raw: String) -> Result<Response,
                 .collect(),
         ),
     );
-    let merge_title = crate::i18n::t_inferred(shell.locale.as_str(), "Merge Users", &[]);
     let mut page = acc_shell.page(Page {
         title: Some(merge_title.clone()),
         crumbs: vec![Crumb::text(merge_title)],

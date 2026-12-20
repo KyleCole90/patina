@@ -131,6 +131,8 @@ pub struct Page {
     pub env: Map<String, Value>,
     /// A before_action initialized js_env before get_feed_context changed the viewer.
     pub initial_env_shell: Option<Box<Shell>>,
+    /// A view that reads consent settings before layout rendering shares the same js_env inputs.
+    pub usage_metrics: Option<Box<env::UsageMetrics>>,
     /// Extra entries merged into `ENV.FEATURES` before `new_math_equation_handling`.
     pub extra_features: Vec<(&'static str, Value)>,
     /// FEATURES added by an action after the course before_action ran.

@@ -3138,7 +3138,7 @@ pub(super) async fn roster_services_page(
             _ => ("", None),
         };
         let desc = html_escape(&crate::i18n::t(l, &format!("user_service.descriptions.{kind}"), description, &[]));
-        let src = html_escape(&service_icon(&kind));
+        let src = html_escape(&service_icon(&req.scheme, &kind));
         let icon = format!("<img alt=\"\" src=\"{src}\" />");
         types.push_str(&format!("      <li>\n        {icon}\n        <a href=\"#service_{kind}\">{title}</a>\n        <span class=\"service_count\">({})</span>\n      </li>\n", services.len()));
         list.push_str(&format!("<a name=\"service_{kind}\"></a>\n<h2 class=\"service_type\">{icon}{title}</h2>\n<div class=\"short_description\">{desc}</div>\n<ul class=\"user_list\">\n"));

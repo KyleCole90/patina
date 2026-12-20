@@ -128,7 +128,7 @@ pub struct UsageMetrics {
     pre_cookie_consent: String,
     expected: &'static str,
     pendo: Option<(String, String)>,
-    onetrust_domain_id: Option<String>,
+    pub(crate) onetrust_domain_id: Option<String>,
 }
 
 impl UsageMetrics {
