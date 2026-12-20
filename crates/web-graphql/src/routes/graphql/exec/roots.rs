@@ -57,7 +57,7 @@ const ANONYMOUS_KINDS: &[&str] = &[
     "File", "Folder", "MediaObject", "LearningOutcome", "LearningOutcomeGroup",
     "InstitutionalTag", "InstitutionalTagCategory", "PeerReviewSubAssignment", "AllocationRule", "Submission", "Rubric",
     "OutcomeCalculationMethod", "OutcomeProficiency", "Quiz", "GradingPeriod", "PostPolicy",
-    "AllocationRule", "Progress", "CommentBankItem", "CustomGradeStatus",
+    "Progress", "UsageRights", "CommentBankItem", "CustomGradeStatus",
     "StandardGradeStatus", "GradingPeriodGroup", "InstitutionalTagAssociation", "OutcomeFriendlyDescriptionType",
 ];
 
@@ -314,9 +314,9 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel, anonymous:
     } else {
         (kind.to_owned(), id)
     };
-    // These Relay types expose IDs through notification preferences but
-    // GraphQLNodeLoader has no loader for either type.
-    if field.name == "node" && matches!(loader.as_str(), "CommunicationChannel" | "NotificationPolicy") {
+    // A Relay ID can name a schema type without a GraphQLNodeLoader.
+    // Rails raises before inspecting the selection or checking visibility.
+    if field.name == "node" && !helpers::NODE_LOADER_TYPES.contains(&loader.as_str()) {
         return Some(Root { field, kind: loader, id, complete: true });
     }
     if !field.sub || !helpers::NODE_LOADER_TYPES.contains(&loader.as_str()) {
@@ -343,7 +343,7 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel, anonymous:
         if course::grading::root_kind(kind) {
             complete &= supported(kind, f) || course::grading::supported(kind, f);
         } else if anonymous {
-            complete &= (matches!(kind, "AllocationRule" | "Progress" | "Module" | "ModuleItem" | "LearningOutcome" | "LearningOutcomeGroup")
+            complete &= (matches!(kind, "Progress" | "UsageRights" | "Module" | "ModuleItem" | "LearningOutcome" | "LearningOutcomeGroup")
                 && supported(kind, f))
                 || anonymous_supported(kind, f)
                 || (matches!(kind, "GroupSet" | "Group" | "Section" | "Term") && people::supported(kind, f))
@@ -390,7 +390,7 @@ async fn resolve(
     errors: &mut Vec<Value>,
 ) -> Result<Value, Fallback> {
     let Root { field, kind, id, complete } = root;
-    if matches!(kind.as_str(), "CommunicationChannel" | "NotificationPolicy") {
+    if field.name == "node" && !helpers::NODE_LOADER_TYPES.contains(&kind.as_str()) {
         return Err(Fallback::raised("GraphQLNodeLoader::UnsupportedTypeError", format!("don't know how to load {kind}")));
     }
     if kind == "Collection" {

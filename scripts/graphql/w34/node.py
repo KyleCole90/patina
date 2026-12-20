@@ -30,3 +30,7 @@ node("Discussion", S["topic"], """permissions { reply read update }
 node("DiscussionEntry", S["entry1"], """permissions { reply read update }
     discussionEntryVersions { version message messageIntro }
     entryParticipant { rating read } reportTypeCounts { total }""", legacy=True)
+node("UsageRights", 903, "useJustification license legalCopyright", f"""
+INSERT INTO usage_rights (id, context_id, context_type, use_justification, license, legal_copyright)
+VALUES (903, {S['course']}, 'Course', 'own_copyright', 'private', 'Owner');
+""")

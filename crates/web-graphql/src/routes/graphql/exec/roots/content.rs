@@ -81,6 +81,7 @@ pub(super) fn supported(kind: &str, f: &Sel) -> bool {
             f.sub && f.children.iter().all(|c| c.children.iter().all(|k| !k.sub))
         }
         ("ExternalTool", "labelFor") => !f.sub && f.args.len() == 1 && f.args[0].0 == "placement",
+        ("UsageRights", "license" | "legalCopyright" | "useJustification") => simple,
         ("File", "usageRights") => f.sub && f.children.iter().all(|c| !c.sub),
 
         ("Folder", "files" | "subFolders") => {
@@ -154,14 +155,13 @@ pub(super) fn supported(kind: &str, f: &Sel) -> bool {
             | "mentionableUsersConnection"
             | "ungradedDiscussionOverrides",
         ) => identity,
-        ("AllocationRule", "assessor" | "assessee") | ("Progress", "context") => identity,
+        ("Progress", "context") => identity,
         ("GradingPeriodGroup", "gradingPeriodsConnection") => {
             f.sub && f.children.iter().all(|c| c.name == "__typename")
         }
         (
             "GradingPeriodGroup"
             | "OutcomeFriendlyDescriptionType"
-            | "AllocationRule"
             | "Progress"
             | "CustomGradeStatus"
             | "StandardGradeStatus"
@@ -774,6 +774,13 @@ async fn attributes(
             json!({"contextId":d.context_id.to_string(),"contextType":d.context_type,"learningOutcomeId":d.learning_outcome_id.to_string(),"description":d.description,
                 "workflowState":d.workflow_state,"createdAt":helpers::iso8601(d.created_at),"updatedAt":helpers::iso8601(d.updated_at)})
         }
+        "UsageRights" => {
+            canvas_db::files_store::usage_rights_by_ids(pool, &[id])
+                .await
+                .map_err(db_err)?
+                .remove(&id)
+                .map_or(Value::Null, usage_rights)
+        }
         "CustomGradeStatus" => {
             let Some(r) = canvas_db::graphql_wave6::find_active_custom_grade_status(pool, id)
                 .await
@@ -800,28 +807,6 @@ async fn attributes(
                 return Ok(Value::Null);
             };
             bank_comment(req.user_id, r)
-        }
-        "AllocationRule" => {
-            let Some(r) = canvas_db::graphql_rows::allocation_node(pool, id)
-                .await
-                .map_err(db_err)?
-            else {
-                return Ok(Value::Null);
-            };
-            let mut value = json!({"assignmentId":r.assignment_id.to_string(),"courseId":r.course_id.to_string(),"mustReview":r.must_review,"reviewPermitted":r.review_permitted,
-                "appliesToAssessor":r.applies_to_assessor,"workflowState":r.workflow_state,"createdAt":helpers::iso8601(r.created_at),"updatedAt":helpers::iso8601(r.updated_at)});
-            if (wants("assessor") || wants("assessee"))
-                && let Some(a) = canvas_db::graphql_reads::student_assignment(pool, r.assignment_id)
-                    .await
-                    .map_err(db_err)?
-                && super::super::super::ops_reads::assignment_permission(req, &a, "grade")
-                    .await?
-                    .0
-            {
-                value["assessor"] = reference("User", r.assessor_id);
-                value["assessee"] = reference("User", r.assessee_id);
-            }
-            value
         }
         "Progress" => {
             let Some(r) = canvas_db::gradebook_rows::find_progress(pool, id)
@@ -885,8 +870,7 @@ async fn attributes(
                     .map_err(db_err)?
                     .remove(&uid)
             {
-                v["usageRights"] = json!({"__typename":"UsageRights","id":helpers::encode_relay_id("UsageRights",uid),"_id":uid.to_string(),
-                    "license":r.license,"legalCopyright":r.legal_copyright,"useJustification":r.use_justification});
+                v["usageRights"] = usage_rights(r);
             }
             if wants("wordCount") || wants("viewedAt") {
                 let (words, viewed) = rows::file_metadata(pool, id).await.map_err(db_err)?;
@@ -1419,5 +1403,13 @@ pub(super) fn bank_comment(user: i64, row: canvas_db::graphql_people::BankCommen
         "_id":row.id.to_string(),"comment":row.comment,"courseId":row.course_id.to_string(),
         "userId":user.to_string(),"assignmentId":row.assignment_id.map(|i|i.to_string()),
         "createdAt":helpers::iso8601(row.created_at),"updatedAt":helpers::iso8601(row.updated_at)
+    })
+}
+
+fn usage_rights(row: canvas_db::files_store::UsageRightsRow) -> Value {
+    json!({
+        "__typename":"UsageRights","id":helpers::encode_relay_id("UsageRights",row.id),
+        "_id":row.id.to_string(),"license":row.license,"legalCopyright":row.legal_copyright,
+        "useJustification":row.use_justification
     })
 }

@@ -114,6 +114,7 @@ pub(super) fn supported(kind: &str, f: &Sel) -> bool {
         ("Group", "member") => {
             return simple(f, &["state"]) && f.args.len() == 1 && f.args[0].0 == "userId";
         }
+        ("Section", "gradesPosted") if f.args.is_empty() => return !f.sub,
         ("Section", "gradesPresent" | "gradesPosted") => {
             return f.args.len() == 1 && f.args[0].0 == "assignmentId";
         }
@@ -335,6 +336,14 @@ pub(super) async fn attributes(
                 ops_reads::course_rights_pair(req, s.course_id, "read_sis", "manage_sis").await?;
             let mut out = json!({"name":s.name,"userCount":s.user_count,"sisId":s.sis_source_id.filter(|_|read||manage),"createdAt":iso8601(s.created_at),"updatedAt":iso8601(s.updated_at)});
             for f in &sel.children {
+                // SectionType declares assignmentId optional, but its Ruby
+                // resolver requires the keyword. Only a visible section fails.
+                if f.name == "gradesPosted" && f.args.is_empty() {
+                    return Err(Fallback::raised(
+                        "GraphQL::Schema::Field::FieldImplementationFailed",
+                        "Failed to call `:grades_posted` on Types::SectionType because the Ruby method params were incompatible with the GraphQL arguments:\n\n- `assignment_id:` is required by Ruby, but not by GraphQL. Consider `assignment_id: nil` instead, or making this argument required in GraphQL.\n caused by missing keyword: :assignment_id".into(),
+                    ));
+                }
                 if matches!(f.name.as_str(), "gradesPosted" | "gradesPresent") {
                     let aid = id_arg(req, op, f, "assignmentId", "Assignment")?;
                     let (present, posted) = db::section_grades(pool, id, aid)
