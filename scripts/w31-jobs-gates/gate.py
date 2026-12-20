@@ -128,7 +128,7 @@ def reset_fakes(case=None):
 
 MAIL_VOLATILE = [(re.compile(r"^Date: .*$", re.M), "Date: <date>"),
                  (re.compile(r"^Message-ID: .*$", re.M | re.I), "Message-ID: <id>"),
-                 (re.compile(r"--==_mimepart_[0-9a-f_]+"), "--<boundary>"),
+                 (re.compile(r"--==_mimepart_[0-9a-f_]+(?:-[0-9a-f]+)?"), "--<boundary>"),
                  (re.compile(r'boundary="?[^";\r\n]+"?'), 'boundary="<boundary>"')]
 
 
