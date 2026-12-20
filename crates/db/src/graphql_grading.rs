@@ -2557,3 +2557,155 @@ pub async fn peer_review_submittable(
     };
     sqlx::query_as(query).bind(assignment).fetch_optional(pool).await
 }
+
+#[derive(FromRow)]
+pub struct SubmissionNode {
+    pub root_account_id: i64,
+    pub quiz_submission_id: Option<i64>,
+    pub graded_at: Option<NaiveDateTime>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub anonymous_id: Option<String>,
+    pub grading_period_id: Option<i64>,
+    pub group_id: Option<i64>,
+    pub student_entered_score: Option<f64>,
+    pub redo_request: Option<bool>,
+}
+
+pub async fn submission_node(pool: &PgPool, id: i64) -> Result<SubmissionNode, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT root_account_id, quiz_submission_id, graded_at, created_at, updated_at, anonymous_id, grading_period_id, group_id,
+                student_entered_score::float8, redo_request
+         FROM submissions WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn policy_context(pool: &PgPool, id: i64) -> Result<(i64, Option<i64>), sqlx::Error> {
+    sqlx::query_as("SELECT course_id, assignment_id FROM post_policies WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn quiz_node(
+    pool: &PgPool,
+    id: i64,
+) -> Result<(NaiveDateTime, NaiveDateTime, bool, bool, Option<i64>), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT created_at, updated_at, COALESCE(anonymous_submissions, false),
+                COALESCE(quiz_type IN ('assignment', 'graded_survey'), false), assignment_id
+         FROM quizzes WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn assessment_updated_at(pool: &PgPool, id: i64) -> Result<NaiveDateTime, sqlx::Error> {
+    sqlx::query_scalar("SELECT updated_at FROM rubric_assessments WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+}
+
+#[derive(FromRow)]
+pub struct ProvisionalNode {
+    pub id: i64,
+    pub grade: Option<String>,
+    pub score: Option<f64>,
+    pub is_final: bool,
+    pub selected: bool,
+    pub anonymous_id: Option<String>,
+}
+
+/// A non-moderator sees only their own grades and only while a grader.
+pub async fn provisional_nodes(
+    pool: &PgPool,
+    submission: i64,
+    viewer: i64,
+    moderator: bool,
+) -> Result<Option<Vec<ProvisionalNode>>, sqlx::Error> {
+    if !moderator && !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM submissions s JOIN moderation_graders g
+         ON g.assignment_id = s.assignment_id WHERE s.id = $1 AND g.user_id = $2)",
+    ).bind(submission).bind(viewer).fetch_one(pool).await? {
+        return Ok(None);
+    }
+    sqlx::query_as(
+        "SELECT p.id, p.grade, p.score::float8, p.final AS is_final,
+                sel.id IS NOT NULL AS selected, g.anonymous_id
+         FROM moderated_grading_provisional_grades p
+         JOIN submissions s ON s.id = p.submission_id
+         LEFT JOIN moderation_graders g ON g.assignment_id = s.assignment_id AND g.user_id = p.scorer_id
+         LEFT JOIN moderated_grading_selections sel ON sel.selected_provisional_grade_id = p.id
+         WHERE p.submission_id = $1 AND ($2 OR p.scorer_id = $3) ORDER BY p.id",
+    )
+    .bind(submission)
+    .bind(moderator)
+    .bind(viewer)
+    .fetch_all(pool)
+    .await
+    .map(Some)
+}
+
+pub async fn policy_manual(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT COALESCE(post_manually, false) FROM post_policies WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn period_group(pool: &PgPool, id: i64) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT grading_period_group_id FROM grading_periods WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn assignment_policy_id(pool: &PgPool, assignment: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM post_policies WHERE assignment_id = $1 LIMIT 1")
+        .bind(assignment)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn submission_dates_differ(pool: &PgPool, assignment: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT count(DISTINCT cached_due_date) > 1 FROM submissions WHERE assignment_id = $1")
+        .bind(assignment)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn last_comment_by(pool: &PgPool, submission: i64, user: i64) -> Result<Option<NaiveDateTime>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT max(created_at) FROM submission_comments
+         WHERE submission_id = $1 AND author_id = $2 AND draft IS NOT TRUE",
+    )
+    .bind(submission)
+    .bind(user)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn provisional_score_by(pool: &PgPool, submission: i64, user: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM moderated_grading_provisional_grades p
+          JOIN submissions s ON s.id = p.submission_id JOIN assignments a ON a.id = s.assignment_id
+          WHERE p.submission_id = $1 AND p.scorer_id = $2 AND p.score IS NOT NULL
+            AND a.moderated_grading AND a.grades_published_at IS NULL)",
+    )
+    .bind(submission)
+    .bind(user)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn identity_count(pool: &PgPool, assignment_id: i64) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT count(DISTINCT user_id) FROM submissions WHERE assignment_id = $1 AND workflow_state <> 'deleted'")
+        .bind(assignment_id)
+        .fetch_one(pool)
+        .await
+}

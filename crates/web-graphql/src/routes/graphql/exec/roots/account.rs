@@ -34,11 +34,11 @@ pub(super) fn supported(field: &Sel) -> bool {
                 .iter()
                 .all(|(k, _)| matches!(k.as_str(), "first" | "after" | "last" | "before"))
                 && course::connection_supported(kind, field)
-                && field.children.iter().all(|c| match c.name.as_str() {
+                && (kind == "Rubric" || field.children.iter().all(|c| match c.name.as_str() {
                     "nodes" => identity(c),
                     "edges" => c.children.iter().all(|e| e.name != "node" || identity(e)),
                     _ => true,
-                })
+                }))
         }),
     }
 }
@@ -162,14 +162,9 @@ pub(super) async fn resolve(
                     .collect()
             }
         }
-        "Rubric" => canvas_db::graphql_inbox_outcomes::bookmarked_rubrics_for_context(
-            pool, "Account", id, None,
-        )
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .map(|r| r.id)
-        .collect(),
+        "Rubric" => {
+            return Box::pin(course::grading::rubric_connection(req, op, None, id, root, field, errors)).await;
+        }
         "InstitutionalTag" | "InstitutionalTagCategory" => {
             if !row.is_root() {
                 return Ok(Value::Null);

@@ -56,7 +56,7 @@ const ANONYMOUS_KINDS: &[&str] = &[
     "InternalSettingByName", "Module", "ModuleItem", "Discussion", "DiscussionEntry", "Page",
     "File", "Folder", "MediaObject", "LearningOutcome", "LearningOutcomeGroup",
     "InstitutionalTag", "InstitutionalTagCategory", "PeerReviewSubAssignment", "Submission", "Rubric",
-    "OutcomeCalculationMethod", "OutcomeProficiency",
+    "OutcomeCalculationMethod", "OutcomeProficiency", "Quiz", "GradingPeriod", "PostPolicy",
 ];
 
 /// Scalars a root resolves without reading the viewer.
@@ -338,7 +338,9 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel, anonymous:
             return None;
         }
         let course_field = kind == "Course" && course::supported(f, anonymous);
-        if anonymous {
+        if course::grading::root_kind(kind) {
+            complete &= supported(kind, f) || course::grading::supported(kind, f);
+        } else if anonymous {
             complete &= (matches!(kind, "Module" | "ModuleItem" | "LearningOutcome" | "LearningOutcomeGroup")
                 && supported(kind, f))
                 || anonymous_supported(kind, f)
@@ -556,6 +558,9 @@ async fn resolve_node(req: &GqlRequest, op: &Op, field: &Sel, kind: &str, id: i6
             }
             if !complete {
                 return Err(unported(field));
+            }
+            if course::grading::root_kind(kind) {
+                return Box::pin(course::grading::root(req, op, kind, id, field, errors)).await;
             }
             if field.children.iter().any(|c| applies(c, kind) && content::supported(kind, c)) {
                 return Box::pin(content::project(req, op, kind, id, field)).await;

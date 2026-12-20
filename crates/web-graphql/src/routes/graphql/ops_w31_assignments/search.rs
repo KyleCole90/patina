@@ -334,7 +334,7 @@ async fn histories(req: &GqlRequest, a: &rdb::StudentAsgRow, s: &rdb::StudentSub
 }
 
 /// `AbstractAssignment#anonymize_students?`
-pub(super) async fn anonymize_students(pool: &canvas_db::PgPool, t: &db::TeacherAssignment) -> Result<bool, Fallback> {
+pub(in super::super) async fn anonymize_students(pool: &canvas_db::PgPool, t: &db::TeacherAssignment) -> Result<bool, Fallback> {
     if !t.anonymous_grading {
         return Ok(false);
     }
@@ -345,7 +345,7 @@ pub(super) async fn anonymize_students(pool: &canvas_db::PgPool, t: &db::Teacher
 }
 
 /// `AbstractAssignment#new_quizzes_anonymous_participants?`
-fn new_quizzes_anonymous_participants(settings: Option<&str>) -> bool {
+pub(in super::super) fn new_quizzes_anonymous_participants(settings: Option<&str>) -> bool {
     let Some(v) = settings.and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
         return false;
     };

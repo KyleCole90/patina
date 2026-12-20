@@ -5203,124 +5203,8 @@ pub(super) async fn shared_rubric(req: &GqlRequest, apollo: bool, owner: RubricO
         .await
         .map_err(super::raised::db_err)?;
 
-    let me = UserId(req.user_id);
-    // Load every rubric's owning course/account so `canUpdateRubric` works for
-    // rubrics bookmarked from an account or another course.
-    let mut courses: Vec<CourseId> = owner.is_course().then_some(CourseId(course.id)).into_iter().collect();
-    let mut accounts = vec![AccountId(course.account_id), AccountId(course.root_account_id)];
-    for r in &rubrics {
-        match r.context_type.as_str() {
-            "Course" if !courses.contains(&CourseId(r.context_id)) => {
-                courses.push(CourseId(r.context_id));
-            }
-            "Account" if !accounts.contains(&AccountId(r.context_id)) => {
-                accounts.push(AccountId(r.context_id));
-            }
-            _ => {}
-        }
-    }
-    let mut perm = GqlPerm::load(
-        &req.call,
-        GroupScope { users: vec![me], courses, accounts, ..Default::default() },
-        &OutcomesRubricsScope::default(),
-    )
-    .await?;
-
-    let mut errors = Vec::new();
-    let mut nodes: Vec<Value> = Vec::with_capacity(rubrics.len());
-    for r in &rubrics {
-        let has_assoc = gio::rubric_ids_with_assignment_associations(pool, &[r.id])
-            .await
-            .map_err(super::raised::db_err)?
-            .contains(&r.id);
-        let ra_opt = gio::rubric_association_for_context(pool, r.id, &r.context_type, r.context_id)
-            .await
-            .map_err(super::raised::db_err)?;
-        let ra_val = match ra_opt {
-            Some(ra) => {
-                // `hide_points(user)`: true where the association's assignment
-                // restricts quantitative data for this user
-                let rqd = ra.association_type == "Assignment"
-                    && r.context_type == "Course"
-                    && owner.is_course()
-                    && crate::routes::gradebook::restrict_quantitative_data(
-                        pool,
-                        &perm.env,
-                        &req.call.ctx.app.flags,
-                        &canvas_policy::facts::Settings::parse(course.settings.as_deref()),
-                        course.root_account_id,
-                        course.account_id,
-                        req.user_id,
-                        req.call.ctx.clock.now_naive(),
-                    )
-                    .await?;
-                let mut ram = Map::new();
-                ram.insert("associationId".into(), Value::String(ra.association_id.to_string()));
-                ram.insert("associationType".into(), Value::String(ra.association_type));
-                ram.insert("hidePoints".into(), Value::Bool(rqd || ra.hide_points.unwrap_or(false)));
-                ram.insert(
-                    "hideScoreTotal".into(),
-                    Value::Bool(ra.hide_score_total.unwrap_or(false)),
-                );
-                ram.insert(
-                    "hideOutcomeResults".into(),
-                    Value::Bool(ra.hide_outcome_results.unwrap_or(false)),
-                );
-                ram.insert("id".into(), Value::String(ra.id.to_string()));
-                ram.insert(
-                    "useForGrading".into(),
-                    Value::Bool(ra.use_for_grading.unwrap_or(false)),
-                );
-                add_typename(&mut ram, apollo, "RubricAssociation");
-                Value::Object(ram)
-            }
-            None => Value::Null,
-        };
-        let unassessed = if r.workflow_state == "draft" {
-            true
-        } else {
-            gio::rubric_is_unassessed(pool, r.id)
-                .await
-                .map_err(super::raised::db_err)?
-        };
-        let can_update = check_rubric_update_right(req, r, &mut perm).await?;
-        let path = format!("{}.rubricsConnection.nodes.{}.criteria", owner.root(), nodes.len());
-        let Some(criteria) = rubric_criteria(r.data.as_deref(), &path, false)? else {
-            errors.push(null_criteria_error(req, Some((owner.root(), nodes.len()))));
-            nodes.push(Value::Null);
-            continue;
-        };
-        let outcomes_map = load_criterion_outcomes(pool, &criteria).await?;
-        let criteria_v: Vec<Value> = criteria
-            .iter()
-            .map(|c| rubric_criterion_json(c, Some(&outcomes_map), 1, apollo))
-            .collect();
-
-        let mut rm = Map::new();
-        rm.insert("id".into(), Value::String(r.id.to_string()));
-        rm.insert("title".into(), opt_str(r.title.clone()));
-        rm.insert("hasRubricAssociations".into(), Value::Bool(has_assoc));
-        rm.insert("rubricAssociationForContext".into(), ra_val);
-        rm.insert("buttonDisplay".into(), Value::String(r.button_display.clone()));
-        rm.insert("ratingOrder".into(), Value::String(r.rating_order.clone()));
-        rm.insert(
-            "freeFormCriterionComments".into(),
-            Value::Bool(r.free_form_criterion_comments.unwrap_or(false)),
-        );
-        rm.insert(
-            "workflowState".into(),
-            Value::String(r.workflow_state.clone()),
-        );
-        rm.insert(
-            "pointsPossible".into(),
-            r.points_possible.map(|p| json!(p)).unwrap_or(Value::Null),
-        );
-        rm.insert("unassessed".into(), Value::Bool(unassessed));
-        rm.insert("canUpdateRubric".into(), Value::Bool(can_update));
-        rm.insert("criteria".into(), Value::Array(criteria_v));
-        add_typename(&mut rm, apollo, "Rubric");
-        nodes.push(Value::Object(rm));
-    }
+    let (nodes, errors) = rubric_nodes(req, &rubrics, owner.is_course(), course.id, course.account_id,
+        course.root_account_id, course.settings.as_deref(), owner.root(), apollo, false).await?;
 
     let mut conn = Map::new();
     conn.insert("nodes".into(), Value::Array(nodes));
@@ -6122,4 +6006,144 @@ async fn other_user_node(req: &GqlRequest, user_id: i64, apollo: bool, ids: &[&s
     let mut data = Map::new();
     data.insert("legacyNode".into(), Value::Object(node));
     Ok(req.call.json(data_response(data)))
+}
+
+pub(super) async fn rubric_nodes(
+    req: &GqlRequest,
+    rubrics: &[RubricFullRow],
+    is_course: bool,
+    context_id: i64,
+    account_id: i64,
+    root_account_id: i64,
+    settings: Option<&str>,
+    root: &str,
+    apollo: bool,
+    all_fields: bool,
+) -> Result<(Vec<Value>, Vec<Value>), Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let me = UserId(req.user_id);
+    // Load every rubric's owning course/account so `canUpdateRubric` works for
+    // rubrics bookmarked from an account or another course.
+    let mut courses: Vec<CourseId> = is_course.then_some(CourseId(context_id)).into_iter().collect();
+    let mut accounts = vec![AccountId(account_id), AccountId(root_account_id)];
+    for r in rubrics {
+        match r.context_type.as_str() {
+            "Course" if !courses.contains(&CourseId(r.context_id)) => {
+                courses.push(CourseId(r.context_id));
+            }
+            "Account" if !accounts.contains(&AccountId(r.context_id)) => {
+                accounts.push(AccountId(r.context_id));
+            }
+            _ => {}
+        }
+    }
+    let mut perm = GqlPerm::load(
+        &req.call,
+        GroupScope { users: vec![me], courses, accounts, ..Default::default() },
+        &OutcomesRubricsScope::default(),
+    )
+    .await?;
+
+    let mut errors = Vec::new();
+    let mut nodes: Vec<Value> = Vec::with_capacity(rubrics.len());
+    for r in rubrics {
+        let has_assoc = gio::rubric_ids_with_assignment_associations(pool, &[r.id])
+            .await
+            .map_err(super::raised::db_err)?
+            .contains(&r.id);
+        let ra_opt = gio::rubric_association_for_context(pool, r.id, &r.context_type, r.context_id)
+            .await
+            .map_err(super::raised::db_err)?;
+        let ra_val = match ra_opt {
+            Some(ra) => {
+                // `hide_points(user)`: true where the association's assignment
+                // restricts quantitative data for this user
+                let rqd = ra.association_type == "Assignment"
+                    && r.context_type == "Course"
+                    && is_course
+                    && crate::routes::gradebook::restrict_quantitative_data(
+                        pool,
+                        &perm.env,
+                        &req.call.ctx.app.flags,
+                        &canvas_policy::facts::Settings::parse(settings),
+                        root_account_id,
+                        account_id,
+                        req.user_id,
+                        req.call.ctx.clock.now_naive(),
+                    )
+                    .await?;
+                let mut ram = Map::new();
+                ram.insert("associationId".into(), Value::String(ra.association_id.to_string()));
+                ram.insert("associationType".into(), Value::String(ra.association_type));
+                ram.insert("hidePoints".into(), Value::Bool(rqd || ra.hide_points.unwrap_or(false)));
+                ram.insert(
+                    "hideScoreTotal".into(),
+                    Value::Bool(ra.hide_score_total.unwrap_or(false)),
+                );
+                ram.insert(
+                    "hideOutcomeResults".into(),
+                    Value::Bool(ra.hide_outcome_results.unwrap_or(false)),
+                );
+                ram.insert("id".into(), Value::String(ra.id.to_string()));
+                ram.insert(
+                    "useForGrading".into(),
+                    Value::Bool(ra.use_for_grading.unwrap_or(false)),
+                );
+                add_typename(&mut ram, apollo, "RubricAssociation");
+                Value::Object(ram)
+            }
+            None => Value::Null,
+        };
+        let unassessed = if r.workflow_state == "draft" {
+            true
+        } else {
+            gio::rubric_is_unassessed(pool, r.id)
+                .await
+                .map_err(super::raised::db_err)?
+        };
+        let can_update = check_rubric_update_right(req, r, &mut perm).await?;
+        let path = format!("{}.rubricsConnection.nodes.{}.criteria", root, nodes.len());
+        let Some(criteria) = rubric_criteria(r.data.as_deref(), &path, false)? else {
+            errors.push(null_criteria_error(req, Some((root, nodes.len()))));
+            nodes.push(Value::Null);
+            continue;
+        };
+        let outcomes_map = load_criterion_outcomes(pool, &criteria).await?;
+        let criteria_v: Vec<Value> = criteria
+            .iter()
+            .map(|c| rubric_criterion_json(c, Some(&outcomes_map), 1, apollo))
+            .collect();
+
+        let mut rm = Map::new();
+        rm.insert("id".into(), Value::String(r.id.to_string()));
+        rm.insert("title".into(), opt_str(r.title.clone()));
+        rm.insert("hasRubricAssociations".into(), Value::Bool(has_assoc));
+        rm.insert("rubricAssociationForContext".into(), ra_val);
+        rm.insert("buttonDisplay".into(), Value::String(r.button_display.clone()));
+        rm.insert("ratingOrder".into(), Value::String(r.rating_order.clone()));
+        rm.insert(
+            "freeFormCriterionComments".into(),
+            Value::Bool(r.free_form_criterion_comments.unwrap_or(false)),
+        );
+        rm.insert(
+            "workflowState".into(),
+            Value::String(r.workflow_state.clone()),
+        );
+        rm.insert(
+            "pointsPossible".into(),
+            r.points_possible.map(|p| json!(p)).unwrap_or(Value::Null),
+        );
+        rm.insert("unassessed".into(), Value::Bool(unassessed));
+        rm.insert("canUpdateRubric".into(), Value::Bool(can_update));
+        if all_fields {
+            rm.insert("criteriaCount".into(), json!(criteria.len()));
+            rm.insert("hidePoints".into(), json!(r.hide_points));
+            rm.insert("hideScoreTotal".into(), json!(r.hide_score_total.unwrap_or(false)));
+        }
+        rm.insert("criteria".into(), Value::Array(criteria_v));
+        add_typename(&mut rm, apollo, "Rubric");
+        nodes.push(Value::Object(rm));
+    }
+
+    Ok((nodes, errors))
 }

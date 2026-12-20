@@ -1,5 +1,5 @@
 //! Preferences and read-state mutations for inbox and grade summary clients.
-mod auto_grade;
+pub(super) mod auto_grade;
 mod comments;
 mod completion;
 mod create_draft;

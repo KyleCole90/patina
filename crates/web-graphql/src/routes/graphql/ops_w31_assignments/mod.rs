@@ -98,3 +98,27 @@ pub(super) fn answer(req: &GqlRequest, data: Value, errors: Option<Value>) -> Ou
     body.insert("data".into(), data);
     Ok(req.call.json(Value::Object(body)))
 }
+
+/// Assignment and quiz submissions use the same SubmissionSearch as the teacher page.
+pub(super) async fn submission_ids(
+    req: &GqlRequest,
+    id: i64,
+    states: Vec<String>,
+) -> Result<Vec<i64>, crate::api::Fallback> {
+    use super::raised::db_err;
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(a) = canvas_db::graphql_reads::student_assignment(pool, id).await.map_err(db_err)? else {
+        return Ok(vec![]);
+    };
+    let Some(t) = canvas_db::graphql_w31_assignments::teacher_assignment(pool, id).await.map_err(db_err)? else {
+        return Ok(vec![]);
+    };
+    let rights = search::rights(req, a.context_id).await?;
+    let opts = search::Options { states, ..Default::default() };
+    // No name search, so the one-character search error cannot occur.
+    Ok(search::search(req, &a, &t, &rights, &opts).await?.unwrap_or_default())
+}
+
+pub(super) use teacher::teacher_fields;
+pub(super) use search::new_quizzes_anonymous_participants;
+pub(super) use search::anonymize_students;

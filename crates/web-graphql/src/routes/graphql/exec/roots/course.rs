@@ -7,6 +7,8 @@
 //! viewer's answer to it is not (a node field `rendered` doesn't list on a
 //! non-empty list, say).
 
+pub(super) mod grading;
+
 use super::super::super::ops_modules;
 use super::{GqlRequest, Op, Sel, Value, applies, argument, helpers, objects, outcome_groups, settings, unported};
 use crate::api::{Fallback, raised::db_err};
@@ -151,6 +153,7 @@ fn node_supported(kind: &str, f: &Sel) -> bool {
     if super::content::supported(kind, f) {
         return true;
     }
+    if grading::supported(kind, f) { return true; }
     match kind {
         // only ever empty or `nil` here: the type's own fields never resolve
         "GroupSet" | "Group" | "User" | "Enrollment" | "PostPolicy" | "Submission" | "File" => true,
@@ -176,6 +179,7 @@ fn rendered(kind: &str, f: &Sel) -> bool {
     if matches!(f.name.as_str(), "__typename" | "_id" | "id") {
         return plain(f);
     }
+    if grading::supported(kind, f) { return true; }
     if kind == "File" { return super::content::supported(kind, f); }
     plain(f)
         && match kind {
@@ -288,7 +292,7 @@ pub(super) fn connection_supported(kind: &str, f: &Sel) -> bool {
                         c.sub
                             && c.children.iter().all(|p| {
                                 plain(p)
-                                    && (matches!(kind, "User" | "Enrollment") && matches!(p.name.as_str(), "totalCount" | "totalNrOfPages") || matches!(
+                                    && (matches!(kind, "User" | "Enrollment" | "Submission" | "SubmissionComment") && matches!(p.name.as_str(), "totalCount" | "totalNrOfPages") || matches!(
                                         p.name.as_str(),
                                         "startCursor" | "endCursor" | "hasNextPage" | "hasPreviousPage" | "__typename"
                                     ))
@@ -447,6 +451,9 @@ async fn attributes(req: &GqlRequest, op: &Op, kind: &str, id: i64, sel: &Sel, a
 }
 
 async fn connection_node(req: &GqlRequest, op: &Op, kind: &str, id: i64, sel: &Sel, attrs: &Value) -> Result<Value, Fallback> {
+    if sel.children.iter().any(|f| grading::supported(kind, f)) {
+        return Box::pin(grading::project(req, op, kind, id, attrs.clone(), sel)).await;
+    }
     if kind == "ModuleItem" || sel.children.iter().any(|c| super::content::supported(kind, c)) {
         return Box::pin(super::content::project(req, op, kind, id, sel)).await;
     }
@@ -721,7 +728,7 @@ pub(super) async fn resolve(
             match db::default_post_policy(pool, id).await.map_err(db_err)? {
                 None => Ok(Value::Null),
                 Some((pid, manual)) if field.children.iter().all(|c| rendered("PostPolicy", c)) => {
-                    Ok(node("PostPolicy", pid, &json!({"postManually": manual}), field))
+                    connection_node(req, op, "PostPolicy", pid, field, &json!({"postManually": manual})).await
                 }
                 Some(_) => Err(unported(field)),
             }
@@ -1002,8 +1009,7 @@ pub(super) async fn resolve(
             if name == "assignmentGroups" {
                 let mut out = Vec::new();
                 for (gid, attrs) in items {
-                    let attrs = attributes(req, op, "AssignmentGroup", gid, field, attrs).await?;
-                    out.push(node("AssignmentGroup", gid, &attrs, field));
+                    out.push(connection_node(req, op, "AssignmentGroup", gid, field, &attrs).await?);
                 }
                 return Ok(Value::Array(out));
             }
@@ -1028,14 +1034,9 @@ pub(super) async fn resolve(
             connection(req, op, "Section", items, field).await
         }
         "rubricsConnection" => {
-            let rows = canvas_db::graphql_inbox_outcomes::bookmarked_rubrics_for_context(pool, "Course", id, None)
-                .await
-                .map_err(db_err)?;
-            let items = rows
-                .into_iter()
-                .map(|r| (r.id, json!({"title": r.title, "pointsPossible": r.points_possible})))
-                .collect();
-            connection(req, op, "Rubric", items, field).await
+            Box::pin(grading::rubric_connection(
+                req, op, Some(&course.row), course.row.account_id, course.row.root_account_id, field, errors,
+            )).await
         }
         "customGradeStatusesConnection" => {
             if !feature(req, None, None, "custom_gradebook_statuses").await? {
@@ -1049,7 +1050,12 @@ pub(super) async fn resolve(
         }
         "gradingPeriodsConnection" => {
             let rows = canvas_db::graphql_grading::course_grading_periods(pool, id).await.map_err(db_err)?;
-            let items = rows.into_iter().map(|p| (p.id, json!({"title": p.title}))).collect();
+            let last = rows.iter().max_by(|a, b| a.end_date.cmp(&b.end_date).then_with(|| b.id.cmp(&a.id))).map(|p| p.id);
+            let items = rows.iter().map(|p| {
+                let mut attrs = super::super::super::ops_grading::build_grading_period_json(p, last, true);
+                attrs["isClosed"] = json!(p.close_date.is_some_and(|date| req.call.ctx.clock.now_naive() > date));
+                (p.id, attrs)
+            }).collect();
             connection(req, op, "GradingPeriod", items, field).await
         }
         "foldersConnection" => {
@@ -1136,7 +1142,7 @@ pub(super) async fn resolve(
             let rows = ops_modules::course_quiz_items(req, &course.row, &course.facts, None).await?;
             let items = rows
                 .into_iter()
-                .map(|q| (q.id, json!({"title": q.title, "pointsPossible": q.points_possible, "published": q.published})))
+                .map(|q| (q.id, json!({"title": q.title, "pointsPossible": q.points_possible, "published": q.published, "quizType": q.quiz_type})))
                 .collect();
             connection(req, op, "Quiz", items, field).await
         }

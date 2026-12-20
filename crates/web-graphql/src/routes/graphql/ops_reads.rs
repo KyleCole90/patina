@@ -290,7 +290,7 @@ fn late(s: &rdb::GradeSummarySub) -> bool {
 }
 
 /// `Nokogiri::HTML(comment).text`.
-fn plain_comment(c: Option<&str>) -> Value {
+pub(super) fn plain_comment(c: Option<&str>) -> Value {
     match c {
         None => Value::Null,
         Some(s) => Value::String(canvas_a11y::sanitize::html_text(s)),
@@ -1938,6 +1938,14 @@ pub(super) async fn assignment_can_read(
     req: &GqlRequest,
     a: &rdb::StudentAsgRow,
 ) -> Result<(bool, bool), Fallback> {
+    assignment_permission(req, a, "read").await
+}
+
+pub(super) async fn assignment_permission(
+    req: &GqlRequest,
+    a: &rdb::StudentAsgRow,
+    right: &str,
+) -> Result<(bool, bool), Fallback> {
     use canvas_policy::coursework_facts::{self, CourseworkScope};
     if a.context_type != "Course" || a.workflow_state == "deleted" {
         return Ok((false, false));
@@ -1974,7 +1982,7 @@ pub(super) async fn assignment_can_read(
                 .coursework
                 .assignments
                 .get(&a.id)
-                .is_some_and(|af| p.grants(af, viewer, "read"));
+                .is_some_and(|af| p.grants(af, viewer, right));
             (can_read, read_as_admin)
         })
         .await
@@ -2612,6 +2620,16 @@ pub(super) async fn student_submission_json(
     s: &rdb::StudentSubRow,
     can_read_grade: bool,
 ) -> Result<Value, Fallback> {
+    submission_fields(req, a, s, can_read_grade, false).await
+}
+
+pub(super) async fn submission_fields(
+    req: &GqlRequest,
+    a: &rdb::StudentAsgRow,
+    s: &rdb::StudentSubRow,
+    can_read_grade: bool,
+    expanded: bool,
+) -> Result<Value, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let me = req.user_id;
     let now = req.call.ctx.clock.now_naive();
@@ -2829,8 +2847,17 @@ pub(super) async fn student_submission_json(
     // Originality & Turnitin data
     let mut orig_map = Map::new();
     let mut turnitin_list: Vec<Value> = Vec::new();
+    let mut current_report = false;
     if s.has_originality_reports {
+        let ids = s.attachment_ids.as_deref().unwrap_or("");
         for r in rdb::submission_originality_reports(pool, s.id).await.map_err(db_err)? {
+            // Submission#originality_report_matches_current_version?
+            if let Some(submitted) = s.submitted_at {
+                let file = r.attachment_id.map(|id| id.to_string()).unwrap_or_default();
+                current_report |= r.submission_time == Some(submitted)
+                    || (ids.split(',').any(|id| id == file)
+                        && (r.attachment_id.is_some() || (r.submission_time.is_none() && r.created_at > submitted)));
+            }
             let key = match r.attachment_id {
                 Some(aid) => format!("attachment_{aid}"),
                 None => format!("submission_{}", s.id),
@@ -2907,7 +2934,18 @@ pub(super) async fn student_submission_json(
         ));
     }
 
-    Ok(obj(
+    let tag = if excused { "excused" } else if s.custom_grade_status_id.is_some() { "custom" }
+        else if late { "late" } else if s.late_policy_status.as_deref() == Some("extended") { "extended" }
+        else if missing { "missing" } else { "none" };
+    let status = match tag {
+        "custom" => s.custom_status_name.clone().unwrap_or_default(),
+        "excused" => "Excused".into(),
+        "late" => "Late".into(),
+        "extended" => "Extended".into(),
+        "missing" => "Missing".into(),
+        _ => "None".into(),
+    };
+    let mut result = obj(
         vec![
             ("attachment", attachment_val),
             ("attachments", Value::Array(attachments_val)),
@@ -2946,7 +2984,18 @@ pub(super) async fn student_submission_json(
             ("autoGradeResultPresent", Value::Bool(s.auto_grade_result_present)),
         ],
         "Submission",
-    ))
+    );
+    if expanded {
+        result["hasOriginalityReport"] = json!(current_report);
+        result["late"] = json!(late);
+        result["missing"] = json!(missing);
+        result["secondsLate"] = json!(secs_late as f64);
+        result["readState"] = json!(read_state);
+        result["statusTag"] = json!(tag);
+        result["status"] = json!(status);
+        result["hasPostableComments"] = json!(comments.iter().any(|c| c.hidden == Some(true) && c.draft != Some(true)));
+    }
+    Ok(result)
 }
 
 pub(super) async fn flag_on_course(req: &GqlRequest, course_id: i64, flag: &str) -> Result<bool, Fallback> {

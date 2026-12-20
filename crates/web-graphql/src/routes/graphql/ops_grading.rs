@@ -204,7 +204,7 @@ fn build_sub_assignment_submission_json(
     Value::Object(m)
 }
 
-fn build_grading_period_json(
+pub(super) fn build_grading_period_json(
     gp: &ggdb::GradingPeriodRow,
     last_id: Option<i64>,
     with_typename: bool,
@@ -2744,7 +2744,7 @@ pub(super) fn filter_submission_types(raw: Option<&str>) -> Vec<Value> {
         .collect()
 }
 
-fn expects_submission(submission_types: Option<&str>) -> bool {
+pub(super) fn expects_submission(submission_types: Option<&str>) -> bool {
     let Some(st) = submission_types.filter(|s| !s.trim().is_empty()) else {
         return false;
     };
@@ -5838,7 +5838,7 @@ async fn anonymized_assessor_error(
 /// `Submission#visible_rubric_assessments_for` without provisional ones: none
 /// unless the assignment's `rubric_association` is active, then only its
 /// assessments; published moderated grades keep the selected grading one.
-async fn visible_rubric_assessments(
+pub(super) async fn visible_rubric_assessments(
     pool: &canvas_db::PgPool,
     assignment_id: i64,
     moderated_published: bool,
@@ -5857,7 +5857,7 @@ async fn visible_rubric_assessments(
     Ok(ras)
 }
 
-async fn rubric_assessments_for_attempt(
+pub(super) async fn rubric_assessments_for_attempt(
     pool: &canvas_db::PgPool,
     ras: &[ggdb::RubricAssessmentRow],
     effective_attempt: Option<i32>,
@@ -6028,7 +6028,7 @@ fn build_assessment_ratings_json(
     Ok(Value::Array(out))
 }
 
-fn non_digital_submission(submission_types: Option<&str>) -> bool {
+pub(super) fn non_digital_submission(submission_types: Option<&str>) -> bool {
     matches!(
         submission_types.unwrap_or("").trim(),
         "on_paper" | "none" | "not_graded" | ""
@@ -9638,4 +9638,50 @@ pub(super) async fn enrollment_readable_users(req: &GqlRequest, course_id: i64, 
         })
         .await
         .map_err(super::raised::db_err)
+}
+
+/// Default SubmissionInterface comment scope and moderation visibility.
+pub(super) async fn node_comments(
+    req: &GqlRequest,
+    sub: &ggdb::SubmissionForCommentsRow,
+) -> Result<Vec<(i64, Value)>, Fallback> {
+    let access = load_comment_access(req, sub).await?;
+    if !access.rights.read {
+        return Ok(Vec::new());
+    }
+    let visible = visible_submission_comments(
+        req, sub, &access.rights, &access.comments, sub.submission_attempt.unwrap_or(0), false,
+    ).await?;
+    if visible.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pool = req.call.ctx.app.db.default_pool();
+    let read = submission_read(req, sub, &access.comments).await?;
+    let ids = visible.iter().map(|c| c.id).collect::<Vec<_>>();
+    let viewed = ggdb::viewed_submission_comment_ids(pool, req.user_id, &ids).await.map_err(super::raised::db_err)?;
+    let course = canvas_db::graphql_rows::find_course(pool, sub.course_id).await.map_err(super::raised::db_err)?
+        .map(|c| json!({"__typename":"Course","id":encode_relay_id("Course",c.id),"_id":c.id.to_string(),"name":c.name}));
+    let assignment = canvas_db::graphql_reads::student_assignment(pool, sub.assignment_id).await.map_err(super::raised::db_err)?
+        .map(|a| json!({"__typename":"Assignment","id":encode_relay_id("Assignment",a.id),"_id":a.id.to_string(),"name":a.title}));
+    let mut items = Vec::new();
+    for c in visible {
+        let author = if access.can_read_author(req.user_id, sub, c) {
+            c.author_id.map(|id| json!({"_id": id.to_string(), "id": encode_relay_id("User", id),
+                "name": c.author_name, "__typename": "User"}))
+        } else {
+            None
+        };
+        let html = crate::user_content::sanitize(c.comment.as_deref().unwrap_or(""))?;
+        // submission_comments_for_submission excludes provisional copies.
+        items.push((c.id, json!({"htmlComment":html,"course":course,"assignment":assignment,
+            "read":read || viewed.contains(&c.id),"publishable":c.draft && c.author_id == Some(req.user_id),
+            "provisional":false,"comment": super::ops_reads::plain_comment(c.comment.as_deref()), "createdAt": iso8601(c.created_at),
+            "mediaCommentId": c.media_comment_id, "draft": c.draft, "attempt": c.attempt.unwrap_or(0),
+            "submissionId": sub.submission_id.to_string(), "author": author})));
+    }
+    Ok(items)
+}
+
+pub(super) async fn moderator(req: &GqlRequest, sub: &ggdb::SubmissionForCommentsRow) -> Result<bool, Fallback> {
+    Ok(load_comment_access(req, sub).await?.rights.read_all_comments)
 }

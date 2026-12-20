@@ -115,7 +115,7 @@ fn orders(v: Option<&Value>) -> Vec<(String, bool)> {
 }
 
 /// The student page's assignment node with the teacher page's fields.
-pub(super) async fn teacher_fields(req: &GqlRequest, a: &rdb::StudentAsgRow, mut node: Value) -> Result<Value, Fallback> {
+pub(in super::super) async fn teacher_fields(req: &GqlRequest, a: &rdb::StudentAsgRow, mut node: Value) -> Result<Value, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(t) = db::teacher_assignment(pool, a.id).await.map_err(db_err)? else {
         return Ok(Value::Null);

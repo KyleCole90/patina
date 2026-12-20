@@ -212,7 +212,7 @@ pub(super) fn page_info<T>(
     page: &helpers::ConnectionSlice<'_, T>,
 ) -> Value {
     let info_type = match kind {
-        "User" | "Enrollment" | "Submission" | "InstitutionalTag" | "InstitutionalTagCategory" => {
+        "User" | "Enrollment" | "Submission" | "SubmissionComment" | "InstitutionalTag" | "InstitutionalTagCategory" => {
             "TotalCountPageInfo"
         }
         _ => "PageInfo",

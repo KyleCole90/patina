@@ -135,33 +135,7 @@ impl Issues {
         } else if !text {
             self.issue("Submission must be a text entry type or file upload.");
         }
-        let words = if sub.body.is_some()
-            && !upload
-            && sub.submission_type.as_deref() != Some("online_quiz")
-        {
-            match sub.body_word_count {
-                Some(count) if perm.site_admin_flag("use_body_word_count").await? => count,
-                _ => canvas_jobs::registry::submission_word_count(body),
-            }
-        } else {
-            let groups: Vec<_> = files
-                .iter()
-                .filter(|f| f.context_type.as_deref() == Some("Group"))
-                .filter_map(|f| f.context_id)
-                .collect();
-            let memberships = db::user_group_memberships(pool, &[sub.user_id], &groups)
-                .await
-                .map_err(db_err)?
-                .into_iter()
-                .collect();
-            files
-                .iter()
-                .filter(|f| {
-                    sg::versioned_attachment_allowed(sub, sub.assignment_id, f, &memberships)
-                })
-                .filter_map(|f| f.word_count)
-                .sum()
-        };
+        let words = word_count(req, sub, &files, &perm).await?.unwrap_or_default();
         if words < 5 {
             self.issue("Submission must be at least 5 words.");
         }
@@ -245,4 +219,47 @@ pub(super) async fn apply(req: &GqlRequest, field: &Sel, input: &Value) -> Outco
             issues.errors.join(", ")
         ),
     )
+}
+
+/// Submission#word_count returns nil when there is no body or versioned file.
+async fn word_count(
+    req: &GqlRequest,
+    sub: &db::SgSubmission,
+    files: &[db::SgAttachmentRow],
+    perm: &SgPerm<'_>,
+) -> Result<Option<i32>, Fallback> {
+    if let Some(body) = sub.body.as_deref()
+        && !matches!(sub.submission_type.as_deref(), Some("online_upload" | "online_quiz"))
+    {
+        return Ok(Some(match sub.body_word_count {
+            Some(count) if perm.site_admin_flag("use_body_word_count").await? => count,
+            _ => canvas_jobs::registry::submission_word_count(body),
+        }));
+    }
+    let groups: Vec<_> = files
+        .iter()
+        .filter(|f| f.context_type.as_deref() == Some("Group"))
+        .filter_map(|f| f.context_id)
+        .collect();
+    let pool = req.call.ctx.app.db.default_pool();
+    let memberships = db::user_group_memberships(pool, &[sub.user_id], &groups)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .collect();
+    let mut attached = files.iter()
+        .filter(|f| sg::versioned_attachment_allowed(sub, sub.assignment_id, f, &memberships))
+        .peekable();
+    Ok(attached.peek().is_some().then(|| attached.filter_map(|f| f.word_count).sum()))
+}
+
+pub(in super::super) async fn submission_word_count(req: &GqlRequest, id: i64) -> Result<Option<i32>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(sub) = db::find_submission_by_id(pool, id).await.map_err(db_err)? else {
+        return Ok(None);
+    };
+    let ids = sg::parse_sub_attachment_ids(sub.attachment_id, sub.attachment_ids.as_deref());
+    let files = db::attachments_by_ids(pool, &ids).await.map_err(db_err)?;
+    let perm = SgPerm::load(&req.call, &GroupScope::default()).await?;
+    word_count(req, &sub, &files, &perm).await
 }

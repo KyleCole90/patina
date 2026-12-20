@@ -1710,6 +1710,7 @@ pub async fn submission_draft_for_attempt(
 /// Active `OriginalityReport` rows for a submission.
 #[derive(Clone, Debug, FromRow)]
 pub struct OriginalityReportRow {
+    pub created_at: NaiveDateTime,
     pub id: i64,
     pub attachment_id: Option<i64>,
     pub originality_score: Option<f64>,
@@ -1724,7 +1725,7 @@ pub async fn submission_originality_reports(
 ) -> Result<Vec<OriginalityReportRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, attachment_id, originality_score, originality_report_url,
-                workflow_state, submission_time
+                workflow_state, submission_time, created_at
          FROM originality_reports
          WHERE submission_id = $1 AND workflow_state <> 'deleted'
          ORDER BY id",
