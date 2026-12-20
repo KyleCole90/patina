@@ -212,7 +212,7 @@ fn known_object(field: &Sel, known: &[&str], obj: &Value) -> Result<Value, Fallb
 /// checked by [`filter`] when the field resolves).
 fn connection_args(kind: &str) -> &'static [&'static str] {
     match kind {
-        "Enrollment" | "File" => &["filter"],
+        "Enrollment" | "File" | "AllocationRule" => &["filter"],
         "User" => &["filter", "sort", "userIds"],
         "Group" | "GroupSet" => &["includeNonCollaborative"],
         "Submission" => &["filter", "studentIds", "orderBy"],
@@ -428,6 +428,7 @@ fn node(kind: &str, id: i64, attrs: &Value, sel: &Sel) -> Value {
             .map(|c| {
                 let v = match c.name.as_str() {
                     "__typename" => json!(kind),
+                    "id" if kind == "PeerReviewSubAssignment" => json!(helpers::encode_relay_id("Assignment", id)),
                     "id" => json!(helpers::encode_relay_id(kind, id)),
                     "_id" => json!(id.to_string()),
                     name => settings::select(c, &attrs[name]),

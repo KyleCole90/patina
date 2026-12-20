@@ -1012,6 +1012,11 @@ pub async fn find_peer_review_sub_assignment_points(
 #[derive(Clone, Debug, FromRow)]
 pub struct AllocationRuleRow {
     pub id: i64,
+    pub assignment_id: i64,
+    pub course_id: i64,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
     pub must_review: bool,
     pub review_permitted: bool,
     pub applies_to_assessor: bool,
@@ -1021,55 +1026,35 @@ pub struct AllocationRuleRow {
     pub assessee_name: Option<String>,
 }
 
+const ALLOCATION_RULE: &str = "SELECT ar.id, ar.assignment_id, ar.course_id, ar.workflow_state,
+       ar.created_at, ar.updated_at, ar.must_review, ar.review_permitted, ar.applies_to_assessor,
+       ar.assessor_id, au.name AS assessor_name, ar.assessee_id, eu.name AS assessee_name
+  FROM allocation_rules ar
+  LEFT JOIN users au ON au.id = ar.assessor_id
+  LEFT JOIN users eu ON eu.id = ar.assessee_id";
+
+pub async fn allocation_rule(pool: &PgPool, id: i64) -> Result<Option<AllocationRuleRow>, sqlx::Error> {
+    sqlx::query_as(&format!("{ALLOCATION_RULE} WHERE ar.id = $1 AND ar.workflow_state <> 'deleted'"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
 pub async fn active_allocation_rules(
     pool: &PgPool,
     assignment_id: i64,
     search_term: Option<&str>,
 ) -> Result<Vec<AllocationRuleRow>, sqlx::Error> {
-    if let Some(term) = search_term.filter(|s| !s.is_empty()) {
-        let pattern = format!("%{term}%");
-        sqlx::query_as(
-            "SELECT ar.id,
-                    COALESCE(ar.must_review, false) AS must_review,
-                    COALESCE(ar.review_permitted, false) AS review_permitted,
-                    COALESCE(ar.applies_to_assessor, false) AS applies_to_assessor,
-                    ar.assessor_id,
-                    au.name AS assessor_name,
-                    ar.assessee_id,
-                    eu.name AS assessee_name
-             FROM allocation_rules ar
-             INNER JOIN users au ON au.id = ar.assessor_id
-             INNER JOIN users eu ON eu.id = ar.assessee_id
-             WHERE ar.assignment_id = $1
-               AND ar.workflow_state = 'active'
-               AND (au.name ILIKE $2 OR eu.name ILIKE $2)
-             ORDER BY ar.id ASC",
-        )
-        .bind(assignment_id)
-        .bind(pattern)
-        .fetch_all(pool)
-        .await
-    } else {
-        sqlx::query_as(
-            "SELECT ar.id,
-                    COALESCE(ar.must_review, false) AS must_review,
-                    COALESCE(ar.review_permitted, false) AS review_permitted,
-                    COALESCE(ar.applies_to_assessor, false) AS applies_to_assessor,
-                    ar.assessor_id,
-                    au.name AS assessor_name,
-                    ar.assessee_id,
-                    eu.name AS assessee_name
-             FROM allocation_rules ar
-             LEFT JOIN users au ON au.id = ar.assessor_id
-             LEFT JOIN users eu ON eu.id = ar.assessee_id
-             WHERE ar.assignment_id = $1
-               AND ar.workflow_state = 'active'
-             ORDER BY ar.id ASC",
-        )
-        .bind(assignment_id)
-        .fetch_all(pool)
-        .await
-    }
+    sqlx::query_as(&format!(
+        "{ALLOCATION_RULE} WHERE ar.assignment_id = $1 AND ar.workflow_state = 'active'
+         AND ($2::text IS NULL OR (au.id IS NOT NULL AND eu.id IS NOT NULL
+              AND (au.name ILIKE $2 OR eu.name ILIKE $2)))
+         ORDER BY ar.id"
+    ))
+    .bind(assignment_id)
+    .bind(search_term.filter(|s| !s.is_empty()).map(|s| format!("%{s}%")))
+    .fetch_all(pool)
+    .await
 }
 
 pub async fn peer_review_must_review_counts(

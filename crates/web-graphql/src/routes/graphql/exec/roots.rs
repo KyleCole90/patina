@@ -55,7 +55,7 @@ const ANONYMOUS_KINDS: &[&str] = &[
     "AssignmentGroupBySis", "Term", "TermBySis", "Section", "Group", "GroupSet", "Conversation", "InternalSetting",
     "InternalSettingByName", "Module", "ModuleItem", "ModuleProgression", "Discussion", "DiscussionEntry", "Page",
     "File", "Folder", "MediaObject", "LearningOutcome", "LearningOutcomeGroup",
-    "InstitutionalTag", "InstitutionalTagCategory", "PeerReviewSubAssignment", "Submission", "Rubric",
+    "InstitutionalTag", "InstitutionalTagCategory", "PeerReviewSubAssignment", "AllocationRule", "Submission", "Rubric",
     "OutcomeCalculationMethod", "OutcomeProficiency", "Quiz", "GradingPeriod", "PostPolicy",
     "AllocationRule", "Progress", "CommentBankItem", "CustomGradeStatus",
     "StandardGradeStatus", "GradingPeriodGroup", "InstitutionalTagAssociation", "OutcomeFriendlyDescriptionType",

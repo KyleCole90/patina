@@ -10,6 +10,8 @@ use canvas_db::graphql_w31_assignments as teacher_db;
 use canvas_db::{graphql_grading as rows, graphql_reads as reads, serializer_assignment_rows as assignments};
 use helpers::{iso8601, opt_iso8601};
 
+mod peer_review;
+
 fn reference(f: &Sel) -> bool {
     f.sub
         && f.args.is_empty()
@@ -20,7 +22,7 @@ fn reference(f: &Sel) -> bool {
 
 fn nested(kind: &str, name: &str) -> Option<&'static str> {
     Some(match (kind, name) {
-        ("Assignment" | "Quiz", "submissionsConnection") => "Submission",
+        ("Assignment" | "PeerReviewSubAssignment" | "Quiz", "submissionsConnection") => "Submission",
         ("AssignmentGroup", "assignmentsConnection") => "Assignment",
         ("Submission", "submissionHistoriesConnection") => "SubmissionHistory",
         ("Submission", "submissionQuizHistoriesConnection") => "QuizSubmission",
@@ -40,6 +42,12 @@ pub(in super::super) fn supported(kind: &str, f: &Sel) -> bool {
     }
     if matches!(kind, "AuditEvent" | "QuizSubmission" | "LtiAssetReport") {
         return f.args.is_empty();
+    }
+    if kind == "PeerReviewSubAssignment" {
+        return objects::supported(kind, f) || supported("Assignment", f);
+    }
+    if kind == "AllocationRule" {
+        return peer_review::rule_supported(f);
     }
     if let Some(child) = nested(kind, name) {
         let mut page = f.clone();
@@ -146,7 +154,6 @@ pub(in super::super) fn supported(kind: &str, f: &Sel) -> bool {
                 | "rubric"
                 | "modules"
                 | "moduleItems"
-                | "peerReviewSubAssignment"
                 | "scheduledPost",
             ) => f
                 .children
@@ -159,7 +166,6 @@ pub(in super::super) fn supported(kind: &str, f: &Sel) -> bool {
                 | "rubricAssociation"
                 | "lockInfo"
                 | "anonymousStudentIdentities"
-                | "allocationRules"
                 | "scoreStatistic",
             ) => typename_only(f),
             (
@@ -187,6 +193,8 @@ pub(in super::super) fn supported(kind: &str, f: &Sel) -> bool {
             | ("PostPolicy", "course")
             | ("SubmissionComment", "author") => reference(f),
             ("Submission" | "PostPolicy", "assignment") => f.children.iter().all(|c| node_supported("Assignment", c)),
+            ("Assignment", "peerReviewSubAssignment") => f.children.iter().all(|c| node_supported("PeerReviewSubAssignment", c)),
+            ("Assignment", "allocationRules") => f.children.iter().all(peer_review::allocation_supported),
             ("Assignment", "peerReviews") => f.children.iter().all(|c| {
                 plain(c)
                     && matches!(
@@ -200,6 +208,7 @@ pub(in super::super) fn supported(kind: &str, f: &Sel) -> bool {
                             | "intraReviews"
                             | "submissionRequired"
                             | "acrossSections"
+                            | "pointsPossible"
                     )
             }),
             ("Assignment", "moderatedGrading") => f.children.iter().all(|c| {
@@ -507,8 +516,12 @@ fn named(kind: &str, id: i64, name: Option<String>) -> Value {
 }
 
 async fn assignment(req: &GqlRequest, id: i64, sel: &Sel) -> Result<Value, Fallback> {
+    assignment_fields(req, "Assignment", id, sel).await
+}
+
+async fn assignment_fields(req: &GqlRequest, kind: &str, id: i64, sel: &Sel) -> Result<Value, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
-    let mut attrs = objects::attributes(req, "Assignment", id, sel).await?;
+    let mut attrs = objects::attributes(req, kind, id, sel).await?;
     if sel
         .children
         .iter()
@@ -720,6 +733,7 @@ async fn assignment(req: &GqlRequest, id: i64, sel: &Sel) -> Result<Value, Fallb
                 .map_err(db_err)?
                 .map(|i| named("PostPolicy", i, None))
                 .unwrap_or(Value::Null),
+            "parentAssignment" if kind == "PeerReviewSubAssignment" => continue,
             "parentAssignment" => a
                 .parent_assignment_id
                 .map(|i| named("Assignment", i, None))
@@ -807,9 +821,7 @@ async fn assignment(req: &GqlRequest, id: i64, sel: &Sel) -> Result<Value, Fallb
                 None => Value::Null,
             },
             "peerReviews" => {
-                json!({"__typename":"PeerReviews","enabled":a.peer_reviews,"anonymousReviews":a.anonymous_peer_reviews,
-                "automaticReviews":a.automatic_peer_reviews,"count":a.peer_review_count,"dueAt":opt_iso8601(a.peer_reviews_due_at),
-                "intraReviews":a.intra_group_peer_reviews,"submissionRequired":a.peer_review_submission_required,"acrossSections":a.peer_review_across_sections})
+                peer_review::settings(req, &a, c).await?
             }
             "moderatedGrading" => {
                 let grader = if let Some(user) = a.final_grader_id {
@@ -1183,7 +1195,8 @@ pub(super) async fn project(
 ) -> Result<Value, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     match kind {
-        "Assignment" => attrs = assignment(req, id, sel).await?,
+        "Assignment" | "PeerReviewSubAssignment" => attrs = assignment_fields(req, kind, id, sel).await?,
+        "AllocationRule" if attrs.is_null() => attrs = peer_review::rule(req, id).await?,
         "AssignmentGroup" => attrs = objects::attributes(req, kind, id, sel).await?,
         "Submission" => attrs = submission(req, id, sel).await?,
         "PostPolicy" => {
@@ -1340,6 +1353,16 @@ pub(super) async fn project(
         Box::pin(assignment_fields::connections(req, op, id, sel, &mut out)).await?;
     }
     for c in sel.children.iter().filter(|f| applies(f, kind)) {
+        if kind == "Assignment" && c.name == "allocationRules" && !attrs[&c.name].is_null() {
+            out[&c.key] = Box::pin(peer_review::allocation(req, op, id, c)).await?;
+            continue;
+        }
+        if kind == "Assignment" && c.name == "peerReviewSubAssignment"
+            && let Some(child) = attrs[&c.name]["_id"].as_str().and_then(|v| v.parse().ok())
+        {
+            out[&c.key] = Box::pin(project(req, op, "PeerReviewSubAssignment", child, Value::Null, c)).await?;
+            continue;
+        }
         let Some(child) = nested(kind, &c.name) else {
             continue;
         };
@@ -1391,7 +1414,7 @@ pub(super) async fn project(
 pub(in super::super) fn root_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "Assignment" | "AssignmentGroup" | "Submission" | "PostPolicy" | "Quiz" | "GradingPeriod" | "Rubric"
+        "Assignment" | "PeerReviewSubAssignment" | "AllocationRule" | "AssignmentGroup" | "Submission" | "PostPolicy" | "Quiz" | "GradingPeriod" | "Rubric"
     )
 }
 
@@ -1627,13 +1650,13 @@ async fn assignment_details(req: &GqlRequest, a: &assignments::Assignment, c: &S
                 .unwrap_or(Value::Null)
         }
         "peerReviewSubAssignment" | "allocationRules"
-            if a.peer_reviews && ops_reads::flag_on_course(req, cid, "peer_review_allocation_and_grading").await? =>
+            if a.kind == "Assignment" && a.peer_reviews && ops_reads::flag_on_course(req, cid, "peer_review_allocation_and_grading").await? =>
         {
             if name == "allocationRules" {
                 if !assignment_right(req, a, "grade").await? {
                     return Ok(Value::Null);
                 }
-                json!({"__typename":"AllocationRules"})
+                json!({"__typename":"AssignmentAllocationRules"})
             } else {
                 rows::peer_review_sub_assignments_for_parents(pool, &[id])
                     .await
