@@ -35,9 +35,18 @@ fn route(raw: &str, op_name: &str, vars: &Map<String, Value>) -> Result<&'static
         return Err(format!("mutation {}; projection: {projection_why}",
             op.root.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(",")));
     }
+    // The inventory has no runtime values. A required ID on a typed
+    // root needs a value to get past argument coercion and check its
+    // selection. A generic Relay node still needs a genuine encoded ID.
+    let mut sample = vars.clone();
+    for (name, (ty, _, _)) in &op.vars {
+        if ty == "ID!" {
+            sample.entry(name.clone()).or_insert_with(|| json!("1"));
+        }
+    }
     let mut missing = Vec::new();
     for field in &op.root {
-        if field.name.starts_with("__") || prepare(&op, vars, field, false).is_some() {
+        if field.name.starts_with("__") || prepare(&op, &sample, field, false).is_some() {
             continue;
         }
         if op.root.len() > 1 && project_root(&op, field, vars, &candidates, limits).is_some() {
@@ -106,3 +115,14 @@ fn ui_document_coverage() {
     std::fs::write(output, serde_json::to_string_pretty(&out).unwrap()).unwrap();
 }
 
+
+#[test]
+fn required_ids_reach_the_typed_root_selection_check() {
+    let vars = Map::new();
+    for doc in [
+        "query Q($id: ID!) { moduleItem(id: $id) { next { id position title url } previous { id } } }",
+        "query Q($id: ID!) { learningOutcome(id: $id) { id: _id calculationInt calculationMethod contextId contextType displayName description masteryPoints title } }",
+    ] {
+        assert!(route(doc, "Q", &vars).is_ok(), "{doc}");
+    }
+}
