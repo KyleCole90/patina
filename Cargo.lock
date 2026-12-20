@@ -322,6 +322,7 @@ dependencies = [
  "icu_collator",
  "icu_locale_core",
  "libyaml-safer",
+ "num-bigint-dig",
  "serde_json",
  "sha1",
 ]
