@@ -86,7 +86,7 @@ pub async fn course_overrides(
     course_id: i64,
 ) -> Result<Vec<crate::graphql_notif_prefs::Policy>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, notification_id, communication_channel_id, frequency
+        "SELECT id, notification_id, communication_channel_id, frequency, created_at, updated_at
          FROM notification_policy_overrides
          WHERE communication_channel_id = $1 AND context_id = $2 AND context_type = 'Course'",
     )
