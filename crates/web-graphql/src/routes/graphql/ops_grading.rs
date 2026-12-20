@@ -4945,6 +4945,7 @@ async fn load_comment_access(req: &GqlRequest, sub: &ggdb::SubmissionForComments
 }
 
 struct CommentRights {
+    comment: bool,
     read: bool,
     read_grade: bool,
     read_all_comments: bool,
@@ -4960,6 +4961,7 @@ fn submission_comment_rights(
     let submission = facts.coursework.submissions.get(&sub.submission_id);
     let assignment = facts.coursework.assignments.get(&sub.assignment_id);
     CommentRights {
+        comment: submission.is_some_and(|s| p.grants(s, u, "comment")),
         read: submission.is_some_and(|s| p.grants(s, u, "read")),
         read_grade: submission.is_some_and(|s| p.submission_user_can_read_grade(s, u, false)),
         read_all_comments: assignment.is_some_and(|a| if sub.moderated_grading {
@@ -5939,7 +5941,7 @@ fn version_model(raw: &str) -> Result<ggdb::RubricAssessmentRow, Fallback> {
     })
 }
 
-fn build_assessment_ratings_json(
+pub(super) fn build_assessment_ratings_json(
     ra: &ggdb::RubricAssessmentRow,
     criterion_ids: &HashSet<String>,
     include_rubric_query_fields: bool,
@@ -9644,6 +9646,7 @@ pub(super) async fn enrollment_readable_users(req: &GqlRequest, course_id: i64, 
 pub(super) async fn node_comments(
     req: &GqlRequest,
     sub: &ggdb::SubmissionForCommentsRow,
+    visible_name: bool,
 ) -> Result<Vec<(i64, Value)>, Fallback> {
     let access = load_comment_access(req, sub).await?;
     if !access.rights.read {
@@ -9663,6 +9666,9 @@ pub(super) async fn node_comments(
         .map(|c| json!({"__typename":"Course","id":encode_relay_id("Course",c.id),"_id":c.id.to_string(),"name":c.name}));
     let assignment = canvas_db::graphql_reads::student_assignment(pool, sub.assignment_id).await.map_err(super::raised::db_err)?
         .map(|a| json!({"__typename":"Assignment","id":encode_relay_id("Assignment",a.id),"_id":a.id.to_string(),"name":a.title}));
+    let can_reply = access.rights.comment && !canvas_db::notify_store::course_concluded(
+        pool, sub.course_id, req.call.ctx.clock.now_naive(),
+    ).await.map_err(super::raised::db_err)?;
     let mut items = Vec::new();
     for c in visible {
         let author = if access.can_read_author(req.user_id, sub, c) {
@@ -9672,9 +9678,32 @@ pub(super) async fn node_comments(
             None
         };
         let html = crate::user_content::sanitize(c.comment.as_deref().unwrap_or(""))?;
+        let visible_author = if !visible_name {
+            None
+        } else if c.author_id.is_none() {
+            Some("Someone")
+        } else if c.author_id == Some(req.user_id) || (!sub.moderated_grading && author.is_some()) {
+            c.author_short_name.as_deref().or(c.author_name.as_deref())
+        } else {
+            // Anonymous names need the assignment's ordered identity map.
+            return Err(Fallback::NOT_FOUND);
+        };
+        let ids: Vec<i64> = c.attachment_ids.as_deref().unwrap_or_default().split(',')
+            .filter_map(|id| id.trim().parse().ok()).collect();
+        let files = ggdb::comment_attachments_for_assignment(pool, sub.assignment_id, &ids)
+            .await.map_err(super::raised::db_err)?;
+        let attachments: Vec<_> = ids.iter().filter_map(|id| files.iter().find(|f| f.id == *id))
+            .map(|f| json!({"__typename":"File","id":encode_relay_id("File",f.id),"_id":f.id.to_string(),"displayName":f.display_name}))
+            .collect();
+        let media = match c.media_comment_id.as_deref() {
+            Some(mid) => ggdb::media_object_by_media_id(pool, mid).await.map_err(super::raised::db_err)?
+                .map(|(id, ty, title)| json!({"__typename":"MediaObject","id":encode_relay_id("MediaObject",id),"_id":id.to_string(),"mediaType":ty,"title":title})),
+            None => None,
+        };
         // submission_comments_for_submission excludes provisional copies.
         items.push((c.id, json!({"htmlComment":html,"course":course,"assignment":assignment,
-            "read":read || viewed.contains(&c.id),"publishable":c.draft && c.author_id == Some(req.user_id),
+            "authorVisibleName":visible_author,"canReply":can_reply,"updatedAt":iso8601(c.updated_at),
+            "attachments":attachments,"mediaObject":media,"read":read || viewed.contains(&c.id),"publishable":c.draft && c.author_id == Some(req.user_id),
             "provisional":false,"comment": super::ops_reads::plain_comment(c.comment.as_deref()), "createdAt": iso8601(c.created_at),
             "mediaCommentId": c.media_comment_id, "draft": c.draft, "attempt": c.attempt.unwrap_or(0),
             "submissionId": sub.submission_id.to_string(), "author": author})));

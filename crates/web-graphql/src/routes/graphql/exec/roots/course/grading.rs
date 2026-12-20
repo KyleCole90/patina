@@ -48,7 +48,7 @@ pub(in super::super) fn supported(kind: &str, f: &Sel) -> bool {
     }
     if f.sub {
         return match (kind, name) {
-            ("Assignment", "assignedToDates") => f.children.iter().all(|c| {
+            ("Assignment" | "Quiz", "assignedToDates") => f.children.iter().all(|c| {
                 plain(c)
                     && matches!(
                         c.name.as_str(),
@@ -56,6 +56,36 @@ pub(in super::super) fn supported(kind: &str, f: &Sel) -> bool {
                     )
             }),
             ("SubmissionComment", "assignment" | "course") | ("RubricAssessment", "user") => reference(f),
+            ("Quiz", "modules") => reference(f),
+            ("RubricAssessment", "assessor") => reference(f),
+            ("RubricAssessment", "rubricAssociation") => f.children.iter().all(|c| {
+                plain(c)
+                    && matches!(
+                        c.name.as_str(),
+                        "_id" | "__typename" | "hidePoints" | "hideScoreTotal" | "useForGrading"
+                    )
+            }),
+            ("RubricAssessment", "assessmentRatings") => f.children.iter().all(|c| {
+                plain(c)
+                    && matches!(
+                        c.name.as_str(),
+                        "_id"
+                            | "__typename"
+                            | "comments"
+                            | "description"
+                            | "points"
+                            | "artifactAttempt"
+                            | "rubricAssessmentId"
+                    )
+            }),
+            ("SubmissionComment", "attachments") => f
+                .children
+                .iter()
+                .all(|c| plain(c) && matches!(c.name.as_str(), "id" | "_id" | "displayName" | "__typename")),
+            ("SubmissionComment", "mediaObject") => f
+                .children
+                .iter()
+                .all(|c| plain(c) && matches!(c.name.as_str(), "id" | "_id" | "title" | "mediaType" | "__typename")),
             ("Assignment", "checkpoints") => typename_only(f),
             ("Submission", "attachment" | "attachments" | "mediaObject") => f
                 .children
@@ -302,7 +332,16 @@ pub(in super::super) fn supported(kind: &str, f: &Sel) -> bool {
         ),
         "Quiz" => matches!(
             name,
-            "type" | "quizType" | "anonymousSubmissions" | "createdAt" | "updatedAt" | "graded"
+            "type"
+                | "quizType"
+                | "anonymousSubmissions"
+                | "createdAt"
+                | "updatedAt"
+                | "graded"
+                | "canUnpublish"
+                | "canDuplicate"
+                | "canManageAssignTo"
+                | "isLockedByMasterCourse"
         ),
         "GradingPeriod" => matches!(
             name,
@@ -332,6 +371,9 @@ pub(in super::super) fn supported(kind: &str, f: &Sel) -> bool {
         "SubmissionComment" => matches!(
             name,
             "comment"
+                | "updatedAt"
+                | "authorVisibleName"
+                | "canReply"
                 | "createdAt"
                 | "draft"
                 | "attempt"
@@ -902,7 +944,20 @@ async fn feedback(req: &GqlRequest, id: i64, kind: &str, sel: &Sel) -> Result<Op
         .map_err(db_err)?
         .ok_or_else(|| unported(sel))?;
     let items = match kind {
-        "SubmissionComment" => grades::node_comments(req, &sub).await?,
+        "SubmissionComment" => {
+            grades::node_comments(
+                req,
+                &sub,
+                sel.children.iter().any(|n| {
+                    n.name == "nodes" && n.children.iter().any(|f| f.name == "authorVisibleName")
+                        || n.name == "edges"
+                            && n.children
+                                .iter()
+                                .any(|e| e.children.iter().any(|f| f.name == "authorVisibleName"))
+                }),
+            )
+            .await?
+        }
         "RubricAssessment" => {
             let ras = rows::rubric_assessments_for_submission(pool, id)
                 .await
@@ -910,16 +965,28 @@ async fn feedback(req: &GqlRequest, id: i64, kind: &str, sel: &Sel) -> Result<Op
             if ras.is_empty() {
                 return Ok(Some(vec![]));
             }
-            let published = sub.moderated_grading
-                && assignments::assignments(pool, &[sub.assignment_id])
+            // Submission#unposted_rubric_assessments_for allows the assessor's
+            // own work, or all comments without scores after comments are posted.
+            let restricted = if sub.submission_posted_at.is_none() {
+                let submission = reads::student_submission(pool, id)
                     .await
                     .map_err(db_err)?
-                    .first()
-                    .is_some_and(|a| a.grades_published_at.is_some());
+                    .ok_or_else(|| unported(sel))?;
+                !ops_reads::submission_permission(req, sub.course_id, sub.assignment_id, &submission, "read_grade")
+                    .await?
+                    .0
+            } else {
+                false
+            };
+            let comments_only = restricted && sub.submission_posted_comments_at.is_some();
+            let published = !restricted && sub.moderated_grading && sub.grades_published_at.is_some();
             let current = grades::rubric_assessments_for_attempt(pool, &ras, sub.submission_attempt).await?;
             let visible = grades::visible_rubric_assessments(pool, sub.assignment_id, published, current).await?;
             let mut items = vec![];
-            for r in visible {
+            for mut r in visible {
+                if restricted && !comments_only && r.assessor_id != Some(req.user_id) {
+                    continue;
+                }
                 let updated = rows::assessment_updated_at(pool, r.id).await.map_err(db_err)?;
                 let user = if let Some(uid) = r.user_id {
                     rows::user_names(pool, &[uid])
@@ -930,7 +997,44 @@ async fn feedback(req: &GqlRequest, id: i64, kind: &str, sel: &Sel) -> Result<Op
                 } else {
                     None
                 };
-                items.push((r.id,json!({"user":user,"assessmentType":r.assessment_type,"score":r.score,"artifactAttempt":r.artifact_attempt.unwrap_or(0),
+                let assoc = if let Some(assoc_id) = r.rubric_association_id {
+                    rows::rubric_association_by_id(pool, assoc_id).await.map_err(db_err)?
+                } else {
+                    None
+                };
+                let rubric = assoc.as_ref().map(|a| json!({"__typename":"RubricAssociation","_id":a.association_id.to_string(),"hidePoints":a.hide_points,"hideScoreTotal":a.hide_score_total,"useForGrading":a.use_for_grading}));
+                let mut ratings = grades::build_assessment_ratings_json(&r, &Default::default(), true, true)?;
+                if comments_only {
+                    r.score = None;
+                    if let Some(items) = ratings.as_array_mut() {
+                        for item in items {
+                            item["points"] = Value::Null;
+                        }
+                    }
+                }
+                let assessor = if let Some(uid) = r.assessor_id {
+                    let hidden = assoc.is_some()
+                        && !rows::grader_names_visible_to_final_grader(pool, sub.assignment_id)
+                            .await
+                            .map_err(db_err)?;
+                    let peer = assoc.is_some()
+                        && sub.anonymous_peer_reviews
+                        && r.assessment_type.as_deref() != Some("grading");
+                    if uid == req.user_id
+                        || (!hidden
+                            && (!peer
+                                || ops_reads::course_rights_pair(req, sub.course_id, "view_all_grades", "read")
+                                    .await?
+                                    .0))
+                    {
+                        Some(named("User", uid, r.assessor_name.clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                items.push((r.id,json!({"user":user,"assessor":assessor,"rubricAssociation":rubric,"assessmentRatings":ratings,"assessmentType":r.assessment_type,"score":r.score,"artifactAttempt":r.artifact_attempt.unwrap_or(0),
                     "updatedAt":iso8601(updated),"isCurrentUser":r.assessor_id==Some(req.user_id)})));
             }
             items
@@ -990,19 +1094,108 @@ pub(super) async fn project(
             }
         }
         "Quiz" => {
+            use canvas_db::quizzes_store as quizzes;
             if attrs["quizType"] == "quiz" {
-                let (created, updated, anon, graded, _) = rows::quiz_node(pool, id).await.map_err(db_err)?;
+                let q = quizzes::find_quiz_by_id(pool, id)
+                    .await
+                    .map_err(db_err)?
+                    .ok_or_else(|| unported(sel))?;
                 attrs["type"] = json!("Quizzes::Quiz");
-                attrs["anonymousSubmissions"] = json!(anon);
-                attrs["graded"] = json!(graded);
-                attrs["createdAt"] = json!(iso8601(created));
-                attrs["updatedAt"] = json!(iso8601(updated));
+                attrs["anonymousSubmissions"] = json!(q.anonymous_submissions);
+                attrs["graded"] = json!(matches!(q.quiz_type.as_deref(), Some("assignment" | "graded_survey")));
+                attrs["createdAt"] = json!(iso8601(q.created_at));
+                attrs["updatedAt"] = json!(iso8601(q.updated_at));
+                for c in &sel.children {
+                    match c.name.as_str() {
+                        "canDuplicate" => attrs["canDuplicate"] = json!(false),
+                        "canManageAssignTo" => {
+                            attrs["canManageAssignTo"] = json!(
+                                req.authenticated
+                                    && ops_reads::course_rights_pair(
+                                        req,
+                                        q.context_id,
+                                        "manage_assignments_edit",
+                                        "read"
+                                    )
+                                    .await?
+                                    .0
+                            )
+                        }
+                        "canUnpublish" => {
+                            let has_submissions =
+                                quizzes::quiz_has_student_submissions(pool, id).await.map_err(db_err)?;
+                            let has_grades = if let Some(aid) = q.assignment_id {
+                                reads::assignment_submission_meta(pool, &[aid])
+                                    .await
+                                    .map_err(db_err)?
+                                    .first()
+                                    .is_some_and(|(_, _, has)| *has)
+                            } else {
+                                false
+                            };
+                            attrs["canUnpublish"] = json!(!has_submissions && !has_grades);
+                        }
+                        "modules" => {
+                            let tags = quizzes::quiz_module_tags_positioned(pool, id, q.assignment_id)
+                                .await
+                                .map_err(db_err)?;
+                            let mids: Vec<_> = tags.iter().map(|t| t.1).collect();
+                            let modules = canvas_db::modules_rows::context_modules_by_ids(pool, &mids)
+                                .await
+                                .map_err(db_err)?;
+                            attrs["modules"] =
+                                Value::Array(modules.into_iter().map(|m| named("Module", m.id, m.name)).collect());
+                        }
+                        "isLockedByMasterCourse" => {
+                            use canvas_db::master_courses as mc;
+                            attrs["isLockedByMasterCourse"] = if let Some(t) =
+                                mc::full_template_for(pool, q.context_id).await.map_err(db_err)?
+                            {
+                                json!(
+                                    mc::master_content_tag_restrictions_by_content(pool, t.id, "Quizzes::Quiz", &[id])
+                                        .await
+                                        .map_err(db_err)?
+                                        .get(&id)
+                                        .is_some_and(|r| r.any_truthy())
+                                )
+                            } else {
+                                json!(
+                                    mc::child_content_restrictions(pool, q.migration_id.as_deref())
+                                        .await
+                                        .map_err(db_err)?
+                                        .any_truthy()
+                                )
+                            };
+                        }
+                        "assignedToDates" => {
+                            if quizzes::quiz_has_active_overrides(pool, id, q.assignment_id)
+                                .await
+                                .map_err(db_err)?
+                            {
+                                return Err(unported(c));
+                            }
+                            attrs["assignedToDates"] = json!([{"__typename":"DateHash","id":null,"base":true,"dueAt":opt_iso8601(q.due_at),"lockAt":opt_iso8601(q.lock_at),"unlockAt":opt_iso8601(q.unlock_at)}]);
+                        }
+                        _ => (),
+                    }
+                }
             } else {
                 let a = assignments::assignments(pool, &[id])
                     .await
                     .map_err(db_err)?
                     .pop()
                     .ok_or_else(|| unported(sel))?;
+                let fields = assignment(req, id, sel).await?;
+                for name in [
+                    "canDuplicate",
+                    "canManageAssignTo",
+                    "canUnpublish",
+                    "modules",
+                    "isLockedByMasterCourse",
+                    "assignedToDates",
+                ] {
+                    attrs[name] = fields[name].clone();
+                }
                 attrs["type"] = json!(a.kind);
                 attrs["graded"] = json!(a.grading_type.as_deref() != Some("not_graded"));
                 attrs["createdAt"] = opt_iso8601(a.created_at);

@@ -87,3 +87,23 @@ for role, pid in ROLES[:-1]:
             _id title pointsPossible criteriaCount workflowState criteria {{ _id description points }} canUpdateRubric
         }} }} }}
     }} }}""", {}, pid))
+
+for role, pid in ROLES[:-1]:
+    CASES.append((f"feedback-fields-{role}", f"""{{ submission(id:"{S['submission']}") {{
+        commentsConnection {{ nodes {{ authorVisibleName canReply updatedAt attachments {{ _id displayName }} mediaObject {{ _id }} }} }}
+        rubricAssessmentsConnection {{ nodes {{
+            assessor {{ _id name }} rubricAssociation {{ _id hidePoints hideScoreTotal useForGrading }}
+            assessmentRatings {{ _id comments points description artifactAttempt rubricAssessmentId }}
+        }} }}
+    }} }}""", {}, pid, "w", f"UPDATE submissions SET posted_at=NULL WHERE id={S['submission']};"))
+    CASES.append((f"comments-only-{role}", f"""{{ submission(id:"{S['submission']}") {{
+        rubricAssessmentsConnection {{ nodes {{
+            _id score assessmentRatings {{ comments points }}
+        }} }}
+    }} }}""", {}, pid, "w", f"""
+        UPDATE submissions SET posted_at=NULL, posted_comments_at='2026-12-11' WHERE id={S['submission']};
+    """))
+CASES.append(("quiz-fields", f"""{{ course(id:"{S['course']}") {{ quizzesConnection {{ nodes {{
+    _id canDuplicate canManageAssignTo canUnpublish isLockedByMasterCourse
+    assignedToDates {{ base dueAt unlockAt lockAt }} modules {{ _id name }}
+}} }} }} }}""", {}, T, "w", dates))
