@@ -198,18 +198,69 @@ pub(super) async fn rubric(req: &GqlRequest, id: i64) -> Result<bool, Fallback> 
 }
 
 pub(super) async fn entry(req: &GqlRequest, id: i64) -> Result<bool, Fallback> {
-    use canvas_db::graphql_discussions::{find_entry, find_topic};
-    use canvas_policy::coursework_facts::CourseworkScope;
     let pool = req.call.ctx.app.db.default_pool();
-    let Some(tid) = find_entry(pool, id)
+    let Some(entry) = canvas_db::graphql_discussions::find_entry(pool, id)
         .await
         .map_err(db_err)?
-        .and_then(|e| e.discussion_topic_id)
     else {
         return Ok(false);
     };
-    let Some(topic) = find_topic(pool, tid).await.map_err(db_err)? else {
+    let Some((mut perm, _)) = entry_policy(req, &entry).await? else {
         return Ok(false);
+    };
+    perm.ask(|p| {
+        p.facts
+            .coursework
+            .discussion_entries
+            .get(&id)
+            .is_some_and(|e| p.grants(e, req.viewer_id().map(UserId), "read"))
+    })
+    .await
+}
+
+pub(super) async fn entry_permissions(
+    req: &GqlRequest,
+    entry: &canvas_db::graphql_discussions::DiscussionEntryFullRow,
+) -> Result<serde_json::Value, Fallback> {
+    let Some((mut perm, topic)) = entry_policy(req, entry).await? else {
+        return Ok(serde_json::Value::Null);
+    };
+    let threaded =
+        super::ops_discussions::threaded(req.call.ctx.app.db.default_pool(), &topic).await?;
+    perm.ask(|p| {
+        let fact = p.facts.coursework.discussion_entries.get(&entry.id);
+        super::ops_discussions::entry_permissions(
+            |right| fact.is_some_and(|e| p.grants(e, req.viewer_id().map(UserId), right)),
+            entry.deleted(),
+            threaded,
+            topic.allow_rating,
+            true,
+        )
+    })
+    .await
+}
+
+async fn entry_policy<'a>(
+    req: &'a GqlRequest,
+    entry: &canvas_db::graphql_discussions::DiscussionEntryFullRow,
+) -> Result<
+    Option<(
+        crate::routes::discussions::DiscPerm<'a>,
+        canvas_db::graphql_discussions::DiscussionTopicFullRow,
+    )>,
+    Fallback,
+> {
+    use canvas_policy::coursework_facts::CourseworkScope;
+    let Some(tid) = entry.discussion_topic_id else {
+        return Ok(None);
+    };
+    let id = entry.id;
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(topic) = canvas_db::graphql_discussions::find_topic(pool, tid)
+        .await
+        .map_err(db_err)?
+    else {
+        return Ok(None);
     };
     let ctx = super::ops_discussions::resolve_topic_context(pool, &topic).await?;
     let me = UserId(req.user_id);
@@ -229,14 +280,7 @@ pub(super) async fn entry(req: &GqlRequest, id: i64) -> Result<bool, Fallback> {
         crate::routes::discussions::DiscPerm::load(&req.call, &scope, &cw, &Default::default())
             .await?;
     ctx.resolve_group_parent(&mut perm.facts);
-    perm.ask(|p| {
-        p.facts
-            .coursework
-            .discussion_entries
-            .get(&id)
-            .is_some_and(|e| p.grants(e, req.viewer_id().map(UserId), "read"))
-    })
-    .await
+    Ok(Some((perm, topic)))
 }
 
 pub(super) async fn quiz(

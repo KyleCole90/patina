@@ -1489,21 +1489,7 @@ async fn load_entry_serializer_context(
     };
 
     // Match `DiscussionTopic#threaded?`: threaded type, checkpoints, or existing threaded replies.
-    let topic_is_threaded = if topic.discussion_type.as_deref() == Some("threaded") {
-        true
-    } else if ddb::topic_has_non_deleted_threaded_replies(pool, topic.id)
-        .await
-        .map_err(db_err)?
-    {
-        true
-    } else if let Some(aid) = topic.assignment_id {
-        !ddb::sub_assignments_for_parent(pool, aid)
-            .await
-            .map_err(db_err)?
-            .is_empty()
-    } else {
-        false
-    };
+    let topic_is_threaded = threaded(pool, topic).await?;
 
     let mut avatar_urls: HashMap<i64, Option<String>> = HashMap::with_capacity(users.len());
     for (uid_key, u) in &users {
@@ -1650,30 +1636,7 @@ fn serialize_discussion_entry(
     };
 
     // `entryParticipant`
-    let ep_val = {
-        let mut epm = Map::new();
-        if let Some(ep) = ec.entry_participants.get(&entry.id) {
-            epm.insert("rating".into(), Value::Bool(ep.rating == Some(1)));
-            epm.insert("read".into(), Value::Bool(ep.workflow_state == "read"));
-            epm.insert(
-                "forcedReadState".into(),
-                ep.forced_read_state.map_or(Value::Null, Value::Bool),
-            );
-            epm.insert(
-                "reportType".into(),
-                ep.report_type
-                    .as_ref()
-                    .map_or(Value::Null, |s| Value::String(s.clone())),
-            );
-        } else {
-            epm.insert("rating".into(), Value::Null);
-            epm.insert("read".into(), Value::Bool(false));
-            epm.insert("forcedReadState".into(), Value::Null);
-            epm.insert("reportType".into(), Value::Null);
-        }
-        add_typename(&mut epm, with_typename, "EntryParticipant");
-        Value::Object(epm)
-    };
+    let ep_val = entry_participant(ec.entry_participants.get(&entry.id), with_typename);
 
     // `rootEntryParticipantCounts` & `lastReply`
     let (root_counts_val, last_reply_val) = if entry.root_entry_id.is_none() {
@@ -1699,25 +1662,7 @@ fn serialize_discussion_entry(
     // `permissions`
     let entry_fact = facts.coursework.discussion_entries.get(&entry.id);
     let can_e = |r: &str| entry_fact.is_some_and(|ef| p.grants(ef, Some(uid), r));
-    let perms_val = {
-        let mut pm = Map::new();
-        pm.insert("attach".into(), Value::Bool(can_e("attach")));
-        pm.insert("create".into(), Value::Bool(can_e("create")));
-        pm.insert("delete".into(), Value::Bool(can_e("delete")));
-        pm.insert("rate".into(), Value::Bool(can_e("rate")));
-        pm.insert("read".into(), Value::Bool(can_e("read")));
-        pm.insert(
-            "reply".into(),
-            Value::Bool(can_e("reply") && !entry.deleted() && ec.topic_is_threaded),
-        );
-        pm.insert("update".into(), Value::Bool(can_e("update")));
-        pm.insert(
-            "viewRating".into(),
-            Value::Bool(topic.allow_rating && !entry.deleted()),
-        );
-        add_typename(&mut pm, with_typename, "DiscussionEntryPermissions");
-        Value::Object(pm)
-    };
+    let perms_val = entry_permissions(can_e, entry.deleted(), ec.topic_is_threaded, topic.allow_rating, with_typename);
 
     // `quotedEntry`
     let quoted_val = if entry.deleted() {
@@ -2362,7 +2307,7 @@ pub(super) async fn discussion_node(
     with_typename: bool,
     include_pinned_entries: bool,
 ) -> Result<Option<Map<String, Value>>, Fallback> {
-    discussion_fields(req, vars, raw_id, per_page, with_typename, include_pinned_entries, true).await
+    discussion_fields(req, vars, raw_id, per_page, with_typename, include_pinned_entries, true, false).await
 }
 
 /// Only selecting Discussion.participant may create a participant row.
@@ -2374,6 +2319,7 @@ pub(super) async fn discussion_fields(
     with_typename: bool,
     include_pinned_entries: bool,
     include_participant: bool,
+    project_node: bool,
 ) -> Result<Option<Map<String, Value>>, Fallback> {
     let page_cursor = var_str(vars, "page");
     let search_term = var_str(vars, "searchTerm").filter(|s| !s.is_empty());
@@ -3587,6 +3533,14 @@ pub(super) async fn discussion_fields(
 
     let mut part_m = Map::new();
     if let Some(participant) = participant {
+        // Projection-only fields. The fixed GetDiscussion document keeps its original shape.
+        if project_node {
+            part_m.insert("read".into(), json!(participant.workflow_state == "read"));
+            part_m.insert("workflowState".into(), json!(participant.workflow_state));
+            part_m.insert("hasUnreadPinnedEntry".into(), json!(participant.has_unread_pinned_entry));
+            part_m.insert("showPinnedEntries".into(), json!(participant.show_pinned_entries));
+            part_m.insert("discussionTopic".into(), json!({"__typename":"Discussion","id":encode_relay_id("Discussion",topic.id),"_id":topic.id.to_string()}));
+        }
         // `participant`
         let posted = ddb::user_has_top_level_entry_in_topic(pool, topic.id, req.user_id)
             .await
@@ -3630,6 +3584,9 @@ pub(super) async fn discussion_fields(
 
     // `entryCounts`
     let mut ec_m = Map::new();
+    if project_node {
+        ec_m.insert("deletedCount".into(), json!(all_entries.iter().filter(|e|e.deleted()).count()));
+    }
     ec_m.insert("unreadCount".into(), json!(topic_unread_count));
     ec_m.insert("repliesCount".into(), json!(topic_replies_count));
     add_typename(&mut ec_m, with_typename, "DiscussionEntryCounts");
@@ -3665,6 +3622,13 @@ pub(super) async fn discussion_fields(
     add_typename(&mut pi_m, with_typename, "PageInfo");
 
     let mut conn_m = Map::new();
+    if project_node {
+        let edges = page.edges.iter().zip(&entry_nodes).map(|((cursor, _), node)| {
+            json!({"__typename":"DiscussionEntryEdge",
+                "cursor":super::helpers::encode_cursor(*cursor),"node":node})
+        }).collect();
+        conn_m.insert("edges".into(), Value::Array(edges));
+    }
     conn_m.insert("nodes".into(), Value::Array(entry_nodes));
     conn_m.insert("pageInfo".into(), Value::Object(pi_m));
     add_typename(&mut conn_m, with_typename, "DiscussionEntryConnection");
@@ -5720,4 +5684,86 @@ async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcom
     data.insert("legacyNode".into(), legacy_node);
     data.insert("__type".into(), Value::Object(ty_obj));
     Ok(req.call.json(data_response(data)))
+}
+
+pub(super) async fn threaded(
+    pool: &canvas_db::PgPool,
+    topic: &ddb::DiscussionTopicFullRow,
+) -> Result<bool, Fallback> {
+    let topic_is_threaded = if topic.discussion_type.as_deref() == Some("threaded") {
+        true
+    } else if ddb::topic_has_non_deleted_threaded_replies(pool, topic.id)
+        .await
+        .map_err(db_err)?
+    {
+        true
+    } else if let Some(aid) = topic.assignment_id {
+        !ddb::sub_assignments_for_parent(pool, aid)
+            .await
+            .map_err(db_err)?
+            .is_empty()
+    } else {
+        false
+    };
+
+    Ok(topic_is_threaded)
+}
+
+pub(super) fn entry_participant(
+    ep: Option<&ddb::EntryParticipantFullRow>,
+    with_typename: bool,
+) -> Value {
+    let ep_val = {
+        let mut epm = Map::new();
+        if let Some(ep) = ep {
+            epm.insert("rating".into(), Value::Bool(ep.rating == Some(1)));
+            epm.insert("read".into(), Value::Bool(ep.workflow_state == "read"));
+            epm.insert(
+                "forcedReadState".into(),
+                ep.forced_read_state.map_or(Value::Null, Value::Bool),
+            );
+            epm.insert(
+                "reportType".into(),
+                ep.report_type
+                    .as_ref()
+                    .map_or(Value::Null, |s| Value::String(s.clone())),
+            );
+        } else {
+            epm.insert("rating".into(), Value::Null);
+            epm.insert("read".into(), Value::Bool(false));
+            epm.insert("forcedReadState".into(), Value::Null);
+            epm.insert("reportType".into(), Value::Null);
+        }
+        add_typename(&mut epm, with_typename, "EntryParticipant");
+        Value::Object(epm)
+    };
+
+    ep_val
+}
+
+pub(super) fn entry_permissions(
+    can_e: impl Fn(&str) -> bool,
+    deleted: bool,
+    threaded: bool,
+    allow_rating: bool,
+    with_typename: bool,
+) -> Value {
+    let perms_val = {
+        let mut pm = Map::new();
+        pm.insert("attach".into(), Value::Bool(can_e("attach")));
+        pm.insert("create".into(), Value::Bool(can_e("create")));
+        pm.insert("delete".into(), Value::Bool(can_e("delete")));
+        pm.insert("rate".into(), Value::Bool(can_e("rate")));
+        pm.insert("read".into(), Value::Bool(can_e("read")));
+        pm.insert(
+            "reply".into(),
+            Value::Bool(can_e("reply") && !deleted && threaded),
+        );
+        pm.insert("update".into(), Value::Bool(can_e("update")));
+        pm.insert("viewRating".into(), Value::Bool(allow_rating && !deleted));
+        add_typename(&mut pm, with_typename, "DiscussionEntryPermissions");
+        Value::Object(pm)
+    };
+
+    perms_val
 }

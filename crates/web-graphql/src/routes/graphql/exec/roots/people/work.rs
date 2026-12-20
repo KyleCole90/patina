@@ -9,9 +9,7 @@ pub(super) async fn comments(
     f: &Sel,
 ) -> Result<Value, Fallback> {
     let rows = db::bank_comments(req.call.ctx.app.db.default_pool(), id).await?;
-    let items=rows.into_iter().map(|r|json!({"__typename":"CommentBankItem","id":helpers::encode_relay_id("CommentBankItem",r.id),
-        "_id":r.id.to_string(),"comment":r.comment,"courseId":r.course_id.to_string(),"userId":id.to_string(),
-        "assignmentId":r.assignment_id.map(|i|i.to_string()),"createdAt":iso8601(r.created_at),"updatedAt":iso8601(r.updated_at)})).collect::<Vec<_>>();
+    let items = rows.into_iter().map(|row| super::super::content::bank_comment(id, row)).collect::<Vec<_>>();
     Ok(page(req, op, "CommentBankItem", &items, f))
 }
 

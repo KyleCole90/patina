@@ -57,6 +57,8 @@ const ANONYMOUS_KINDS: &[&str] = &[
     "File", "Folder", "MediaObject", "LearningOutcome", "LearningOutcomeGroup",
     "InstitutionalTag", "InstitutionalTagCategory", "PeerReviewSubAssignment", "Submission", "Rubric",
     "OutcomeCalculationMethod", "OutcomeProficiency", "Quiz", "GradingPeriod", "PostPolicy",
+    "AllocationRule", "Progress", "CommentBankItem", "CustomGradeStatus",
+    "StandardGradeStatus", "GradingPeriodGroup", "InstitutionalTagAssociation", "OutcomeFriendlyDescriptionType",
 ];
 
 /// Scalars a root resolves without reading the viewer.
@@ -341,13 +343,13 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel, anonymous:
         if course::grading::root_kind(kind) {
             complete &= supported(kind, f) || course::grading::supported(kind, f);
         } else if anonymous {
-            complete &= (matches!(kind, "Module" | "ModuleItem" | "LearningOutcome" | "LearningOutcomeGroup")
+            complete &= (matches!(kind, "AllocationRule" | "Progress" | "Module" | "ModuleItem" | "LearningOutcome" | "LearningOutcomeGroup")
                 && supported(kind, f))
                 || anonymous_supported(kind, f)
                 || (matches!(kind, "GroupSet" | "Group" | "Section" | "Term") && people::supported(kind, f))
                 || course_field
                 || (matches!(kind, "Course" | "OutcomeProficiency" | "OutcomeCalculationMethod") && outcomes::supported(kind, f));
-        } else if matches!(kind, "Conversation" | "InstitutionalTag" | "InstitutionalTagCategory") && !supported(kind, f) {
+        } else if matches!(kind, "Conversation" | "InstitutionalTag" | "InstitutionalTagCategory" | "InstitutionalTagAssociation" | "GradingPeriodGroup" | "OutcomeFriendlyDescriptionType") && !supported(kind, f) {
             complete = false;
         } else if !supported(kind, f) && !course_field {
             return None;

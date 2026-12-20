@@ -2231,3 +2231,90 @@ pub async fn associated_course_ids(pool: &PgPool, account: i64, root: bool) -> R
     };
     sqlx::query_scalar(sql).bind(account).fetch_all(pool).await
 }
+
+#[derive(FromRow)]
+pub struct AllocationNode {
+    pub course_id: i64,
+    pub assignment_id: i64,
+    pub assessor_id: i64,
+    pub assessee_id: i64,
+    pub must_review: bool,
+    pub review_permitted: bool,
+    pub applies_to_assessor: bool,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+pub async fn allocation_node(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<AllocationNode>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT course_id, assignment_id, assessor_id, assessee_id, must_review,
+        review_permitted, applies_to_assessor, workflow_state, created_at, updated_at
+        FROM allocation_rules WHERE id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn bank_node(
+    pool: &PgPool,
+    id: i64,
+    viewer: i64,
+) -> Result<Option<crate::graphql_people::BankComment>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, course_id, assignment_id, comment, created_at, updated_at
+        FROM comment_bank_items WHERE id = $1 AND user_id = $2 AND workflow_state <> 'deleted'",
+    )
+    .bind(id)
+    .bind(viewer)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn standard_status_node(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT status_name, color FROM standard_grade_statuses WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn grading_group_node(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<crate::graphql_grading::GradingPeriodGroupRow>, sqlx::Error> {
+    sqlx::query_as("SELECT id, title, COALESCE(weighted,false) AS weighted,
+        COALESCE(display_totals_for_all_grading_periods,false) AS display_totals_for_all_grading_periods,
+        created_at, updated_at FROM grading_period_groups WHERE id = $1")
+        .bind(id).fetch_optional(pool).await
+}
+
+#[derive(FromRow)]
+pub struct FriendlyDescriptionNode {
+    pub context_type: String,
+    pub context_id: i64,
+    pub learning_outcome_id: i64,
+    pub description: Option<String>,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+pub async fn friendly_description_node(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<FriendlyDescriptionNode>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT context_type, context_id, learning_outcome_id, description,
+        workflow_state, created_at, updated_at FROM outcome_friendly_descriptions WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}

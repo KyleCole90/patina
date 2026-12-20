@@ -14,6 +14,12 @@ pub(super) fn supported(kind: &str, f: &Sel) -> bool {
         && f.children
             .iter()
             .all(|c| matches!(c.name.as_str(), "__typename" | "id" | "_id"));
+    let leaf = |c: &Sel| !c.sub && c.args.is_empty();
+    let reference = |c: &Sel| {
+        c.children
+            .iter()
+            .all(|v| leaf(v) && matches!(v.name.as_str(), "__typename" | "id" | "_id"))
+    };
     let interface = matches!(kind, "Page" | "File" | "ExternalTool" | "Discussion");
     if interface
         && simple
@@ -110,23 +116,55 @@ pub(super) fn supported(kind: &str, f: &Sel) -> bool {
         (
             "Discussion",
             "author"
-            | "anonymousAuthor"
             | "editor"
-            | "entryCounts"
             | "attachment"
             | "assignment"
-            | "permissions"
             | "courseSections"
             | "childTopics"
             | "groupSet"
             | "rootTopic"
-            | "participant"
             | "pinnedEntries"
             | "mentionableUsersConnection"
             | "ungradedDiscussionOverrides",
         ) => identity,
+        ("AllocationRule", "assessor" | "assessee") | ("Progress", "context") => identity,
+        ("GradingPeriodGroup", "gradingPeriodsConnection") => {
+            f.sub && f.children.iter().all(|c| c.name == "__typename")
+        }
+        (
+            "GradingPeriodGroup"
+            | "OutcomeFriendlyDescriptionType"
+            | "AllocationRule"
+            | "Progress"
+            | "CustomGradeStatus"
+            | "StandardGradeStatus"
+            | "CommentBankItem",
+            _,
+        ) => simple,
+        ("Discussion", "anonymousAuthor" | "entryCounts" | "permissions")
+        | (
+            "DiscussionEntry",
+            "permissions" | "discussionEntryVersions" | "reportTypeCounts" | "entryParticipant",
+        ) => f.sub && f.children.iter().all(leaf),
+        ("Discussion", "participant") => {
+            f.sub
+                && f.children
+                    .iter()
+                    .all(|c| leaf(c) || c.name == "discussionTopic" && reference(c))
+        }
         ("Discussion", "discussionEntriesConnection") => {
-            identity && f.args.iter().all(|(k, _)| k == "first")
+            f.sub
+                && f.args.iter().all(|(k, _)| k == "first")
+                && f.children.iter().all(|c| match c.name.as_str() {
+                    "__typename" => true,
+                    "nodes" => reference(c),
+                    "pageInfo" => c.children.iter().all(leaf),
+                    "edges" => c.children.iter().all(|e| {
+                        matches!(e.name.as_str(), "cursor" | "__typename")
+                            || e.name == "node" && reference(e)
+                    }),
+                    _ => false,
+                })
         }
         (
             "Discussion",
@@ -175,7 +213,11 @@ pub(super) fn supported(kind: &str, f: &Sel) -> bool {
             "thumbnailUrl" | "mediaType" | "title" | "canAddCaptions" | "mediaDownloadUrl",
         ) => simple,
         ("MediaObject", "mediaSources" | "mediaTracks") => {
-            f.sub && f.args.is_empty() && f.children.iter().all(|c| !c.sub)
+            f.sub
+                && f.args.is_empty()
+                && f.children
+                    .iter()
+                    .all(|c| !c.sub || c.name == "mediaObject" && reference(c))
         }
         (
             "Discussion",
@@ -221,11 +263,7 @@ pub(super) fn supported(kind: &str, f: &Sel) -> bool {
             "discussionTopic"
             | "rootEntry"
             | "quotedEntry"
-            | "discussionEntryVersions"
             | "discussionSubentriesConnection"
-            | "entryParticipant"
-            | "permissions"
-            | "reportTypeCounts"
             | "rootEntryParticipantCounts",
         ) => identity,
         _ => false,
@@ -645,11 +683,17 @@ pub(super) async fn project(
 ) -> Result<Value, Fallback> {
     // Recursive module and folder selections must keep both futures off
     // the request stack, especially the discussion serializer.
-    let attrs = Box::pin(attributes(req, kind, id, sel)).await?;
+    let attrs = Box::pin(attributes(req, op, kind, id, sel)).await?;
     Box::pin(resolve(req, op, kind, id, sel, attrs)).await
 }
 
-async fn attributes(req: &GqlRequest, kind: &str, id: i64, sel: &Sel) -> Result<Value, Fallback> {
+async fn attributes(
+    req: &GqlRequest,
+    op: &Op,
+    kind: &str,
+    id: i64,
+    sel: &Sel,
+) -> Result<Value, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let wants = |name: &str| {
         sel.children
@@ -657,6 +701,103 @@ async fn attributes(req: &GqlRequest, kind: &str, id: i64, sel: &Sel) -> Result<
             .any(|s| s.name == name && applies(s, kind))
     };
     let mut a = match kind {
+        "GradingPeriodGroup" => {
+            let Some(g) = canvas_db::graphql_rows::grading_group_node(pool, id)
+                .await
+                .map_err(db_err)?
+            else {
+                return Ok(Value::Null);
+            };
+            let mut value = json!({"title":g.title,"weighted":g.weighted,"displayTotals":g.display_totals_for_all_grading_periods,
+                "createdAt":helpers::iso8601(g.created_at),"updatedAt":helpers::iso8601(g.updated_at),
+                "gradingPeriodsConnection":{"__typename":"GradingPeriodConnection"}});
+            if wants("enrollmentTermIds") {
+                value["enrollmentTermIds"] = json!(
+                    canvas_db::graphql_grading::enrollment_term_ids_for_group(pool, id)
+                        .await
+                        .map_err(db_err)?
+                        .iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                );
+            }
+            value
+        }
+        "OutcomeFriendlyDescriptionType" => {
+            let Some(d) = canvas_db::graphql_rows::friendly_description_node(pool, id)
+                .await
+                .map_err(db_err)?
+            else {
+                return Ok(Value::Null);
+            };
+            json!({"contextId":d.context_id.to_string(),"contextType":d.context_type,"learningOutcomeId":d.learning_outcome_id.to_string(),"description":d.description,
+                "workflowState":d.workflow_state,"createdAt":helpers::iso8601(d.created_at),"updatedAt":helpers::iso8601(d.updated_at)})
+        }
+        "CustomGradeStatus" => {
+            let Some(r) = canvas_db::graphql_wave6::find_active_custom_grade_status(pool, id)
+                .await
+                .map_err(db_err)?
+            else {
+                return Ok(Value::Null);
+            };
+            json!({"name":r.name,"color":r.color,"icon":r.icon})
+        }
+        "StandardGradeStatus" => {
+            let Some((name, color)) = canvas_db::graphql_rows::standard_status_node(pool, id)
+                .await
+                .map_err(db_err)?
+            else {
+                return Ok(Value::Null);
+            };
+            json!({"name":name,"color":color})
+        }
+        "CommentBankItem" => {
+            let Some(r) = canvas_db::graphql_rows::bank_node(pool, id, req.user_id)
+                .await
+                .map_err(db_err)?
+            else {
+                return Ok(Value::Null);
+            };
+            bank_comment(req.user_id, r)
+        }
+        "AllocationRule" => {
+            let Some(r) = canvas_db::graphql_rows::allocation_node(pool, id)
+                .await
+                .map_err(db_err)?
+            else {
+                return Ok(Value::Null);
+            };
+            let mut value = json!({"assignmentId":r.assignment_id.to_string(),"courseId":r.course_id.to_string(),"mustReview":r.must_review,"reviewPermitted":r.review_permitted,
+                "appliesToAssessor":r.applies_to_assessor,"workflowState":r.workflow_state,"createdAt":helpers::iso8601(r.created_at),"updatedAt":helpers::iso8601(r.updated_at)});
+            if (wants("assessor") || wants("assessee"))
+                && let Some(a) = canvas_db::graphql_reads::student_assignment(pool, r.assignment_id)
+                    .await
+                    .map_err(db_err)?
+                && super::super::super::ops_reads::assignment_permission(req, &a, "grade")
+                    .await?
+                    .0
+            {
+                value["assessor"] = reference("User", r.assessor_id);
+                value["assessee"] = reference("User", r.assessee_id);
+            }
+            value
+        }
+        "Progress" => {
+            let Some(r) = canvas_db::gradebook_rows::find_progress(pool, id)
+                .await
+                .map_err(db_err)?
+            else {
+                return Ok(Value::Null);
+            };
+            let context = match r.context_type.as_str() {
+                "Assignment" | "Course" | "User" => reference(&r.context_type, r.context_id),
+                "Attachment" => reference("File", r.context_id),
+                "GroupCategory" => reference("GroupSet", r.context_id),
+                _ => Value::Null,
+            };
+            json!({"tag":r.tag,"completion":r.completion.map(|v|v as i64),"context":context,"state":r.workflow_state,"message":r.message,
+                "createdAt":helpers::iso8601(r.created_at),"updatedAt":helpers::iso8601(r.updated_at)})
+        }
         "Page" => {
             let Some(p) = rows::page_node(pool, id).await.map_err(db_err)? else {
                 return Ok(Value::Null);
@@ -841,7 +982,7 @@ async fn attributes(req: &GqlRequest, kind: &str, id: i64, sel: &Sel) -> Result<
                     .await
                     .map_err(db_err)?;
                 v["mediaTracks"]=Value::Array(tracks.iter().filter(|t|t.attachment_id.is_none()||t.attachment_id==m.attachment_id)
-                    .map(|t|json!({"__typename":"MediaTrack","_id":t.id.to_string(),"content":t.content,"kind":t.kind,"locale":t.locale})).collect());
+                    .map(|t|json!({"__typename":"MediaTrack","mediaObject":{"__typename":"MediaObject","id":v["id"],"_id":m.media_id},"_id":t.id.to_string(),"content":t.content,"kind":t.kind,"locale":t.locale})).collect());
             }
             v
         }
@@ -911,10 +1052,17 @@ async fn attributes(req: &GqlRequest, kind: &str, id: i64, sel: &Sel) -> Result<
                     req,
                     &Map::new(),
                     &id.to_string(),
-                    20,
+                    sel.children
+                        .iter()
+                        .find(|f| f.name == "discussionEntriesConnection")
+                        .and_then(|f| f.args.iter().find(|(k, _)| k == "first"))
+                        .and_then(|(_, v)| super::argument(req, op, v))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(20),
                     true,
                     wants("pinnedEntries"),
                     wants("participant"),
+                    true,
                 ))
                 .await?
                 {
@@ -1067,6 +1215,16 @@ async fn attributes(req: &GqlRequest, kind: &str, id: i64, sel: &Sel) -> Result<
                         .get(&id)
                 );
             }
+            if wants("entryParticipant") {
+                let rows = discussions::entry_participants_for_user(pool, &[id], req.user_id)
+                    .await
+                    .map_err(db_err)?;
+                v["entryParticipant"] = ops_discussions::entry_participant(rows.get(&id), true);
+            }
+            if wants("permissions") {
+                v["permissions"] =
+                    super::super::super::node_context::entry_permissions(req, &e).await?;
+            }
             // The author can inspect versions. Reports require an instructor
             // or context administrator. Deleted entries expose neither.
             let mut staff = false;
@@ -1086,7 +1244,15 @@ async fn attributes(req: &GqlRequest, kind: &str, id: i64, sel: &Sel) -> Result<
                 }
             }
             if staff && wants("reportTypeCounts") {
-                v["reportTypeCounts"] = json!({"__typename":"DiscussionEntryReportTypeCounts"});
+                let (inappropriate, offensive, other) =
+                    discussions::entry_report_type_counts(pool, &[id])
+                        .await
+                        .map_err(db_err)?
+                        .get(&id)
+                        .copied()
+                        .unwrap_or_default();
+                v["reportTypeCounts"] = json!({"__typename":"DiscussionEntryReportTypeCounts","inappropriateCount":inappropriate,
+                    "offensiveCount":offensive,"otherCount":other,"total":inappropriate+offensive+other});
             }
             if wants("discussionEntryVersions")
                 && !e.deleted()
@@ -1100,7 +1266,22 @@ async fn attributes(req: &GqlRequest, kind: &str, id: i64, sel: &Sel) -> Result<
                         .get(&id)
                         .into_iter()
                         .flatten()
-                        .map(|r| reference("DiscussionEntryVersion", r.id))
+                        .rev()
+                        .map(|r| {
+                            let mut row = reference("DiscussionEntryVersion", r.id);
+                            let message = r.message.as_deref().unwrap_or_default();
+                            row["message"] = json!(message);
+                            row["messageIntro"] = json!(
+                                crate::routes::discussions::llm_summary::strip_tags(message)
+                                    .chars()
+                                    .take(301)
+                                    .collect::<String>()
+                            );
+                            row["createdAt"] = json!(helpers::iso8601(r.created_at));
+                            row["updatedAt"] = json!(helpers::iso8601(r.updated_at));
+                            row["version"] = json!(r.version.unwrap_or_default());
+                            row
+                        })
                         .collect(),
                 );
             }
@@ -1189,4 +1370,13 @@ async fn folder(req: &GqlRequest, id: i64) -> Result<Value, Fallback> {
         m.extend(reference("Folder", id).as_object().unwrap().clone());
     }
     Ok(attrs)
+}
+
+pub(super) fn bank_comment(user: i64, row: canvas_db::graphql_people::BankComment) -> Value {
+    json!({
+        "__typename":"CommentBankItem","id":helpers::encode_relay_id("CommentBankItem",row.id),
+        "_id":row.id.to_string(),"comment":row.comment,"courseId":row.course_id.to_string(),
+        "userId":user.to_string(),"assignmentId":row.assignment_id.map(|i|i.to_string()),
+        "createdAt":helpers::iso8601(row.created_at),"updatedAt":helpers::iso8601(row.updated_at)
+    })
 }
