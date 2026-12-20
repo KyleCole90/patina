@@ -670,8 +670,8 @@ pub async fn term_courses(pool:&PgPool,id:i64)->Result<Vec<(i64,Option<String>)>
     sqlx::query_as("SELECT id,name FROM courses WHERE enrollment_term_id=$1").bind(id).fetch_all(pool).await
 }
 
-pub async fn user_memberships(pool:&PgPool,id:i64)->Result<Vec<(i64,i64,String)>,sqlx::Error>{
-    sqlx::query_as("SELECT id,group_id,workflow_state FROM group_memberships WHERE user_id=$1").bind(id).fetch_all(pool).await
+pub async fn user_memberships(pool:&PgPool,id:i64)->Result<Vec<(i64,i64,String,NaiveDateTime,NaiveDateTime)>,sqlx::Error>{
+    sqlx::query_as("SELECT id,group_id,workflow_state,created_at,updated_at FROM group_memberships WHERE user_id=$1").bind(id).fetch_all(pool).await
 }
 
 pub async fn user_enrollment_ids(pool:&PgPool,id:i64,connection:bool)->Result<Vec<(i64,i64,i64)>,sqlx::Error>{

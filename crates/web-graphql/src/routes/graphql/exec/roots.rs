@@ -623,6 +623,11 @@ async fn resolve_node(req: &GqlRequest, op: &Op, field: &Sel, kind: &str, id: i6
                     None => Value::Null,
                 }
             }
+            "recipients" if kind == "User" => {
+                let mut value = settings::select(child, &attrs["recipients"]);
+                people::context_errors(field, child, &mut value, errors);
+                value
+            }
             name if people::supported(kind, child) => settings::select(child, &attrs[name]),
             name if child.sub && !attrs[name].is_null() => Value::Object(
                 child

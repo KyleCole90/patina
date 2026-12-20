@@ -3604,12 +3604,57 @@ pub(super) async fn legacy_user_visible(req: &GqlRequest, target_id: i64) -> Res
         .map_err(db_err)
 }
 
-/// `GetRecipientsObservers` (inbox compose "include observers"):
-/// `User#recipients_observers(context_code:, recipient_ids:)`.
-async fn get_recipients_observers(req: &GqlRequest) -> Outcome {
+pub(super) async fn observer_recipients(
+    req: &GqlRequest,
+    context_code: &str,
+    recipients: &[String],
+) -> Result<Option<Vec<canvas_db::inbox_store::UserBrief>>, Fallback> {
     use crate::routes::inbox::address_book::AddressBook;
     use crate::routes::inbox::conversations::normalize_recipients;
     let pool = req.call.ctx.app.db.default_pool();
+    let me = req.user_id;
+    let site_admin = crate::site_admin::id(&req.call.ctx).await?;
+
+    let course_id = context_code.strip_prefix("course_").and_then(legacy_id);
+    match course_id {
+        None => Ok(None),
+        Some(cid) => {
+            if gdb::find_course(pool, cid).await.map_err(db_err)?.is_none() {
+                Ok(None)
+            } else {
+                let mut ab = AddressBook::load(&req.call, me, &[], &[]).await?;
+                let first = match normalize_recipients(&req.call, pool, &mut ab, me, recipients, Some(context_code), None, false, false, site_admin).await? {
+                    Ok(u) => u,
+                    Err(_) => Vec::new(),
+                };
+                let ids: Vec<i64> = first.iter().map(|u| u.id).collect();
+                let obs: Vec<String> = if ids.is_empty() {
+                    Vec::new()
+                } else {
+                    rdb::active_observer_ids_of(pool, cid, &ids)
+                        .await
+                        .map_err(db_err)?
+                        .into_iter()
+                        .map(|i| i.to_string())
+                        .collect()
+                };
+                let users = if obs.is_empty() {
+                    vec![]
+                } else {
+                    match normalize_recipients(&req.call, pool, &mut ab, me, &obs, Some(context_code), None, false, false, site_admin).await? {
+                        Ok(u) => u,
+                        Err(_) => Vec::new(),
+                    }
+                };
+                Ok(Some(users))
+            }
+        }
+    }
+}
+
+/// `GetRecipientsObservers` (inbox compose "include observers"):
+/// `User#recipients_observers(context_code:, recipient_ids:)`.
+async fn get_recipients_observers(req: &GqlRequest) -> Outcome {
     let me = req.user_id;
     let Some(raw_uid) = var_id_str(req, "userID")? else {
         return required_variable(req, "userID");
@@ -3641,39 +3686,9 @@ async fn get_recipients_observers(req: &GqlRequest) -> Outcome {
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
     let after = var_str(&req.variables, "after");
-    let site_admin = crate::site_admin::id(&req.call.ctx).await?;
-
-    let course_id = context_code.strip_prefix("course_").and_then(legacy_id);
-    let observers_val = match course_id {
+    let observers_val = match observer_recipients(req, context_code, &recipients).await? {
         None => Value::Null,
-        Some(cid) => {
-            if gdb::find_course(pool, cid).await.map_err(db_err)?.is_none() {
-                Value::Null
-            } else {
-                let mut ab = AddressBook::load(&req.call, me, &[], &[]).await?;
-                let first = match normalize_recipients(&req.call, pool, &mut ab, me, &recipients, Some(context_code), None, false, false, site_admin).await? {
-                    Ok(u) => u,
-                    Err(_) => Vec::new(),
-                };
-                let ids: Vec<i64> = first.iter().map(|u| u.id).collect();
-                let obs: Vec<String> = if ids.is_empty() {
-                    Vec::new()
-                } else {
-                    rdb::active_observer_ids_of(pool, cid, &ids)
-                        .await
-                        .map_err(db_err)?
-                        .into_iter()
-                        .map(|i| i.to_string())
-                        .collect()
-                };
-                let users = if obs.is_empty() {
-                    vec![]
-                } else {
-                    match normalize_recipients(&req.call, pool, &mut ab, me, &obs, Some(context_code), None, false, false, site_admin).await? {
-                        Ok(u) => u,
-                        Err(_) => Vec::new(),
-                    }
-                };
+        Some(users) => {
                 let page = paginate_connection(&users, Some(20), after, None, None, DEFAULT_MAX_PAGE_SIZE);
                 let nodes: Vec<Value> = page
                     .edges
@@ -3697,7 +3712,6 @@ async fn get_recipients_observers(req: &GqlRequest) -> Outcome {
                     "PageInfo",
                 );
                 obj(vec![("nodes", Value::Array(nodes)), ("pageInfo", pi)], "MessageableUserConnection")
-            }
         }
     };
     let user = obj(

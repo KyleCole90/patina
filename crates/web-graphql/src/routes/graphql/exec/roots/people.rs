@@ -25,27 +25,71 @@ fn connection(sel: &Sel, fields: &[&str]) -> bool {
     sel.args
         .iter()
         .all(|(k, _)| matches!(k.as_str(), "first" | "after" | "last" | "before"))
-        && sel.children.iter().all(|c| match c.name.as_str() {
-            "nodes" => simple(c, fields),
-            "edges" => c.children.iter().all(|e| {
-                matches!(e.name.as_str(), "cursor" | "__typename")
-                    || e.name == "node" && simple(e, fields)
-            }),
-            "pageInfo" | "__typename" => true,
-            _ => false,
-        })
+        && connection_fields(sel, |node| simple(node, fields))
+}
+
+fn connection_fields(sel: &Sel, valid: impl Fn(&Sel) -> bool) -> bool {
+    sel.children.iter().all(|c| match c.name.as_str() {
+        "nodes" => valid(c),
+        "edges" => c.children.iter().all(|e| {
+            matches!(e.name.as_str(), "cursor" | "__typename") || e.name == "node" && valid(e)
+        }),
+        "pageInfo" | "__typename" => true,
+        _ => false,
+    })
 }
 
 pub(super) fn supported(kind: &str, f: &Sel) -> bool {
     let n = f.name.as_str();
     let typename = f.sub && f.children.iter().all(|c| c.name == "__typename");
     match (kind, n) {
-        ("User", "institutionalTagsConnection" | "differentiationTagsConnection") => {
+        ("User", "institutionalTagsConnection") => {
             return typename;
         }
         ("User", "enrollments") => return f.args.is_empty() && simple(f, &["type", "state"]),
         ("User", "enrollmentsConnection") => return connection(f, &["type", "state"]),
-        ("User", "groupMemberships") => return f.args.is_empty() && simple(f, &["state"]),
+        ("User", "groupMemberships") => {
+            return f.args.is_empty()
+                && f.children.iter().all(|c| match c.name.as_str() {
+                    "user" | "group" => simple(c, &[]),
+                    "state" | "_id" | "__typename" | "createdAt" | "updatedAt" => !c.sub,
+                    _ => false,
+                });
+        }
+        ("User", "differentiationTagsConnection") => {
+            return connection_fields(f, |n| simple(n, &["state"]));
+        }
+        ("User", "recipientsObservers") => return connection_fields(f, |n| simple(n, &["name"])),
+        ("User", "commentBankItemsConnection") => return connection(f, &["comment", "userId", "courseId", "assignmentId", "createdAt", "updatedAt"]),
+        ("User", "discussionParticipantsConnection") => return connection(f, &["workflowState", "read", "posted", "summaryEnabled", "hasUnreadPinnedEntry", "showPinnedEntries"]),
+        ("User", "courseWorkSubmissionsConnection" | "viewableSubmissionsConnection") => return connection(f, &["assignmentId", "userId", "state"]),
+        ("User", "conversationsConnection") => {
+            return typename
+                || f.args
+                    .iter()
+                    .all(|(k, _)| matches!(k.as_str(), "first" | "last" | "before" | "after"))
+                    && connection_fields(f, |n| {
+                        n.children.iter().all(|c| match c.name.as_str() {
+                            "user" | "conversation" => simple(c, &[]),
+                            "messages" => c.children.iter().all(|m| m.name == "__typename"),
+                            "label" | "subscribed" | "updatedAt" | "workflowState" | "userId"
+                            | "id" | "_id" | "__typename" => !c.sub,
+                            _ => false,
+                        })
+                    });
+        }
+        ("User", "recipients") => {
+            return typename
+                || f.args.is_empty()
+                    && f.children.iter().all(|c| match c.name.as_str() {
+                        "contextsConnection" | "usersConnection" => connection(c, &["name"]),
+                        "sendMessagesAll" | "__typename" => !c.sub,
+                        _ => false,
+                    });
+        }
+        // These depend on a surrounding course or assignment. The stock
+        // CourseStudentAnalyticsLoader also resolves every user to nil.
+        ("User", "courseProgression" | "peerReviewStatus" | "summaryAnalytics") => return f.sub,
         ("User", "groups") => return f.args.is_empty() && simple(f, &["name"]),
         ("User", "courseRoles" | "inboxLabels" | "totalRecipients") => {
             return !f.sub && f.args.is_empty();
@@ -56,19 +100,7 @@ pub(super) fn supported(kind: &str, f: &Sel) -> bool {
         ("User", "notificationPreferences") => {
             return f.args.is_empty() && notification_supported(f);
         }
-        ("User", "commentBankItemsConnection") => return connection(f, &["comment", "userId", "courseId", "assignmentId", "createdAt", "updatedAt"]),
-        ("User", "discussionParticipantsConnection") => return connection(f, &["workflowState", "read", "posted", "summaryEnabled", "hasUnreadPinnedEntry", "showPinnedEntries"]),
-        ("User", "courseWorkSubmissionsConnection" | "viewableSubmissionsConnection") => return connection(f, &["assignmentId", "userId", "state"]),
-        (
-            "User",
-            "conversationsConnection"
-            | "favoriteGroupsConnection"
-            | "recipients"
-            | "recipientsObservers"
-            | "courseProgression"
-            | "peerReviewStatus"
-            | "summaryAnalytics",
-        ) => return typename,
+        ("User", "favoriteGroupsConnection") => return typename,
         ("User", "favoriteCoursesConnection") => return connection(f, &["name"]),
         ("User" | "Group", "activityStream") => {
             return f.args.is_empty()
@@ -562,9 +594,11 @@ async fn user(
             "notificationPreferences" => notification(req, id, f).await?,
             "groupMemberships" => {
                 let mut groups = vec![];
-                for (mid, gid, state) in db::user_memberships(pool, id).await? {
+                for (mid, gid, state, created, updated) in db::user_memberships(pool, id).await? {
                     if helpers::membership_visible(req, "Group", gid).await? {
-                        groups.push(json!({"__typename":"GroupMembership","_id":mid.to_string(),"state":state}));
+                        groups.push(json!({"__typename":"GroupMembership","_id":mid.to_string(),"state":state,
+                          "createdAt":iso8601(created),"updatedAt":iso8601(updated),
+                          "group":named("Group",gid,None),"user":named("User",id,None)}));
                     }
                 }
                 Value::Array(groups)
@@ -590,17 +624,145 @@ async fn user(
             "viewableSubmissionsConnection" if own => work::submissions(req, op, id, f).await?,
             "commentBankItemsConnection" if own => work::comments(req, op, id, f).await?,
             "conversationsConnection" if own => {
-                json!({"__typename":"ConversationParticipantConnection"})
+                conversations(req,op,f).await?
             }
             "discussionParticipantsConnection" if own => work::discussions(req, op, id, f).await?,
             "favoriteGroupsConnection" if own => json!({"__typename":"GroupConnection"}),
-            "recipients" if own => json!({"__typename":"Recipients"}),
-            "recipientsObservers" if own => json!({"__typename":"MessageableUserConnection"}),
+            "recipients" if own => recipients(req, op, f).await?,
+            "recipientsObservers" if own => observers(req, op, f).await?,
             "courseProgression" if course.is_some() => return Err(unported(f)),
             _ => continue,
         };
     }
     Ok(out)
+}
+
+async fn conversations(req: &GqlRequest, op: &Op, f: &Sel) -> Result<Value, Fallback> {
+    use canvas_db::{
+        graphql_inbox_outcomes as gio,
+        inbox_store::{self, ConversationScope, FilterMode},
+    };
+    let pool = req.call.ctx.app.db.default_pool();
+    let rows = inbox_store::list_conversation_participants(
+        pool,
+        req.user_id,
+        ConversationScope::Inbox,
+        &[],
+        FilterMode::And,
+        false,
+        None,
+    )
+    .await?;
+    let hidden = gio::horizon_student_course_ids(pool, req.user_id).await?;
+    let mut items = vec![];
+    for p in rows {
+        if p.tags
+            .as_ref()
+            .is_some_and(|tag| hidden.iter().any(|id| tag == &format!("course_{id}")))
+        {
+            continue;
+        }
+        let mut node = named("ConversationParticipant", p.id, None);
+        node["workflowState"] = json!(p.workflow_state);
+        node["userId"] = json!(p.user_id.to_string());
+        node["label"] = json!(p.label);
+        node["subscribed"] = json!(p.subscribed);
+        node["updatedAt"] = opt_iso8601(p.updated_at);
+
+        node["user"] = named("User", p.user_id, None);
+        node["conversation"] = named("Conversation", p.conversation_id, None);
+        node["messages"] = json!({"__typename":"ConversationMessageConnection"});
+        items.push(node);
+    }
+    Ok(page(req, op, "ConversationParticipant", &items, f))
+}
+
+async fn observers(req: &GqlRequest, op: &Op, f: &Sel) -> Result<Value, Fallback> {
+    let arg = |name: &str| {
+        f.args
+            .iter()
+            .find(|(k, _)| k == name)
+            .and_then(|(_, v)| argument(req, op, v))
+    };
+    let context = arg("contextCode");
+    let Some(code) = context.as_ref().and_then(Value::as_str) else {
+        return Ok(Value::Null);
+    };
+    let recipients = helpers::list_items(arg("recipientIds").as_ref())
+        .iter()
+        .map(|id| {
+            id.as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| id.to_string())
+        })
+        .collect::<Vec<_>>();
+    let Some(rows) = ops_reads::observer_recipients(req, code, &recipients).await? else {
+        return Ok(Value::Null);
+    };
+    let items = rows
+        .iter()
+        .map(|u| named("MessageableUser", u.id, u.name.as_deref()))
+        .collect::<Vec<_>>();
+    Ok(page(req, op, "MessageableUser", &items, f))
+}
+
+async fn recipients(req: &GqlRequest, op: &Op, f: &Sel) -> Result<Value, Fallback> {
+    let Some(mut result) =
+        crate::routes::inbox::address_book::search_for_graphql(&req.call, req.user_id, None, None)
+            .await?
+    else {
+        return Ok(Value::Null);
+    };
+    let mut out = json!({"__typename":"Recipients","sendMessagesAll":result.send_messages_all});
+    for field in &f.children {
+        match field.name.as_str() {
+            "contextsConnection" => {
+                for ctx in &mut result.contexts {
+                    ctx["__typename"] = json!("MessageableContext");
+                }
+                out[&field.name] = page(req, op, "MessageableContext", &result.contexts, field);
+            }
+            "usersConnection" => {
+                let items = result
+                    .users
+                    .iter()
+                    .map(|u| named("MessageableUser", u.user.id, u.user.name.as_deref()))
+                    .collect::<Vec<_>>();
+                out[&field.name] = page(req, op, "MessageableUser", &items, field);
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+// Address book contexts use a bookmark collection with no per-edge cursor.
+// GraphQL bubbles each missing non-null cursor to the nullable edge.
+pub(super) fn context_errors(root: &Sel, field: &Sel, value: &mut Value, errors: &mut Vec<Value>) {
+    for conn in field
+        .children
+        .iter()
+        .filter(|c| c.name == "contextsConnection")
+    {
+        for edges in conn.children.iter().filter(|c| c.name == "edges") {
+            let Some(cursor) = edges.children.iter().find(|c| c.name == "cursor") else {
+                continue;
+            };
+            let Some(items) = value
+                .get_mut(&conn.key)
+                .and_then(|v| v.get_mut(&edges.key))
+                .and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            for (index, edge) in items.iter_mut().enumerate() {
+                *edge = Value::Null;
+                errors.push(json!({"message":"Cannot return null for non-nullable field MessageableContextEdge.cursor",
+                    "locations":[{"line":cursor.pos.line,"column":cursor.pos.column}],
+                    "path":[root.key,field.key,conn.key,edges.key,index,cursor.key]}));
+            }
+        }
+    }
 }
 
 async fn enrollment(req: &GqlRequest, id: i64, course: Option<i64>) -> Result<Value, Fallback> {
@@ -971,12 +1133,13 @@ async fn user_tags(req: &GqlRequest, op: &Op, user: i64, field: &Sel) -> Result<
             })
         })
         .await?;
-    if !visible
-        || db::user_differentiation_tags(pool, user, id)
-            .await?
-            .is_empty()
-    {
+    if !visible {
         return Ok(Value::Null);
     }
-    Ok(json!({"__typename":"GroupMembershipConnection"}))
+    let rows = db::user_differentiation_tags(pool, user, id).await?;
+    if rows.is_empty() {
+        return Ok(Value::Null);
+    }
+    let items = rows.iter().map(|(id,state)|json!({"__typename":"GroupMembership","_id":id.to_string(),"state":state})).collect::<Vec<_>>();
+    Ok(page(req, op, "GroupMembership", &items, field))
 }
