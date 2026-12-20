@@ -6121,6 +6121,7 @@ async fn save_assignment_versions(
     attrs: &assignment_versions::RowAttrs,
     initial_position: Option<i32>,
     defer_final: bool,
+    has_rubric: bool,
     now: NaiveDateTime,
 ) -> Result<(), JobError> {
     use canvas_core::yaml::Value as Y;
@@ -6147,7 +6148,10 @@ async fn save_assignment_versions(
             }
         }
         leading.extend(ASSIGNMENT_SAVE_FIELDS);
-        assignment_versions::insert_version(tx, attrs.id, &attrs.version_yaml(&leading), now).await?;
+        // Rubric#associate_with loads these attributes before the
+        // importer sets the remaining fields on the reloaded assignment.
+        let order = if has_rubric { &["id", "title", "updated_at"][..] } else { &leading };
+        assignment_versions::insert_version(tx, attrs.id, &attrs.version_yaml(order), now).await?;
     }
     Ok(())
 }
@@ -6426,7 +6430,9 @@ async fn import_assignments(
             // override callbacks and includes the new visibility and group set.
             let defer_final = mastery_paths::has_overrides(a, state.conditional_release)
                 || is_truthy(a.get("has_group_category"));
-            save_assignment_versions(&mut tx, &attrs, initial_position, defer_final, state.now).await?;
+            let has_rubric = a.get("rubric_migration_id").and_then(V::as_str)
+                .is_some_and(|key| state.rubrics.contains_key(key));
+            save_assignment_versions(&mut tx, &attrs, initial_position, defer_final, has_rubric, state.now).await?;
             // AbstractAssignment starts published. A workflow transition and
             // a change to not_graded each fire a participation callback.
             let refreshes = usize::from(final_wf == "unpublished") + usize::from(sub_types == "not_graded");
@@ -6709,7 +6715,14 @@ async fn import_context_modules(
         if let Some(raw_items) = m.get("items").and_then(V::as_array) {
             flatten_module_items(raw_items, 0, &mut flat_items);
         }
-        for (item_idx, it) in flat_items.iter().enumerate() {
+        // ContextModuleImporter appends successfully resolved items after
+        // manually created ones. Missing targets consume no position.
+        let mut pos: i32 = sqlx::query_scalar(
+            "SELECT GREATEST(COALESCE(MAX(position), 0), COUNT(*)::int)
+             FROM content_tags WHERE context_module_id=$1 AND workflow_state<>'deleted'
+               AND migration_id IS NULL AND position IS NOT NULL",
+        ).bind(mid).fetch_one(pool).await?;
+        for it in &flat_items {
             let item_mig = it
                 .get("item_migration_id")
                 .and_then(V::as_str)
@@ -6726,11 +6739,6 @@ async fn import_context_modules(
                 .and_then(V::as_str)
                 .unwrap_or("Item");
             let url = it.get("url").and_then(V::as_str);
-            let pos = it
-                .get("position")
-                .and_then(V::as_i64)
-                .map(|v| v as i32)
-                .unwrap_or((item_idx + 1) as i32);
             let indent = it.get("indent").and_then(V::as_i64).unwrap_or(0) as i32;
             let raw_item_wf = it.get("workflow_state").and_then(V::as_str);
             let new_tab = it.get("new_tab").and_then(V::as_bool).unwrap_or(false);
@@ -6766,6 +6774,7 @@ async fn import_context_modules(
                 state.record_imported("ContentTag", 0);
                 continue;
             }
+            pos += 1;
             // Match `ContentTag#sync_title_to_asset_title?` and `#sync_workflow_state_to_asset?`
             let (title, item_wf): (String, String) = if let Some(cid) = content_id {
                 if let Some((asset_title, asset_wf)) = state.asset_meta.get(&(content_type, cid)) {
@@ -6814,7 +6823,7 @@ async fn import_context_modules(
             let tag_id: i64 = if let Some(eid) = existing_tag {
                 sqlx::query(
                     "UPDATE content_tags
-                     SET content_type=$2, content_id=$3, title=$4, url=$5,
+                     SET content_type=$2, content_id=COALESCE($3,0), title=$4, url=$5, comments=COALESCE(comments,''),
                          position=$6, indent=$7, workflow_state=$8, new_tab=$9, updated_at=$10
                      WHERE id=$1",
                 )
@@ -6835,9 +6844,9 @@ async fn import_context_modules(
                 sqlx::query_scalar(
                     "INSERT INTO content_tags
                      (content_type, content_id, context_type, context_id, context_code,
-                      title, url, tag_type, context_module_id, position, indent,
+                      title, url, comments, tag_type, context_module_id, position, indent,
                       migration_id, workflow_state, new_tab, root_account_id, created_at, updated_at)
-                     VALUES ($1, $2, 'Course', $3, $4, $5, $6, 'context_module', $7, $8, $9,
+                     VALUES ($1, COALESCE($2,0), 'Course', $3, $4, $5, $6, '', 'context_module', $7, $8, $9,
                              NULLIF($10, ''), $11, $12, $13, $14, $14) RETURNING id",
                 )
                 .bind(content_type)
