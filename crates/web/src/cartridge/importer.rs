@@ -5711,7 +5711,7 @@ async fn import_discussions_and_announcements(
                         .execute(pool)
                         .await?;
                         if ex_sub.is_none() {
-                            discussions::version_changes(pool, state, sid, &["due_at", "lock_at", "unlock_at", "peer_reviews_due_at"]).await?;
+                            discussions::version_changes(pool, state, sid, &checkpoint_save_fields(false)).await?;
                         }
                         assignments_store::sync_due_date_smart_alert_for_type(
                             pool, "SubAssignment", sid, state.root_account_id,
@@ -5732,10 +5732,15 @@ async fn import_discussions_and_announcements(
                         .await?;
                     }
                 }
+                let mut leading = if has_subs && existing_asgn_id.is_none() {
+                    checkpoint_save_fields(true)
+                } else {
+                    ASSIGNMENT_SAVE_FIELDS.to_vec()
+                };
                 if existing_asgn_id.is_none() {
                     sqlx::query("UPDATE assignments SET has_sub_assignments=$2, position=$3 WHERE id=$1")
                         .bind(parent_aid).bind(has_subs).bind(position).execute(pool).await?;
-                    discussions::version_changes(pool, state, parent_aid, ASSIGNMENT_SAVE_FIELDS).await?;
+                    discussions::version_changes(pool, state, parent_aid, &leading).await?;
                 }
                 // Saving the linked topic synchronizes the assignment description.
                 let changed = sqlx::query("UPDATE assignments SET description=$2 WHERE id=$1 AND description IS DISTINCT FROM $2")
@@ -5743,7 +5748,6 @@ async fn import_discussions_and_announcements(
                 if changed.rows_affected() > 0 {
                     // The second import of a linked assignment touches its
                     // visibility and grading settings before the topic save.
-                    let mut leading = ASSIGNMENT_SAVE_FIELDS.to_vec();
                     if existing_asgn_id.is_some() {
                         leading.truncate(leading.iter().position(|&k| k == "post_to_sis").unwrap());
                         leading.extend([
@@ -6096,6 +6100,18 @@ const ASSIGNMENT_SAVE_FIELDS: &[&str] = &[
     "group_category_id", "turnitin_enabled", "vericite_enabled", "anonymous_grading",
     "moderated_grading", "lti_context_id", "title", "context_type", "points_possible",
 ];
+
+/// Checkpoint imports access the parent to aggregate points before
+/// applying dates and the remaining assignment settings on each record.
+fn checkpoint_save_fields(parent: bool) -> Vec<&'static str> {
+    let mut fields = Vec::new();
+    if parent {
+        fields.extend(["has_sub_assignments", "parent_assignment_id", "id", "points_possible", "updated_at"]);
+    }
+    fields.extend(["due_at", "lock_at", "unlock_at", "peer_reviews_due_at"]);
+    fields.extend(ASSIGNMENT_SAVE_FIELDS);
+    fields
+}
 
 /// AssignmentImporter saves the assignment before applying the grading
 /// standard, dates, list position and peer review options to the reloaded row.

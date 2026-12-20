@@ -322,7 +322,10 @@ pub(super) async fn context_info_xml(env: &Env<'_>, course_id: i64, course_name:
         .fetch_optional(env.pool)
         .await?
         .unwrap_or_default();
-    let shard = env.current_shard_id().await?;
+    let shard = match canvas_core::id::GlobalId(course_id).shard() {
+        0 => env.current_shard_id().await?,
+        id => id,
+    };
     let global = if shard > 0 && root_account_id < canvas_core::id::IDS_PER_SHARD {
         shard * canvas_core::id::IDS_PER_SHARD + root_account_id
     } else {

@@ -356,7 +356,7 @@ pub async fn run_content_export_with_master(
     job_id: Option<i64>,
     version: Version,
     deletions: Option<&Value>,
-    master: Option<&mut super::blueprint::MasterExportContext>,
+    master: Option<(&Env<'_>, &mut super::blueprint::MasterExportContext)>,
 ) -> Result<ExportResult, JobError> {
     let mut ce = load_content_export(env.pool, export_id)
         .await?
@@ -395,7 +395,13 @@ pub async fn run_content_export_with_master(
         "zip" => export_zip(env, &mut ce, &store).await,
         "user_data" => export_user_data(env, &ce, &store).await,
         "quizzes2" => export_quizzes2(env, &ce, &store).await,
-        _ => export_course(env, &ce, &store, version, deletions, master).await,
+        _ => {
+            let (source, master) = match master {
+                Some((source, ctx)) => (source, Some(ctx)),
+                None => (env, None),
+            };
+            export_course(env, source, &ce, &store, version, deletions, master).await
+        }
     };
 
     let is_course_export = !matches!(ce.export_type.as_str(), "zip" | "user_data" | "quizzes2");
@@ -1211,7 +1217,7 @@ async fn export_quizzes2(
     }
     let mut ce_qti = ce.clone();
     ce_qti.export_type = "qti".into();
-    export_course(env, &ce_qti, store, Version::V11, None, None).await
+    export_course(env, env, &ce_qti, store, Version::V11, None, None).await
 }
 
 fn ims_dt(dt: Option<NaiveDateTime>) -> String {
@@ -1403,7 +1409,36 @@ fn html_page(body: &str, title: &str, meta: &[(&str, String)]) -> String {
     out
 }
 
+/// ActiveRecord::Relation#union reports the inspected Switchman rows
+/// in operand order. Preserve that diagnostic in the export error report.
+async fn shard_union_error(pool: &PgPool, owner: i64, source: i64) -> Result<JobError, sqlx::Error> {
+    let default_id = canvas_db::default_shard_id(pool).await?;
+    let rows: Vec<canvas_db::shards::ShardRow> = sqlx::query_as(
+        "SELECT * FROM public.switchman_shards WHERE id IN ($1, $2) ORDER BY id = $1 DESC",
+    )
+    .bind(owner)
+    .bind(source)
+    .fetch_all(pool)
+    .await?;
+    let inspect = |v: Value| if v.is_null() { "nil".to_owned() } else { v.to_string() };
+    let descriptions = rows.into_iter().map(|row| {
+        let settings = row.settings.as_deref().unwrap_or("{}");
+        format!(
+            "#<Switchman::Shard id: {}, name: {}, database_server_id: {}, default: {}, settings: {}, \
+             delayed_jobs_shard_id: {}, created_at: \"{}\", updated_at: \"{}\", block_stranded: {}, \
+             jobs_held: {}, migrate_from_delayed_jobs_shard_id: {}>",
+            row.id, inspect(json!(row.name)), inspect(json!(row.database_server_id)),
+            row.id == default_id, settings, inspect(json!(row.delayed_jobs_shard_id)),
+            row.created_at.format("%F %T%.9f +0000"), row.updated_at.format("%F %T%.9f +0000"),
+            inspect(json!(row.block_stranded)), inspect(json!(row.jobs_held)),
+            inspect(json!(row.migrate_from_delayed_jobs_shard_id)),
+        )
+    }).collect::<Vec<_>>();
+    Ok(JobError::new(format!("multiple shard values passed to union: [{}]", descriptions.join(", "))))
+}
+
 async fn export_course(
+    owner: &Env<'_>,
     env: &Env<'_>,
     ce: &ExportRow,
     store: &fs::LocalStore,
@@ -1414,7 +1449,10 @@ async fn export_course(
     if ce.context_type != "Course" {
         return Err(JobError::new("CCExporter supports only Courses"));
     }
-    let course_id = ce.context_id;
+    // A blueprint export can be created on the queue shard for a
+    // course on the migration shard. Read content on the latter and
+    // persist the export and its attachment on the former.
+    let course_id = if master.is_some() { canvas_core::id::GlobalId(ce.context_id).local() } else { ce.context_id };
     let for_course_copy = matches!(
         ce.export_type.as_str(),
         "course_copy" | "master_course_copy" | "course_template_copy"
@@ -1429,7 +1467,11 @@ async fn export_course(
     let shard_id = env.current_shard_id().await?;
     let master_key_cfg: Option<(i64, String, i64)> = master
         .as_deref()
-        .map(|m| (m.shard_id, m.shard_label.clone(), m.master_template_id));
+        .map(|m| {
+            let template_id = canvas_db::shards::relative_to(m.master_template_id, m.shard_id, shard_id)?;
+            Ok::<_, sqlx::Error>((m.shard_id, m.shard_label.clone(), template_id))
+        })
+        .transpose()?;
     let mk_key = |asset: &str, prefix: &str| match &master_key_cfg {
         // MasterTemplate#migration_id_for: md5 of the global asset string.
         Some((m_shard, label, tpl_id)) => format!(
@@ -2727,7 +2769,7 @@ async fn export_course(
         // 10. context.xml. Rails skips it `unless @content_export&.for_course_copy?`,
         // but CanvasResource has no @content_export, so copies get it too.
         {
-            let ctx_xml = super::cc_course::context_info_xml(env, course_id, &course_name, root_account_id).await?;
+            let ctx_xml = super::cc_course::context_info_xml(env, ce.context_id, &course_name, root_account_id).await?;
             text_files.insert("course_settings/context.xml".into(), ctx_xml);
             settings_files.push("context.xml".into());
         }
@@ -2834,20 +2876,36 @@ async fn export_course(
             tool_description: Option<String>,
             tool_url: Option<String>,
         }
-        let rls: Vec<Rl> = sqlx::query_as(
-            "SELECT rl.id, rl.context_type, rl.context_id, rl.lookup_uuid::text AS lookup_uuid, rl.url, rl.custom::text AS custom,
-                    t.name AS tool_name, t.description AS tool_description, t.url AS tool_url
-             FROM lti_resource_links rl
-             JOIN context_external_tools t ON t.id = rl.context_external_tool_id AND t.workflow_state <> 'deleted'
-             WHERE rl.workflow_state = 'active'
-               AND ((rl.context_type = 'Course' AND rl.context_id = $1)
-                 OR (rl.context_type = 'Assignment' AND rl.context_id IN
-                      (SELECT id FROM assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted')))
-             ORDER BY rl.id",
-        )
-        .bind(course_id)
-        .fetch_all(env.pool)
-        .await?;
+        // Switchman rejects a union between the export shard's resource
+        // link scope and a course association on a different shard.
+        let rls: Vec<Rl> = if course_id != ce.context_id {
+            let owner_id = owner.current_shard_id().await?;
+            let course_shard = canvas_core::id::GlobalId(ce.context_id).shard();
+            let error = shard_union_error(&owner.login_pool(), owner_id, course_shard).await?;
+            let report = super::importer::capture_exception(owner, "course_export", &error).await?;
+            let reference = report.map(|id| canvas_db::shards::global_id(owner_id, id).to_string()).unwrap_or_default();
+            let settings = add_export_error_to_settings(
+                ce.settings.as_deref(), "Failed to export some LTI resource links", &format!("ErrorReport id: {reference}"),
+            );
+            sqlx::query("UPDATE content_exports SET settings=$2 WHERE id=$1")
+                .bind(ce.id).bind(settings).execute(owner.pool).await?;
+            Vec::new()
+        } else {
+            sqlx::query_as(
+                "SELECT rl.id, rl.context_type, rl.context_id, rl.lookup_uuid::text AS lookup_uuid, rl.url, rl.custom::text AS custom,
+                        t.name AS tool_name, t.description AS tool_description, t.url AS tool_url
+                 FROM lti_resource_links rl
+                 JOIN context_external_tools t ON t.id = rl.context_external_tool_id AND t.workflow_state <> 'deleted'
+                 WHERE rl.workflow_state = 'active'
+                   AND ((rl.context_type = 'Course' AND rl.context_id = $1)
+                     OR (rl.context_type = 'Assignment' AND rl.context_id IN
+                          (SELECT id FROM assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted')))
+                 ORDER BY rl.id",
+            )
+            .bind(course_id)
+            .fetch_all(env.pool)
+            .await?
+        };
         for rl in &rls {
             let rl_mid = mk_key(&format!("lti/resource_link_{}", rl.id), "");
             let asgn_mid = (rl.context_type == "Assignment").then(|| mk_key(&format!("assignment_{}", rl.context_id), ""));
@@ -3969,17 +4027,17 @@ async fn export_course(
     // `add_item_to_export` saves its additions into `selected_content`
     let current: Option<String> = sqlx::query_scalar("SELECT settings FROM content_exports WHERE id=$1")
         .bind(ce.id)
-        .fetch_one(env.pool)
+        .fetch_one(owner.pool)
         .await?;
     if let Some(updated) = with_added_items(current.as_deref(), &selection.added) {
         sqlx::query("UPDATE content_exports SET settings=$2 WHERE id=$1")
             .bind(ce.id)
             .bind(&updated)
-            .execute(env.pool)
+            .execute(owner.pool)
             .await?;
     }
     // the manifest's last `set_progress(93)`, before the archive is stored
-    sqlx::query("UPDATE content_exports SET progress=93 WHERE id=$1").bind(ce.id).execute(env.pool).await?;
+    sqlx::query("UPDATE content_exports SET progress=93 WHERE id=$1").bind(ce.id).execute(owner.pool).await?;
     let upload_path = if for_course_copy && !for_master_or_template {
         let dir = super::convert::job_tmpdir(env.now())?;
         let user = ce.user_id.map(|id| id.to_string()).unwrap_or_default();
@@ -3988,7 +4046,7 @@ async fn export_course(
         None
     };
     let att_id = save_export_attachment(
-        env,
+        owner,
         store,
         "ContentExport",
         ce.id,

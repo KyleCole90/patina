@@ -712,17 +712,47 @@ async fn load_master_migration(
     }))
 }
 
+fn import_error(error: sqlx::Error) -> JobError {
+    if let sqlx::Error::Database(db) = &error
+        && db.is_foreign_key_violation()
+        && let Some(pg) = db.try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+    {
+        let message = format!("ERROR:  {}\nDETAIL:  {}\n", pg.message(), pg.detail().unwrap_or_default());
+        return JobError::raised("ActiveRecord::InvalidForeignKey", format!("PG::ForeignKeyViolation: {message}"))
+            .caused_by(&JobError::raised("PG::ForeignKeyViolation", message));
+    }
+    error.into()
+}
+
+pub async fn fail_export_with_exception(env: &Env<'_>, id: i64, error: &JobError) -> Result<(), JobError> {
+    // A missing receiver is discarded by inst-jobs without a report.
+    if error.record_not_found && load_master_migration(env.pool, id).await?.is_none() {
+        return Ok(());
+    }
+    if let Some(report) = super::importer::capture_exception(env, "master_course_migration", error).await? {
+        let report_id = format_global_id(env.current_shard_id().await?, report);
+        save_export_failure(env, id, "error_report_id", R::Int(report_id)).await?;
+    } else {
+        fail_export_with_error(env, id, &error.message).await?;
+    }
+    Ok(())
+}
+
 /// `MasterCourses::MasterMigration#fail_export_with_error!`
 pub async fn fail_export_with_error(
     env: &Env<'_>,
     master_migration_id: i64,
     error_message: &str,
 ) -> Result<(), sqlx::Error> {
+    save_export_failure(env, master_migration_id, "error_message", R::Str(error_message.into())).await
+}
+
+async fn save_export_failure(env: &Env<'_>, master_migration_id: i64, key: &str, value: R) -> Result<(), sqlx::Error> {
     let Some(mm) = load_master_migration(env.pool, master_migration_id).await? else {
         return Ok(());
     };
     let mut entries = parse_yaml_entries(mm.export_results.as_deref());
-    entry_set_sym(&mut entries, "error_message", R::Str(error_message.to_string()));
+    entry_set_sym(&mut entries, key, value);
     let yaml = encode_ruby(&R::Hash(entries));
     sqlx::query(
         "UPDATE master_courses_master_migrations
@@ -758,7 +788,7 @@ pub async fn perform_exports(env: &Env<'_>, call: &Call) -> Result<(), JobError>
 
     let res = perform_exports_inner(env, mm_id, prio, call.shard_id).await;
     if let Err(err) = &res {
-        let _ = fail_export_with_error(env, mm_id, &err.message).await;
+        let _ = fail_export_with_exception(env, mm_id, err).await;
     }
     res
 }
@@ -868,6 +898,22 @@ async fn perform_exports_inner(
 
     let shard_id = env.current_shard_id().await?;
     let shard_label = if shard_id > 0 { shard_id.to_string() } else { "default".into() };
+    // Switchman loads the receiver and its associations on their home
+    // shard, but new ContentExport and ContentMigration records belong to
+    // the shard active when inst-jobs invoked perform_exports.
+    let queue_shard = match job_shard_id {
+        Some(id) => id,
+        None => canvas_db::default_shard_id(&env.login_pool()).await?,
+    };
+    let queue_pool = if shard_id == queue_shard {
+        pool.clone()
+    } else {
+        let login = env.login_pool();
+        canvas_db::shards::shard_pool(&login, queue_shard).await?.unwrap_or(login)
+    };
+    let queue_env = Env { pool: &queue_pool, ..*env };
+    let on_queue = |id| canvas_db::shards::relative_to(id, shard_id, queue_shard);
+    let export_user = mm.user_id.map(on_queue).transpose()?;
     let history_limit = setting_i64(pool, "master_courses_history_count", 150)
         .await?
         .max(0) as usize;
@@ -914,7 +960,7 @@ async fn perform_exports_inner(
         // Create ContentExport row
         let ce_settings_yaml = yaml_settings::encode_settings(vec![
             (R::Str("master_migration_type".into()), R::Symbol(type_sym.into())),
-            (R::Str("master_migration_id".into()), R::Str(mm.id.to_string())),
+            (R::Str("master_migration_id".into()), R::Str(on_queue(mm.id)?.to_string())),
             (R::Str("primary_master_migration".into()), R::Bool(is_primary)),
             (
                 R::Str("selected_content".into()),
@@ -935,11 +981,11 @@ async fn perform_exports_inner(
                $4, $4)
              RETURNING id",
         )
-        .bind(master_course_id)
+        .bind(on_queue(master_course_id)?)
         .bind(&ce_settings_yaml)
-        .bind(mm.user_id)
+        .bind(export_user)
         .bind(now)
-        .fetch_one(pool)
+        .fetch_one(&queue_pool)
         .await?;
 
         let mut mctx = MasterExportContext {
@@ -962,15 +1008,13 @@ async fn perform_exports_inner(
         };
         mctx.load_tags(pool).await?;
 
-        let export_res = export::run_content_export_with_master(
-            env,
-            ce_id,
-            None,
-            super::Version::V11,
-            dels_json.as_ref(),
-            Some(&mut mctx),
-        )
-        .await?;
+        let export_res = canvas_jobs::worker::on_shard(
+            env.login_pool(),
+            queue_shard,
+            export::run_content_export_with_master(
+                &queue_env, ce_id, None, super::Version::V11, dels_json.as_ref(), Some((env, &mut mctx)),
+            ),
+        ).await?;
 
         // Save referenced_files metadata on ContentExport if any
         if !export_res.referenced_file_ids.is_empty() {
@@ -993,7 +1037,7 @@ async fn perform_exports_inner(
             let cur_settings: Option<String> =
                 sqlx::query_scalar("SELECT settings FROM content_exports WHERE id = $1")
                     .bind(ce_id)
-                    .fetch_optional(pool)
+                    .fetch_optional(&queue_pool)
                     .await?
                     .flatten();
             let mut s_entries = parse_yaml_entries(cur_settings.as_deref());
@@ -1004,7 +1048,7 @@ async fn perform_exports_inner(
                 .bind(ce_id)
                 .bind(&s_yaml)
                 .bind(env.now())
-                .execute(pool)
+                .execute(&queue_pool)
                 .await?;
         }
 
@@ -1018,7 +1062,7 @@ async fn perform_exports_inner(
             let mut type_hash = vec![
                 (
                     R::Symbol("subscriptions".into()),
-                    R::Array(group_subs.iter().map(|s| R::Int(s.0)).collect()),
+                    R::Array(group_subs.iter().map(|s| on_queue(s.0).map(R::Int)).collect::<Result<_, _>>()?),
                 ),
                 (R::Symbol("content_export_id".into()), R::Int(ce_id)),
             ];
@@ -1033,6 +1077,14 @@ async fn perform_exports_inner(
             }
             entry_set_sym(&mut export_results_entries, type_sym, R::Hash(type_hash));
 
+            // Keep the export results if building an import raises. Rails
+            // saves the in-memory hash in fail_export_with_error!.
+            if shard_id != queue_shard {
+                sqlx::query("UPDATE master_courses_master_migrations SET export_results=$2 WHERE id=$1")
+                    .bind(mm.id).bind(encode_ruby(&R::Hash(export_results_entries.clone())))
+                    .execute(pool).await?;
+            }
+
             // generate_imports
             for &(sub_id, child_course_id, _, sub_root_opt) in group_subs {
                 let child_root = sub_root_opt.unwrap_or(root_account_id);
@@ -1040,7 +1092,7 @@ async fn perform_exports_inner(
                     (R::Symbol("skip_import_notification".into()), R::Bool(true)),
                     (R::Symbol("hide_from_index".into()), R::Bool(true)),
                     (R::Symbol("master_course_export_id".into()), R::Int(ce_id)),
-                    (R::Symbol("master_migration_id".into()), R::Int(mm.id)),
+                    (R::Symbol("master_migration_id".into()), R::Int(on_queue(mm.id)?)),
                 ];
                 if send_item_notifications {
                     cm_ms.push((R::Symbol("send_item_notifications".into()), R::Bool(true)));
@@ -1059,16 +1111,17 @@ async fn perform_exports_inner(
                              $5, $6, $7, $8, $8)
                      RETURNING id",
                 )
-                .bind(child_course_id)
+                .bind(on_queue(child_course_id)?)
                 .bind(&cm_ms_yaml)
-                .bind(sub_id)
-                .bind(master_course_id)
+                .bind(on_queue(sub_id)?)
+                .bind(on_queue(master_course_id)?)
                 .bind(export_res.attachment_id)
-                .bind(mm.user_id)
-                .bind(child_root)
+                .bind(export_user)
+                .bind(on_queue(child_root)?)
                 .bind(env.now())
-                .fetch_one(pool)
-                .await?;
+                .fetch_one(&queue_pool)
+                .await
+                .map_err(import_error)?;
 
                 sqlx::query(
                     "INSERT INTO master_courses_migration_results
@@ -1405,6 +1458,7 @@ pub async fn start_new_migration(
     let job = RubyJob::PerformableMethod(
         PerformableMethod::on_record("MasterCourses::MasterMigration", mm_id, "perform_exports")
             .kwarg("priority", R::Int(i64::from(prio)))
+            .sender(if env.local { canvas_jobs::ruby::Sender::SelfObject } else { canvas_jobs::ruby::Sender::Bypass })
             .permanent_fail_cb("fail_export_with_error!"),
     );
     let opts = RubyOptions {
@@ -1433,7 +1487,10 @@ pub async fn destroy_subscriptions(
     if class != "MasterCourses::MasterTemplate" {
         return Err(JobError::new("Expected MasterCourses::MasterTemplate"));
     }
-    let shard_label = mdb::default_shard_label(env.pool).await?;
+    let shard_label = match env.current_shard_id().await? {
+        0 => "default".to_string(),
+        id => id.to_string(),
+    };
     mdb::destroy_subscriptions_for_template(env.pool, *id, &shard_label, env.now()).await?;
     Ok(())
 }

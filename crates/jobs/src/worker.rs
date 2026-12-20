@@ -519,13 +519,12 @@ async fn perform_current_job(
         None
     };
     let expired = row.expires_at.is_some_and(|t| env.now() >= t);
-    let job_shard_pool = match row.shard_id {
+    let mut shard_override = match row.shard_id {
         Some(sid) if !expired => canvas_db::shards::shard_pool(env.pool, sid).await?,
         _ => None,
     };
     // The shard the body runs on: the job's, or its record's.
     let mut run_shard = row.shard_id;
-    let mut shard_override = job_shard_pool.clone();
     if let Some(Ok(c)) = call.as_mut()
         && !expired
         && let Some(sid) = c.retarget_to_record_shard()
@@ -598,7 +597,7 @@ async fn perform_current_job(
             );
             {
                 // `before(:error)`: `(job.current_shard || Shard.default).activate { Canvas::Errors.capture }`
-                let report_pool = job_shard_pool.as_ref().unwrap_or(env.pool);
+                let report_pool = shard_override.as_ref().unwrap_or(env.pool);
                 crate::error_report::job_failed(report_pool, &row, &error, env.now()).await;
             }
             row.last_error = Some(error.last_error());

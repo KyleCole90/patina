@@ -1117,6 +1117,7 @@ async fn queue_migration_action(call: Call, cid: String, tid: String) -> Outcome
     let job = RubyJob::PerformableMethod(
         PerformableMethod::on_record("MasterCourses::MasterMigration", mm.id, "perform_exports")
             .kwarg("priority", RubyValue::Int(i64::from(priority::LOW)))
+            .sender(if call.ctx.app.test_mode { canvas_jobs::ruby::Sender::SelfObject } else { canvas_jobs::ruby::Sender::Bypass })
             .permanent_fail_cb("fail_export_with_error!"),
     );
     let opts = RubyOptions {

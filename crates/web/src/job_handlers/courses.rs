@@ -868,7 +868,7 @@ pub(super) async fn on_permanent_failure(
             if let R::ActiveRecord { class, id } = &call.receiver
                 && class == "MasterCourses::MasterMigration"
             {
-                let _ = cartridge::blueprint::fail_export_with_error(env, *id, &error.message).await;
+                let _ = cartridge::blueprint::fail_export_with_exception(env, *id, error).await;
             }
         }
         _ => {}

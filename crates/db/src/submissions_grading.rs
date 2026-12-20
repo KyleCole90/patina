@@ -2608,7 +2608,18 @@ async fn save_submission_with_callbacks(
     }
 
     // after_update `queue_update_stream_items` (before the after_save callbacks)
-    let leading = opts.loaded_version_leading.unwrap_or(&[]);
+    // Rails validates a loaded, non-null decimal before reading grade.
+    // That access fixes its place even if apply_late_policy later clears it.
+    let mut with_deduction;
+    let mut leading = opts.loaded_version_leading.unwrap_or(&[]);
+    if before.points_deducted.is_some()
+        && let Some(prefix) = leading.strip_suffix(&["grade"])
+        && !prefix.contains(&"points_deducted")
+    {
+        with_deduction = prefix.to_vec();
+        with_deduction.extend(["points_deducted", "grade"]);
+        leading = &with_deduction;
+    }
     if !opts.already_sent_to_stream {
         crate::submission_callbacks::send_to_stream(pool, sub, opts.stream_leading.unwrap_or(leading), now).await?;
     }
@@ -2634,8 +2645,8 @@ async fn save_submission_with_callbacks(
     // 7. the version's YAML; `simply_versioned`'s after_save (declared after
     // the callbacks below) writes it before `grade_change_audit`
     let version_yaml = match opts.loaded_version_leading {
-        Some(leading) if opts.posted_at_is_graded_at => sub.to_loaded_version_yaml_sharing(leading, "graded_at", "posted_at"),
-        Some(leading) => sub.to_loaded_version_yaml(leading),
+        Some(_) if opts.posted_at_is_graded_at => sub.to_loaded_version_yaml_sharing(leading, "graded_at", "posted_at"),
+        Some(_) => sub.to_loaded_version_yaml(leading),
         None => sub.to_version_yaml(),
     };
 

@@ -87,7 +87,9 @@ impl Call {
     /// returns the shard to run on, when it names another shard.
     pub fn retarget_to_record_shard(&mut self) -> Option<i64> {
         let id = match self.tag.as_str() {
-            "ContentExport#export" => match &mut self.receiver {
+            "ContentExport#export"
+            | "MasterCourses::MasterMigration#perform_exports"
+            | "MasterCourses::MasterTemplate#destroy_subscriptions" => match &mut self.receiver {
                 R::ActiveRecord { id, .. } => id,
                 _ => return None,
             },

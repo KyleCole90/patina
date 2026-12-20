@@ -344,6 +344,21 @@ def diff_tables(t1, t2, tr):
     return diffs
 
 
+def assignment_versions(tables):
+    # Submission insert order varies between Rails runs. Compare assignment
+    # YAML independently so that this cannot hide changes to its key order.
+    cols, rows = tables["versions_0"]
+    versions = {}
+    for row in rows:
+        fields = dict(zip(cols.split(", "), row.split("\t")))
+        if fields["versionable_type"] == "Assignment":
+            key = fields["versionable_id"], fields["number"]
+            # Each imported assignment gets a fresh LTI context UUID.
+            versions[key] = re.sub(r"(?<=\\nlti_context_id: )'?" + UUIDRE.pattern + "'?(?=\\\\n)",
+                                   "UUID", fields["yaml"])
+    return versions
+
+
 def compare(r1, r2, rr):
     out = []
     if r1.get("uploads") != r2.get("uploads") or r1.get("uploads") != rr.get("uploads"):
@@ -411,6 +426,13 @@ def main():
         if "rust" not in res:
             continue
         diffs = compare(res["rails1"], res["rails2"], res["rust"])
+        if case == "cp32_bp_checkpoint":
+            rails_yaml, rust_yaml = (assignment_versions(res[side]["tables"]) for side in ("rails1", "rust"))
+            if not rails_yaml:
+                raise ValueError("checkpoint sync produced no assignment versions")
+            for key in sorted(rails_yaml.keys() | rust_yaml.keys()):
+                if rails_yaml.get(key) != rust_yaml.get(key):
+                    diffs.append(f"Assignment {key[0]} v{key[1]} YAML differs")
         real = [x for x in diffs if not x.startswith("  (note")]
         print(f"[{case}] {'PASS' if not real else 'FAIL'} tables={len(res['rust']['tables'])}", flush=True)
         for x in diffs[:60]:
