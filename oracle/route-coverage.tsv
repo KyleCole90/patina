@@ -1017,8 +1017,8 @@ PATCH	/courses/:course_id/assignment_groups/:id	assignment_groups#update	yes	0	0
 PUT	/courses/:course_id/assignment_groups/:id	assignment_groups#update	yes	0	0	high
 GET	/courses/:course_id/assignment_groups/:id/edit	assignment_groups#edit	yes	0	0	high
 GET	/courses/:course_id/assignment_groups/new	assignment_groups#new	param	0	0	high
-GET	/courses/:course_id/assignments/:assignment_id/anonymous_submissions/:anonymous_id	anonymous_submissions#show	yes	0	0	high
 GET	/courses/:course_id/assignments/:assignment_id/anonymous_submissions/:anonymous_id	submissions/anonymous_downloads#show	yes	0	0	high
+GET	/courses/:course_id/assignments/:assignment_id/anonymous_submissions/:anonymous_id	anonymous_submissions#show	yes	0	0	high
 PUT	/courses/:course_id/assignments/:assignment_id/anonymous_submissions/:anonymous_id	anonymous_submissions#update	yes	0	0	high
 GET	/courses/:course_id/assignments/:assignment_id/anonymous_submissions/:anonymous_id/originality_report/:asset_string	anonymous_submissions#originality_report	yes	0	0	high
 PUT	/courses/:course_id/assignments/:assignment_id/anonymous_submissions/:anonymous_id/reassign	anonymous_submissions#redo_submission	yes	0	0	high
