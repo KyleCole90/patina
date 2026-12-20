@@ -6,14 +6,17 @@ Rust drains once from the same snapshot; every public table, the Redis keys and 
 state are compared. Columns that differ between the two Rails runs are reported and ignored.
 
 usage: gate.py [case ...]   env: RUST_BIN, RESEED=1 (world), RECASE=1 (case snapshots)"""
+from pathlib import Path
 import json, os, re, shutil, subprocess, sys, time
-sys.path.insert(0, "/scratch/wt/w32-jobs-tail/rust/scripts")
+W = os.path.dirname(os.path.realpath(__file__))
+REPO = os.environ.get("GATE_REPO") or subprocess.check_output(
+    ["git", "-C", W, "rev-parse", "--show-toplevel"], text=True).strip()
+sys.path.insert(0, f"{REPO}/rust/scripts")
 import gate_db
-P = "w32-jobs-tail"
+P = os.environ.get("GATE_PREFIX", "w32-jobs-tail")
 gate_db.PG, gate_db.REDIS = f"{P}-pg", f"{P}-redis"
-DB, REDIS_DB, NET = "canvas_test_9", 9, f"{P}-net"
-REPO = "/scratch/wt/w32-jobs-tail"
-W = "/scratch/wave32/jobs-tail/gate"
+REDIS_DB = int(os.environ.get("GATE_SLOT", "9"))
+DB, NET = f"canvas_test_{REDIS_DB}", f"{P}-net"
 BIN = os.environ.get("RUST_BIN", f"/scratch/cargo/{P}/x86_64-unknown-linux-musl/gate/canvas-server")
 NOW = "2026-06-15T12:00:00.000000Z"
 FAKES = "198.18.249.10"
@@ -22,6 +25,7 @@ CASES = sorted(f[:-3] for f in os.listdir(f"{W}/cases") if f.endswith(".rb") and
 
 
 def mounts(case):
+    os.makedirs(f"{REPO}/config/locales/generated", exist_ok=True)
     m = ["-v", f"{REPO}:/usr/src/app",
          "-v", "canvas-lms_bundler:/home/docker/.bundle", "-v", "canvas-lms_canvas-docker-gems:/home/docker/.gem",
          "-v", "canvas-lms_locales:/usr/src/app/config/locales/generated",
@@ -287,6 +291,8 @@ def compare(r1, r2, rr):
 def world():
     seed = f"{W}/world.sql"
     if not os.path.exists(seed) or os.environ.get("RESEED"):
+        for path in Path(W, "runs").glob("*.sql"):
+            path.unlink()
         gate_db.restore(DB, "", REDIS_DB)
         print(rails(f"{W}/partitions.rb"), flush=True)
         out = rails(f"{W}/world.rb")
@@ -344,4 +350,5 @@ def main():
     sys.exit(1 if failed else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

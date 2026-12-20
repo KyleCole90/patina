@@ -3,9 +3,10 @@
 Rails-vs-Rust jobs gate on slot 16, used by wave 31 (report:
 `rust/docs/groups/w31-jobs-gates.md`).
 
-To run it, copy this directory to a scratch dir and set `W` in
-`gate.py` and `D` in `infra.sh` to that dir. Set `REPO` in `gate.py`
-to the checkout that the Rails container mounts. Then run:
+Run in this directory or copy it to scratch and export GATE_REPO with
+the checkout path. Set GATE_PREFIX to isolate container names and GATE_SLOT
+to select the source database and Redis index. Each
+infra start invalidates the world and case snapshots. Run
 
     ./infra.sh                 # pg, redis, fakes, smtp on an --internal net
     RUST_BIN=... ./gate.py     # all cases, or name some

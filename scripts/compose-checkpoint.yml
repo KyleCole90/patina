@@ -1,0 +1,5 @@
+# Start the checkpoint database before running the parallel suite.
+# docker compose -f docker-compose.yml -f rust/scripts/compose-checkpoint.yml up -d postgres
+services:
+  postgres:
+    command: ["postgres", "-c", "max_connections=400"]

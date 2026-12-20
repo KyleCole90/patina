@@ -1016,8 +1016,26 @@ class KalturaHandler(JsonHandler):
         self._send_json(404, {"error": "not found"})
 
 
+class StudioHandler(JsonHandler):
+    requests = []
+
+    def do_GET(self):
+        self._send_json(200, {"requests": self.requests})
+
+    def do_POST(self):
+        data = json.loads(self._read_body())
+        if self.path == "/_admin/reset":
+            self.requests.clear()
+            return self._send_json(200, {})
+        if self.path != "/api/internal/youtube_embed":
+            return self._send_json(404, {})
+        self.requests.append(data)
+        self._send_json(200, {"embed_url": "https://studio.fake.test/video", "title": "Lesson"})
+
+
 def main():
     servers = [
+        (80, StudioHandler),
         (9001, SamlHandler),
         (9002, S3Handler),
         (9003, InstFsHandler),
