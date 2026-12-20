@@ -136,8 +136,20 @@ pub(super) fn supported(kind: &str, f: &Sel) -> bool {
         ("ExternalTool", "description" | "domain" | "state" | "url") => simple,
         (
             "File",
-            "displayName" | "contentType" | "mimeClass" | "fileState" | "locked" | "lockAt"
-            | "unlockAt" | "size" | "sizeBytes" | "thumbnailUrl" | "url" | "viewedAt" | "wordCount",
+            "displayName"
+            | "contentType"
+            | "mimeClass"
+            | "fileState"
+            | "locked"
+            | "lockAt"
+            | "unlockAt"
+            | "size"
+            | "sizeBytes"
+            | "submissionPreviewUrl"
+            | "thumbnailUrl"
+            | "url"
+            | "viewedAt"
+            | "wordCount",
         ) => simple,
         ("File", "folder") | ("Folder", "parentFolder") => {
             f.sub && f.args.is_empty() && f.children.iter().all(|c| super::supported("Folder", c))
@@ -649,6 +661,10 @@ async fn attributes(req: &GqlRequest, kind: &str, id: i64, sel: &Sel) -> Result<
                 "lockAt":helpers::opt_iso8601(f.lock_at),"unlockAt":helpers::opt_iso8601(f.unlock_at),
                 "createdAt":helpers::opt_iso8601(f.created_at),"updatedAt":helpers::opt_iso8601(f.updated_at),
                 "graded":false,"canDuplicate":false,"canUnpublish":true});
+            // A standalone file has neither a parent submission nor an
+            // explicit submissionId. Submission resolvers handle previews
+            // in their own authorization context.
+            v["submissionPreviewUrl"] = Value::Null;
             if wants("url") || wants("thumbnailUrl") {
                 let files = rows::module_item_files(pool, &[id])
                     .await

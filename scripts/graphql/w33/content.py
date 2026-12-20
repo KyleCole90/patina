@@ -32,7 +32,7 @@ for label, field in [
     for role in ("teacher", "student", "outsider"):
         CASES.append((f"{label}-{role}", f'{{ course(id:"{C}") {{ {field} }} }}', {}, S[role+"_pid"], "w", SEED))
 for name, ident, fields in [
-    ("File", 901, "_id displayName contentType sizeBytes size mimeClass folder { name }"),
+    ("File", 901, "_id displayName submissionPreviewUrl contentType sizeBytes size mimeClass folder { name }"),
     ("Folder", 901, "_id name parentFolder { name } files { displayName }"),
     ("MediaObject", "m-w33", "_id id title mediaType canAddCaptions mediaTracks { _id } mediaDownloadUrl"),
     ("DiscussionEntry", S["entry1"], "id discussionTopicId discussionTopic { _id } depth message editedAt createdAt deleted"),
