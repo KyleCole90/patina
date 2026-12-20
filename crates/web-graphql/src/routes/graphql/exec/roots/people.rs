@@ -9,6 +9,8 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use helpers::{iso8601, opt_iso8601};
 use serde_json::json;
 
+mod work;
+
 fn simple(sel: &Sel, fields: &[&str]) -> bool {
     sel.sub
         && sel.children.iter().all(|c| {
@@ -54,14 +56,13 @@ pub(super) fn supported(kind: &str, f: &Sel) -> bool {
         ("User", "notificationPreferences") => {
             return f.args.is_empty() && notification_supported(f);
         }
+        ("User", "commentBankItemsConnection") => return connection(f, &["comment", "userId", "courseId", "assignmentId", "createdAt", "updatedAt"]),
+        ("User", "discussionParticipantsConnection") => return connection(f, &["workflowState", "read", "posted", "summaryEnabled", "hasUnreadPinnedEntry", "showPinnedEntries"]),
+        ("User", "courseWorkSubmissionsConnection" | "viewableSubmissionsConnection") => return connection(f, &["assignmentId", "userId", "state"]),
         (
             "User",
-            "commentBankItemsConnection"
-            | "conversationsConnection"
-            | "courseWorkSubmissionsConnection"
-            | "discussionParticipantsConnection"
+            "conversationsConnection"
             | "favoriteGroupsConnection"
-            | "viewableSubmissionsConnection"
             | "recipients"
             | "recipientsObservers"
             | "courseProgression"
@@ -212,7 +213,7 @@ pub(super) fn page_info<T>(
     page: &helpers::ConnectionSlice<'_, T>,
 ) -> Value {
     let info_type = match kind {
-        "User" | "Enrollment" | "Submission" | "SubmissionComment" | "InstitutionalTag" | "InstitutionalTagCategory" => {
+        "User" | "Enrollment" | "Submission" | "SubmissionComment" | "CommentBankItem" | "DiscussionParticipant" | "InstitutionalTag" | "InstitutionalTagCategory" => {
             "TotalCountPageInfo"
         }
         _ => "PageInfo",
@@ -226,7 +227,7 @@ pub(super) fn page_info<T>(
         "hasNextPage":page.has_next_page,"hasPreviousPage":page.has_previous_page})
 }
 
-fn page(req: &GqlRequest, op: &Op, kind: &str, items: &[Value], f: &Sel) -> Value {
+pub(super) fn page(req: &GqlRequest, op: &Op, kind: &str, items: &[Value], f: &Sel) -> Value {
     let arg = |name: &str| {
         f.args
             .iter()
@@ -585,17 +586,13 @@ async fn user(
                     .collect::<Vec<_>>();
                 page(req, op, "Course", &courses, f)
             }
-            "courseWorkSubmissionsConnection" => json!({"__typename":"SubmissionConnection"}),
-            "commentBankItemsConnection" if own => {
-                json!({"__typename":"CommentBankItemConnection"})
-            }
-            "viewableSubmissionsConnection" if own => json!({"__typename":"SubmissionConnection"}),
+            "courseWorkSubmissionsConnection" => work::submissions(req, op, id, f).await?,
+            "viewableSubmissionsConnection" if own => work::submissions(req, op, id, f).await?,
+            "commentBankItemsConnection" if own => work::comments(req, op, id, f).await?,
             "conversationsConnection" if own => {
                 json!({"__typename":"ConversationParticipantConnection"})
             }
-            "discussionParticipantsConnection" if own => {
-                json!({"__typename":"DiscussionParticipantConnection"})
-            }
+            "discussionParticipantsConnection" if own => work::discussions(req, op, id, f).await?,
             "favoriteGroupsConnection" if own => json!({"__typename":"GroupConnection"}),
             "recipients" if own => json!({"__typename":"Recipients"}),
             "recipientsObservers" if own => json!({"__typename":"MessageableUserConnection"}),

@@ -262,6 +262,18 @@ async fn course_json(req: &GqlRequest, course_id: i64) -> Result<Value, Fallback
 
 /// `assignmentOverrides`: `AssignmentOverrideApplicator.overrides_for_assignment_and_user`.
 async fn overrides(req: &GqlRequest, a: &rdb::StudentAsgRow, read_as_admin: bool) -> Result<Value, Fallback> {
+    let items = override_nodes(req, a, read_as_admin).await?;
+    let page = paginate_connection(&items, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
+    let nodes: Vec<_> = page.edges.iter().map(|(_, node)| node).collect();
+    Ok(json!({
+        "__typename": "AssignmentOverrideConnection",
+        "pageInfo": {"__typename": "PageInfo", "startCursor": page.start_cursor, "endCursor": page.end_cursor,
+            "hasNextPage": page.has_next_page, "hasPreviousPage": page.has_previous_page},
+        "nodes": nodes,
+    }))
+}
+
+pub(in super::super) async fn override_nodes(req: &GqlRequest, a: &rdb::StudentAsgRow, read_as_admin: bool) -> Result<Vec<Value>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let course_id = a.context_id;
     let (been_admin, no_enrollments) = db::course_admin_history(pool, course_id, req.user_id).await.map_err(db_err)?;
@@ -290,11 +302,9 @@ async fn overrides(req: &GqlRequest, a: &rdb::StudentAsgRow, read_as_admin: bool
     let sections = db::set_names(pool, db::SetTable::Sections, &set_ids("CourseSection")).await.map_err(db_err)?;
     let groups = db::set_names(pool, db::SetTable::Groups, &set_ids("Group")).await.map_err(db_err)?;
     let course_name = canvas_db::graphql_rows::find_course(pool, course_id).await.map_err(db_err)?.map(|c| c.name);
-    let page = paginate_connection(&rows, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
-    let nodes: Vec<Value> = page
-        .edges
+    let nodes: Vec<Value> = rows
         .iter()
-        .map(|(_, o)| {
+        .map(|o| {
             let named = |list: &[(i64, Option<String>)], kind: &str| match o.set_id.and_then(|id| list.iter().find(|(i, _)| *i == id)) {
                 Some((id, name)) => json!({"__typename": kind, "id": encode_relay_id(kind, id), "_id": id.to_string(), "name": name}),
                 None => Value::Null,
@@ -316,6 +326,16 @@ async fn overrides(req: &GqlRequest, a: &rdb::StudentAsgRow, read_as_admin: bool
                 "id": encode_relay_id("AssignmentOverride", o.id),
                 "_id": o.id.to_string(),
                 "title": o.title,
+                "assignmentId": o.assignment_id.map(|id| id.to_string()),
+                "assignment": o.assignment_id.map(|id| json!({"__typename":"Assignment","_id":id.to_string(),"id":encode_relay_id("Assignment", id)})),
+                "contextModule": o.context_module_id.map(|id| json!({"__typename":"Module","_id":id.to_string(),"id":encode_relay_id("Module", id)})),
+                "createdAt": opt_iso8601(o.created_at),
+                "updatedAt": opt_iso8601(o.updated_at),
+                "allDay": o.all_day,
+                "allDayDate": opt_iso8601(o.all_day_date),
+                "unassignItem": o.unassign_item,
+                "setId": o.set_id.map(|id| id.to_string()),
+                "setType": o.set_type,
                 "dueAt": opt_iso8601(o.due_at),
                 "lockAt": opt_iso8601(o.lock_at),
                 "unlockAt": opt_iso8601(o.unlock_at),
@@ -323,12 +343,7 @@ async fn overrides(req: &GqlRequest, a: &rdb::StudentAsgRow, read_as_admin: bool
             })
         })
         .collect();
-    Ok(json!({
-        "__typename": "AssignmentOverrideConnection",
-        "pageInfo": {"__typename": "PageInfo", "startCursor": page.start_cursor, "endCursor": page.end_cursor,
-            "hasNextPage": page.has_next_page, "hasPreviousPage": page.has_previous_page},
-        "nodes": nodes,
-    }))
+    Ok(nodes)
 }
 
 /// `ConditionalRelease::Service.enabled_in_context?(course)`

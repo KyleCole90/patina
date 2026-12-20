@@ -116,6 +116,13 @@ pub async fn course_admin_history(pool: &PgPool, course_id: i64, user_id: i64) -
 
 #[derive(Clone, Debug, FromRow)]
 pub struct OverrideRow {
+    pub assignment_id: Option<i64>,
+    pub context_module_id: Option<i64>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub all_day: Option<bool>,
+    pub all_day_date: Option<NaiveDateTime>,
+    pub unassign_item: Option<bool>,
     pub id: i64,
     pub set_type: Option<String>,
     pub set_id: Option<i64>,
@@ -125,7 +132,9 @@ pub struct OverrideRow {
     pub unlock_at: Option<NaiveDateTime>,
 }
 
-const OVERRIDE_COLS: &str = "o.id, o.set_type, o.set_id, o.title, o.due_at, o.lock_at, o.unlock_at";
+const OVERRIDE_COLS: &str = "o.id, o.set_type, o.set_id, o.title, o.due_at, o.lock_at, o.unlock_at,
+    o.assignment_id, o.context_module_id, o.created_at, o.updated_at, o.all_day,
+    o.all_day_date::timestamp AS all_day_date, o.unassign_item";
 
 /// The admin branch of `AssignmentOverrideApplicator.overrides_for_assignment_and_user`:
 /// `all_assignment_overrides` (the assignment's and its modules'), active,
@@ -485,5 +494,24 @@ pub async fn assignment_root_account(pool: &PgPool, assignment_id: i64) -> Resul
     sqlx::query_scalar("SELECT root_account_id FROM assignments WHERE id = $1")
         .bind(assignment_id)
         .fetch_optional(pool)
+        .await
+}
+
+/// AbstractAssignment#anonymous_student_identities numbers in byte order.
+pub async fn anonymous_students(pool: &PgPool, assignment: i64) -> Result<Vec<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"SELECT anonymous_id FROM submissions
+           WHERE assignment_id = $1 AND workflow_state <> 'deleted'
+           ORDER BY anonymous_id COLLATE "C", md5(id::text)"#,
+    )
+    .bind(assignment)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn rubric_details(pool: &PgPool, association: i64) -> Result<(bool, Option<String>), sqlx::Error> {
+    sqlx::query_as("SELECT COALESCE(hide_outcome_results, false), summary_data FROM rubric_associations WHERE id = $1")
+        .bind(association)
+        .fetch_one(pool)
         .await
 }

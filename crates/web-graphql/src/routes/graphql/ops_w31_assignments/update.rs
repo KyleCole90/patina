@@ -279,10 +279,17 @@ async fn payload_assignment(req: &GqlRequest, asg_id: i64) -> Result<Value, Fall
     let mut touch = None;
     let base = super::super::ops_reads::resolve_student_assignment_node(req, &a, true, &mut touch).await?;
     let mut node = super::teacher::teacher_fields(req, &a, base).await?;
+    apply_dates(req, a.context_id, a.id, &mut node).await?;
+    Ok(node)
+}
+
+/// Assignment and checkpoint dates use the same viewer-specific policy.
+pub(in super::super) async fn apply_dates(req: &GqlRequest, course_id: i64, id: i64, node: &mut Value) -> Result<(), Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
     let me = UserId(req.user_id);
-    let scope = GroupScope { users: vec![me], courses: vec![CourseId(a.context_id)], ..Default::default() };
+    let scope = GroupScope { users: vec![me], courses: vec![CourseId(course_id)], ..Default::default() };
     let mut facts = load_groups(pool, &scope).await.map_err(db_err)?;
-    let cw = CourseworkScope { assignments: vec![a.id], ..Default::default() };
+    let cw = CourseworkScope { assignments: vec![id], ..Default::default() };
     coursework_facts::load(pool, &mut facts, &cw).await.map_err(db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
@@ -290,7 +297,7 @@ async fn payload_assignment(req: &GqlRequest, asg_id: i64) -> Result<Value, Fall
     let dates = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
-            facts.coursework.assignments.get(&a.id).map(|x| p.assignment_overridden_dates(x, Some(me)))
+            facts.coursework.assignments.get(&id).map(|x| p.assignment_overridden_dates(x, req.viewer_id().map(UserId)))
         })
         .await
         .map_err(db_err)?;
@@ -300,7 +307,7 @@ async fn payload_assignment(req: &GqlRequest, asg_id: i64) -> Result<Value, Fall
         m.insert("unlockAt".into(), iso(unlock));
         m.insert("lockAt".into(), iso(lock));
     }
-    Ok(node)
+    Ok(())
 }
 
 /// An override input as API params: `input.to_h`'s snake_case keys.

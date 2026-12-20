@@ -1,6 +1,8 @@
 //! Projections for grading objects reached through a visible Course list.
 //! The parent connection has already applied row visibility and pagination.
 use super::*;
+
+mod assignment_fields;
 use crate::routes::graphql::ops_w31_assignments as teacher;
 use crate::routes::graphql::{ops_grading as grades, ops_reads};
 use canvas_db::graphql_w31_assignments as teacher_db;
@@ -30,6 +32,9 @@ pub(in super::super) fn supported(kind: &str, f: &Sel) -> bool {
     let name = f.name.as_str();
     if let Some(child) = nested(kind, name) {
         return f.args.iter().all(|(k, _)| PAGING.contains(&k.as_str())) && connection_supported(child, f);
+    }
+    if kind == "Assignment" && assignment_fields::supported(f) {
+        return true;
     }
     if connection_type(kind, name).is_some() {
         return f.sub && f.args.iter().all(|(k, _)| PAGING.contains(&k.as_str())) && typename_only(f);
@@ -462,6 +467,10 @@ async fn assignment(req: &GqlRequest, id: i64, sel: &Sel) -> Result<Value, Fallb
             .await
             .map_err(db_err)?
             .ok_or_else(|| unported(sel))?;
+        // LockInfoType#lockable_module calls object.module on a Hash.
+        if sel.children.iter().any(|f| f.name == "lockInfo" && f.children.iter().any(|c| c.name == "module")) {
+            return Err(Fallback::raised("NoMethodError", "undefined method 'module' for an instance of Hash".into()));
+        }
         let (_, admin) = ops_reads::assignment_can_read(req, &row).await?;
         let mut pending = None;
         let fields = Box::pin(ops_reads::resolve_student_assignment_node(
@@ -476,6 +485,16 @@ async fn assignment(req: &GqlRequest, id: i64, sel: &Sel) -> Result<Value, Fallb
         }
         for k in ["description", "lockInfo", "originalityReportVisibility", "groupSet"] {
             attrs[k] = fields[k].clone();
+        }
+        if attrs["lockInfo"]["isLocked"] == true {
+            let info = &mut attrs["lockInfo"];
+            info["lockedObject"] = named("Assignment", id, a.title.clone());
+            if row.unlock_at.is_some_and(|at| at > req.call.ctx.clock.now_naive()) {
+                info["unlockAt"] = opt_iso8601(row.unlock_at);
+            } else if row.lock_at.is_some_and(|at| at < req.call.ctx.clock.now_naive()) {
+                info["lockAt"] = opt_iso8601(row.lock_at);
+                info["canView"] = json!(true);
+            }
         }
     }
     if selected(&[
@@ -513,7 +532,6 @@ async fn assignment(req: &GqlRequest, id: i64, sel: &Sel) -> Result<Value, Fallb
             | "newQuizzesAnonymousParticipants"
             | "restrictQuantitativeData"
             | "timeZoneEdited"
-            | "checkpoints"
             | "assignedToDates"
             | "assessmentRequestsForUser"
             | "canManageAssignTo"
@@ -587,7 +605,7 @@ async fn assignment(req: &GqlRequest, id: i64, sel: &Sel) -> Result<Value, Fallb
                 match (c.name.as_str(), row) {
                     ("hasRubric", r) => json!(r.is_some()),
                     ("rubric", Some(r)) => named("Rubric", r.rubric_id, r.rubric_title),
-                    ("rubricAssociation", Some(_)) => json!({"__typename":"RubricAssociation"}),
+                    ("rubricAssociation", Some(r)) => assignment_fields::rubric(req, &a, &r, c).await?,
                     ("rubricUpdateUrl", Some(r)) => json!(format!(
                         "/courses/{}/rubric_associations/{}/assessments",
                         a.context_id, r.association_id
@@ -735,12 +753,21 @@ async fn assignment(req: &GqlRequest, id: i64, sel: &Sel) -> Result<Value, Fallb
                 "intraReviews":a.intra_group_peer_reviews,"submissionRequired":a.peer_review_submission_required,"acrossSections":a.peer_review_across_sections})
             }
             "moderatedGrading" => {
-                json!({"__typename":"ModeratedGrading","enabled":a.moderated_grading,"graderCount":a.grader_count,
+                let grader = if let Some(user) = a.final_grader_id {
+                    canvas_db::speedgrader_rows::moderation_graders_for_assignment(pool, id).await.map_err(db_err)?
+                        .into_iter().find(|g| g.user_id == user)
+                } else { None };
+                json!({"__typename":"ModeratedGrading","enabled":a.moderated_grading,
+                "finalGrader":a.final_grader_id.map(|id| named("User", id, grader.as_ref().and_then(|g| g.user_name.clone()))),
+                "finalGraderAnonymousId":grader.map(|g|g.anonymous_id),"graderCount":a.grader_count,
                 "graderCommentsVisibleToGraders":a.grader_comments_visible_to_graders,"graderNamesVisibleToFinalGrader":a.grader_names_visible_to_final_grader,
                 "gradersAnonymousToGraders":a.graders_anonymous_to_graders})
             }
             _ => continue,
         };
+    }
+    if selected(&["dueAt", "lockAt", "unlockAt"]) && !rows::assignments_with_active_overrides(pool, &[id]).await.map_err(db_err)?.is_empty() {
+        teacher::apply_dates(req, a.context_id, id, &mut attrs).await?;
     }
     Ok(attrs)
 }
@@ -1223,6 +1250,9 @@ pub(super) async fn project(
         attrs["gradesConnection"] = json!({"__typename":"GradesConnection"});
     }
     let mut out = node(kind, id, &attrs, sel);
+    if kind == "Assignment" {
+        Box::pin(assignment_fields::connections(req, op, id, sel, &mut out)).await?;
+    }
     for c in sel.children.iter().filter(|f| applies(f, kind)) {
         let Some(child) = nested(kind, &c.name) else {
             continue;
@@ -1401,7 +1431,7 @@ async fn assignment_details(req: &GqlRequest, a: &assignments::Assignment, c: &S
             "assignmentTargetConnection" => course.any(req, MANAGE_ASSIGNMENTS).await?,
             "mySubAssignmentSubmissionsConnection" => req.authenticated && a.kind == "Assignment",
             "groupSubmissionsConnection" => a.group_category_id.is_some() && req.authenticated,
-            "graderIdentitiesConnection" if a.moderated_grading => return Err(unported(c)),
+            "graderIdentitiesConnection" if a.moderated_grading => true,
             "graderIdentitiesConnection" => false,
             _ => true,
         };
@@ -1470,22 +1500,7 @@ async fn assignment_details(req: &GqlRequest, a: &assignments::Assignment, c: &S
                     .is_some()
             )
         }
-        "restrictQuantitativeData" => {
-            let env = crate::routes::graphql::flag_env(&req.call).await?;
-            json!(
-                crate::routes::gradebook::restrict_quantitative_data(
-                    pool,
-                    &env,
-                    &req.call.ctx.app.flags,
-                    &canvas_policy::facts::Settings::parse(course.row.settings.as_deref()),
-                    course.row.root_account_id,
-                    course.row.account_id,
-                    req.user_id,
-                    req.call.ctx.clock.now_naive()
-                )
-                .await?
-            )
-        }
+        "restrictQuantitativeData" => json!(assignment_fields::restricted(req, &course).await?),
         "isLockedByMasterCourse" => {
             use canvas_db::master_courses as mc;
             if let Some(t) = mc::full_template_for(pool, cid).await.map_err(db_err)? {
@@ -1514,28 +1529,13 @@ async fn assignment_details(req: &GqlRequest, a: &assignments::Assignment, c: &S
             }
             json!([])
         }
-        "assignedToDates" => {
-            if !rows::assignments_with_active_overrides(pool, &[id])
-                .await
-                .map_err(db_err)?
-                .is_empty()
-            {
-                return Err(unported(c));
-            }
-            json!([{"__typename":"DateHash","id":null,"base":true,"dueAt":opt_iso8601(a.due_at),"lockAt":opt_iso8601(a.lock_at),"unlockAt":opt_iso8601(a.unlock_at)}])
-        }
-        "checkpoints" if ops_reads::flag_on(req, course.row.account_id, "discussion_checkpoints").await? => {
-            let subs = assignments::sub_assignments_for_parents(pool, &[id])
-                .await
-                .map_err(db_err)?;
-            Value::Array(vec![json!({"__typename":"Checkpoint"}); subs.len()])
-        }
+        "assignedToDates" => assignment_fields::dates(req, a, c).await?,
         "canManageAssignTo" => json!(assignment_right(req, a, "manage_assign_to").await?),
         "scheduledPost" if course.any(req, &["manage_grades"]).await? => {
             rows::find_scheduled_post_for_assignment(pool, id)
                 .await
                 .map_err(db_err)?
-                .map(|p| named("ScheduledPost", p.id, None))
+                .map(|p| json!({"__typename":"ScheduledPost","_id":p.id.to_string(),"postCommentsAt":iso8601(p.post_comments_at),"postGradesAt":iso8601(p.post_grades_at)}))
                 .unwrap_or(Value::Null)
         }
         "peerReviewSubAssignment" | "allocationRules"
@@ -1556,8 +1556,10 @@ async fn assignment_details(req: &GqlRequest, a: &assignments::Assignment, c: &S
             }
         }
         "anonymousStudentIdentities" if course.any(req, &["manage_grades"]).await? => {
-            let count = rows::identity_count(pool, id).await.map_err(db_err)?;
-            Value::Array(vec![json!({"__typename":"AnonymousStudentIdentity"}); count as usize])
+            let students = teacher_db::anonymous_students(pool, id).await.map_err(db_err)?;
+            Value::Array(students.into_iter().enumerate().map(|(i, anon)| json!({
+                "__typename":"AnonymousStudentIdentity","anonymousId":anon,"position":i+1,"name":format!("Student {}",i+1)
+            })).collect())
         }
         "scoreStatistic" => {
             if !req.authenticated {

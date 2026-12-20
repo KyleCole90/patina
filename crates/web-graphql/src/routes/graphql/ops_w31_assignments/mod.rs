@@ -119,6 +119,8 @@ pub(super) async fn submission_ids(
     Ok(search::search(req, &a, &t, &rights, &opts).await?.unwrap_or_default())
 }
 
-pub(super) use teacher::teacher_fields;
+pub(super) use teacher::{override_nodes, teacher_fields};
 pub(super) use search::new_quizzes_anonymous_participants;
 pub(super) use search::anonymize_students;
+
+pub(super) use update::apply_dates;

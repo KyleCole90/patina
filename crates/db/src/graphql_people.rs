@@ -696,3 +696,54 @@ pub async fn user_differentiation_tags(pool:&PgPool,user:i64,course:i64)->Result
         AND g.context_type='Course' AND g.context_id=$2 AND g.non_collaborative")
         .bind(user).bind(course).fetch_all(pool).await
 }
+
+#[derive(sqlx::FromRow)]
+pub struct BankComment {
+    pub id: i64,
+    pub course_id: i64,
+    pub assignment_id: Option<i64>,
+    pub comment: String,
+    pub created_at: chrono::NaiveDateTime,
+    pub updated_at: chrono::NaiveDateTime,
+}
+
+pub async fn bank_comments(pool: &PgPool, user: i64) -> Result<Vec<BankComment>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, course_id, assignment_id, comment, created_at, updated_at
+         FROM comment_bank_items WHERE user_id=$1 AND workflow_state <> 'deleted'
+         ORDER BY id",
+    )
+    .bind(user)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(sqlx::FromRow)]
+pub struct ParticipantStatus {
+    pub id: i64,
+    pub workflow_state: String,
+    pub posted: bool,
+    pub summary_enabled: Option<bool>,
+    pub show_pinned_entries: Option<bool>,
+    pub has_unread_pinned_entry: Option<bool>,
+}
+
+pub async fn participant_statuses(
+    pool: &PgPool,
+    user: i64,
+    courses: &[i64],
+) -> Result<Vec<ParticipantStatus>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.id, p.workflow_state, p.summary_enabled, p.show_pinned_entries, p.has_unread_pinned_entry,
+                EXISTS (SELECT 1 FROM discussion_entries e WHERE e.discussion_topic_id=t.id
+                        AND e.user_id=$1 AND e.root_entry_id IS NULL AND e.workflow_state <> 'deleted') AS posted
+         FROM discussion_topic_participants p JOIN discussion_topics t ON t.id=p.discussion_topic_id
+         WHERE p.user_id=$1 AND t.context_type='Course' AND t.context_id=ANY($2)
+           AND t.workflow_state IN ('active','unpublished')
+         ORDER BY t.created_at DESC",
+    )
+    .bind(user)
+    .bind(courses)
+    .fetch_all(pool)
+    .await
+}
