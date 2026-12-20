@@ -434,7 +434,9 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
         // Ruby CCWorker#perform rescues conversion/import errors after
         // calling cm.fail_with_error!, so the delayed_job finishes cleanly
         // without duplicating migration_issues via on_permanent_failure.
-        let _ = cartridge::importer::perform_cc_worker(env, id, call.job_id).await;
+        if cartridge::importer::perform_cc_worker(env, id, call.job_id).await.is_ok() {
+            record_course_copy_audit(env, id, call.job_id).await?;
+        }
         return Ok(());
     }
     if call.tag == "Canvas::Migration::Worker::CourseCopyWorker#perform" {

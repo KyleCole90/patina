@@ -849,6 +849,8 @@ async fn run_cc_worker_inner(
 
     if import_immediately && !for_course_copy {
         perform_import_content(env, cm.id, job_id).await?;
+        progress::fire(&mut *env.pool.acquire().await?, pid, Event::Complete, now).await?;
+        set_cm_progress(env.pool, cm.id, pid, 100.0, now).await?;
     } else if !for_course_copy {
         set_cm_progress(env.pool, cm.id, pid, 100.0, now).await?;
     }
@@ -1160,7 +1162,7 @@ pub async fn perform_course_copy_worker(
                     .fetch_one(env.pool)
                     .await?;
             let copied = copy_course_attachments(
-                env.pool,
+                env,
                 &store,
                 source_course_id,
                 cm.context_id,
@@ -1363,7 +1365,7 @@ async fn record_home(env: &Env<'_>, id: i64) -> Result<(PgPool, i64, i64), JobEr
 
 #[allow(clippy::too_many_arguments)]
 async fn copy_course_attachments(
-    pool: &PgPool,
+    env: &Env<'_>,
     store: &fs::LocalStore,
     source_course_id: i64,
     dest_course_id: i64,
@@ -1373,7 +1375,11 @@ async fn copy_course_attachments(
     global_keys: bool,
     now: NaiveDateTime,
 ) -> Result<CopiedFiles, JobError> {
+    let pool = env.pool;
     let mut copied = CopiedFiles::default();
+    let touch_source = !super::blueprint::site_admin_feature_enabled(
+        env, root_account_id, "fix_bp_folder_unsynced_issue",
+    ).await?;
     let shard_id = canvas_db::default_shard_id(pool).await?;
     let copy_opts = settings.get("copy_options");
     let copy_all = copy_opts.is_none()
@@ -1431,7 +1437,7 @@ async fn copy_course_attachments(
                 if rel.is_empty() {
                     dest_root_folder_id
                 } else {
-                    clone_folder_chain(pool, fid, dest_course_id, root_account_id, dest_root_folder_id, now).await?
+                    clone_folder_chain(pool, fid, dest_course_id, root_account_id, dest_root_folder_id, touch_source, now).await?
                 }
             } else {
                 dest_root_folder_id
@@ -1705,9 +1711,7 @@ async fn run_import_content_inner(
         "wiki_page_mastery_path_no_assignment_group",
     )
     .await?;
-    state.conditional_release = context_type == "Course"
-        && (data.get("course").and_then(|c| c.get("conditional_release")).and_then(V::as_bool) == Some(true)
-            || super::cc_course::conditional_release(env.pool, cm.context_id).await?);
+    state.shard_id = env.current_shard_id().await?;
     for (class, id) in copied.imported {
         state.record_imported(class, id);
     }
@@ -1829,7 +1833,7 @@ async fn run_import_content_inner(
         .filter_map(|k| Some((k, state.imported_assets.get(k)?)))
         .filter(|(_, ids)| !ids.is_empty())
         .map(|(k, ids)| {
-            let joined = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+            let joined = ids.iter().map(|i| if *i == 0 { String::new() } else { i.to_string() }).collect::<Vec<_>>().join(",");
             (R::Str(k.clone()), R::Str(joined))
         })
         .collect();
@@ -2055,6 +2059,7 @@ struct ImportState {
     /// `context.conditional_release?`, after the importer copies the
     /// package's `course.conditional_release` onto the course
     conditional_release: bool,
+    shard_id: i64,
     copy_options: V,
     explicit_copy_options: Option<V>,
     date_shift: Option<DateShiftOptions>,
@@ -2175,6 +2180,7 @@ impl ImportState {
             master_ctx: None,
             wiki_page_no_group: false,
             conditional_release: false,
+            shard_id: 0,
             copy_options,
             explicit_copy_options,
             date_shift,
@@ -2414,6 +2420,18 @@ async fn import_course_content(
         }
     }
 
+    // CourseContentImporter enables Mastery Paths before importing any
+    // assignments, including when course settings were not selected.
+    if data.pointer("/course/conditional_release").and_then(V::as_bool) == Some(true) {
+        let raw: Option<String> = sqlx::query_scalar("SELECT settings FROM courses WHERE id=$1")
+            .bind(course_id).fetch_one(pool).await?;
+        let settings = update_yaml_settings(raw.as_deref(), &[("conditional_release", R::Bool(true))]);
+        sqlx::query("UPDATE courses SET settings=$2, updated_at=$3 WHERE id=$1 AND settings IS DISTINCT FROM $2")
+            .bind(course_id).bind(settings).bind(now).execute(pool).await?;
+    }
+    state.conditional_release = super::cc_course::conditional_release(pool, course_id).await?;
+    set_cm_progress(pool, state.cm_id, pid, 30.0, now).await?;
+
     // 2. Assessment question banks & assessment questions
     import_assessment_questions(pool, state, data).await?;
     set_cm_progress(pool, state.cm_id, pid, 45.0, now).await?;
@@ -2639,6 +2657,7 @@ async fn clone_folder_chain(
     course_id: i64,
     root_account_id: i64,
     root_folder_id: i64,
+    touch_source: bool,
     now: NaiveDateTime,
 ) -> Result<i64, JobError> {
     let chain: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
@@ -2667,11 +2686,19 @@ async fn clone_folder_chain(
                 .bind(now)
                 .fetch_one(pool)
                 .await?;
-                sqlx::query("UPDATE folders SET cloned_item_id=$2 WHERE id=$1")
+                sqlx::query("UPDATE folders SET cloned_item_id=$2,
+                             updated_at=CASE WHEN $3 THEN $4 ELSE updated_at END WHERE id=$1")
                     .bind(src_id)
                     .bind(id)
+                    .bind(touch_source)
+                    .bind(now)
                     .execute(pool)
                     .await?;
+                if touch_source {
+                    sqlx::query("UPDATE courses SET updated_at=$2 FROM folders f
+                                 WHERE f.id=$1 AND f.context_type='Course' AND courses.id=f.context_id")
+                        .bind(src_id).bind(now).execute(pool).await?;
+                }
                 id
             }
         };
@@ -3400,7 +3427,7 @@ fn import_outcome_node<'a>(
             .bind(low_grade)
             .bind(high_grade)
             .bind(parent_group_id)
-            .bind(root_group_id)
+            .bind(is_global.then_some(root_group_id))
             .bind(state.now)
             .execute(pool)
             .await?;
@@ -3416,7 +3443,7 @@ fn import_outcome_node<'a>(
             .bind(title)
             .bind(desc)
             .bind(parent_group_id)
-            .bind(root_group_id)
+            .bind(is_global.then_some(root_group_id))
             .bind(mig_id)
             .bind(vendor_guid)
             .bind(low_grade)
@@ -3437,7 +3464,7 @@ fn import_outcome_node<'a>(
             .bind(title)
             .bind(desc)
             .bind(parent_group_id)
-            .bind(root_group_id)
+            .bind(is_global.then_some(root_group_id))
             .bind(mig_id)
             .bind(vendor_guid)
             .bind(low_grade)
@@ -3478,14 +3505,25 @@ fn import_outcome_node<'a>(
         let calc_int = node.get("calculation_int").and_then(V::as_i64).map(|v| v as i16);
         let vendor_guid = node.get("vendor_guid").and_then(V::as_str);
         let friendly = node.get("friendly_description").and_then(V::as_str);
-        let ratings_yaml = encode_ruby(&json_to_ruby(&json!({
-            "rubric_criterion": {
-                "mastery_points": node.get("mastery_points").and_then(V::as_f64).unwrap_or(3.0),
-                "points_possible": node.get("points_possible").and_then(V::as_f64).unwrap_or(5.0),
-                "ratings": node.get("ratings").cloned().unwrap_or_else(|| json!([])),
-                "description": title,
-            }
-        })));
+        let ratings = node["ratings"].as_array().into_iter().flatten()
+            .filter_map(V::as_object)
+            .map(|r| R::Hash(r.iter().map(|(k, v)| (R::Symbol(k.clone()), json_to_ruby(v))).collect()))
+            .collect();
+        let criterion = R::Hash(vec![
+            (R::Symbol("ratings".into()), R::Array(ratings)),
+            (R::Symbol("mastery_points".into()), json_to_ruby(&node["mastery_points"])),
+            (R::Symbol("points_possible".into()), json_to_ruby(&node["points_possible"])),
+            (R::Symbol("description".into()), R::Str(title.into())),
+        ]);
+        let ratings_yaml = encode_ruby(&R::Hash(vec![(R::Symbol("rubric_criterion".into()), criterion)]));
+        let copied_from = if state.for_course_copy {
+            let id = &node["copied_from_outcome_id"];
+            id.as_i64().or_else(|| id.as_str()?.parse().ok())
+                .map(|id| canvas_db::shards::relative_to(id, state.shard_id, state.shard_id))
+                .transpose()?
+        } else {
+            None
+        };
         let existing: Option<i64> = if is_global {
             let mut found = None;
             if !mig_id.is_empty() {
@@ -3528,7 +3566,7 @@ fn import_outcome_node<'a>(
                 "UPDATE learning_outcomes
                  SET short_description=$2, description=$3, data=$4, calculation_method=$5,
                      calculation_int=$6, display_name=$7, vendor_guid=$8, low_grade=$9, high_grade=$10,
-                     workflow_state='active', updated_at=$11
+                     workflow_state='active', updated_at=$11, copied_from_outcome_id=$12
                  WHERE id=$1",
             )
             .bind(id)
@@ -3542,6 +3580,7 @@ fn import_outcome_node<'a>(
             .bind(low_grade)
             .bind(high_grade)
             .bind(state.now)
+            .bind(copied_from)
             .execute(pool)
             .await?;
             id
@@ -3577,8 +3616,8 @@ fn import_outcome_node<'a>(
                 "INSERT INTO learning_outcomes
                  (context_type, context_id, context_code, short_description, description, data,
                   workflow_state, migration_id, vendor_guid, low_grade, high_grade, display_name,
-                  calculation_method, calculation_int, root_account_ids, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, ARRAY[$14]::bigint[], $15, $15)
+                  calculation_method, calculation_int, root_account_ids, created_at, updated_at, copied_from_outcome_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, ARRAY[$14]::bigint[], $15, $15, $16)
                  RETURNING id",
             )
             .bind(&state.context_type)
@@ -3596,6 +3635,7 @@ fn import_outcome_node<'a>(
             .bind(calc_int)
             .bind(state.root_account_id)
             .bind(state.now)
+            .bind(copied_from)
             .fetch_one(pool)
             .await?
         };
@@ -3797,51 +3837,19 @@ async fn import_rubrics(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
             .fetch_one(pool)
             .await?
         };
-        // Sync Rubric#update_alignments (`content_tags` with `tag_type = 'learning_outcome'`)
-        if !aligned_outcome_ids.is_empty() {
-            sqlx::query(
-                "UPDATE content_tags SET workflow_state='deleted', updated_at=$3
-                 WHERE content_type='Rubric' AND content_id=$1 AND tag_type='learning_outcome'
-                   AND workflow_state<>'deleted' AND NOT (learning_outcome_id = ANY($2))",
-            )
-            .bind(rid)
-            .bind(&aligned_outcome_ids)
-            .bind(state.now)
-            .execute(pool)
-            .await?;
-            for &lo_id in &aligned_outcome_ids {
-                let tag_exists: Option<i64> = sqlx::query_scalar(
-                    "SELECT id FROM content_tags
-                     WHERE content_type='Rubric' AND content_id=$1 AND tag_type='learning_outcome'
-                       AND learning_outcome_id=$2 AND context_type='Course' AND context_id=$3
-                       AND workflow_state<>'deleted'
-                     LIMIT 1",
-                )
-                .bind(rid)
-                .bind(lo_id)
-                .bind(state.context_id)
-                .fetch_optional(pool)
-                .await?;
-                if tag_exists.is_none() {
-                    sqlx::query(
-                        "INSERT INTO content_tags
-                         (content_id, content_type, context_id, context_type, context_code,
-                          tag, tag_type, learning_outcome_id, workflow_state, root_account_id,
-                          created_at, updated_at)
-                         VALUES ($1, 'Rubric', $2, 'Course', $3, 'explicit_mastery',
-                                 'learning_outcome', $4, 'active', $5, $6, $6)",
-                    )
-                    .bind(rid)
-                    .bind(state.context_id)
-                    .bind(&ctx_code)
-                    .bind(lo_id)
-                    .bind(state.root_account_id)
-                    .bind(state.now)
-                    .execute(pool)
-                    .await?;
-                }
-            }
+        if existing.is_none() {
+            let mut tx = pool.begin().await?;
+            let attrs = assignment_versions::load_row_attrs(&mut tx, "rubrics", rid)
+                .await.map_err(|e| JobError::new(format!("{e:?}")))?;
+            assignment_versions::insert_typed_version(
+                &mut tx, "Rubric", rid, &attrs.new_record_version_yaml(), i32::MAX, state.now,
+            ).await.map_err(|e| JobError::new(format!("{e:?}")))?;
+            tx.commit().await?;
         }
+        canvas_db::outcomes_rubrics_writes::sync_content_outcome_alignments(
+            pool, "Rubric", rid, "Course", state.context_id, state.root_account_id,
+            &aligned_outcome_ids, state.now,
+        ).await?;
         // Bookmark rubric in destination course (`RubricImporter.process_rubric_association`)
         let course_ra_exists: Option<i64> = sqlx::query_scalar(
             "SELECT id FROM rubric_associations
@@ -3942,6 +3950,15 @@ async fn associate_assignment_rubric(
         .execute(pool)
         .await?;
     }
+    let outcomes: Vec<i64> = sqlx::query_scalar(
+        "SELECT learning_outcome_id FROM content_tags WHERE content_type='Rubric'
+         AND content_id=$1 AND tag_type='learning_outcome' AND workflow_state='active'
+         AND learning_outcome_id IS NOT NULL ORDER BY id",
+    ).bind(rid).fetch_all(pool).await?;
+    canvas_db::outcomes_rubrics_writes::sync_content_outcome_alignments(
+        pool, "Assignment", asgn_id, "Course", state.context_id, state.root_account_id,
+        &outcomes, state.now,
+    ).await?;
     Ok(())
 }
 
@@ -4000,6 +4017,7 @@ async fn import_assignment_groups(
     data: &V,
 ) -> Result<(), JobError> {
     add_groups_for_imported_assignments(state, data);
+    let mut last_new_group = None;
     let ctx_code = format!("course_{}", state.context_id);
     for g in data
         .get("assignment_groups")
@@ -4080,6 +4098,16 @@ async fn import_assignment_groups(
         if let Some(mctx) = state.master_ctx.as_mut() {
             mctx.ensure_child_tag(pool, "AssignmentGroup", gid, Some(mig_id), state.now)
                 .await?;
+        }
+        // add_imported_item runs before the new group receives its
+        // migration id. Unsaved groups therefore share a nil hash key.
+        if existing.is_none() {
+            if let Some(previous) = last_new_group.replace(gid)
+                && let Some(ids) = state.imported_assets.get_mut("AssignmentGroup")
+                && let Some(slot) = ids.iter_mut().find(|id| **id == previous)
+            {
+                *slot = gid;
+            }
         }
         state.record_imported("AssignmentGroup", gid);
     }
@@ -5991,6 +6019,52 @@ pub(super) fn allowed_extensions_yaml(raw: Option<&V>) -> Option<String> {
     (!exts.is_empty()).then(|| canvas_core::yaml::encode(&Y::Array(exts)))
 }
 
+/// AssignmentImporter saves the assignment before applying the grading
+/// standard, dates, list position and peer review options to the reloaded row.
+async fn save_assignment_versions(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    attrs: &assignment_versions::RowAttrs,
+    initial_position: Option<i32>,
+    now: NaiveDateTime,
+) -> Result<(), JobError> {
+    use canvas_core::yaml::Value as Y;
+    let mut initial = attrs.clone();
+    for name in ["grading_standard_id", "due_at", "unlock_at", "lock_at", "all_day_date", "peer_reviews_due_at"] {
+        initial.set(name, Y::Nil);
+    }
+    for name in ["peer_reviews", "automatic_peer_reviews", "anonymous_peer_reviews",
+        "grade_group_students_individually", "omit_from_final_grade", "hide_in_gradebook",
+        "intra_group_peer_reviews", "post_to_sis", "all_day"] {
+        initial.set(name, Y::Bool(false));
+    }
+    initial.set("peer_review_count", Y::Int(0));
+    initial.set("allowed_extensions", Y::Array(Vec::new()));
+    if let Some(position) = initial_position {
+        initial.set("position", Y::Int(position.into()));
+    }
+    assignment_versions::insert_version(tx, attrs.id, &initial.new_record_version_yaml(), now).await?;
+    if !initial.same_except_updated_at(attrs) {
+        let mut leading = Vec::new();
+        for name in ["grading_standard_id", "due_at", "lock_at", "unlock_at", "peer_reviews_due_at"] {
+            if attrs.get(name) != initial.get(name) {
+                leading.push(name);
+            }
+        }
+        leading.extend([
+            "peer_reviews", "automatic_peer_reviews", "anonymous_peer_reviews",
+            "grade_group_students_individually", "allowed_extensions", "position",
+            "peer_review_count", "omit_from_final_grade", "hide_in_gradebook",
+            "intra_group_peer_reviews", "grader_count", "grader_comments_visible_to_graders",
+            "graders_anonymous_to_graders", "grader_names_visible_to_final_grader",
+            "anonymous_instructor_annotations", "post_to_sis", "workflow_state", "final_grader_id",
+            "group_category_id", "turnitin_enabled", "vericite_enabled", "anonymous_grading",
+            "moderated_grading", "lti_context_id", "title", "context_type", "points_possible",
+        ]);
+        assignment_versions::insert_version(tx, attrs.id, &attrs.version_yaml(&leading), now).await?;
+    }
+    Ok(())
+}
+
 async fn import_assignments(
     pool: &PgPool,
     state: &mut ImportState,
@@ -6178,6 +6252,10 @@ async fn import_assignments(
             let allowed_exts = allowed_extensions_yaml(a.get("allowed_extensions"));
             let uuid = canvas_web_core::routes::assignments::random_uuid_v4()
                 .map_err(|e| JobError::new(e.0))?;
+            let initial_position = match ag_id {
+                Some(group) => Some(assignments_store::next_assignment_position(pool, group).await?),
+                None => None,
+            };
             let mut tx = pool.begin().await?;
             let id = assignments_store::create_assignment_in(
                 &mut tx,
@@ -6252,13 +6330,15 @@ async fn import_assignments(
             let attrs = assignment_versions::load_row_attrs(&mut tx, "assignments", id)
                 .await
                 .map_err(|e| JobError::new(format!("{e:?}")))?;
-            assignment_versions::insert_version(
-                &mut tx,
-                id,
-                &attrs.new_record_version_yaml(),
-                state.now,
-            )
-            .await?;
+            save_assignment_versions(&mut tx, &attrs, initial_position, state.now).await?;
+            // AbstractAssignment starts published. A workflow transition and
+            // a change to not_graded each fire a participation callback.
+            let refreshes = usize::from(final_wf == "unpublished") + usize::from(sub_types == "not_graded");
+            if refreshes > 0 {
+                canvas_web_core::routes::assignments::refresh_participation_counts_in(
+                    &mut tx, state.shard_id, state.context_id, refreshes, state.now,
+                ).await.map_err(|e| JobError::new(format!("{e:?}")))?;
+            }
             tx.commit().await?;
             // `after_save :update_grading_standard`
             if let Some(g) = gs_id {
@@ -6575,6 +6655,9 @@ async fn import_context_modules(
                 _ => continue,
             };
             if !matches!(content_type, "ExternalUrl" | "ContextModuleSubHeader") && content_id.is_none() {
+                // ContextModuleImporter registers the unsaved item before
+                // resolving its target. Its nil id joins as an empty field.
+                state.record_imported("ContentTag", 0);
                 continue;
             }
             // Match `ContentTag#sync_title_to_asset_title?` and `#sync_workflow_state_to_asset?`
@@ -7345,7 +7428,7 @@ async fn import_course_settings(
         .fetch_optional(pool)
         .await?;
         if let Some(id) = existing {
-            sqlx::query("UPDATE post_policies SET post_manually=$2, updated_at=$3 WHERE id=$1")
+            sqlx::query("UPDATE post_policies SET post_manually=$2, updated_at=$3 WHERE id=$1 AND post_manually IS DISTINCT FROM $2")
                 .bind(id)
                 .bind(pm)
                 .bind(state.now)
