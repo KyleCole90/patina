@@ -353,6 +353,7 @@ pub fn yaml_to_json(v: &YVal) -> Value {
         YVal::Nil => Value::Null,
         YVal::Bool(b) => Value::Bool(*b),
         YVal::Int(n) => Value::Number((*n).into()),
+        YVal::BigInt(n) => Value::Number(n.clone()),
         YVal::Float(f) => serde_json::Number::from_f64(*f)
             .map(Value::Number)
             .unwrap_or(Value::Null),
@@ -375,6 +376,7 @@ pub fn yaml_to_json(v: &YVal) -> Value {
                 let ks = match k {
                     YVal::Str(s) | YVal::Symbol(s) => s.clone(),
                     YVal::Int(n) => n.to_string(),
+                    YVal::BigInt(n) => n.to_string(),
                     other => format!("{other:?}"),
                 };
                 m.insert(ks, yaml_to_json(val));
@@ -400,6 +402,7 @@ pub fn yval_to_ruby(v: &YVal) -> RubyValue {
         YVal::Nil => RubyValue::Nil,
         YVal::Bool(b) => RubyValue::Bool(*b),
         YVal::Int(n) => RubyValue::Int(*n),
+        YVal::BigInt(n) => RubyValue::BigInt(n.clone()),
         YVal::Float(f) => RubyValue::Float(*f),
         YVal::BigDecimal(s) => RubyValue::Str(s.clone()),
         YVal::Str(s) => RubyValue::Str(s.clone()),
@@ -468,6 +471,7 @@ pub fn ruby_to_yval(v: &RubyValue) -> YVal {
         RubyValue::Nil => YVal::Nil,
         RubyValue::Bool(b) => YVal::Bool(*b),
         RubyValue::Int(n) => YVal::Int(*n),
+        RubyValue::BigInt(n) => YVal::BigInt(n.clone()),
         RubyValue::Float(f) => YVal::Float(*f),
         RubyValue::Str(s) => YVal::Str(s.clone()),
         RubyValue::Symbol(s) => YVal::Symbol(s.clone()),

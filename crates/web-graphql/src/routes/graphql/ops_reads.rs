@@ -1011,6 +1011,7 @@ fn submission_json(
                             item.get(k).and_then(|v| match v {
                                 Yaml::Str(s) | Yaml::Symbol(s) => Some(s.clone()),
                                 Yaml::Int(n) => Some(n.to_string()),
+                                Yaml::BigInt(n) => Some(n.to_string()),
                                 _ => None,
                             })
                         };
@@ -1894,6 +1895,7 @@ pub(super) fn allowed_extensions(raw: Option<&str>) -> Result<Value, Fallback> {
             Yaml::Nil => String::new(),
             Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
             Yaml::Int(n) => n.to_string(),
+            Yaml::BigInt(n) => n.to_string(),
             Yaml::Float(f) => f.to_string(),
             Yaml::Bool(b) => b.to_string(),
             _ => {

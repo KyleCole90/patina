@@ -126,6 +126,7 @@ fn parse_standard_data_json(raw: Option<&str>, version: Option<i32>) -> Result<V
         let name = match &pair[0] {
             Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
             Yaml::Int(n) => n.to_string(),
+            Yaml::BigInt(n) => n.to_string(),
             _ => String::new(),
         };
         let num = match &pair[1] {
@@ -2013,6 +2014,7 @@ fn yaml_text(v: Option<&Yaml>) -> String {
     match v {
         Some(Yaml::Str(s) | Yaml::Symbol(s)) => s.clone(),
         Some(Yaml::Int(n)) => n.to_string(),
+        Some(Yaml::BigInt(n)) => n.to_string(),
         Some(Yaml::Float(f)) => f.to_string(),
         Some(Yaml::Bool(b)) => b.to_string(),
         _ => String::new(),

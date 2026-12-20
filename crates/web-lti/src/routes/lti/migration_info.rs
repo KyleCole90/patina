@@ -111,7 +111,7 @@ fn undefined_method(value: &yaml::Value, method: &str) -> Fallback {
         Y::Bool(b) => b.to_string(),
         _ => {
             let name = match value {
-                Y::Int(_) => "Integer",
+                Y::Int(_) | Y::BigInt(_) => "Integer",
                 Y::Float(_) => "Float",
                 Y::BigDecimal(_) => "BigDecimal",
                 Y::Str(_) | Y::Binary(_) => "String",

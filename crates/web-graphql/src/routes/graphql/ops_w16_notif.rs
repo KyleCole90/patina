@@ -313,6 +313,7 @@ fn yaml_to_s(v: &YVal) -> String {
         YVal::Nil => String::new(),
         YVal::Bool(b) => b.to_string(),
         YVal::Int(n) => n.to_string(),
+        YVal::BigInt(n) => n.to_string(),
         YVal::Float(f) => format!("{f}"),
         YVal::Str(s) | YVal::Symbol(s) | YVal::BigDecimal(s) => s.clone(),
         other => format!("{other:?}"),

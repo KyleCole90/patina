@@ -129,6 +129,7 @@ pub fn yaml_to_json(v: &YamlValue) -> Value {
         YamlValue::Nil => Value::Null,
         YamlValue::Bool(b) => Value::Bool(*b),
         YamlValue::Int(i) => Value::Number((*i).into()),
+        YamlValue::BigInt(i) => Value::Number(i.clone()),
         YamlValue::Float(f) => Number::from_f64(*f)
             .map(Value::Number)
             .unwrap_or(Value::Null),
@@ -151,6 +152,7 @@ pub fn yaml_to_json(v: &YamlValue) -> Value {
                 let key = match k {
                     YamlValue::Str(s) | YamlValue::Symbol(s) => s.clone(),
                     YamlValue::Int(i) => i.to_string(),
+                    YamlValue::BigInt(i) => i.to_string(),
                     other => yaml_to_json(other).to_string(),
                 };
                 m.insert(key, yaml_to_json(val));

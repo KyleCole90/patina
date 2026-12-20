@@ -34,6 +34,7 @@ pub fn yaml_to_json(v: &Yaml) -> Option<Value> {
         Yaml::Nil => Some(Value::Null),
         Yaml::Bool(b) => Some(json!(b)),
         Yaml::Int(n) => Some(json!(n)),
+        Yaml::BigInt(n) => Some(json!(n)),
         Yaml::Float(f) => serde_json::Number::from_f64(*f).map(Value::Number),
         Yaml::Str(s) | Yaml::Symbol(s) => Some(Value::String(s.clone())),
         Yaml::Array(arr) => {
@@ -49,6 +50,7 @@ pub fn yaml_to_json(v: &Yaml) -> Option<Value> {
                 let key = match k {
                     Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
                     Yaml::Int(n) => n.to_string(),
+                    Yaml::BigInt(n) => n.to_string(),
                     _ => return None,
                 };
                 m.insert(key, yaml_to_json(val)?);
@@ -77,6 +79,7 @@ pub fn yaml_to_json_lossy(v: &Yaml) -> Value {
                 let key = match k {
                     Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
                     Yaml::Int(n) => n.to_string(),
+                    Yaml::BigInt(n) => n.to_string(),
                     _ => continue,
                 };
                 m.insert(key, yaml_to_json_lossy(val));

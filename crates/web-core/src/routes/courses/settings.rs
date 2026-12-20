@@ -160,6 +160,7 @@ pub fn yaml_key_to_string(k: &YamlVal) -> String {
     match k {
         YamlVal::Symbol(s) | YamlVal::Str(s) | YamlVal::BigDecimal(s) => s.clone(),
         YamlVal::Int(n) => n.to_string(),
+        YamlVal::BigInt(n) => n.to_string(),
         YamlVal::Float(f) => f.to_string(),
         YamlVal::Bool(b) => b.to_string(),
         YamlVal::Nil => String::new(),
@@ -259,6 +260,7 @@ pub fn yaml_to_json(v: Option<&YamlVal>) -> Value {
         None | Some(YamlVal::Nil) => Value::Null,
         Some(YamlVal::Bool(b)) => json!(*b),
         Some(YamlVal::Int(n)) => json!(*n),
+        Some(YamlVal::BigInt(n)) => json!(n),
         Some(YamlVal::Float(f)) => json!(*f),
         Some(YamlVal::BigDecimal(s)) => json!(s),
         Some(YamlVal::Str(s)) | Some(YamlVal::Symbol(s)) => json!(s),
@@ -276,6 +278,7 @@ pub fn yaml_to_json(v: Option<&YamlVal>) -> Value {
                 let ks = match k {
                     YamlVal::Str(s) | YamlVal::Symbol(s) => s.clone(),
                     YamlVal::Int(n) => n.to_string(),
+                    YamlVal::BigInt(n) => n.to_string(),
                     _ => continue,
                 };
                 m.insert(ks, yaml_to_json(Some(val)));

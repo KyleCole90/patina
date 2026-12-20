@@ -386,6 +386,7 @@ pub fn to_param(v: &RubyValue) -> String {
         RubyValue::Nil => String::new(),
         RubyValue::Bool(b) => b.to_string(),
         RubyValue::Int(n) => n.to_string(),
+        RubyValue::BigInt(n) => n.to_string(),
         RubyValue::UInt(n) => n.to_string(),
         RubyValue::Float(x) => crate::throttle::ruby_float(*x),
         RubyValue::BigDecimal(s) | RubyValue::Str(s) | RubyValue::Symbol(s) | RubyValue::Class(s) | RubyValue::Module(s) => s.clone(),

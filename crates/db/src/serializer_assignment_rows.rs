@@ -1498,6 +1498,7 @@ fn to_simple(v: &Yaml) -> Result<SimpleVal, String> {
         Yaml::Nil => Ok(SimpleVal::Null),
         Yaml::Bool(b) => Ok(SimpleVal::Bool(*b)),
         Yaml::Int(n) => Ok(SimpleVal::Int(*n)),
+        Yaml::BigInt(n) => n.as_f64().map(SimpleVal::Float).ok_or_else(|| "integer out of range".into()),
         Yaml::Float(f) => Ok(SimpleVal::Float(*f)),
         Yaml::BigDecimal(s) => Ok(SimpleVal::Float(yaml::parse_bigdecimal(s).map_err(|e| e.to_string())?)),
         Yaml::Str(s) | Yaml::Symbol(s) => Ok(SimpleVal::Str(s.clone())),
@@ -1508,6 +1509,7 @@ fn to_simple(v: &Yaml) -> Result<SimpleVal, String> {
                 let key = match k {
                     Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
                     Yaml::Int(n) => n.to_string(),
+                    Yaml::BigInt(n) => n.to_string(),
                     _ => return Err("non-string YAML hash key".into()),
                 };
                 m.push((key, to_simple(v)?));

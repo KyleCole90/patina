@@ -804,6 +804,7 @@ async fn resolve_tii_developer_key(
             Y::Symbol(s) | Y::Str(s) if s == "turnitin_asset_processor_client_id" => match v {
                 Y::Str(s) if !s.trim().is_empty() => Some(s),
                 Y::Int(n) => Some(n.to_string()),
+                Y::BigInt(n) => Some(n.to_string()),
                 _ => None,
             },
             _ => None,
@@ -953,6 +954,7 @@ fn yaml_to_json(v: Y) -> Value {
         Y::Nil => Value::Null,
         Y::Bool(b) => Value::Bool(b),
         Y::Int(n) => Value::from(n),
+        Y::BigInt(n) => Value::Number(n),
         Y::Float(f) => serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number),
         Y::Str(s) | Y::Symbol(s) => Value::String(s),
         Y::Array(items) => Value::Array(items.into_iter().map(yaml_to_json).collect()),
@@ -962,6 +964,7 @@ fn yaml_to_json(v: Y) -> Value {
                 let key = match k {
                     Y::Str(s) | Y::Symbol(s) => s,
                     Y::Int(n) => n.to_string(),
+                    Y::BigInt(n) => n.to_string(),
                     Y::Bool(b) => b.to_string(),
                     _ => continue,
                 };
@@ -2190,6 +2193,7 @@ fn yaml_str(v: Option<&Y>) -> Option<String> {
     match v {
         Some(Y::Str(s)) if !s.is_empty() => Some(s.clone()),
         Some(Y::Int(n)) => Some(n.to_string()),
+        Some(Y::BigInt(n)) => Some(n.to_string()),
         _ => None,
     }
 }

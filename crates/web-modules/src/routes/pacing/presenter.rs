@@ -572,7 +572,7 @@ fn decode_assignments_weighting(raw: Option<&str>) -> Result<Value, Fallback> {
             YamlVal::Nil => "nil",
             YamlVal::Bool(true) => "true",
             YamlVal::Bool(false) => "false",
-            YamlVal::Int(_) => "an instance of Integer",
+            YamlVal::Int(_) | YamlVal::BigInt(_) => "an instance of Integer",
             YamlVal::Float(_) => "an instance of Float",
             YamlVal::Str(_) | YamlVal::Binary(_) => "an instance of String",
             YamlVal::Symbol(_) => "an instance of Symbol",

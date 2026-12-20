@@ -167,7 +167,7 @@ pub fn stored_yaml(e: canvas_db::modules_rows::StoredYamlError) -> Fallback {
         // A nonempty Hash yields [key, value] to the one-argument block.
         // Indexing that pair or another positional value with :id raises.
         NotArray(_, Y::Hash(_) | Y::HashWithIndifferentAccess(_))
-        | NotEntry(Y::Int(_) | Y::Str(_) | Y::Symbol(_) | Y::Binary(_) | Y::Array(_)) => {
+        | NotEntry(Y::Int(_) | Y::BigInt(_) | Y::Str(_) | Y::Symbol(_) | Y::Binary(_) | Y::Array(_)) => {
             Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())
         }
         NotEntry(value) => Fallback::raised("NoMethodError", format!("undefined method '[]' for {}", receiver(&value))),
@@ -222,6 +222,7 @@ pub fn ruby_inspect_yaml(val: &canvas_core::yaml::Value) -> String {
         Yaml::Nil => "nil".into(),
         Yaml::Bool(b) => b.to_string(),
         Yaml::Int(i) => i.to_string(),
+        Yaml::BigInt(i) => i.to_string(),
         Yaml::Float(f) => f.to_string(),
         Yaml::BigDecimal(s) => s.clone(),
         Yaml::Str(s) => ruby_inspect_str(s),
@@ -259,7 +260,7 @@ pub fn yaml_class(value: &canvas_core::yaml::Value) -> &str {
         Y::Nil => "NilClass",
         Y::Bool(true) => "TrueClass",
         Y::Bool(false) => "FalseClass",
-        Y::Int(_) => "Integer",
+        Y::Int(_) | Y::BigInt(_) => "Integer",
         Y::Float(_) => "Float",
         Y::BigDecimal(_) => "BigDecimal",
         Y::Str(_) | Y::Binary(_) => "String",

@@ -24,6 +24,7 @@ fn describe(v: &Value) -> Json {
         Value::Nil => json!(["nil"]),
         Value::Bool(b) => json!(["bool", b]),
         Value::Int(n) => json!(["int", n.to_string()]),
+        Value::BigInt(n) => json!(["int", n.to_string()]),
         Value::Float(x) => {
             if x.is_nan() {
                 json!(["float", "nan"])
@@ -466,5 +467,21 @@ fn partial_times_reconstruct_utc_and_wall_clock_with_zone_rules() {
     for line in include_str!("../fixtures/partial_times.jsonl").lines() {
         let (raw, dump): (String, String) = serde_json::from_str(line).unwrap();
         assert_eq!(yaml::encode(&yaml::decode(&raw).unwrap()), dump);
+    }
+}
+
+#[test]
+fn psych_large_integers_keep_numeric_type_and_exact_digits() {
+    use canvas_core::yaml::{decode, encode};
+    for (raw, decimal) in [
+        ("18446744073709551616", "18446744073709551616"),
+        ("-9_223_372_036_854_775_809", "-9223372036854775809"),
+        ("0x10000000000000000", "18446744073709551616"),
+        ("+12345678901234567890123456789012345678901234567890", "12345678901234567890123456789012345678901234567890"),
+    ] {
+        let value = decode(raw).unwrap();
+        assert_eq!(encode(&value), format!("--- {decimal}\n"));
+        assert_eq!(value.as_json().unwrap().to_string(), decimal);
+        assert_eq!(decode(&format!("'{raw}'")).unwrap().as_str(), Some(raw));
     }
 }

@@ -15,6 +15,7 @@ fn yaml_to_string(v: &YamlValue) -> Option<String> {
     match v {
         YamlValue::Str(s) | YamlValue::Symbol(s) => Some(s.clone()),
         YamlValue::Int(n) => Some(n.to_string()),
+        YamlValue::BigInt(n) => Some(n.to_string()),
         YamlValue::Float(f) => Some(f.to_string()),
         YamlValue::Bool(b) => Some(b.to_string()),
         YamlValue::BigDecimal(dump) => Some(bigdecimal_dump_to_f_string(dump).unwrap_or_default()),
@@ -164,6 +165,7 @@ fn yaml_to_json(v: &YamlValue) -> JsonValue {
         YamlValue::Nil => JsonValue::Null,
         YamlValue::Bool(b) => JsonValue::Bool(*b),
         YamlValue::Int(n) => JsonValue::Number((*n).into()),
+        YamlValue::BigInt(n) => JsonValue::Number(n.clone()),
         YamlValue::Float(f) => serde_json::Number::from_f64(*f)
             .map(JsonValue::Number)
             .unwrap_or(JsonValue::Null),

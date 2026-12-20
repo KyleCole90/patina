@@ -2275,7 +2275,7 @@ pub(super) fn ruby_class(v: &canvas_core::yaml::Value) -> &'static str {
         Y::Nil => "NilClass",
         Y::Bool(true) => "TrueClass",
         Y::Bool(false) => "FalseClass",
-        Y::Int(_) => "Integer",
+        Y::Int(_) | Y::BigInt(_) => "Integer",
         Y::Float(_) => "Float",
         Y::BigDecimal(_) => "BigDecimal",
         Y::Str(_) | Y::Binary(_) => "String",

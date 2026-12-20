@@ -370,7 +370,7 @@ fn last_seen(prefs: &[(YVal, YVal)], indifferent: bool) -> LastSeen {
             LastSeen::At(WideTime { year: t.year.into(), representative: local }.with_clock(local - chrono::Duration::seconds(t.utc_offset.into())))
         }
         Some(YVal::Bool(true)) => LastSeen::Other("TrueClass"),
-        Some(YVal::Int(_)) => LastSeen::Other("Integer"),
+        Some(YVal::Int(_) | YVal::BigInt(_)) => LastSeen::Other("Integer"),
         Some(YVal::Float(_)) => LastSeen::Other("Float"),
         Some(YVal::BigDecimal(_)) => LastSeen::Other("BigDecimal"),
         Some(YVal::Str(_) | YVal::Binary(_)) => LastSeen::Other("String"),

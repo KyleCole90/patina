@@ -1773,6 +1773,7 @@ fn yaml_to_simple(v: &Yaml) -> Result<SimpleVal, String> {
         Yaml::Nil => Ok(SimpleVal::Null),
         Yaml::Bool(b) => Ok(SimpleVal::Bool(*b)),
         Yaml::Int(n) => Ok(SimpleVal::Int(*n)),
+        Yaml::BigInt(n) => n.as_f64().map(SimpleVal::Float).ok_or_else(|| "integer out of range".into()),
         Yaml::Float(f) => Ok(SimpleVal::Float(*f)),
         Yaml::Str(s) | Yaml::Symbol(s) => Ok(SimpleVal::Str(s.clone())),
         Yaml::BigDecimal(raw) => {
@@ -1828,6 +1829,7 @@ fn yaml_opt_str(v: &Yaml) -> Option<String> {
         Yaml::Nil => None,
         Yaml::Str(s) | Yaml::Symbol(s) => Some(s.clone()),
         Yaml::Int(n) => Some(n.to_string()),
+        Yaml::BigInt(n) => Some(n.to_string()),
         Yaml::Float(f) => Some(f.to_string()),
         _ => None,
     }
@@ -3817,6 +3819,7 @@ pub fn parse_legacy_turnitin_data(raw: Option<&str>) -> Result<LegacyTurnitinDat
             let vk = match k {
                 Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
                 Yaml::Int(n) => n.to_string(),
+                Yaml::BigInt(n) => n.to_string(),
                 _ => return Err("unexpected turnitin_data key".into()),
             };
             if !no_bigdecimal(v) {
@@ -3833,6 +3836,7 @@ pub fn parse_legacy_turnitin_data(raw: Option<&str>) -> Result<LegacyTurnitinDat
         let key = match k {
             Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
             Yaml::Int(n) => n.to_string(),
+            Yaml::BigInt(n) => n.to_string(),
             _ => return Err("unexpected turnitin_data key".into()),
         };
         if !seen.insert(key.clone()) {

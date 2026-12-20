@@ -1367,7 +1367,7 @@ fn text_field(out: &mut String, label: &str, attr: &str, suffix: &str, value: Op
 /// The Ruby class a YAML scalar loads as.
 fn ruby_class(v: &Yaml) -> &'static str {
     match v {
-        Yaml::Int(_) => "Integer",
+        Yaml::Int(_) | Yaml::BigInt(_) => "Integer",
         Yaml::Float(_) => "Float",
         Yaml::BigDecimal(_) => "BigDecimal",
         Yaml::Date(_) => "Date",

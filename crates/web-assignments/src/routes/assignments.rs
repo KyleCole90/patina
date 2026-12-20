@@ -554,6 +554,7 @@ fn yaml_val_to_json(v: &canvas_core::yaml::Value) -> Value {
         canvas_core::yaml::Value::Nil => Value::Null,
         canvas_core::yaml::Value::Bool(b) => Value::Bool(*b),
         canvas_core::yaml::Value::Int(i) => Value::Number((*i).into()),
+        canvas_core::yaml::Value::BigInt(i) => Value::Number(i.clone()),
         canvas_core::yaml::Value::Float(f) => serde_json::Number::from_f64(*f).map_or(Value::Null, Value::Number),
         canvas_core::yaml::Value::BigDecimal(s) => canvas_core::yaml::parse_bigdecimal(s)
             .ok()

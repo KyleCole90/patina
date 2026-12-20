@@ -662,6 +662,7 @@ pub(super) fn yaml_to_json(v: &canvas_core::yaml::Value) -> Value {
         Y::Nil => Value::Null,
         Y::Bool(b) => Value::Bool(*b),
         Y::Int(n) => Value::from(*n),
+        Y::BigInt(n) => Value::Number(n.clone()),
         Y::Float(f) => serde_json::Number::from_f64(*f).map_or(Value::Null, Value::Number),
         Y::BigDecimal(s) | Y::Str(s) | Y::Symbol(s) => Value::String(s.clone()),
         Y::Array(items) => Value::Array(items.iter().map(yaml_to_json).collect()),
@@ -671,6 +672,7 @@ pub(super) fn yaml_to_json(v: &canvas_core::yaml::Value) -> Value {
                 let key = match k {
                     Y::Str(s) | Y::Symbol(s) => s.clone(),
                     Y::Int(n) => n.to_string(),
+                    Y::BigInt(n) => n.to_string(),
                     _ => continue,
                 };
                 m.insert(key, yaml_to_json(val));

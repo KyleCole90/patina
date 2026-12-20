@@ -44,6 +44,7 @@ impl Value {
             Value::Nil => Json::Null,
             Value::Bool(b) => Json::Bool(*b),
             Value::Int(n) => Json::from(*n),
+            Value::BigInt(n) => Json::Number(n.clone()),
             Value::Float(x) => float(*x),
             Value::BigDecimal(s) => float(yaml::parse_bigdecimal(s)?),
             Value::Str(s) | Value::Symbol(s) => Json::String(s.clone()),
@@ -67,6 +68,7 @@ impl Value {
             Value::Nil => String::new(),
             Value::Bool(b) => b.to_string(),
             Value::Int(n) => n.to_string(),
+            Value::BigInt(n) => n.to_string(),
             Value::Float(x) => float_to_s(*x),
             Value::Str(s) | Value::Symbol(s) => s.clone(),
             Value::Date(d) => date(d),
@@ -104,7 +106,17 @@ impl Value {
 }
 
 fn float(x: f64) -> Json {
-    serde_json::Number::from_f64(x).map_or(Json::Null, Json::Number)
+    // Canvas JSON canonicalizes signed zero and pads negative exponents.
+    // With arbitrary_precision the spelling survives serialization.
+    let Some(number) = serde_json::Number::from_f64(if x == 0.0 { 0.0 } else { x }) else {
+        return Json::Null;
+    };
+    if let Some((mantissa, exponent)) = number.as_str().split_once("e-")
+        && exponent.len() == 1
+    {
+        return Json::Number(format!("{mantissa}e-0{exponent}").parse().expect("finite number"));
+    }
+    Json::Number(number)
 }
 
 /// Ruby's `Float#to_s`, which is what Psych writes for a float.

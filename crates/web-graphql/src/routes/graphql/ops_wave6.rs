@@ -3815,7 +3815,7 @@ fn yaml_ruby_class(v: &YVal) -> &'static str {
         YVal::Nil => "nil",
         YVal::Bool(true) => "true",
         YVal::Bool(false) => "false",
-        YVal::Int(_) => "an instance of Integer",
+        YVal::Int(_) | YVal::BigInt(_) => "an instance of Integer",
         YVal::Float(_) => "an instance of Float",
         YVal::BigDecimal(_) => "an instance of BigDecimal",
         YVal::Str(_) | YVal::Binary(_) => "an instance of String",

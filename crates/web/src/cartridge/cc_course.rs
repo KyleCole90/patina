@@ -80,6 +80,7 @@ pub(super) fn rv_s(v: &R) -> Option<String> {
         R::Nil => None,
         R::Bool(b) => Some(b.to_string()),
         R::Int(i) => Some(i.to_string()),
+        R::BigInt(i) => Some(i.to_string()),
         R::UInt(i) => Some(i.to_string()),
         R::Float(f) => Some(super::bx::rf(*f)),
         R::Str(s) | R::Symbol(s) | R::BigDecimal(s) => Some(s.clone()),

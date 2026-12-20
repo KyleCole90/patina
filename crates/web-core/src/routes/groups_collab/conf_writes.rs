@@ -87,6 +87,7 @@ pub fn cast_user_setting(value: RubyValue, boolean: bool) -> RubyValue {
         RubyValue::Str(s) | RubyValue::Symbol(s) => s.clone(),
         RubyValue::Bool(b) => b.to_string(),
         RubyValue::Int(n) => n.to_string(),
+        RubyValue::BigInt(n) => n.to_string(),
         RubyValue::Nil => String::new(),
         _ => "x".into(),
     };
@@ -145,7 +146,7 @@ pub fn decode_settings(raw: Option<&str>) -> Result<Vec<(RubyValue, RubyValue)>,
             .collect()),
         yaml::Value::Nil => Ok(vec![]),
         // `settings[key]` on what the column holds
-        yaml::Value::Str(_) | yaml::Value::Binary(_) | yaml::Value::Symbol(_) | yaml::Value::Array(_) | yaml::Value::Int(_) => {
+        yaml::Value::Str(_) | yaml::Value::Binary(_) | yaml::Value::Symbol(_) | yaml::Value::Array(_) | yaml::Value::Int(_) | yaml::Value::BigInt(_) => {
             Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()))
         }
         yaml::Value::Bool(b) => Err(Fallback::raised("NoMethodError", format!("undefined method '[]' for {b}"))),

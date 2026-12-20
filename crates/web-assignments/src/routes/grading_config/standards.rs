@@ -50,6 +50,7 @@ pub fn parse_data_res(yaml: &str) -> Result<Vec<(String, Num)>, Fallback> {
         let name = match &pair[0] {
             canvas_core::yaml::Value::Str(s) => s.clone(),
             canvas_core::yaml::Value::Int(n) => n.to_string(),
+            canvas_core::yaml::Value::BigInt(n) => n.to_string(),
             canvas_core::yaml::Value::Float(f) => format!("{f:?}"),
             canvas_core::yaml::Value::Bool(b) => b.to_string(),
             canvas_core::yaml::Value::Nil => String::new(),

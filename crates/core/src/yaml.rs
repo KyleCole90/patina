@@ -46,6 +46,8 @@ pub enum Value {
     Nil,
     Bool(bool),
     Int(i64),
+    /// Ruby Integer outside the signed database bigint range.
+    BigInt(serde_json::Number),
     Float(f64),
     /// Ruby `BigDecimal` stored as its Psych `_dump` string (e.g. `"9:0.9e0"`).
     BigDecimal(String),
@@ -128,10 +130,11 @@ impl Value {
         }
     }
 
-    /// Numeric value as `f64`, accepting `Int`, `Float`, and `BigDecimal`.
+    /// Numeric value as `f64`, accepting `Int`, `BigInt`, `Float`, and `BigDecimal`.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::Int(n) => Some(*n as f64),
+            Value::BigInt(n) => n.as_f64(),
             Value::Float(x) => Some(*x),
             Value::BigDecimal(s) => parse_bigdecimal(s).ok(),
             _ => None,
@@ -259,6 +262,8 @@ pub enum RubyValue {
     UInt(u64),
     Bool(bool),
     Int(i64),
+    /// Ruby Integer outside the signed database bigint range.
+    BigInt(serde_json::Number),
     Float(f64),
     BigDecimal(String),
     Str(String),
@@ -306,6 +311,7 @@ impl From<Value> for RubyValue {
             Value::Nil => RubyValue::Nil,
             Value::Bool(b) => RubyValue::Bool(b),
             Value::Int(n) => RubyValue::Int(n),
+            Value::BigInt(n) => RubyValue::BigInt(n),
             Value::Float(x) => RubyValue::Float(x),
             Value::BigDecimal(s) => RubyValue::BigDecimal(s),
             Value::Str(s) => RubyValue::Str(s),
@@ -833,7 +839,7 @@ fn tokenize_scalar(s: &str) -> Result<Value, Error> {
 
     // Integer (legacy: allows underscores & commas)
     if let Some(n) = parse_psych_int(s) {
-        return Ok(Value::Int(n));
+        return Ok(n);
     }
 
     Ok(Value::Str(s.to_string()))
@@ -887,8 +893,7 @@ fn matches_scalar_string_prefix(s: &str) -> bool {
 /// Returns true if `Psych::ScalarScanner#tokenize(s)` returns a `String` (as opposed to
 /// nil/bool/int/float/symbol/date/time). Used by the encoder to match Psych's quoting.
 fn scanner_returns_string(s: &str) -> bool {
-    // an integer too big for i64 tokenizes as a Str here but a bignum in Ruby
-    matches!(tokenize_scalar(s), Ok(Value::Str(_))) && psych_int_digits(s).is_none()
+    matches!(tokenize_scalar(s), Ok(Value::Str(_)))
 }
 
 fn parse_date(s: &str) -> Option<Date> {
@@ -1209,18 +1214,18 @@ fn parse_psych_float(s: &str) -> Option<f64> {
     clean.parse::<f64>().ok()
 }
 
-fn parse_psych_int(s: &str) -> Option<i64> {
+fn parse_psych_int(s: &str) -> Option<Value> {
     let (neg, radix, clean) = psych_int_digits(s)?;
-    if neg {
-        if radix == 10 {
-            format!("-{clean}").parse::<i64>().ok()
-        } else {
-            let v = u64::from_str_radix(&clean, radix).ok()?;
-            i64::try_from(-(v as i128)).ok()
-        }
-    } else {
-        i64::from_str_radix(&clean, radix).ok()
+    let digits = if neg { format!("-{clean}") } else { clean };
+    if let Ok(n) = i64::from_str_radix(&digits, radix) {
+        return Some(Value::Int(n));
     }
+    let decimal = if radix == 10 {
+        digits
+    } else {
+        num_bigint_dig::BigInt::parse_bytes(digits.as_bytes(), radix)?.to_string()
+    };
+    decimal.parse().ok().map(Value::BigInt)
 }
 
 /// The sign, radix and digits of a string Psych's `INTEGER` regex accepts,
@@ -1460,6 +1465,7 @@ impl Emitter {
             RubyValue::Nil => {}
             RubyValue::Bool(b) => self.push_str(if *b { "true" } else { "false" }),
             RubyValue::UInt(n) => self.push_str(&n.to_string()),
+            RubyValue::BigInt(n) => self.push_str(n.as_str()),
             RubyValue::Int(n) => {
                 let s = n.to_string();
                 self.push_str(&s);

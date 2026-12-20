@@ -23,6 +23,7 @@ fn string(v: &R) -> Option<String> {
     match v {
         R::Str(s) | R::Symbol(s) => Some(s.clone()),
         R::Int(i) => Some(i.to_string()),
+        R::BigInt(i) => Some(i.to_string()),
         R::Float(f) => Some(f.to_string()),
         _ => None,
     }

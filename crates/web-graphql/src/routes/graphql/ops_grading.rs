@@ -5651,6 +5651,7 @@ fn yaml_as_id_str(v: &Yaml) -> Option<String> {
     match v {
         Yaml::Str(s) | Yaml::Symbol(s) => Some(s.clone()),
         Yaml::Int(n) => Some(n.to_string()),
+        Yaml::BigInt(n) => Some(n.to_string()),
         _ => None,
     }
 }
