@@ -85,9 +85,11 @@ def cases():
         ("footer: dashboard", T, None, "/"),
         ("footer: dashboard", A, None, "/"),
         ("masquerade: 404", A, f"/users/{ids['student']}/masquerade", missing),
+        ("masquerade: assignments", A, f"/users/{ids['student']}/masquerade", f"/courses/{c}/assignments"),
         ("masquerade: dashboard", A, f"/users/{ids['student']}/masquerade", "/"),
         ("masquerade: course home", A, f"/users/{ids['student']}/masquerade", f"/courses/{c}"),
         ("student view: 404", T, f"/courses/{c}/student_view", missing),
+        ("student view: assignments", T, f"/courses/{c}/student_view", f"/courses/{c}/assignments"),
         ("student view: course home", T, f"/courses/{c}/student_view", f"/courses/{c}"),
     ]
     if "eportfolio" in ids:
@@ -127,15 +129,16 @@ def replay(base):
 
 left, left_db = replay(rails)
 right, right_db = replay(rust)
+bad = 0
 if restore:
     for table in sorted(left_db.keys() | right_db.keys()):
         columns, lhs = left_db.get(table, ("", []))
         _, rhs = right_db.get(table, ("", []))
         if lhs != rhs:
+            bad += 1
             changed = {column for x, y in zip(lhs, rhs)
                        for column, a, b in zip(columns.split(", "), x.split("\t"), y.split("\t")) if a != b}
             print(f"DB diff {table} ({len(lhs)}/{len(rhs)} rows): {sorted(changed)}")
-bad = 0
 for (name, who, setup, path), (sa, a), (sb, b) in zip(plan, left, right):
     label = f"{name} [{who}] {path}"
     if os.environ.get("DUMP"):
@@ -154,11 +157,13 @@ for (name, who, setup, path), (sa, a), (sb, b) in zip(plan, left, right):
         if re.findall(links, a) != re.findall(links, b):
             diff.append("profile consent")
     required = []
-    if name == "keyboard":
+    if name == "keyboard" or name.endswith(": assignments"):
         required.append('id="keyboard_navigation"')
     if name.startswith(("masquerade:", "student view:")):
-        required.append('id="fixed_bottom"')
-    if name == "wizard: eportfolio (owner)":
+        required.extend(['id="fixed_bottom"', 'id="masquerade_bar"'])
+        action = "stop_masquerading" if name.startswith("masquerade:") else "leave_student_view"
+        required.append(f'class="Button {action}"')
+    if name.startswith("wizard: eportfolio"):
         required.append('id="wizard_box"')
     if ids.get("variant") and name == "footer: dashboard" and who == "teacher":
         required.extend(["Open Source LMS", '"PENDO_APP_ID"'])
