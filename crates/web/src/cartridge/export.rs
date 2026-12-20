@@ -3844,6 +3844,12 @@ async fn export_course(
             }
         }
 
+        if let Some(content) = super::importer::mastery_paths::export_rules(
+            env.pool, course_id, &selection, &link_ctx.assignment_mig_ids,
+            |id| mk_key(&format!("assignment_{id}"), ""),
+        ).await? {
+            text_files.insert("external_content/conditional_release.json".into(), content);
+        }
         text_files.insert("course_settings/canvas_export.txt".into(), PANDA_JOKE.into());
         let settings_refs: Vec<&str> = settings_files.iter().map(String::as_str).collect();
         resources.insert(0, Resource::course_settings(course_mig_id, &settings_refs));

@@ -4,6 +4,9 @@
 //! - `Canvas::Migration::Worker::CourseCopyWorker#perform`
 //! - `Canvas::Migration::Worker::QtiWorker#perform` (enabled QTI conversion + import)
 
+pub(super) mod mastery_paths;
+use mastery_paths::Owner;
+
 use super::{
     Version,
     convert::{self, ArchiveContents, ConvertOptions, PackageType},
@@ -2061,6 +2064,7 @@ struct ImportState {
     /// `context.conditional_release?`, after the importer copies the
     /// package's `course.conditional_release` onto the course
     conditional_release: bool,
+    preserve_group_categories: bool,
     shard_id: i64,
     copy_options: V,
     explicit_copy_options: Option<V>,
@@ -2182,6 +2186,7 @@ impl ImportState {
             master_ctx: None,
             wiki_page_no_group: false,
             conditional_release: false,
+            preserve_group_categories: false,
             shard_id: 0,
             copy_options,
             explicit_copy_options,
@@ -2288,7 +2293,7 @@ impl ImportState {
     }
 
     fn record_imported(&mut self, class_name: &str, id: i64) {
-        if !self.imported_assets.contains_key(class_name) {
+        if !self.imported_order.iter().any(|name| name == class_name) {
             self.imported_order.push(class_name.to_string());
         }
         let entry = self
@@ -2476,6 +2481,14 @@ async fn import_course_content(
     set_cm_progress(pool, state.cm_id, pid, 75.0, now).await?;
 
     // 12. Assignments (create & update by migration_id, overrides, rubric assoc, post_policy, versions)
+    if data.get("assignments").and_then(V::as_array).is_some_and(|items| {
+        items.iter().any(|a| is_truthy(a.get("has_group_category")))
+    }) {
+        state.preserve_group_categories = super::blueprint::feature_enabled(
+            env, canvas_db::feature_flags::ContextRef::Course(course_id),
+            state.root_account_id, "migrate_assignment_group_categories",
+        ).await?;
+    }
     import_assignments(pool, state, data).await?;
     set_cm_progress(pool, state.cm_id, pid, 80.0, now).await?;
 
@@ -2585,6 +2598,8 @@ async fn import_course_content(
     // 17. Resolve content links & create attachment_associations
     resolve_all_content_links(pool, state).await?;
     set_cm_progress(pool, state.cm_id, pid, 95.0, now).await?;
+
+    mastery_paths::import_rules(pool, state, data).await?;
 
     // 18. Post-import helpers: insert_into_module & move_to_assignment_group
     if let Some(mod_id) = state.insert_into_module_id {
@@ -5165,8 +5180,12 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
                 tx.commit().await?;
                 created_id
             };
+            if let Some(a) = qa {
+                mastery_paths::overrides(pool, state, a, Owner::Assignment(asgn_id)).await?;
+            }
             state.record_imported("Assignment", asgn_id);
         }
+        mastery_paths::overrides(pool, state, q, Owner::Quiz(quiz_id)).await?;
 
         if let Some(d) = desc {
             state.html_targets.push(HtmlTarget {
@@ -5713,6 +5732,7 @@ async fn import_discussions_and_announcements(
                     }
                 }
                 associate_assignment_rubric(pool, state, parent_aid, a_title, da).await?;
+                mastery_paths::overrides(pool, state, da, Owner::Assignment(parent_aid)).await?;
                 state.record_imported("Assignment", parent_aid);
             }
 
@@ -5795,6 +5815,10 @@ async fn import_wiki_pages(
                 // `description = ""` before the converted parts are appended
                 if a.get("description").is_none_or(V::is_null) {
                     a["description"] = json!("");
+                }
+                // WikiPageImporter registers the page before its assignment.
+                if !state.imported_order.iter().any(|name| name == "WikiPage") {
+                    state.imported_order.push("WikiPage".into());
                 }
                 state.select_object("assignments", a_mig);
                 import_assignments(pool, state, &json!({ "assignments": [a] })).await?;
@@ -5925,6 +5949,8 @@ async fn import_wiki_pages(
             )
             .await?;
             page.migration_id = Some(mig_id.to_string());
+            page.assignment_id = page_assignment;
+            page.old_assignment_id = page_assignment;
             sqlx::query(
                 "UPDATE wiki_pages
                  SET migration_id=$2, lock_at=$3, unlock_at=$4
@@ -6023,12 +6049,24 @@ pub(super) fn allowed_extensions_yaml(raw: Option<&V>) -> Option<String> {
     (!exts.is_empty()).then(|| canvas_core::yaml::encode(&Y::Array(exts)))
 }
 
+const ASSIGNMENT_SAVE_FIELDS: &[&str] = &[
+    "peer_reviews", "automatic_peer_reviews", "anonymous_peer_reviews",
+    "grade_group_students_individually", "allowed_extensions", "position",
+    "peer_review_count", "omit_from_final_grade", "hide_in_gradebook",
+    "intra_group_peer_reviews", "grader_count", "grader_comments_visible_to_graders",
+    "graders_anonymous_to_graders", "grader_names_visible_to_final_grader",
+    "anonymous_instructor_annotations", "post_to_sis", "workflow_state", "final_grader_id",
+    "group_category_id", "turnitin_enabled", "vericite_enabled", "anonymous_grading",
+    "moderated_grading", "lti_context_id", "title", "context_type", "points_possible",
+];
+
 /// AssignmentImporter saves the assignment before applying the grading
 /// standard, dates, list position and peer review options to the reloaded row.
 async fn save_assignment_versions(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     attrs: &assignment_versions::RowAttrs,
     initial_position: Option<i32>,
+    defer_final: bool,
     now: NaiveDateTime,
 ) -> Result<(), JobError> {
     use canvas_core::yaml::Value as Y;
@@ -6047,23 +6085,14 @@ async fn save_assignment_versions(
         initial.set("position", Y::Int(position.into()));
     }
     assignment_versions::insert_version(tx, attrs.id, &initial.new_record_version_yaml(), now).await?;
-    if !initial.same_except_updated_at(attrs) {
+    if !defer_final && !initial.same_except_updated_at(attrs) {
         let mut leading = Vec::new();
         for name in ["grading_standard_id", "due_at", "lock_at", "unlock_at", "peer_reviews_due_at"] {
             if attrs.get(name) != initial.get(name) {
                 leading.push(name);
             }
         }
-        leading.extend([
-            "peer_reviews", "automatic_peer_reviews", "anonymous_peer_reviews",
-            "grade_group_students_individually", "allowed_extensions", "position",
-            "peer_review_count", "omit_from_final_grade", "hide_in_gradebook",
-            "intra_group_peer_reviews", "grader_count", "grader_comments_visible_to_graders",
-            "graders_anonymous_to_graders", "grader_names_visible_to_final_grader",
-            "anonymous_instructor_annotations", "post_to_sis", "workflow_state", "final_grader_id",
-            "group_category_id", "turnitin_enabled", "vericite_enabled", "anonymous_grading",
-            "moderated_grading", "lti_context_id", "title", "context_type", "points_possible",
-        ]);
+        leading.extend(ASSIGNMENT_SAVE_FIELDS);
         assignment_versions::insert_version(tx, attrs.id, &attrs.version_yaml(&leading), now).await?;
     }
     Ok(())
@@ -6152,6 +6181,11 @@ async fn import_assignments(
         let mut final_title = title.to_string();
         let mut final_desc = desc.map(str::to_string);
         let mut final_wf = wf.to_string();
+        let prior = if let Some(id) = existing.filter(|_| a.get("assignment_overrides").is_some()) {
+            Some(assignment_versions::load_attrs(pool, id).await.map_err(|e| JobError::new(format!("{e:?}")))?)
+        } else {
+            None
+        };
         let asgn_id = if let Some(eid) = existing {
             let mut u_ag_id = ag_id;
             let mut u_pts = a.get("points_possible").and_then(V::as_f64);
@@ -6281,7 +6315,7 @@ async fn import_assignments(
                     // `infer_all_day` (UTC)
                     all_day: canvas_web_core::routes::assignments::all_day_interpretation(due_at, None, false, None).0,
                     all_day_date: due_at.map(|d| d.date().into()),
-                    only_visible_to_overrides: flag("only_visible_to_overrides"),
+                    only_visible_to_overrides: false,
                     omit_from_final_grade: flag("omit_from_final_grade"),
                     hide_in_gradebook: flag("hide_in_gradebook"),
                     post_to_sis: flag("post_to_sis"),
@@ -6334,7 +6368,11 @@ async fn import_assignments(
             let attrs = assignment_versions::load_row_attrs(&mut tx, "assignments", id)
                 .await
                 .map_err(|e| JobError::new(format!("{e:?}")))?;
-            save_assignment_versions(&mut tx, &attrs, initial_position, state.now).await?;
+            // Overrides refer to version one. The second save follows the
+            // override callbacks and includes the new visibility and group set.
+            let defer_final = mastery_paths::has_overrides(a, state.conditional_release)
+                || is_truthy(a.get("has_group_category"));
+            save_assignment_versions(&mut tx, &attrs, initial_position, defer_final, state.now).await?;
             // AbstractAssignment starts published. A workflow transition and
             // a change to not_graded each fire a participation callback.
             let refreshes = usize::from(final_wf == "unpublished") + usize::from(sub_types == "not_graded");
@@ -6436,6 +6474,16 @@ async fn import_assignments(
                 html: d,
                 context_type: "Assignment",
             });
+        }
+        if let Some(prior) = prior {
+            let saved = assignment_versions::load_attrs(pool, asgn_id).await.map_err(|e| JobError::new(format!("{e:?}")))?;
+            if !prior.same_except_updated_at(&saved) {
+                let yaml = saved.version_yaml(&["title", "migration_id", "description", "submission_types"]);
+                assignment_versions::insert_version_now(pool, asgn_id, &yaml, state.now).await?;
+            }
+        }
+        if !mastery_paths::overrides(pool, state, a, Owner::Assignment(asgn_id)).await? {
+            continue;
         }
         state.assignments.insert(mig_id.to_string(), asgn_id);
         state.asset_meta.insert(
