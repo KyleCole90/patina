@@ -165,7 +165,7 @@ fn yaml_to_json(v: &YamlValue) -> JsonValue {
         YamlValue::Nil => JsonValue::Null,
         YamlValue::Bool(b) => JsonValue::Bool(*b),
         YamlValue::Int(n) => JsonValue::Number((*n).into()),
-        YamlValue::BigInt(n) => JsonValue::Number(n.clone()),
+        YamlValue::BigInt(n) => JsonValue::Number(n.number()),
         YamlValue::Float(f) => serde_json::Number::from_f64(*f)
             .map(JsonValue::Number)
             .unwrap_or(JsonValue::Null),

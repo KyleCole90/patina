@@ -100,7 +100,7 @@ pub fn yaml_to_json(v: &YamlVal) -> Value {
         YamlVal::Nil => Value::Null,
         YamlVal::Bool(b) => Value::Bool(*b),
         YamlVal::Int(i) => json!(i),
-        YamlVal::BigInt(i) => json!(i),
+        YamlVal::BigInt(i) => json!(i.number()),
         YamlVal::Float(f) => serde_json::Number::from_f64(*f)
             .map(Value::Number)
             .unwrap_or(Value::Null),

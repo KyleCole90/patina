@@ -474,6 +474,7 @@ fn partial_times_reconstruct_utc_and_wall_clock_with_zone_rules() {
 fn psych_large_integers_keep_numeric_type_and_exact_digits() {
     use canvas_core::yaml::{decode, encode};
     for (raw, decimal) in [
+        ("18446744073709551615", "18446744073709551615"),
         ("18446744073709551616", "18446744073709551616"),
         ("-9_223_372_036_854_775_809", "-9223372036854775809"),
         ("0x10000000000000000", "18446744073709551616"),
@@ -481,7 +482,13 @@ fn psych_large_integers_keep_numeric_type_and_exact_digits() {
     ] {
         let value = decode(raw).unwrap();
         assert_eq!(encode(&value), format!("--- {decimal}\n"));
-        assert_eq!(value.as_json().unwrap().to_string(), decimal);
+        // JSON keeps every digit up to u64::MAX; beyond it is an f64.
+        let json = value.as_json().unwrap();
+        if decimal.parse::<u64>().is_ok() {
+            assert_eq!(json.to_string(), decimal);
+        } else {
+            assert_eq!(json.as_f64(), decimal.parse::<f64>().ok());
+        }
         assert_eq!(decode(&format!("'{raw}'")).unwrap().as_str(), Some(raw));
     }
 }

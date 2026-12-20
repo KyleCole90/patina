@@ -129,7 +129,7 @@ pub fn yaml_to_json(v: &YamlValue) -> Value {
         YamlValue::Nil => Value::Null,
         YamlValue::Bool(b) => Value::Bool(*b),
         YamlValue::Int(i) => Value::Number((*i).into()),
-        YamlValue::BigInt(i) => Value::Number(i.clone()),
+        YamlValue::BigInt(i) => Value::Number(i.number()),
         YamlValue::Float(f) => Number::from_f64(*f)
             .map(Value::Number)
             .unwrap_or(Value::Null),

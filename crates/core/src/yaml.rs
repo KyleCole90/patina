@@ -40,6 +40,41 @@ pub struct Time {
     pub utc_offset: i32,
 }
 
+/// A Ruby Integer outside the `i64` range, kept as its canonical decimal
+/// digits so YAML round trips stay exact. As JSON it is a plain serde_json
+/// number: exact up to `u64::MAX`, an `f64` beyond. serde_json's
+/// `arbitrary_precision` would keep every digit, but the feature unifies
+/// across the workspace and makes every `serde_json::Number` serialize as a
+/// private map through other serializers (minijinja templates).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BigInt(String);
+
+impl BigInt {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        self.0.parse::<f64>().ok().filter(|x| x.is_finite())
+    }
+
+    pub fn number(&self) -> serde_json::Number {
+        match self.0.parse::<u64>() {
+            Ok(n) => n.into(),
+            Err(_) => {
+                let x: f64 = self.0.parse().unwrap_or(0.0);
+                serde_json::Number::from_f64(x.clamp(f64::MIN, f64::MAX)).expect("finite")
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for BigInt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// A typed Ruby value as represented in Psych YAML.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -47,7 +82,7 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     /// Ruby Integer outside the signed database bigint range.
-    BigInt(serde_json::Number),
+    BigInt(BigInt),
     Float(f64),
     /// Ruby `BigDecimal` stored as its Psych `_dump` string (e.g. `"9:0.9e0"`).
     BigDecimal(String),
@@ -263,7 +298,7 @@ pub enum RubyValue {
     Bool(bool),
     Int(i64),
     /// Ruby Integer outside the signed database bigint range.
-    BigInt(serde_json::Number),
+    BigInt(BigInt),
     Float(f64),
     BigDecimal(String),
     Str(String),
@@ -1220,12 +1255,8 @@ fn parse_psych_int(s: &str) -> Option<Value> {
     if let Ok(n) = i64::from_str_radix(&digits, radix) {
         return Some(Value::Int(n));
     }
-    let decimal = if radix == 10 {
-        digits
-    } else {
-        num_bigint_dig::BigInt::parse_bytes(digits.as_bytes(), radix)?.to_string()
-    };
-    decimal.parse().ok().map(Value::BigInt)
+    let decimal = num_bigint_dig::BigInt::parse_bytes(digits.as_bytes(), radix)?.to_string();
+    Some(Value::BigInt(BigInt(decimal)))
 }
 
 /// The sign, radix and digits of a string Psych's `INTEGER` regex accepts,

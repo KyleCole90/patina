@@ -196,7 +196,7 @@ fn yaml_to_json(val: &canvas_core::yaml::Value) -> Value {
         Y::Nil => Value::Null,
         Y::Bool(b) => json!(b),
         Y::Int(i) => json!(i),
-        Y::BigInt(i) => json!(i),
+        Y::BigInt(i) => json!(i.number()),
         Y::Float(f) => json!(f),
         Y::Str(s) | Y::Symbol(s) | Y::BigDecimal(s) => json!(s),
         Y::Array(arr) => Value::Array(arr.iter().map(yaml_to_json).collect()),

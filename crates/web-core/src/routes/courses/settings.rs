@@ -260,7 +260,7 @@ pub fn yaml_to_json(v: Option<&YamlVal>) -> Value {
         None | Some(YamlVal::Nil) => Value::Null,
         Some(YamlVal::Bool(b)) => json!(*b),
         Some(YamlVal::Int(n)) => json!(*n),
-        Some(YamlVal::BigInt(n)) => json!(n),
+        Some(YamlVal::BigInt(n)) => json!(n.number()),
         Some(YamlVal::Float(f)) => json!(*f),
         Some(YamlVal::BigDecimal(s)) => json!(s),
         Some(YamlVal::Str(s)) | Some(YamlVal::Symbol(s)) => json!(s),

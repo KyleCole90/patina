@@ -353,7 +353,7 @@ pub fn yaml_to_json(v: &YVal) -> Value {
         YVal::Nil => Value::Null,
         YVal::Bool(b) => Value::Bool(*b),
         YVal::Int(n) => Value::Number((*n).into()),
-        YVal::BigInt(n) => Value::Number(n.clone()),
+        YVal::BigInt(n) => Value::Number(n.number()),
         YVal::Float(f) => serde_json::Number::from_f64(*f)
             .map(Value::Number)
             .unwrap_or(Value::Null),

@@ -34,7 +34,7 @@ pub fn yaml_to_json(v: &Yaml) -> Option<Value> {
         Yaml::Nil => Some(Value::Null),
         Yaml::Bool(b) => Some(json!(b)),
         Yaml::Int(n) => Some(json!(n)),
-        Yaml::BigInt(n) => Some(json!(n)),
+        Yaml::BigInt(n) => Some(json!(n.number())),
         Yaml::Float(f) => serde_json::Number::from_f64(*f).map(Value::Number),
         Yaml::Str(s) | Yaml::Symbol(s) => Some(Value::String(s.clone())),
         Yaml::Array(arr) => {
