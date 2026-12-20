@@ -17,23 +17,48 @@ gated by running Rails and Rust on the same snapshot and diffing the results.
 
 ## Status
 
-Every request path, background job and operator task Canvas uses runs in
-Rust with no Rails fallback, verified against Rails wherever a check exists.
-GraphQL coverage beyond the UI's queries and some parity tails are still in
-progress.
+The port is complete against its five-part goal. Rails does no work for
+any request, background job or operator task that Canvas uses. Every
+check that compares Rust with Rails now differs only in test-environment
+data or in orders that Rails itself does not keep stable.
 
-What that does not yet cover:
-- **GraphQL.** Rust answers every query Canvas's UI sends and a growing set
-  of others. A query outside that set can still get Rust's "not ported"
-  error where Rails would answer it.
-- **Parity is proven where a check exists.** Widening a check still turns up
-  differences, which the current wave is fixing.
-- **Outside services** (Turnitin, LTI tools, Kaltura and others) are tested
-  only against local fakes, never the real services.
-- **It has never served real users.** All evidence comes from test snapshots
-  and benchmark data.
-- **The frontend** is out of scope. Rust serves the JavaScript bundles that
-  Canvas's existing Node build produces.
+Final numbers, from checkpoint 35 (`rust/docs/cp35.md`, measured at
+`a1f19a22906`):
+
+- **Requests.** 91,739 requests in the 13,375-example suite and 2,737
+  outside it were served by Rust. None were proxied to Rails. All 2,852
+  Rails routes are registered in Rust.
+- **Suite.** 13,361 of 13,375 examples pass in normal mode. The same
+  13,361 pass when only the Rust job worker runs jobs. The other 14 fail
+  under Rails too, in this offline test setup.
+- **No fallback.** There are 0 `Fallback(` exits, 0 direct proxy calls
+  and 0 panics.
+- **GraphQL.** 11,087 of 11,090 schema fields match Rails, and so do
+  2,218 of 2,218 anonymous fields. Rust never answers 5xx where Rails
+  answers. The 3 left are a timestamp Rails takes from the database
+  clock. Every query the UI sends matches.
+- **REST and HTML.** In the 1,445-case REST replay, Rust differs from
+  Rails only in unordered lists and test-clock artifacts. All 87 HTML
+  page cases match.
+- **Jobs and shards.** The jobs gates pass 13/13 and 35/36. The one left
+  is an export zip whose size depends on its temporary path. The
+  two-server cross-shard harnesses show only Rails-unstable orders or
+  generated values.
+- **Operator tooling.** Migrations (`canvas-migrate`), rake tasks (the
+  `canvas` CLI) and the console (`canvas-console`) run with no Ruby on
+  PATH.
+
+What "complete" does not cover:
+
+- **The frontend.** Rust serves the JavaScript bundles that Canvas's
+  existing Node build produces. The JS build itself is out of scope.
+- **Spec wrappers.** The dev and test spec runners still call Ruby,
+  because the specs are Ruby.
+- **Outside services** (S3 and InstFS, Turnitin, LTI tools, Kaltura,
+  SAML, IMAP, Kinesis, SQS and others) are ported. They are tested only
+  against local loopback fakes, never the real services.
+- **It has never served real users.** All evidence comes from test
+  snapshots and benchmark data.
 
 ## Why
 
