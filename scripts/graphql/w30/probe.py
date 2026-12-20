@@ -21,7 +21,8 @@ from served import rust_served
 D = os.environ.get("W30_DIR", "/scratch/wave30/graphql-coverage/out/")
 SLOT = os.environ.get("SLOT", "1")
 S = json.load(open(os.path.join(D, f"gx_{SLOT}.json")))
-DOCS = json.load(open(os.path.join(D, "docs.json")))
+if __name__ == "__main__":
+    DOCS = json.load(open(os.path.join(D, "docs.json")))
 NOW = "2026-12-12T12:00:00Z"
 
 
@@ -210,47 +211,48 @@ def run_write(base, pid, d, v, pre):
     return r, tables
 
 
-ns = {"S": S, "UI": UI, "json": json, "DOCS": DOCS, "__file__": os.path.abspath(sys.argv[1])}
-exec(open(sys.argv[1]).read(), ns)
-flt = sys.argv[2] if len(sys.argv) > 2 else ""
-W = int(os.environ.get("W", "500"))
-rails = ip(f"canvas-test-server-{SLOT}")
-rust = None if os.environ.get("RAILS_ONLY") else ip(f"canvas-rust-test-server-{SLOT}")
-ok = bad = served = 0
-for c in ns["CASES"]:
-    label, d, v, pid = c[:4]
-    if flt not in label:
-        continue
-    CUR = label
-    write = len(c) > 4 and c[4] == "w"
-    pre = c[5] if len(c) > 5 else ""
-    if write:
-        (rs, rb, _), ra = run_write(rails, pid, d, v, pre)
-        if not rust:
-            print(f"RAILS {label}: {rs} {norm(rb)[:W]}")
+if __name__ == "__main__":
+    ns = {"S": S, "UI": UI, "json": json, "DOCS": DOCS, "__file__": os.path.abspath(sys.argv[1])}
+    exec(open(sys.argv[1]).read(), ns)
+    flt = sys.argv[2] if len(sys.argv) > 2 else ""
+    W = int(os.environ.get("W", "500"))
+    rails = ip(f"canvas-test-server-{SLOT}")
+    rust = None if os.environ.get("RAILS_ONLY") else ip(f"canvas-rust-test-server-{SLOT}")
+    ok = bad = served = 0
+    for c in ns["CASES"]:
+        label, d, v, pid = c[:4]
+        if flt not in label:
             continue
-        (us, ub, uh), ua = run_write(rust, pid, d, v, pre)
-        dd = db_diff(ra, ua)
-    else:
-        psql(pre)
-        rs, rb, _ = send(rails, pid, d, v)
-        if not rust:
-            print(f"RAILS {label}: {rs} {norm(rb)[:W]}")
-            continue
-        us, ub, uh = send(rust, pid, d, v)
-        dd = []
-    by = rust_served(uh)
-    served += bool(by)
-    who = "rust" if by else "rails"
-    if rs != us or norm(rb) != norm(ub) or dd:
-        bad += 1
-        print(f"DIFF {label} ({who}): {rs} vs {us}\n  first {body_diff(rb, ub)}\n  rails {norm(rb)[:W]}\n  rust  {norm(ub)[:W]}")
-        print("\n".join(dd))
-    else:
-        ok += 1
-        print(f"OK   {label} ({who}) {rs}{' DB same' if write else ''} {norm(rb)[:160]}")
-if any(len(c) > 4 and c[4] == "w" for c in ns["CASES"]):
-    gate_db.restore(DB, snap, REDIS)
-if rust:
-    print(f"SUMMARY: {ok}/{ok + bad} identical, {served} served by Rust")
-sys.exit(1 if bad else 0)
+        CUR = label
+        write = len(c) > 4 and c[4] == "w"
+        pre = c[5] if len(c) > 5 else ""
+        if write:
+            (rs, rb, _), ra = run_write(rails, pid, d, v, pre)
+            if not rust:
+                print(f"RAILS {label}: {rs} {norm(rb)[:W]}")
+                continue
+            (us, ub, uh), ua = run_write(rust, pid, d, v, pre)
+            dd = db_diff(ra, ua)
+        else:
+            psql(pre)
+            rs, rb, _ = send(rails, pid, d, v)
+            if not rust:
+                print(f"RAILS {label}: {rs} {norm(rb)[:W]}")
+                continue
+            us, ub, uh = send(rust, pid, d, v)
+            dd = []
+        by = rust_served(uh)
+        served += bool(by)
+        who = "rust" if by else "rails"
+        if rs != us or norm(rb) != norm(ub) or dd:
+            bad += 1
+            print(f"DIFF {label} ({who}): {rs} vs {us}\n  first {body_diff(rb, ub)}\n  rails {norm(rb)[:W]}\n  rust  {norm(ub)[:W]}")
+            print("\n".join(dd))
+        else:
+            ok += 1
+            print(f"OK   {label} ({who}) {rs}{' DB same' if write else ''} {norm(rb)[:160]}")
+    if any(len(c) > 4 and c[4] == "w" for c in ns["CASES"]):
+        gate_db.restore(DB, snap, REDIS)
+    if rust:
+        print(f"SUMMARY: {ok}/{ok + bad} identical, {served} served by Rust")
+    sys.exit(1 if bad else 0)
