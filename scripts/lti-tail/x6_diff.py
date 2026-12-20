@@ -50,6 +50,7 @@ cases = [
     ("migration_info course idle", "GET", "/api/v1/courses/{course}/external_tools/{tool}/migration_info", "t", J, None),
     ("migration_info course running", "GET", "/api/v1/courses/{course}/external_tools/{moving}/migration_info", "t", J, None),
     ("migration_info account running", "GET", "/api/v1/accounts/{sub}/external_tools/{moving}/migration_info", "a", J, None),
+    ("migration_info beyond u64", "GET", "/api/v1/accounts/{sub}/external_tools/{wide}/migration_info", "a", J, None),
     ("migration_info missing tool", "GET", "/api/v1/courses/{course}/external_tools/999999999/migration_info", "t", J, None),
     ("migration_info student", "GET", "/api/v1/courses/{course}/external_tools/{tool}/migration_info", "s", J, None),
     ("migration_info outsider", "GET", "/api/v1/courses/{course}/external_tools/{tool}/migration_info", "o", J, None),

@@ -3,7 +3,8 @@
 //! moved to 1.3, and how far along.
 
 use axum::extract::{Path, Request, State};
-use axum::response::Response;
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
 use canvas_core::yaml;
 use canvas_db::lti_rows as db;
 use serde_json::json;
@@ -77,15 +78,25 @@ async fn migration_info(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome 
     };
     let total = progress_field(&results, "total_batches", false)?;
     let tool = progress_field(&results, "tool_id", false)?;
-    let results_tool = super::reg_services::ruby_to_s(&api::raised::yaml_json(tool)?);
+    let results_tool = match tool {
+        yaml::Value::BigInt(n) => n.to_string(),
+        _ => super::reg_services::ruby_to_s(&api::raised::yaml_json(tool)?),
+    };
     let pending = db::delayed_job_count_for_strand(e.pool, &format!("ContextExternalTool#migrate_content_to_1_3/{results_tool}")).await?;
     let completed = match total {
-        yaml::Value::Int(n) => json!(i128::from(*n) - i128::from(pending)),
-        yaml::Value::Float(n) => json!(n - pending as f64),
+        yaml::Value::Float(n) => yaml::Value::Float(n - pending as f64),
         yaml::Value::Array(_) => return Err(Fallback::raised("TypeError", "no implicit conversion of Integer into Array".into())),
-        _ => return Err(undefined_method(total, "-")),
+        _ => total.integer_minus(pending).ok_or_else(|| undefined_method(total, "-"))?,
     };
-    Ok(e.call.json(json!({ "migration_running": true, "total_items": api::raised::yaml_json(total)?, "completed_items": completed })))
+    // Only booleans and numbers, with no id keys. Keep both counts out
+    // of serde_json::Number, which would round Ruby's wide integers.
+    let result = yaml::Value::Hash(vec![
+        (yaml::Value::Str("migration_running".into()), yaml::Value::Bool(true)),
+        (yaml::Value::Str("total_items".into()), total.clone()),
+        (yaml::Value::Str("completed_items".into()), completed),
+    ]);
+    let body = result.encode_json().map_err(api::raised::yaml_err)?;
+    Ok(([(header::CONTENT_TYPE, api::json::CONTENT_TYPE)], body).into_response())
 }
 
 /// Progress.results accessed with a symbol. Turnitin uses &.dig(:key),

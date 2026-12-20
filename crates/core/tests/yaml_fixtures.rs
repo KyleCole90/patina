@@ -385,12 +385,15 @@ fn decodes_and_fails_like_canvas_psych() {
                         redump
                     ));
                 }
-                match (&f["json"], v.as_json()) {
-                    (Json::Null, Err(e)) if f["json_error"] == e.ruby_class() => {}
-                    (want, Ok(got)) if *want == got => {}
-                    (want, got) => failures.push(format!(
-                        "{name}: as_json\n  rails: {want}\n  rust:  {got:?}"
-                    )),
+                let encoded = v.encode_json().map(|text| serde_json::from_str::<Json>(&text).unwrap());
+                for (method, result) in [("as_json", v.as_json()), ("encode_json", encoded)] {
+                    match (&f["json"], result) {
+                        (Json::Null, Err(e)) if f["json_error"] == e.ruby_class() => {}
+                        (want, Ok(got)) if *want == got => {}
+                        (want, got) => failures.push(format!(
+                            "{name}: {method}\n  rails: {want}\n  rust:  {got:?}"
+                        )),
+                    }
                 }
             }
         }
@@ -482,7 +485,8 @@ fn psych_large_integers_keep_numeric_type_and_exact_digits() {
     ] {
         let value = decode(raw).unwrap();
         assert_eq!(encode(&value), format!("--- {decimal}\n"));
-        // JSON keeps every digit up to u64::MAX; beyond it is an f64.
+        assert_eq!(value.encode_json().unwrap(), decimal);
+        // The in-memory serde_json view is limited to u64 and f64.
         let json = value.as_json().unwrap();
         if decimal.parse::<u64>().is_ok() {
             assert_eq!(json.to_string(), decimal);
@@ -491,4 +495,19 @@ fn psych_large_integers_keep_numeric_type_and_exact_digits() {
         }
         assert_eq!(decode(&format!("'{raw}'")).unwrap().as_str(), Some(raw));
     }
+}
+
+#[test]
+fn yaml_json_preserves_integer_tokens_even_beyond_finite_floats() {
+    let huge = "9".repeat(400);
+    let raw = format!("{{numbers: [0x10000000000000000, -9223372036854775809, {huge}, '{huge}']}}");
+    let value = yaml::decode(&raw).unwrap();
+    let expected = format!(r#"{{"numbers":[18446744073709551616,-9223372036854775809,{huge},"{huge}"]}}"#);
+    assert_eq!(value.encode_json().unwrap(), expected);
+}
+
+#[test]
+fn json_hash_collisions_keep_the_last_value_at_the_first_key_position() {
+    let value = yaml::decode("---\n:x: 1\ny: '18446744073709551616'\nx: 18446744073709551616\n").unwrap();
+    assert_eq!(value.encode_json().unwrap(), r#"{"x":18446744073709551616,"y":"18446744073709551616"}"#);
 }

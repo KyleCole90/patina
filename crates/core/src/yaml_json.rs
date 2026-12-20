@@ -39,12 +39,19 @@ impl Value {
         self.to_json(Zone::Utc)
     }
 
-    fn to_json(&self, zone: Zone) -> Result<Json, Error> {
-        Ok(match self {
+    /// Encode directly for a JSON sink. A serde_json::Value cannot hold a
+    /// Ruby Integer wider than u64 without changing Number serialization
+    /// across the entire workspace, including page templates.
+    pub fn encode_json(&self) -> Result<String, Error> {
+        self.to_json(Zone::Stored)
+    }
+
+    fn to_json<T: Output>(&self, zone: Zone) -> Result<T, Error> {
+        Ok(T::scalar(match self {
             Value::Nil => Json::Null,
             Value::Bool(b) => Json::Bool(*b),
             Value::Int(n) => Json::from(*n),
-            Value::BigInt(n) => Json::Number(n.number()),
+            Value::BigInt(n) => return Ok(T::integer(n)),
             Value::Float(x) => float(*x),
             Value::BigDecimal(s) => float(yaml::parse_bigdecimal(s)?),
             Value::Str(s) | Value::Symbol(s) => Json::String(s.clone()),
@@ -53,13 +60,13 @@ impl Value {
             Value::Time(t) => Json::String(xmlschema(t, "Z")),
             Value::DateTime(t) => Json::String(xmlschema(t, "+00:00")),
             Value::Array(items) => {
-                Json::Array(items.iter().map(|v| v.to_json(zone)).collect::<Result<_, _>>()?)
+                return Ok(T::array(items.iter().map(|v| v.to_json(zone)).collect::<Result<_, _>>()?))
             }
             Value::Hash(entries) | Value::HashWithIndifferentAccess(entries) => {
-                hash(entries, zone)?
+                return T::hash(entries, zone)
             }
-            Value::Object { class, ivars } => object(class, ivars, zone)?,
-        })
+            Value::Object { class, ivars } => return object(class, ivars, zone),
+        }))
     }
 
     /// `key.to_s` for a hash key, as `Hash#as_json` stringifies keys.
@@ -97,7 +104,7 @@ impl Value {
                 }).collect::<Result<Vec<_>, Error>>()?;
                 format!("{{{}}}", fields.join(", "))
             }
-            Value::Object { class, ivars } => match object(class, ivars, Zone::Stored)? {
+            Value::Object { class, ivars } => match object::<Json>(class, ivars, Zone::Stored)? {
                 Json::String(s) => s,
                 other => other.to_string(),
             },
@@ -144,19 +151,59 @@ enum Zone {
     Utc,
 }
 
-fn hash(entries: &[(Value, Value)], zone: Zone) -> Result<Json, Error> {
-    let mut map = Map::new();
-    for (k, v) in entries {
-        map.insert(k.key_to_s()?, v.to_json(zone)?);
+// Share Ruby class handling, time zones and hash key coercion between
+// the in-memory representation and the lossless wire representation.
+trait Output: Sized {
+    fn scalar(value: Json) -> Self;
+    fn integer(n: &yaml::BigInt) -> Self;
+    fn array(items: Vec<Self>) -> Self;
+    fn hash(entries: &[(Value, Value)], zone: Zone) -> Result<Self, Error>;
+}
+
+impl Output for Json {
+    fn scalar(value: Json) -> Self { value }
+    fn integer(n: &yaml::BigInt) -> Self { Json::Number(n.number()) }
+    fn array(items: Vec<Self>) -> Self { Json::Array(items) }
+
+    fn hash(entries: &[(Value, Value)], zone: Zone) -> Result<Self, Error> {
+        let mut map = Map::new();
+        for (k, v) in entries {
+            map.insert(k.key_to_s()?, v.to_json(zone)?);
+        }
+        Ok(Json::Object(map))
     }
-    Ok(Json::Object(map))
+}
+
+impl Output for String {
+    fn scalar(value: Json) -> Self { value.to_string() }
+    fn integer(n: &yaml::BigInt) -> Self { n.to_string() }
+    fn array(items: Vec<Self>) -> Self { format!("[{}]", items.join(",")) }
+
+    fn hash(entries: &[(Value, Value)], zone: Zone) -> Result<Self, Error> {
+        // Stringification can collapse distinct keys. As in Ruby Hash,
+        // retain the first position but replace the value on collision.
+        let mut positions = std::collections::HashMap::new();
+        let mut fields = Vec::with_capacity(entries.len());
+        for (k, v) in entries {
+            let key = k.key_to_s()?;
+            let value = v.to_json::<String>(zone)?;
+            let field = format!("{}:{value}", serde_json::to_string(&key).unwrap());
+            let i = *positions.entry(key).or_insert(fields.len());
+            if i == fields.len() {
+                fields.push(field);
+            } else {
+                fields[i] = field;
+            }
+        }
+        Ok(format!("{{{}}}", fields.join(",")))
+    }
 }
 
 fn ivar<'a>(ivars: &'a [(Value, Value)], name: &str) -> Option<&'a Value> {
     ivars.iter().find_map(|(k, v)| (k.as_str() == Some(name)).then_some(v))
 }
 
-fn object(class: &str, ivars: &[(Value, Value)], zone: Zone) -> Result<Json, Error> {
+fn object<T: Output>(class: &str, ivars: &[(Value, Value)], zone: Zone) -> Result<T, Error> {
     match class {
         "ActiveSupport::TimeWithZone" => {
             let (utc, local) = match (ivar(ivars, "utc"), ivar(ivars, "time")) {
@@ -170,7 +217,7 @@ fn object(class: &str, ivars: &[(Value, Value)], zone: Zone) -> Result<Json, Err
                 _ => return Err(Error::Raised("NoMethodError", "undefined method 'utc?' for nil".into())),
             };
             if let Zone::Utc = zone {
-                return Ok(Json::String(xmlschema(utc, "Z")));
+                return Ok(T::scalar(Json::String(xmlschema(utc, "Z"))));
             }
             let offset = seconds(local) - seconds(utc);
             let t = Time {
@@ -187,18 +234,17 @@ fn object(class: &str, ivars: &[(Value, Value)], zone: Zone) -> Result<Json, Err
         "URI::HTTP" | "URI::HTTPS" => uri(class, ivars).map(Json::String),
         "Class" => Ok(Json::String(ivar(ivars, "name").and_then(Value::as_str).unwrap_or_default().into())),
         "StandardError" => Ok(Json::String(ivar(ivars, "message").and_then(Value::as_str).unwrap_or(class).into())),
-        "OpenStruct" | "OpenObject" => hash(ivars, zone),
         "Set" => match ivar(ivars, "hash") {
-            Some(Value::Hash(members)) => Ok(Json::Array(
+            Some(Value::Hash(members)) => return Ok(T::array(
                 members.iter().map(|(k, _)| k.to_json(zone)).collect::<Result<_, _>>()?,
             )),
             _ => Err(Error::Raised("NoMethodError", "undefined method 'default=' for nil".into())),
         },
         _ => {
             // Object#as_json: instance_values
-            hash(ivars, zone)
+            return T::hash(ivars, zone)
         }
-    }
+    }.map(T::scalar)
 }
 
 /// Seconds since the epoch of the wall-clock fields, ignoring the offset.

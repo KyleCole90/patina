@@ -102,7 +102,7 @@ fn tail(mut line: &str, count: usize) -> Result<&str> {
     Ok(line.trim_start())
 }
 
-async fn command(default: &PgPool, line: &str, one: bool) -> Result<Value> {
+async fn command(default: &PgPool, line: &str, one: bool) -> Result<String> {
     // Web job handlers retain the first AppState for the life of a process.
     // Give each run its own registration even when the REPL switches shards.
     let mut parts = line.split_whitespace().peekable();
@@ -117,7 +117,7 @@ async fn command(default: &PgPool, line: &str, one: bool) -> Result<Value> {
         if !output.status.success() {
             return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
         }
-        return Ok(serde_json::from_slice(&output.stdout)?);
+        return Ok(serde_json::from_slice::<Value>(&output.stdout)?.to_string());
     }
     let (selected, line) = ops::select_shard(default, line).await?;
     let pool = &selected;
@@ -174,7 +174,7 @@ async fn command(default: &PgPool, line: &str, one: bool) -> Result<Value> {
             ops::set_setting(pool, name, value.as_deref()).await?;
             Value::Null
         }
-        [kind @ ("user" | "course" | "account"), args @ ..] => return lookup(pool, kind, args).await,
+        [kind @ ("user" | "course" | "account"), args @ ..] => lookup(pool, kind, args).await?,
         ["login", id] => json!(
             sqlx::query_as::<_, (i64, String, Option<i64>)>(
                 "SELECT account_id,unique_id,authentication_provider_id FROM pseudonyms WHERE id=$1"
@@ -195,11 +195,14 @@ async fn command(default: &PgPool, line: &str, one: bool) -> Result<Value> {
         ["plugin", "get", key] => match db::settings::plugin_setting(pool, key).await? {
             None => Value::Null,
             Some((raw, disabled)) => {
-                let settings = raw
-                    .map(|s| canvas_core::yaml::decode(&s).and_then(|v| v.as_json()))
-                    .transpose()
+                use canvas_core::yaml::{self, Value as Yaml};
+                let settings = raw.as_deref().map(yaml::decode).transpose()
                     .map_err(|e| format!("plugin settings: {e:?}"))?;
-                json!([settings, disabled])
+                let result = Yaml::Array(vec![
+                    settings.unwrap_or(Yaml::Nil),
+                    disabled.map_or(Yaml::Nil, Yaml::Bool),
+                ]);
+                return Ok(result.encode_json()?);
             }
         },
         ["flag", "get", kind, id, name] | ["flag", "set", kind, id, name, _] => {
@@ -345,7 +348,7 @@ async fn command(default: &PgPool, line: &str, one: bool) -> Result<Value> {
         }
         _ => return Err("invalid command, see --help".into()),
     };
-    Ok(output)
+    Ok(output.to_string())
 }
 
 #[tokio::main(flavor = "current_thread")]

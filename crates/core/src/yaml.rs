@@ -41,8 +41,8 @@ pub struct Time {
 }
 
 /// A Ruby Integer outside the `i64` range, kept as its canonical decimal
-/// digits so YAML round trips stay exact. As JSON it is a plain serde_json
-/// number: exact up to `u64::MAX`, an `f64` beyond. serde_json's
+/// digits so YAML and `Value::encode_json` stay exact. The in-memory
+/// serde_json view is exact up to `u64::MAX`, an `f64` beyond. serde_json's
 /// `arbitrary_precision` would keep every digit, but the feature unifies
 /// across the workspace and makes every `serde_json::Number` serialize as a
 /// private map through other serializers (minijinja templates).
@@ -163,6 +163,26 @@ impl Value {
             Value::Int(n) => Some(*n),
             _ => None,
         }
+    }
+
+    /// Ruby Integer subtraction, including results outside the i64 range.
+    pub fn integer_minus(&self, rhs: i64) -> Option<Value> {
+        use num_bigint_dig::BigInt as Integer;
+        let lhs = match self {
+            Value::Int(n) => {
+                if let Some(result) = n.checked_sub(rhs) {
+                    return Some(Value::Int(result));
+                }
+                Integer::from(*n)
+            }
+            Value::BigInt(n) => Integer::parse_bytes(n.as_str().as_bytes(), 10)?,
+            _ => return None,
+        };
+        let digits = (lhs - rhs).to_string();
+        Some(match digits.parse() {
+            Ok(n) => Value::Int(n),
+            Err(_) => Value::BigInt(BigInt(digits)),
+        })
     }
 
     /// Numeric value as `f64`, accepting `Int`, `BigInt`, `Float`, and `BigDecimal`.
