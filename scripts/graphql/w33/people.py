@@ -28,3 +28,12 @@ for role in ("student","admin","teacher","outsider"):
       groups { _id name } groupMemberships { _id state } inboxLabels
       activityStream { summary { type count unreadCount notificationCategory } }
     } }''' % S["student_id"],{},S[role+"_pid"]))
+
+# The unfiltered scope has no ORDER BY. Exercise each role even if its
+# enrollment falls off the first page on one of the restored databases.
+for target in ("student", "teacher", "observer", "ta"):
+    query = """{ course(id:%s) {
+      enrollmentsConnection(filter:{userIds:["%s"]}) { nodes { _id %s } }
+    } }""" % (S["course"], S[target + "_id"], fields["enrollmentsConnection"])
+    for role in ("admin", "teacher", "student", "observer", "outsider"):
+        CASES.append((f"{role}-enrollment-{target}", query, {}, S[role + "_pid"]))
