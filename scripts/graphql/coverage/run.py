@@ -5,15 +5,16 @@ import os
 import re
 from pathlib import Path
 
-from generate import generate
+from generate import argument_variants, generate
 from schema import introspect, probe
 
 ROLES = ("admin", "teacher", "student", "observer", "anonymous")
 OUT = Path(probe.D)
 
 
-def cases(schema, pattern):
-    for name, field, doc in generate(schema, probe.S):
+def cases(schema, pattern, arguments=False):
+    generator = argument_variants if arguments else generate
+    for name, field, doc in generator(schema, probe.S):
         if pattern and not re.search(pattern, f"{name}.{field}"):
             continue
         for role in ROLES:
@@ -27,7 +28,7 @@ def cases(schema, pattern):
             yield name, field, role, body, pid
 
 
-def replay(side, schema, pattern):
+def replay(side, schema, pattern, arguments):
     server = f"canvas-{'rust-' if side == 'rust' else ''}test-server-{probe.SLOT}"
     ip = probe.ip(server)
     if not ip:
@@ -39,7 +40,7 @@ def replay(side, schema, pattern):
         VALUES ('Account',{probe.S['root']},'graphql_persisted_queries','on',
                 '{probe.NOW}','{probe.NOW}');""")
     with (OUT / f"{side}.jsonl").open("w", buffering=1) as out:
-        for name, field, role, doc, pid in cases(schema, pattern):
+        for name, field, role, doc, pid in cases(schema, pattern, arguments):
             status, body, headers = probe.send(ip, pid, doc, {})
             if not status or (side == "rust" and not probe.rust_served(headers)):
                 raise RuntimeError((side, name, field, role, status, body[:150]))
@@ -51,10 +52,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--side", choices=["rails", "rust", "both"], default="both")
     parser.add_argument("--filter", help="regex on Type.field")
+    parser.add_argument("--arguments", action="store_true", help="only course argument variants")
     args = parser.parse_args()
     path = OUT / "schema.json"
     if args.side != "rust":
         path.write_text(json.dumps(introspect()))
     for side in ("rails", "rust"):
         if args.side in (side, "both"):
-            replay(side, json.loads(path.read_text()), args.filter)
+            replay(side, json.loads(path.read_text()), args.filter, args.arguments)

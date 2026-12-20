@@ -15,13 +15,13 @@ def reached(data, field):
     return field in data or any(reached(item, field) for item in data.values())
 
 
-def compare(pattern):
+def compare(pattern, arguments):
     schema = json.loads((OUT / "schema.json").read_text())
     stats = defaultdict(Counter)
     total = Counter()
     with (OUT / "rails.jsonl").open() as rails, (OUT / "rust.jsonl").open() as rust, \
             (OUT / "differences.jsonl").open("w") as diff:
-        for case, left, right in zip_longest(cases(schema, pattern), rails, rust):
+        for case, left, right in zip_longest(cases(schema, pattern, arguments), rails, rust):
             if not case or not left or not right:
                 raise ValueError("incomplete replay or incorrect filter")
             name, field, role, doc, _ = case
@@ -68,4 +68,6 @@ def compare(pattern):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--filter")
-    raise SystemExit(compare(parser.parse_args().filter))
+    parser.add_argument("--arguments", action="store_true")
+    args = parser.parse_args()
+    raise SystemExit(compare(args.filter, args.arguments))

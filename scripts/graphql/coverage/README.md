@@ -26,3 +26,7 @@ interfaces and unions breadth first. The seed does not populate all types.
 A matching response above a missing object does not exercise its fields.
 Shape probes introspect mutation-only and disconnected types. They test
 the declared schema only. Use the w30–32 write cases for mutation behavior.
+
+Pass `--arguments` to both run.py and report.py for a separate sweep of
+Course list filters, sort orders, IDs, tag inclusion and observed statistics.
+It uses the same seed and roles and replaces the previous output.

@@ -89,3 +89,36 @@ def generate(schema, seed):
             for parent in reversed(paths[name]):
                 doc = parent + " { " + doc + " }"
             yield name, f["name"], "{ " + doc + " }"
+
+
+def argument_variants(schema, seed):
+    """Course list probes with actual nodes, including an empty-result filter."""
+    course = next(t for t in schema["types"] if t["name"] == "Course")
+    user = json.dumps(str(seed["student_id"]))
+    variants = {
+        "usersConnection": {"userIds": f"[{user}]", "sort": "{field:name,direction:desc}",
+                            "filter": "{enrollmentTypes:[StudentEnrollment],excludeTestStudents:true}"},
+        "submissionsConnection": {"studentIds": f"[{user}]", "orderBy": "[{field:gradedAt,direction:descending}]",
+                                  "filter": '{updatedSince:"2100-01-01T00:00:00Z"}'},
+        "filesConnection": {"filter": '{searchTerm:"nonexistent"}'},
+        "groupsConnection": {"includeNonCollaborative": "true"},
+        "groupSetsConnection": {"includeNonCollaborative": "true"},
+        "groupSets": {"includeNonCollaborative": "true"},
+        "submissionStatistics": {"observedUserId": user},
+    }
+    variants["usersConnectionCount"] = variants["usersConnection"]
+    for field in course["fields"]:
+        name = field["name"]
+        for arg in field["args"]:
+            key = arg["name"]
+            value = variants.get(name, {}).get(key)
+            if value is None:
+                continue
+            selection = f"{name}({key}:{value})"
+            if name.endswith("Connection"):
+                selection += " { nodes { _id } pageInfo { hasNextPage } }"
+            elif name == "groupSets":
+                selection += " { _id }"
+            elif name == "submissionStatistics":
+                selection += " { submittedAndGradedCount submittedNotGradedCount }"
+            yield "Course", name, '{ course(id:"%s") { %s } }' % (seed["course"], selection)
