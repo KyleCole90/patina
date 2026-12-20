@@ -166,15 +166,28 @@ fn link_rewriting_and_date_shifting_work() {
         ..Default::default()
     };
     resolver.assignments.insert("g_asgn_10".into(), 777);
-    resolver.attachments_by_mig.insert("g_att_20".into(), (888, "ver".into()));
-    resolver.attachments_by_path.insert("readings/guide.txt".into(), (888, "ver".into()));
+    resolver.attachments_by_mig.insert("g_att_20".into(), 888);
+    resolver.attachments_by_path.insert("readings/guide.txt".into(), 888);
     resolver.wiki_pages_by_url.insert("home-page".into(), "home-page".into());
 
     let (resolved, changed) = resolver.resolve_html(&rewritten, "WikiPage", 1, "body");
     assert!(changed);
     assert!(resolved.contains("/courses/99/assignments/777"));
     assert!(resolved.contains("/courses/99/files/888"));
+    assert!(!resolved.contains("verifier="));
     assert!(resolved.contains("/courses/99/pages/home-page"));
+
+    ctx.for_course_copy = true;
+    let file = r#"<a href="/courses/42/files/20/download">read</a>"#;
+    let inaccessible = r#"<a href="/courses/42/files/21/download">hidden</a>"#;
+    ctx.attachment_mig_ids.insert(21, "g_att_21".into());
+    assert_eq!(ctx.rewrite_html(inaccessible), inaccessible);
+    assert!(!ctx.referenced_file_ids.contains(&21));
+    let portable = ctx.rewrite_html(file);
+    assert!(portable.contains("$CANVAS_COURSE_REFERENCE$/file_ref/g_att_20/download"));
+    let (copied, _) = resolver.resolve_html(&portable, "Assignment", 7, "description");
+    assert_eq!(copied, r#"<a href="/courses/99/files/888/download">read</a>"#);
+    assert_eq!(resolver.linked_attachments.last(), Some(&("Assignment".into(), 7, 888)));
 
     let opts = DateShiftOptions::from_settings(
         &json!({

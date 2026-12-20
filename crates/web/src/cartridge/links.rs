@@ -16,6 +16,7 @@ pub const WEB_CONTENT_TOKEN: &str = "$IMS-CC-FILEBASE$";
 pub struct ExportLinkContext {
     pub course_id: i64,
     pub global: bool,
+    pub for_course_copy: bool,
     pub attachment_paths: HashMap<i64, String>,
     pub attachment_mig_ids: HashMap<i64, String>,
     pub assignment_mig_ids: HashMap<i64, String>,
@@ -81,8 +82,16 @@ impl ExportLinkContext {
         match segs.as_slice() {
             ["files", id_str, ..] => {
                 if let Ok(fid) = id_str.parse::<i64>() {
+                    if self.for_course_copy && !self.attachment_paths.contains_key(&fid) {
+                        return None;
+                    }
                     if self.referenced_file_ids.insert(fid) {
                         self.referenced_file_order.push(fid);
+                    }
+                    if self.for_course_copy {
+                        let mid = self.attachment_mig_ids.get(&fid)?;
+                        let tail = &rest["files/".len() + id_str.len()..];
+                        return Some(format!("{COURSE_TOKEN}/file_ref/{mid}{tail}"));
                     }
                     if let Some(rel_path) = self.attachment_paths.get(&fid) {
                         let encoded = rel_path
@@ -183,8 +192,8 @@ pub struct ImportLinkResolver {
     pub modules: HashMap<String, i64>,
     pub wiki_pages_by_mig: HashMap<String, String>,
     pub wiki_pages_by_url: HashMap<String, String>,
-    pub attachments_by_mig: HashMap<String, (i64, String)>,
-    pub attachments_by_path: HashMap<String, (i64, String)>,
+    pub attachments_by_mig: HashMap<String, i64>,
+    pub attachments_by_path: HashMap<String, i64>,
     pub linked_attachments: Vec<(String, i64, i64)>, // (context_type, context_id, attachment_id)
     pub missing_links: Vec<(String, String, String)>, // (item_type, field, raw_ref)
 }
@@ -254,8 +263,8 @@ impl ImportLinkResolver {
             }
             r.wiki_pages_by_url.insert(url.clone(), url);
         }
-        let atts: Vec<(i64, Option<String>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT a.id, a.migration_id, a.uuid, f.full_name, a.display_name
+        let atts: Vec<(i64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT a.id, a.migration_id, f.full_name, a.display_name
              FROM attachments a
              LEFT JOIN folders f ON f.id = a.folder_id
              WHERE a.context_type='Course' AND a.context_id=$1 AND a.file_state<>'deleted'",
@@ -263,10 +272,10 @@ impl ImportLinkResolver {
         .bind(course_id)
         .fetch_all(pool)
         .await?;
-        for (id, mid, uuid, fname, dname) in atts {
-            let ver = uuid.unwrap_or_default();
+        // DbMigrationQueryService excludes UUIDs from internal Canvas links.
+        for (id, mid, fname, dname) in atts {
             if let Some(m) = mid {
-                r.attachments_by_mig.insert(m, (id, ver.clone()));
+                r.attachments_by_mig.insert(m, id);
             }
             if let Some(dn) = dname {
                 let rel = match fname.as_deref() {
@@ -280,7 +289,7 @@ impl ImportLinkResolver {
                     }
                     None => dn.clone(),
                 };
-                r.attachments_by_path.insert(rel, (id, ver));
+                r.attachments_by_path.insert(rel, id);
             }
         }
         Ok(r)
@@ -338,6 +347,16 @@ impl ImportLinkResolver {
             .replace("%24IMS_CC_FILEBASE%24", WEB_CONTENT_TOKEN);
         let cid = self.course_id;
         if let Some(rest) = unescaped.strip_prefix(&format!("{COURSE_TOKEN}/")) {
+            if let Some(reference) = rest.strip_prefix("file_ref/") {
+                let split = reference.find(['/', '?', '#']).unwrap_or(reference.len());
+                let (key, tail) = reference.split_at(split);
+                if let Some(&aid) = self.attachments_by_mig.get(key) {
+                    if owner_id > 0 {
+                        self.linked_attachments.push((owner_type.to_string(), owner_id, aid));
+                    }
+                    return Some(format!("/courses/{cid}/files/{aid}{tail}"));
+                }
+            }
             return Some(format!("/courses/{cid}/{rest}"));
         }
         if unescaped == COURSE_TOKEN {
@@ -392,16 +411,11 @@ impl ImportLinkResolver {
                         }
                     }
                     "attachments" | "files" => {
-                        if let Some((aid, ver)) = self.attachments_by_mig.get(mig_id).cloned() {
+                        if let Some(aid) = self.attachments_by_mig.get(mig_id).cloned() {
                             if owner_id > 0 {
                                 self.linked_attachments.push((owner_type.to_string(), owner_id, aid));
                             }
-                            let ver_qs = if ver.is_empty() {
-                                String::new()
-                            } else {
-                                format!("?verifier={ver}")
-                            };
-                            return Some(format!("/courses/{cid}/files/{aid}/download{ver_qs}"));
+                            return Some(format!("/courses/{cid}/files/{aid}/download"));
                         }
                     }
                     _ => {}
@@ -418,7 +432,7 @@ impl ImportLinkResolver {
             let (path_part, qs) = rest.split_once('?').unwrap_or((rest, ""));
             let decoded = pct_decode(path_part.trim_start_matches('/'));
             let cleaned = decoded.strip_prefix("web_resources/").unwrap_or(&decoded);
-            if let Some((aid, ver)) = self
+            if let Some(aid) = self
                 .attachments_by_path
                 .get(cleaned)
                 .or_else(|| {
@@ -458,9 +472,6 @@ impl ImportLinkResolver {
                     Some(act) => format!("/{act}"),
                     None => "/preview".to_string(),
                 };
-                if canvas_action.as_deref() == Some("download") && !ver.is_empty() {
-                    extra_qs.insert(0, format!("verifier={ver}"));
-                }
                 let out_qs = if extra_qs.is_empty() {
                     String::new()
                 } else {

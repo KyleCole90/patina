@@ -197,7 +197,16 @@ fn is_truthy(v: Option<&V>) -> bool {
     }
 }
 
-fn parse_ts(s: Option<&str>) -> Option<NaiveDateTime> {
+/// Canvas cartridge dates are epoch milliseconds. Older and external
+/// packages also supply ISO strings.
+fn migration_time(value: Option<&V>) -> Option<NaiveDateTime> {
+    match value? {
+        V::Number(n) => chrono::DateTime::from_timestamp_millis(n.as_i64()?).map(|dt| dt.naive_utc()),
+        v => parse_ts(v.as_str()),
+    }
+}
+
+pub(super) fn parse_ts(s: Option<&str>) -> Option<NaiveDateTime> {
     let s = s?.trim();
     if s.is_empty() {
         return None;
@@ -464,7 +473,9 @@ async fn upload_cm_file(
     bytes: &[u8],
     now: NaiveDateTime,
 ) -> Result<i64, JobError> {
-    insert_cm_attachment(pool, store, cm, filename, content_type, bytes, None, "processed", now).await
+    let path = filename.rsplit_once('/').map(|_| filename);
+    let name = filename.rsplit('/').next().unwrap_or(filename);
+    insert_cm_attachment(pool, store, cm, name, content_type, bytes, None, "processed", path, now).await
 }
 
 async fn store_cm_attachment(
@@ -476,7 +487,7 @@ async fn store_cm_attachment(
     bytes: &[u8],
     now: NaiveDateTime,
 ) -> Result<i64, JobError> {
-    insert_cm_attachment(pool, store, cm, filename, content_type, bytes, cm.user_id, "unattached", now).await
+    insert_cm_attachment(pool, store, cm, filename, content_type, bytes, cm.user_id, "unattached", None, now).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -489,6 +500,7 @@ async fn insert_cm_attachment(
     bytes: &[u8],
     user_id: Option<i64>,
     workflow_state: &str,
+    upload_path: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<i64, JobError> {
     let root = cm.root_account_id.unwrap_or_default();
@@ -519,8 +531,9 @@ async fn insert_cm_attachment(
         None,
     )
     .await?;
+    let multipart = upload_path.map(|path| (path, if filename == OVERVIEW_JSON { "application/json" } else { content_type }));
     store
-        .store_attachment(pool, &row, bytes, now)
+        .store_attachment_with_upload(pool, &row, bytes, now, multipart)
         .await
         .map_err(|e| JobError::new(e.to_string()))?;
     Ok(row.id)
@@ -722,7 +735,7 @@ async fn run_cc_worker_inner(
         convert_html_to_pages: false,
         qti_enabled: !super::convert::qti_converter_absent(),
         deletions: settings.get("deletions").cloned(),
-        export_folder_path: format!("/tmp/canvas_cc_{}", cm.id),
+        export_folder_path: convert::export_folder(now, cm.user_id.map(|user| (cm.id, user)))?,
         selectable_outcomes: true,
     };
 
@@ -789,13 +802,13 @@ async fn run_cc_worker_inner(
     }
 
     // Upload overview attachment
-    let ov_bytes = serde_json::to_vec(&result.overview_json).map_err(|e| JobError::new(e.to_string()))?;
+    let ov_bytes = canvas_web_core::page::layout::json_for_html(&result.overview_json).into_bytes();
     let ov_att_id = upload_cm_file(
         env.pool,
         store,
         cm,
         // `Attachment.mimetype("overview.json")`: json isn't in mime_types.yml
-        OVERVIEW_JSON,
+        &format!("{}/{}", conv_opts.export_folder_path, OVERVIEW_JSON),
         "unknown/unknown",
         &ov_bytes,
         now,
@@ -809,7 +822,7 @@ async fn run_cc_worker_inner(
         env.pool,
         store,
         cm,
-        &format!("exported_data_cm_{}.zip", cm.id),
+        &format!("{}/exported_data_cm_{}.zip", conv_opts.export_folder_path, cm.id),
         "application/zip",
         &exp_zip,
         now,
@@ -962,6 +975,16 @@ pub async fn perform_qti_worker_enabled(
 // =========================================================================
 
 pub async fn perform_course_copy_worker(
+    env: &Env<'_>,
+    migration_id: i64,
+    job_id: i64,
+) -> Result<(), JobError> {
+    convert::COPY_TMPDIR
+        .scope(convert::job_tmpdir(env.now())?, run_course_copy(env, migration_id, job_id))
+        .await
+}
+
+async fn run_course_copy(
     env: &Env<'_>,
     migration_id: i64,
     job_id: i64,
@@ -1408,10 +1431,10 @@ async fn copy_course_attachments(
         .map(|(id, name, wf)| (id, (name, wf.unwrap_or_else(|| "visible".into()))))
         .collect();
 
+    // Rails materializes the unordered association before updating clone ids.
     let src_atts: Vec<files::AttachmentRow> = sqlx::query_as(
         "SELECT * FROM attachments
-         WHERE context_type='Course' AND context_id=$1 AND file_state<>'deleted'
-         ORDER BY id",
+         WHERE context_type='Course' AND context_id=$1 AND file_state<>'deleted'",
     )
     .bind(source_course_id)
     .fetch_all(pool)
@@ -1503,7 +1526,7 @@ async fn copy_course_attachments(
             eid
         } else {
             let fname = att.filename.as_deref().unwrap_or("file");
-            let position = files::next_attachment_position(pool, target_folder_id).await?;
+            let position = att.position;
             let att_root = crate::job_handlers::attachment_root(pool, root_account_id).await?;
             let mut new_row = files::insert_attachment_at_position(
                 pool,
@@ -1527,13 +1550,14 @@ async fn copy_course_attachments(
                     md5: att.md5.as_deref(),
                     now,
                 },
-                Some(position),
+                position,
             )
             .await?;
             sqlx::query(
                 "UPDATE attachments
                  SET root_attachment_id=$2, migration_id=$3, instfs_uuid=$4,
-                     lock_at=$5, unlock_at=$6, updated_at=$7, cloned_item_id=$8, need_notify=false
+                     lock_at=$5, unlock_at=$6, updated_at=$7, cloned_item_id=$8, need_notify=false,
+                     media_entry_id=$9, encoding=$10, modified_at=$11, usage_rights_id=$12
                  WHERE id=$1",
             )
             .bind(new_row.id)
@@ -1544,6 +1568,10 @@ async fn copy_course_attachments(
             .bind(att.unlock_at)
             .bind(now)
             .bind(cloned_item_id)
+            .bind(&att.media_entry_id)
+            .bind(&att.encoding)
+            .bind(att.modified_at)
+            .bind(att.usage_rights_id)
             .execute(pool)
             .await?;
             new_row.root_attachment_id = Some(root_att_id);
@@ -1711,6 +1739,27 @@ async fn run_import_content_inner(
             (v, None)
         };
 
+    // ContentMigration#find_source_course_for_import accepts a Canvas
+    // cartridge's course id only when its account identity matches.
+    let mut imported_cm;
+    let cm = if cm.source_course_id.is_none() && cm.context_type.as_deref() == Some("Course")
+        && let Some(info) = data.get("context_info")
+        && let Some(src) = info.get("course_id").and_then(V::as_str).and_then(|s| s.parse::<i64>().ok())
+        && let Some(account) = info.get("root_account_id").and_then(V::as_str).and_then(|s| s.parse::<i64>().ok())
+        && let Some(uuid) = info.get("root_account_uuid").and_then(V::as_str)
+        && let Some(local) = canvas_db::shards::relative_id(env.pool, account).await?
+        && sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1 AND uuid=$2)")
+            .bind(local).bind(uuid).fetch_one(env.pool).await?
+    {
+        imported_cm = cm.clone();
+        imported_cm.source_course_id = Some(src);
+        sqlx::query("UPDATE content_migrations SET source_course_id=$2 WHERE id=$1")
+            .bind(cm.id).bind(src).execute(env.pool).await?;
+        &imported_cm
+    } else {
+        cm
+    };
+
     let context_type = cm.context_type.as_deref().unwrap_or("Course");
     let mut state = ImportState::new(cm, settings, now);
     state.wiki_page_no_group = super::blueprint::site_admin_feature_enabled(
@@ -1791,14 +1840,12 @@ async fn run_import_content_inner(
             let src_start = data
                 .get("course")
                 .and_then(|c| c.get("start_at"))
-                .and_then(V::as_str)
-                .and_then(|s| parse_ts(Some(s)))
+                .and_then(|v| migration_time(Some(v)))
                 .map(|dt| dt.date());
             let src_end = data
                 .get("course")
                 .and_then(|c| c.get("conclude_at"))
-                .and_then(V::as_str)
-                .and_then(|s| parse_ts(Some(s)))
+                .and_then(|v| migration_time(Some(v)))
                 .map(|dt| dt.date());
             let course_start = dest_start.map(|d| d.date()).or(data_min).or(src_start);
             let course_end = dest_end.map(|d| d.date()).or(data_max).or(src_end);
@@ -1899,6 +1946,10 @@ async fn run_import_content_inner(
         .bind(now)
         .execute(env.pool)
         .await?;
+    }
+
+    if cm.context_type.as_deref() == Some("Course") && cm.asset_map_attachment_id.is_none() {
+        generate_asset_map(env, store, cm, settings, &state).await?;
     }
 
     for w in &state.warnings {
@@ -2140,23 +2191,23 @@ struct HtmlTarget {
 fn collect_data_date_bounds(data: &V) -> (Option<NaiveDate>, Option<NaiveDate>) {
     let mut min_d: Option<NaiveDate> = None;
     let mut max_d: Option<NaiveDate> = None;
-    let mut push = |raw: Option<&str>| {
-        if let Some(dt) = parse_ts(raw) {
+    let mut push = |raw: Option<&V>| {
+        if let Some(dt) = migration_time(raw) {
             let d = dt.date();
             min_d = Some(min_d.map_or(d, |cur| cur.min(d)));
             max_d = Some(max_d.map_or(d, |cur| cur.max(d)));
         }
     };
     for e in data.get("calendar_events").and_then(V::as_array).into_iter().flatten() {
-        push(e.get("start_at").and_then(V::as_str));
-        push(e.get("end_at").and_then(V::as_str));
-        push(e.get("all_day_date").and_then(V::as_str));
+        push(e.get("start_at"));
+        push(e.get("end_at"));
+        push(e.get("all_day_date"));
     }
     for a in data.get("assignments").and_then(V::as_array).into_iter().flatten() {
-        push(a.get("due_at").and_then(V::as_str));
+        push(a.get("due_at"));
     }
     for m in data.get("modules").and_then(V::as_array).into_iter().flatten() {
-        push(m.get("unlock_at").and_then(V::as_str));
+        push(m.get("unlock_at"));
     }
     for q in data
         .get("assessments")
@@ -2165,7 +2216,7 @@ fn collect_data_date_bounds(data: &V) -> (Option<NaiveDate>, Option<NaiveDate>) 
         .into_iter()
         .flatten()
     {
-        push(q.get("due_at").and_then(V::as_str));
+        push(q.get("due_at"));
     }
     (min_d, max_d)
 }
@@ -2429,7 +2480,7 @@ async fn import_course_content(
     // 1. Files (`all_files.zip` + `file_map` metadata + hidden/locked folders)
     if !state.for_course_copy {
         select_all_linked_module_items(data, state);
-        import_files(pool, store, state, data, all_files_zip).await?;
+        import_files(env, store, state, data, all_files_zip).await?;
         set_cm_progress(pool, state.cm_id, pid, 20.0, now).await?;
     } else {
         // Preload existing course attachments into state.attachments for link resolution
@@ -2447,6 +2498,7 @@ async fn import_course_content(
         }
     }
 
+    import_media_tracks(pool, state, data).await?;
     // CourseContentImporter enables Mastery Paths before importing any
     // assignments, including when course settings were not selected.
     if data.pointer("/course/conditional_release").and_then(V::as_bool) == Some(true) {
@@ -2794,8 +2846,14 @@ async fn clone_folder_chain(
             None => sqlx::query_scalar(
                 "INSERT INTO folders
                  (name, full_name, context_type, context_id, parent_folder_id, root_account_id,
-                  workflow_state, position, cloned_item_id, created_at, updated_at)
-                 VALUES ($1, $2, 'Course', $3, $4, $5, 'visible', 1, $6, $7, $7)
+                  workflow_state, position, cloned_item_id, created_at, updated_at,
+                  locked, lock_at, unlock_at, unique_type)
+                 SELECT $1, $2, 'Course', $3, $4, $5, f.workflow_state, f.position, $6, f.created_at, $7,
+                        f.locked, f.lock_at, f.unlock_at,
+                        CASE WHEN NOT EXISTS (SELECT 1 FROM folders dest WHERE dest.context_type='Course'
+                            AND dest.context_id=$3 AND dest.unique_type=f.unique_type AND dest.workflow_state<>'deleted')
+                            THEN f.unique_type END
+                 FROM folders f WHERE f.id=$8
                  RETURNING id",
             )
             .bind(&name)
@@ -2805,6 +2863,7 @@ async fn clone_folder_chain(
             .bind(root_account_id)
             .bind(cloned_item_id)
             .bind(now)
+            .bind(src_id)
             .fetch_one(pool)
             .await?,
         };
@@ -2841,7 +2900,7 @@ async fn ensure_course_folder_path(
                 "INSERT INTO folders
                  (name, full_name, context_type, context_id, parent_folder_id, root_account_id,
                   workflow_state, position, created_at, updated_at)
-                 VALUES ($1, $2, 'Course', $3, $4, $5, 'visible', 1, $6, $6)
+                 VALUES ($1, $2, 'Course', $3, $4, $5, 'visible', $7, $6, $6)
                  RETURNING id",
             )
             .bind(segment)
@@ -2850,6 +2909,7 @@ async fn ensure_course_folder_path(
             .bind(parent_id)
             .bind(root_account_id)
             .bind(now)
+            .bind(files::next_folder_position(pool, parent_id).await?)
             .fetch_one(pool)
             .await?;
         }
@@ -2857,13 +2917,94 @@ async fn ensure_course_folder_path(
     Ok(parent_id)
 }
 
+/// Canvas::LiveEvents.content_migration_data requests this attachment
+/// when New Quizzes needs to rewrite links in the copied course.
+async fn generate_asset_map(
+    env: &Env<'_>, store: &fs::LocalStore, cm: &Migration, settings: &V, state: &ImportState,
+) -> Result<(), JobError> {
+    if cm.asset_map_attachment_id.is_some() || cm.context_type.as_deref() != Some("Course") {
+        return Ok(());
+    }
+    let source = cm.source_course_id;
+    let pool = env.pool;
+    if !is_truthy(settings.get("import_quizzes_next")) && !is_truthy(settings.get("quiz_next_imported"))
+        && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM assignments a JOIN content_tags t
+               ON t.context_type='Assignment' AND t.context_id=a.id AND t.content_type='ContextExternalTool'
+             JOIN context_external_tools tool ON tool.id=t.content_id
+             WHERE a.context_type='Course' AND a.context_id=$1 AND a.workflow_state<>'deleted'
+               AND a.submission_types='external_tool' AND tool.tool_id='Quizzes 2')",
+        ).bind(source).fetch_one(pool).await?
+    {
+        return Ok(());
+    }
+    let root = state.root_account_id;
+    let verifiers = super::blueprint::feature_enabled(
+        env, canvas_db::feature_flags::ContextRef::Account(root), root, "file_verifiers_for_quiz_links",
+    ).await?;
+    let mapping = canvas_web_accounts::routes::migrations::asset_mapping(pool, cm, verifiers).await?;
+    let user_uuid = sqlx::query_scalar::<_, Option<String>>("SELECT uuid FROM users WHERE id=$1")
+        .bind(cm.user_id).fetch_optional(pool).await?.flatten();
+    let src_root: Option<i64> = sqlx::query_scalar("SELECT root_account_id FROM courses WHERE id=$1")
+        .bind(source).fetch_optional(pool).await?;
+    let host = crate::job_handlers::reports::resolve_host(pool, root).await;
+    let source_host = match src_root {
+        Some(id) => Some(crate::job_handlers::reports::resolve_host(pool, id).await),
+        None => None,
+    };
+    let folder = files::get_or_create_root_folder(pool, "Course", cm.context_id, root, state.now).await?;
+    let payload = json!({
+        "source_host": source_host, "source_course": source.map(|id| id.to_string()), "resource_mapping": mapping,
+        "migration_user_uuid": user_uuid, "destination_course": cm.context_id.to_string(),
+        "destination_hosts": [host.split(':').next()], "attachment_path_id_lookup": state.attachment_path_id_lookup,
+        "destination_root_folder": format!("{}/", folder.name.as_deref().unwrap_or("course files")),
+    });
+    let bytes = canvas_web_core::page::layout::json_for_html(&payload).into_bytes();
+    let id = upload_cm_file(pool, store, cm, "asset_map.json", "unknown/unknown", &bytes, state.now).await?;
+    sqlx::query("UPDATE content_migrations SET asset_map_attachment_id=$2 WHERE id=$1")
+        .bind(cm.id).bind(id).execute(pool).await?;
+    Ok(())
+}
+
+/// MediaTrackImporter resolves the destination attachment by migration id,
+/// then looks up the associated MediaObject by its Kaltura media id.
+async fn import_media_tracks(pool: &PgPool, state: &ImportState, data: &V) -> Result<(), JobError> {
+    let Some(media) = data.get("media_tracks").and_then(V::as_object) else {
+        return Ok(());
+    };
+    for (key, tracks) in media {
+        let Some(att) = state.attachments.get(key) else { continue };
+        let Some(object) = sqlx::query_scalar::<_, i64>(
+            "SELECT m.id FROM media_objects m JOIN attachments a ON a.media_entry_id=m.media_id
+             WHERE a.id=$1 LIMIT 1",
+        ).bind(att).fetch_optional(pool).await? else { continue };
+        for track in tracks.as_array().into_iter().flatten() {
+            let Some(locale) = track.get("locale").and_then(V::as_str) else { continue };
+            let Some(content) = track.get("content").and_then(V::as_str).filter(|c| !c.trim().is_empty()) else { continue };
+            sqlx::query(
+                "WITH updated AS (
+                   UPDATE media_tracks SET media_object_id=$2, kind=$4, content=$5, updated_at=$6
+                   WHERE attachment_id=$1 AND locale=$3 RETURNING id
+                 )
+                 INSERT INTO media_tracks (attachment_id, media_object_id, locale, kind, content, created_at, updated_at)
+                 SELECT $1, $2, $3, $4, $5, $6, $6 WHERE NOT EXISTS (SELECT 1 FROM updated)",
+            ).bind(att).bind(object).bind(locale).bind(track.get("kind").and_then(V::as_str))
+                .bind(content).bind(state.now).execute(pool).await?;
+            sqlx::query("UPDATE media_objects SET updated_at=$2 WHERE id=$1")
+                .bind(object).bind(state.now).execute(pool).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn import_files(
-    pool: &PgPool,
+    env: &Env<'_>,
     store: &fs::LocalStore,
     state: &mut ImportState,
     data: &V,
     all_files_zip: Option<&[u8]>,
 ) -> Result<(), JobError> {
+    let pool = env.pool;
     let Some(file_map) = data.get("file_map").and_then(V::as_object) else {
         return Ok(());
     };
@@ -2884,7 +3025,7 @@ async fn import_files(
         _ => root_folder_id,
     };
 
-    let mut zip_entries: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut zip_entries = indexmap::IndexMap::new();
     if let Some(afz) = all_files_zip {
         if let Ok(mut zip) = ZipArchive::new(Cursor::new(afz)) {
             for i in 0..zip.len() {
@@ -2904,7 +3045,26 @@ async fn import_files(
         }
     }
 
-    for (key, meta) in file_map {
+    // UnzipAttachment creates files in archive entry order and assigns
+    // zero-based positions across the entire archive, including subfolders.
+    let mut paths: Vec<_> = zip_entries.keys().map(String::as_str).collect();
+    paths.sort_unstable();
+    let base: i32 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT position FROM attachments WHERE context_type='Course' AND context_id=$1
+         AND file_state<>'deleted' AND position IS NOT NULL ORDER BY id DESC LIMIT 1), 0)",
+    ).bind(state.context_id).fetch_one(pool).await?;
+    let mut entries: Vec<_> = file_map.iter().collect();
+    for (key, meta) in &entries {
+        let mig_id = meta.get("migration_id").and_then(V::as_str).unwrap_or(key);
+        if let Some(path) = meta.get("path_name").and_then(V::as_str) {
+            state.attachment_path_id_lookup.insert(path.trim_start_matches('/').to_owned(), mig_id.to_owned());
+        }
+    }
+    entries.sort_by_key(|(_, meta)| {
+        meta.get("path_name").and_then(V::as_str)
+            .and_then(|path| zip_entries.get_index_of(path.trim_start_matches('/')))
+    });
+    for (key, meta) in entries {
         let mig_id = meta
             .get("migration_id")
             .and_then(V::as_str)
@@ -2914,9 +3074,6 @@ async fn import_files(
             .and_then(V::as_str)
             .unwrap_or_default()
             .trim_start_matches('/');
-        state
-            .attachment_path_id_lookup
-            .insert(raw_path.to_string(), mig_id.to_string());
         if !state.import_object("attachments", mig_id) && !state.import_object("files", mig_id) {
             continue;
         }
@@ -2955,8 +3112,8 @@ async fn import_files(
         let locked = is_truthy(meta.get("locked"));
         let hidden = is_truthy(meta.get("hidden"));
         let file_state = if hidden { "hidden" } else { "available" };
-        let lock_at = state.shift(parse_ts(meta.get("lock_at").and_then(V::as_str)));
-        let unlock_at = state.shift(parse_ts(meta.get("unlock_at").and_then(V::as_str)));
+        let lock_at = state.shift(migration_time(meta.get("lock_at")));
+        let unlock_at = state.shift(migration_time(meta.get("unlock_at")));
         let category = meta
             .get("category")
             .and_then(V::as_str)
@@ -3026,14 +3183,14 @@ async fn import_files(
         } else {
             let md5 = fs::md5_hex(bytes);
             let att_root = crate::job_handlers::attachment_root(pool, state.root_account_id).await?;
-            let row = files::insert_attachment_at_position(
+            let mut row = files::insert_attachment_at_position(
                 pool,
                 &files::NewAttachment {
                     context_type: "Course",
                     context_id: state.context_id,
                     root_account_id: att_root,
                     folder_id: Some(folder_id),
-                    user_id: state.user_id,
+                    user_id: None,
                     filename: &safe_name,
                     display_name,
                     content_type: fs::mimetype(&safe_name),
@@ -3047,26 +3204,41 @@ async fn import_files(
                     md5: Some(&md5),
                     now: state.now,
                 },
-                None,
+                Some(base + paths.binary_search(&raw_path).expect("entry came from this archive") as i32),
             )
             .await?;
+            let mime = row.content_type.as_deref().unwrap_or_default();
+            row.root_attachment_id = crate::job_handlers::find_existing_md5_root(
+                pool, store, &row, &md5, row.namespace.as_deref().unwrap_or_default(), mime,
+            ).await;
+            let media = mime.starts_with("video") || mime.starts_with("audio") || mime == "application/x-flash-video";
             sqlx::query(
-                "UPDATE attachments SET migration_id=$2, lock_at=$3, unlock_at=$4 WHERE id=$1",
+                "UPDATE attachments SET migration_id=$2, lock_at=$3, unlock_at=$4,
+                    root_attachment_id=$5, need_notify=true, media_entry_id=$6 WHERE id=$1",
             )
             .bind(row.id)
             .bind(mig_id)
             .bind(lock_at)
             .bind(unlock_at)
+            .bind(row.root_attachment_id)
+            .bind(media.then_some("maybe"))
             .execute(pool)
             .await?;
-            store
-                .store_attachment(pool, &row, bytes, state.now)
-                .await
-                .map_err(|e| JobError::new(e.to_string()))?;
+            if row.root_attachment_id.is_none() {
+                store.store_attachment(pool, &row, bytes, state.now).await
+                    .map_err(|e| JobError::new(e.to_string()))?;
+            }
+            crate::job_handlers::run_after_attachment_saved(env, &row, store, bytes, state.now).await;
             row.id
         };
         state.attachments.insert(mig_id.to_string(), att_id);
-        state.record_imported("Attachment", att_id);
+    }
+    // The metadata pass records successfully unpacked files in manifest order.
+    for (key, meta) in file_map {
+        let mig_id = meta.get("migration_id").and_then(V::as_str).unwrap_or(key);
+        if let Some(&id) = state.attachments.get(mig_id) {
+            state.record_imported("Attachment", id);
+        }
     }
 
     // Apply hidden_folders & locked_folders metadata
@@ -4477,11 +4649,11 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
             .and_then(V::as_str)
             .and_then(|m| state.assignment_groups.get(m).copied())
             .unwrap_or(default_ag_id);
-        let due_at = state.shift(parse_ts(q.get("due_at").and_then(V::as_str)));
-        let lock_at = state.shift(parse_ts(q.get("lock_at").and_then(V::as_str)));
-        let unlock_at = state.shift(parse_ts(q.get("unlock_at").and_then(V::as_str)));
-        let show_at = state.shift(parse_ts(q.get("show_correct_answers_at").and_then(V::as_str)));
-        let hide_at = state.shift(parse_ts(q.get("hide_correct_answers_at").and_then(V::as_str)));
+        let due_at = state.shift(migration_time(q.get("due_at")));
+        let lock_at = state.shift(migration_time(q.get("lock_at")));
+        let unlock_at = state.shift(migration_time(q.get("unlock_at")));
+        let show_at = state.shift(migration_time(q.get("show_correct_answers_at")));
+        let hide_at = state.shift(migration_time(q.get("hide_correct_answers_at")));
         let time_limit = q.get("time_limit").and_then(V::as_i64).map(|v| v as i32);
         let allowed_attempts = q
             .get("allowed_attempts")
@@ -5024,11 +5196,11 @@ async fn import_discussions_and_announcements(
                 .get("discussion_type")
                 .and_then(V::as_str)
                 .unwrap_or("side_comment");
-            let delayed_post_at = state.shift(parse_ts(t.get("delayed_post_at").and_then(V::as_str)));
-            let lock_at = state.shift(parse_ts(t.get("lock_at").and_then(V::as_str)));
-            let todo_date = state.shift(parse_ts(t.get("todo_date").and_then(V::as_str)));
+            let delayed_post_at = state.shift(migration_time(t.get("delayed_post_at")));
+            let lock_at = state.shift(migration_time(t.get("lock_at")));
+            let todo_date = state.shift(migration_time(t.get("todo_date")));
             // `initialize_last_reply_at` skips `saved_by :migration`
-            let posted_at = parse_ts(t.get("posted_at").and_then(V::as_str));
+            let posted_at = migration_time(t.get("posted_at"));
             let att_id = t
                 .get("attachment_migration_id")
                 .and_then(V::as_str)
@@ -5286,10 +5458,10 @@ async fn import_discussions_and_announcements(
                 let a_due = if has_subs {
                     None
                 } else {
-                    state.shift(parse_ts(da.get("due_at").and_then(V::as_str)))
+                    state.shift(migration_time(da.get("due_at")))
                 };
-                let a_unlock = state.shift(parse_ts(da.get("unlock_at").and_then(V::as_str)));
-                let a_lock = state.shift(parse_ts(da.get("lock_at").and_then(V::as_str)));
+                let a_unlock = state.shift(migration_time(da.get("unlock_at")));
+                let a_lock = state.shift(migration_time(da.get("lock_at")));
                 let a_mig = da.get("migration_id").and_then(V::as_str);
                 // `AssignmentImporter` finds the assignment by migration_id
                 // first, so two topics on one assignment share it
@@ -5441,9 +5613,9 @@ async fn import_discussions_and_announcements(
                             Some("active") | None => a_wf,
                             Some(s) => s,
                         };
-                        let sa_due = state.shift(parse_ts(sa.get("due_at").and_then(V::as_str)));
-                        let sa_lock = state.shift(parse_ts(sa.get("lock_at").and_then(V::as_str)));
-                        let sa_unlock = state.shift(parse_ts(sa.get("unlock_at").and_then(V::as_str)));
+                        let sa_due = state.shift(migration_time(sa.get("due_at")));
+                        let sa_lock = state.shift(migration_time(sa.get("lock_at")));
+                        let sa_unlock = state.shift(migration_time(sa.get("unlock_at")));
                         let ex_sub: Option<i64> = sqlx::query_scalar(
                             "SELECT id FROM assignments
                              WHERE parent_assignment_id=$1 AND type='SubAssignment'
@@ -5631,10 +5803,10 @@ async fn import_wiki_pages(
             .unwrap_or("active");
         // `item.editing_roles = hash[:editing_roles] if hash[:editing_roles].present?`
         let editing_roles = w.get("editing_roles").and_then(V::as_str).filter(|s| !s.is_empty());
-        let todo_date = state.shift(parse_ts(w.get("todo_date").and_then(V::as_str)));
-        let publish_at = state.shift(parse_ts(w.get("publish_at").and_then(V::as_str)));
-        let lock_at = state.shift(parse_ts(w.get("lock_at").and_then(V::as_str)));
-        let unlock_at = state.shift(parse_ts(w.get("unlock_at").and_then(V::as_str)));
+        let todo_date = state.shift(migration_time(w.get("todo_date")));
+        let publish_at = state.shift(migration_time(w.get("publish_at")));
+        let lock_at = state.shift(migration_time(w.get("lock_at")));
+        let unlock_at = state.shift(migration_time(w.get("unlock_at")));
         let front_page = w.get("front_page").and_then(V::as_bool).unwrap_or(false);
 
         // A Mastery Paths page brings its assignment along
@@ -6003,10 +6175,10 @@ async fn import_assignments(
             Some("active") | None => "published",
             Some(s) => s,
         };
-        let due_at = state.shift(parse_ts(a.get("due_at").and_then(V::as_str)));
-        let lock_at = state.shift(parse_ts(a.get("lock_at").and_then(V::as_str)));
-        let unlock_at = state.shift(parse_ts(a.get("unlock_at").and_then(V::as_str)));
-        let peer_due = state.shift(parse_ts(a.get("peer_reviews_due_at").and_then(V::as_str)));
+        let due_at = state.shift(migration_time(a.get("due_at")));
+        let lock_at = state.shift(migration_time(a.get("lock_at")));
+        let unlock_at = state.shift(migration_time(a.get("unlock_at")));
+        let peer_due = state.shift(migration_time(a.get("peer_reviews_due_at")));
         let flag = |k: &str| a.get(k).and_then(V::as_bool).unwrap_or(false);
         let num = |k: &str| a.get(k).and_then(V::as_i64).and_then(|v| i32::try_from(v).ok());
 
@@ -6420,7 +6592,7 @@ async fn import_context_modules(
             .get("workflow_state")
             .and_then(V::as_str)
             .unwrap_or("active");
-        let unlock_at = state.shift(parse_ts(m.get("unlock_at").and_then(V::as_str)));
+        let unlock_at = state.shift(migration_time(m.get("unlock_at")));
         // assigned only `if hash.key?(:require_sequential_progress)`
         // (a nil value is assigned too)
         let req_seq_present = m.get("require_sequential_progress").is_some();
@@ -6760,11 +6932,11 @@ async fn import_calendar_events(
         let title = e.get("title").and_then(V::as_str).unwrap_or("Event");
         let desc = e.get("description").and_then(V::as_str).map(sanitize_html);
         let desc = desc.as_deref();
-        let raw_start = parse_ts(e.get("start_at").and_then(V::as_str));
+        let raw_start = migration_time(e.get("start_at"));
         let start_at = state.shift(raw_start);
-        let end_at = state.shift(parse_ts(e.get("end_at").and_then(V::as_str)));
+        let end_at = state.shift(migration_time(e.get("end_at")));
         let all_day = e.get("all_day").and_then(V::as_bool).unwrap_or(false);
-        let raw_all_day_date = parse_ts(e.get("all_day_date").and_then(V::as_str))
+        let raw_all_day_date = migration_time(e.get("all_day_date"))
             .map(|dt| dt.date())
             .or_else(|| if all_day { raw_start.map(|dt| dt.date()) } else { None });
         let all_day_date = state.shift_date(raw_all_day_date);
@@ -6884,14 +7056,14 @@ async fn import_course_paces(
         let Some(mig_id) = cp.get("migration_id").and_then(V::as_str) else {
             continue;
         };
-        let end_date = parse_ts(cp.get("end_date").and_then(V::as_str))
+        let end_date = migration_time(cp.get("end_date"))
             .map(|d| d.date())
             .or_else(|| {
                 cp.get("end_date")
                     .and_then(V::as_str)
                     .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
             });
-        let published_at = parse_ts(cp.get("published_at").and_then(V::as_str));
+        let published_at = migration_time(cp.get("published_at"));
         let wf = cp
             .get("workflow_state")
             .and_then(V::as_str)
@@ -7479,6 +7651,13 @@ async fn resolve_all_content_links(pool: &PgPool, state: &mut ImportState) -> Re
                 .await?;
         }
     }
+    // CanvasImportedHtmlConverter visits the syllabus first, then groups
+    // imported items by class in insertion order.
+    resolver.linked_attachments.sort_by_key(|(kind, _, _)| {
+        if kind == "Course" { 0 } else {
+            1 + state.imported_order.iter().position(|k| k == kind).unwrap_or(state.imported_order.len())
+        }
+    });
     for (owner_type, owner_id, att_id) in resolver.linked_attachments {
         let exists: Option<i64> = sqlx::query_scalar(
             "SELECT id FROM attachment_associations
@@ -7492,14 +7671,14 @@ async fn resolve_all_content_links(pool: &PgPool, state: &mut ImportState) -> Re
         if exists.is_none() {
             sqlx::query(
                 "INSERT INTO attachment_associations
-                 (attachment_id, context_type, context_id, root_account_id, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $5)",
+                 (attachment_id, context_type, context_id, root_account_id, created_at, updated_at, user_id)
+                 VALUES ($1, $2, $3, $4, NOW(), NOW(), $5)",
             )
             .bind(att_id)
             .bind(&owner_type)
             .bind(owner_id)
             .bind(state.root_account_id)
-            .bind(state.now)
+            .bind(state.user_id.filter(|_| owner_type == "Assignment"))
             .execute(pool)
             .await?;
         }

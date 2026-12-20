@@ -300,6 +300,19 @@ impl LocalStore {
         bytes: &[u8],
         now: NaiveDateTime,
     ) -> std::io::Result<Option<String>> {
+        self.store_attachment_with_upload(pool, att, bytes, now, None).await
+    }
+
+    /// An upload from a temporary file can have a different multipart
+    /// filename and MIME type from the stored attachment's metadata.
+    pub async fn store_attachment_with_upload(
+        &self,
+        pool: &canvas_db::PgPool,
+        att: &AttachmentRow,
+        bytes: &[u8],
+        now: NaiveDateTime,
+        multipart: Option<(&str, &str)>,
+    ) -> std::io::Result<Option<String>> {
         if let Some((host, secret)) = instfs_enabled(pool, self.test_mode).await? {
             let file_name = att
                 .display_name
@@ -313,6 +326,7 @@ impl LocalStore {
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("application/octet-stream");
+            let (file_name, ct) = multipart.unwrap_or((file_name, ct));
             let uuid = instfs_direct_upload(&host, &secret, file_name, ct, bytes, now, self.test_mode).await?;
             let digest = sha512_hex(bytes);
             fdb::mark_attachment_instfs_uploaded(pool, att.id, &uuid, &digest, bytes.len() as i64, now)

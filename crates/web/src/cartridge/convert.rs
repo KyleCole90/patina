@@ -376,6 +376,55 @@ fn is_canvas_cartridge(doc: &Document<'_>) -> bool {
 // Conversion Output & Options
 // =========================================================================
 
+tokio::task_local! {
+    pub(super) static COPY_TMPDIR: std::path::PathBuf;
+}
+
+/// An inline course copy shares one temporary directory across its
+/// export, conversion and uploads, without mutating process-wide TMPDIR.
+pub(super) fn job_tmpdir(now: chrono::NaiveDateTime) -> Result<std::path::PathBuf, canvas_jobs::worker::JobError> {
+    if let Ok(path) = COPY_TMPDIR.try_with(Clone::clone) {
+        return Ok(path);
+    }
+    use canvas_jobs::worker::{current_job, hostname, JobError};
+    let random = || getrandom::u32().map_err(|e| JobError::new(e.to_string()));
+    let mut base = std::env::temp_dir();
+    if let Some(job) = current_job() {
+        // Dedicated workers have already created TMPDIR. In-process
+        // drains cannot change the process-wide environment.
+        if !base.file_name().is_some_and(|s| s.to_string_lossy().starts_with("job-")) {
+            let pid = std::process::id();
+            let worker: String = hostname().chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '.' })
+                .collect();
+            // Dir::Tmpname uses rand(2**32).to_s(36).
+            let mut n = random()?;
+            let mut suffix = String::new();
+            loop {
+                suffix.insert(0, char::from_digit(n % 36, 36).unwrap());
+                n /= 36;
+                if n == 0 { break; }
+            }
+            base.push(format!("job-{}-{worker}.{pid}-{}-{pid}-{suffix}", job.id, now.format("%Y%m%d")));
+        }
+    }
+    Ok(base)
+}
+
+/// MigratorHelper#find_export_dir. Conversion is in memory, but Rails
+/// serializes the worker's temporary paths into both JSON documents.
+pub(super) fn export_folder(
+    now: chrono::NaiveDateTime,
+    migration: Option<(i64, i64)>,
+) -> Result<String, canvas_jobs::worker::JobError> {
+    let mut base = job_tmpdir(now)?;
+    base.push(match migration {
+        Some((id, user)) => format!("cm_{id}_user_id_{user}_cc"),
+        None => format!("export_{}", getrandom::u32().map_err(|e| canvas_jobs::worker::JobError::new(e.to_string()))? % 10_000),
+    });
+    Ok(base.to_string_lossy().into_owned())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ConvertOptions {
     pub is_discussion_checkpoints_enabled: bool,
@@ -464,8 +513,9 @@ fn float_val(node: Node<'_, '_>, name: &str) -> Option<f64> {
     text_val(node, name).and_then(|s| s.parse::<f64>().ok())
 }
 
-fn time_val(node: Node<'_, '_>, name: &str) -> Option<String> {
-    text_val(node, name).filter(|s| !s.is_empty())
+// Canvas::Migration::XmlHelper#convert_to_timestamp emits whole seconds in milliseconds.
+fn time_val(node: Node<'_, '_>, name: &str) -> Option<i64> {
+    super::importer::parse_ts(text_val(node, name).as_deref()).map(|dt| dt.and_utc().timestamp() * 1000)
 }
 
 /// Extract `<title>`, `<body>` inner HTML, and `<meta name="..." content="...">`
@@ -630,7 +680,7 @@ pub(super) fn convert_canvas_cartridge(
         .map(|xml| convert_late_policy(&xml))
         .transpose()?
         .unwrap_or_else(|| json!({}));
-    let blueprint_settings = settings_doc("blueprint_settings.xml")
+    let blueprint_settings = settings_doc("blueprint.xml").or_else(|| settings_doc("blueprint_settings.xml"))
         .map(|xml| convert_blueprint_settings(&xml))
         .transpose()?
         .unwrap_or_else(|| json!({}));
@@ -2021,6 +2071,9 @@ fn parse_blti_link(root: Node<'_, '_>) -> V {
         .children()
         .filter(|n| n.is_element() && n.tag_name().name() == "extensions")
     {
+        // Canvas extension nodes still initialize the empty extensions
+        // array and emit absent properties as null in course_export.json.
+        tool["extensions"] = json!([]);
         let platform = ext_node.attribute("platform").unwrap_or_default();
         let mut props = parse_blti_custom_properties(ext_node);
         if platform == "canvas.instructure.com" {
@@ -2033,15 +2086,11 @@ fn parse_blti_link(root: Node<'_, '_>) -> V {
                 "tool_id",
                 "lti_version",
             ] {
-                if let Some(v) = props.remove(k) {
-                    tool[k] = v;
-                }
+                tool[k] = props.remove(k).unwrap_or(V::Null);
             }
-            if let Some(outcome) = props.remove("outcome") {
-                if let Some(pts) = outcome.as_str().and_then(|s| s.parse::<f64>().ok()) {
-                    tool["assignment_points_possible"] = json!(pts);
-                }
-            }
+            tool["assignment_points_possible"] = json!(props.remove("outcome").map(|outcome| {
+                outcome.as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0)
+            }));
             tool["settings"] = V::Object(props);
         } else {
             extensions.push(json!({
@@ -3699,11 +3748,11 @@ pub fn build_exported_data_zip(result: &ConvertResult) -> Result<Vec<u8>, String
     let zip_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     zw.start_file("course_export.json", zip_opts)
         .map_err(|e| e.to_string())?;
-    zw.write_all(serde_json::to_string(&result.course_json).map_err(|e| e.to_string())?.as_bytes())
+    zw.write_all(canvas_web_core::page::layout::json_for_html(&result.course_json).as_bytes())
         .map_err(|e| e.to_string())?;
     zw.start_file("overview.json", zip_opts)
         .map_err(|e| e.to_string())?;
-    zw.write_all(serde_json::to_string(&result.overview_json).map_err(|e| e.to_string())?.as_bytes())
+    zw.write_all(canvas_web_core::page::layout::json_for_html(&result.overview_json).as_bytes())
         .map_err(|e| e.to_string())?;
     if let Some(afz) = &result.all_files_zip {
         zw.start_file("all_files.zip", zip_opts)

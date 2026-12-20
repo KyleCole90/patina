@@ -2068,7 +2068,7 @@ async fn asset_id_mapping_action(call: Call, course_id_raw: String, id_raw: Stri
     if cm.workflow_state != "imported" {
         return Ok(bad_request_msg(&call, "Migration is incomplete"));
     }
-    let Some(source_course_id) = cm.source_course_id else {
+    if cm.source_course_id.is_none() {
         return Ok(bad_request_msg(
             &call,
             "Migration is not course copy or blueprint",
@@ -2082,9 +2082,18 @@ async fn asset_id_mapping_action(call: Call, course_id_raw: String, id_raw: Stri
         )
         .await?;
 
+    Ok(call.json(asset_mapping(pool, &cm, file_verifiers).await?))
+}
+
+/// Shared by the API and ContentMigration#generate_asset_map.
+pub async fn asset_mapping(
+    pool: &canvas_db::PgPool,
+    cm: &ContentMigrationRow,
+    file_verifiers: bool,
+) -> Result<Value, canvas_db::Error> {
     let master_template_id = if cm.migration_type.as_deref() == Some("master_course_import") {
         if let Some(sub_id) = cm.child_subscription_id {
-            db::find_child_subscription(pool, course.id, Some(sub_id))
+            db::find_child_subscription(pool, cm.context_id, Some(sub_id))
                 .await?
                 .map(|s| s.master_template_id)
         } else {
@@ -2095,7 +2104,7 @@ async fn asset_id_mapping_action(call: Call, course_id_raw: String, id_raw: Stri
     };
 
     let global_ids =
-        master_template_id.is_some() || compute_use_global_identifiers(pool, &cm, None).await?;
+        master_template_id.is_some() || compute_use_global_identifiers(pool, cm, None).await?;
     let default_shard = canvas_db::default_shard_id(pool).await?;
 
     let mut mapping: Map<String, Value> = Map::new();
@@ -2111,7 +2120,7 @@ async fn asset_id_mapping_action(call: Call, course_id_raw: String, id_raw: Stri
     ];
 
     for (asset_type, api_key, asset_prefix, has_attached_assignment) in asset_types {
-        let dest_rows = db::asset_map_dest_rows(pool, course.id, asset_type).await?;
+        let dest_rows = db::asset_map_dest_rows(pool, cm.context_id, asset_type).await?;
         if api_key == "files" && file_verifiers {
             let mut verifiers = Map::new();
             for row in &dest_rows {
@@ -2127,7 +2136,7 @@ async fn asset_id_mapping_action(call: Call, course_id_raw: String, id_raw: Stri
             continue;
         }
 
-        let mut dest_by_mig: HashMap<String, &db::AssetMapRow> = HashMap::new();
+        let mut dest_by_mig = indexmap::IndexMap::new();
         for row in &dest_rows {
             if let Some(ref mid) = row.migration_id {
                 dest_by_mig.insert(mid.clone(), row);
@@ -2163,7 +2172,7 @@ async fn asset_id_mapping_action(call: Call, course_id_raw: String, id_raw: Stri
             f
         };
 
-        if let Some(tid) = master_template_id {
+        if let (Some(tid), Some(source_course_id)) = (master_template_id, cm.source_course_id) {
             if asset_type == "ContentTag" {
                 let src_ids = db::source_context_module_tag_ids(pool, source_course_id).await?;
                 let prefix = format!("mastercourse_{default_shard}_{tid}_");
@@ -2229,11 +2238,14 @@ async fn asset_id_mapping_action(call: Call, course_id_raw: String, id_raw: Stri
                 }
             }
         } else {
-            let src_rows = db::asset_map_source_rows(pool, source_course_id, asset_type).await?;
+            let src_rows = match cm.source_course_id {
+                Some(id) => db::asset_map_source_rows(pool, id, asset_type).await?,
+                None => Vec::new(),
+            };
             let mut src_by_mig: HashMap<String, &db::AssetMapRow> = HashMap::new();
             for srow in &src_rows {
                 let asset_str = format!("{asset_prefix}_{}", srow.id);
-                let mig_id = cc_create_key(&asset_str, "", global_ids);
+                let mig_id = super::cc_create_key_on(&asset_str, "", global_ids, default_shard);
                 src_by_mig.insert(mig_id, srow);
             }
             for (mig_id, drow) in &dest_by_mig {
@@ -2252,5 +2264,5 @@ async fn asset_id_mapping_action(call: Call, course_id_raw: String, id_raw: Stri
         }
     }
 
-    Ok(call.json(Value::Object(mapping)))
+    Ok(Value::Object(mapping))
 }

@@ -10,6 +10,7 @@ pub use canvas_web_core::routes::migrations::*;
 mod content_exports;
 mod content_imports;
 mod content_migrations;
+pub use content_migrations::asset_mapping;
 mod content_shares;
 mod epub_exports;
 mod exports_page;

@@ -523,6 +523,7 @@ async fn save_export_attachment(
     display_name: &str,
     content_type: &str,
     workflow_state: &str,
+    upload_path: Option<&str>,
     bytes: &[u8],
 ) -> Result<i64, JobError> {
     let root_account_id = crate::job_handlers::attachment_root(env.pool, root_account_id).await?;
@@ -553,7 +554,10 @@ async fn save_export_attachment(
         None,
     )
     .await?;
-    if let Err(e) = store.store_attachment(env.pool, &row, bytes, env.now()).await {
+    // The multipart client infers the type from the path, and .imscc
+    // has no registered MIME type. The attachment remains application/zip.
+    let multipart = upload_path.map(|path| (path, if path.ends_with(".imscc") { "" } else { content_type }));
+    if let Err(e) = store.store_attachment_with_upload(env.pool, &row, bytes, env.now(), multipart).await {
         let _ = sqlx::query("DELETE FROM attachments WHERE id=$1")
             .bind(row.id)
             .execute(env.pool)
@@ -1013,6 +1017,7 @@ async fn export_zip(
         &archive_name,
         "application/zip",
         if dedup_exists { "processed" } else { "zipped" },
+        None,
         &zip_bytes,
     )
     .await?;
@@ -1093,6 +1098,7 @@ async fn export_user_data(
         &filename,
         "application/zip",
         "zipped",
+        None,
         &buf.into_inner(),
     )
     .await?;
@@ -1458,6 +1464,7 @@ async fn export_course(
 
     let mut link_ctx = ExportLinkContext {
         course_id,
+        for_course_copy,
         global,
         ..Default::default()
     };
@@ -1492,9 +1499,43 @@ async fn export_course(
     .bind(course_id)
     .fetch_all(env.pool)
     .await?;
+    // UserContent#user_can_view_content? leaves inaccessible links
+    // untouched instead of recording them as references on the export.
+    let readable = if let Some(uid) = ce.user_id.filter(|_| for_course_copy && !atts.is_empty()) {
+        let viewer = Some(UserId(uid));
+        let scope = FilesScope {
+            users: vec![UserId(uid)],
+            courses: vec![CourseId(course_id)],
+            accounts: vec![AccountId(root_account_id)],
+            folders: folders.iter().map(|f| f.0).collect(),
+            attachments: atts.iter().map(|a| a.id).collect(),
+            ..Default::default()
+        };
+        let facts = load_files(env.pool, &scope).await.map_err(|e| JobError::new(format!("{e:?}")))?;
+        let flag_env = FlagEnv {
+            pool: env.pool, registry: env.flags, local: env.local,
+            site_admin_id: canvas_db::accounts::special(env.pool, "site_admin").await?.map(|a| a.id),
+            domain_root_account_id: Some(root_account_id),
+        };
+        let mut flags = PolicyFlags::new(env.flags);
+        flags.settle(&flag_env, |features| {
+            let policy = Policy::new(&facts, features, env.now());
+            let admin = policy.file_context_grants_any(
+                FileContext::parse(Some("Course"), Some(course_id)), viewer, &["read_as_admin"],
+            );
+            (!admin).then(|| facts.files.attachments.iter()
+                .filter(|(_, a)| policy.grants(*a, viewer, "download"))
+                .map(|(&id, _)| id).collect::<HashSet<_>>())
+        }).await.map_err(|e| JobError::new(format!("{e:?}")))?
+    } else {
+        None
+    };
     for a in &atts {
         let mid = mk_key(&format!("attachment_{}", a.id), "");
         link_ctx.attachment_mig_ids.insert(a.id, mid);
+        if readable.as_ref().is_some_and(|ids| !ids.contains(&a.id)) {
+            continue;
+        }
         if let Some(fid) = a.folder_id {
             if let Some(&fp) = folder_map.get(&fid) {
                 let rel_dir = fp
@@ -3858,7 +3899,7 @@ async fn export_course(
     text_files.insert("imsmanifest.xml".into(), manifest.xml());
 
     let (export_bytes, export_name, export_ct) = if for_master_or_template {
-        let folder = format!("/tmp/ce_{}_cc", ce.id);
+        let folder = super::convert::export_folder(env.now(), None)?;
         let mut raw_files: BTreeMap<String, Vec<u8>> = text_files
             .iter()
             .map(|(k, v)| (k.clone(), v.as_bytes().to_vec()))
@@ -3886,7 +3927,7 @@ async fn export_course(
         )
         .map_err(JobError::new)?;
         let json_bytes =
-            serde_json::to_vec(&conv_res.course_json).map_err(|e| JobError::new(e.to_string()))?;
+            canvas_web_core::page::layout::json_for_html(&conv_res.course_json).into_bytes();
         (json_bytes, "course_export.json".to_string(), "application/json")
     } else {
         let mut buf = Cursor::new(Vec::new());
@@ -3939,6 +3980,13 @@ async fn export_course(
     }
     // the manifest's last `set_progress(93)`, before the archive is stored
     sqlx::query("UPDATE content_exports SET progress=93 WHERE id=$1").bind(ce.id).execute(env.pool).await?;
+    let upload_path = if for_course_copy && !for_master_or_template {
+        let dir = super::convert::job_tmpdir(env.now())?;
+        let user = ce.user_id.map(|id| id.to_string()).unwrap_or_default();
+        Some(format!("{}/common_cartridge_{course_id}_user_{user}/zip_dir/{export_name}", dir.display()))
+    } else {
+        None
+    };
     let att_id = save_export_attachment(
         env,
         store,
@@ -3950,6 +3998,7 @@ async fn export_course(
         &export_name,
         export_ct,
         "processed",
+        upload_path.as_deref(),
         &export_bytes,
     )
     .await?;

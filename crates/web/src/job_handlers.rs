@@ -4,6 +4,7 @@ use canvas_jobs::registry::{Call, WebHandlers, register_web};
 
 mod courses;
 mod grading;
+pub(crate) use grading::submit_homework::{find_existing_md5_root, run_after_attachment_saved};
 mod messaging;
 pub(crate) mod misc;
 mod live;
