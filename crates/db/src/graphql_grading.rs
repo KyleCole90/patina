@@ -2709,3 +2709,25 @@ pub async fn identity_count(pool: &PgPool, assignment_id: i64) -> Result<i64, sq
         .fetch_one(pool)
         .await
 }
+
+#[derive(FromRow)]
+pub struct AutoGradeNode {
+    pub id: i64,
+    pub attempt: i32,
+    pub grade_data: String,
+    pub error_message: Option<String>,
+    pub grading_attempts: i32,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+pub async fn auto_grade_node(pool: &PgPool, id: i64, attempt: i32) -> Result<Option<AutoGradeNode>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, attempt, grade_data::text, error_message, grading_attempts, created_at, updated_at
+         FROM auto_grade_results WHERE submission_id = $1 AND attempt = $2",
+    )
+    .bind(id)
+    .bind(attempt)
+    .fetch_optional(pool)
+    .await
+}

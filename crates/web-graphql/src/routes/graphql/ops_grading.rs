@@ -58,15 +58,20 @@ async fn checkpoint_submissions(
     req: &GqlRequest,
     page: &super::helpers::ConnectionSlice<'_, ggdb::GradebookSubmissionRow>,
 ) -> Result<HashMap<(i64, i64), Vec<CheckpointSubmission>>, Fallback> {
-    use canvas_db::submissions_grading as grading;
-    let mut by_parent = HashMap::new();
+    let by_parent = HashMap::new();
     if !req.selects_field("subAssignmentSubmissions") {
         return Ok(by_parent);
     }
-    let pool = req.call.ctx.app.db.default_pool();
     let pairs: Vec<_> = page.edges.iter()
         .filter(|(_, s)| s.asgn_has_sub_assignments)
         .map(|(_, s)| (s.assignment_id, s.user_id)).collect();
+    checkpoint_rows(req, &pairs).await
+}
+
+async fn checkpoint_rows(req: &GqlRequest, pairs: &[(i64, i64)]) -> Result<HashMap<(i64, i64), Vec<CheckpointSubmission>>, Fallback> {
+    use canvas_db::submissions_grading as grading;
+    let pool = req.call.ctx.app.db.default_pool();
+    let mut by_parent = HashMap::new();
     if pairs.is_empty() {
         return Ok(by_parent);
     }
@@ -76,7 +81,7 @@ async fn checkpoint_submissions(
     let rows = ggdb::sub_assignment_submissions_for_parents(pool, &parents, &users)
         .await.map_err(super::raised::db_err)?;
     let present: HashSet<_> = rows.iter().map(|r| (r.assignment_id, r.user_id)).collect();
-    for (parent, user) in &pairs {
+    for (parent, user) in pairs {
         for cp in checkpoints.iter().filter(|cp| cp.parent_assignment_id == *parent) {
             if !present.contains(&(cp.id, *user)) {
                 return Err(Fallback::raised(
@@ -119,6 +124,29 @@ async fn checkpoint_submissions(
     Ok(by_parent)
 }
 
+pub(super) async fn checkpoint_nodes(req: &GqlRequest, course: i64, parent: i64, user: i64) -> Result<Value, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let pair = (parent, user);
+    let children = checkpoint_rows(req, &[pair]).await?.remove(&pair).unwrap_or_default();
+    let mut out = Vec::new();
+    for child in children {
+        let Some(row) = canvas_db::graphql_reads::student_submission(pool, child.row.id).await.map_err(super::raised::db_err)? else { continue };
+        let Some(a) = canvas_db::graphql_reads::student_assignment(pool, row.assignment_id).await.map_err(super::raised::db_err)? else { continue };
+        let (_, read) = super::ops_reads::submission_rights(req, course, row.assignment_id, &row).await?;
+        let fields = super::ops_reads::submission_fields(req, &a, &row, read, true).await?;
+        let mut value = checkpoint_fields(&child, read);
+        value["__typename"] = json!("SubAssignmentSubmission");
+        for key in ["late", "missing", "latePolicyStatus", "statusTag", "submittedAt", "deductedPoints"] {
+            value[key] = fields[key].clone();
+        }
+        value["secondsLate"] = json!(fields["secondsLate"].as_f64().map(|n| n as i64));
+        value["cachedDueDate"] = json!(row.cached_due_date.map(iso8601));
+        value["customGradeStatusId"] = json!(row.custom_grade_status_id.map(|id| id.to_string()));
+        out.push(value);
+    }
+    Ok(Value::Array(out))
+}
+
 fn build_sub_assignment_submission_json(
     checkpoint: &CheckpointSubmission,
     can_manage_or_view: bool,
@@ -137,6 +165,11 @@ fn build_sub_assignment_submission_json(
             || sr.grader_id.is_some()
     };
     let can_read = can_manage_or_view || (sr.user_id == viewer_id && !hidden);
+    checkpoint_fields(checkpoint, can_read)
+}
+
+fn checkpoint_fields(checkpoint: &CheckpointSubmission, can_read: bool) -> Value {
+    let sr = &checkpoint.row;
     let mut m = Map::new();
     m.insert(
         "grade".into(),
@@ -8213,20 +8246,52 @@ async fn submission_history_nodes(
     use super::raised::db_err;
     use canvas_db::graphql_reads as rdb;
     let pool = req.call.ctx.app.db.default_pool();
+    let Some(assignment) = rdb::student_assignment(pool, sub.assignment_id).await.map_err(db_err)?
+        else { return Err(Fallback::nil_method("context")) };
+    let mut nodes = vec![];
+    for SubmissionVersion { row, can_read_grade, .. } in history_rows(req, sub, facts, false).await?.into_iter().take(100) {
+        let mut node = super::ops_reads::student_submission_json(req, &assignment, &row, can_read_grade).await?;
+        if let Some(fields) = node.as_object_mut() {
+            fields.retain(|key, _| !matches!(key.as_str(), "id" | "_id" | "autoGradeResultPresent"));
+            fields.insert("__typename".into(), json!("SubmissionHistory"));
+        }
+        if !with_typename {
+            omit_typenames(&mut node);
+        }
+        nodes.push(node);
+    }
+    Ok(nodes)
+}
+
+pub(super) struct SubmissionVersion {
+    pub row: canvas_db::graphql_reads::StudentSubRow,
+    pub can_read_grade: bool,
+    pub graded_at: Option<chrono::NaiveDateTime>,
+    pub version_id: Option<i64>,
+    pub updated_at: Option<Value>,
+}
+
+async fn history_rows(
+    req: &GqlRequest,
+    sub: &ggdb::SubmissionForCommentsRow,
+    facts: &canvas_policy::facts::Facts,
+    include_current: bool,
+) -> Result<Vec<SubmissionVersion>, Fallback> {
+    use super::raised::db_err;
+    use canvas_db::graphql_reads as rdb;
+    let pool = req.call.ctx.app.db.default_pool();
     let id = sub.submission_id;
     let versions = submissions_rows::submission_versions_for_submissions(pool, &[id]).await.map_err(db_err)?;
-    if versions.len() < 2 {
+    if !include_current && versions.len() < 2 {
         return Ok(vec![]);
     }
     let Some(base) = canvas_db::serializer_assignment_rows::submissions(pool, &[id]).await.map_err(db_err)?.pop()
         else { return Ok(vec![]) };
     let mut history = canvas_serializers::submissions_ext::submission_history(&base, &versions)?;
-    history.pop();
+    if !include_current { history.pop(); }
     if history.is_empty() {
         return Ok(vec![]);
     }
-    let Some(assignment) = rdb::student_assignment(pool, sub.assignment_id).await.map_err(db_err)?
-        else { return Err(Fallback::nil_method("context")) };
     let Some(current) = rdb::student_submission(pool, id).await.map_err(db_err)? else { return Ok(vec![]) };
     let statuses = if history.iter().any(|(s, _)| s.custom_grade_status_id.is_some()) {
         ggdb::account_custom_grade_statuses(pool, sub.root_account_id).await.map_err(db_err)?
@@ -8239,7 +8304,7 @@ async fn submission_history_nodes(
     let mut nodes = vec![];
     for (model, version) in history.into_iter().filter(|(s, _)| {
         matches!(s.workflow_state.as_str(), "deleted" | "graded" | "pending_review" | "submitted" | "ungraded" | "unsubmitted")
-    }).take(100) {
+    }) {
         let Some(mut policy_row) = facts.coursework.submissions.get(&id).cloned() else { break };
         policy_row.workflow_state.clone_from(&model.workflow_state);
         policy_row.submission_type.clone_from(&model.submission_type);
@@ -8288,17 +8353,27 @@ async fn submission_history_nodes(
             has_drafts: current.has_drafts && current.attempt == model.attempt,
             ..current.clone()
         };
-        let mut node = super::ops_reads::student_submission_json(req, &assignment, &row, can_read_grade).await?;
-        if let Some(fields) = node.as_object_mut() {
-            fields.retain(|key, _| !matches!(key.as_str(), "id" | "_id" | "autoGradeResultPresent"));
-            fields.insert("__typename".into(), json!("SubmissionHistory"));
-        }
-        if !with_typename {
-            omit_typenames(&mut node);
-        }
-        nodes.push(node);
+        let updated_at = attrs.as_ref().and_then(|v| v.get("updated_at"))
+            .map(crate::api::raised::yaml_json_utc).transpose()?;
+        nodes.push(SubmissionVersion {
+            row, can_read_grade, graded_at: model.graded_at,
+            version_id: version.map(|v| v.id), updated_at,
+        });
     }
     Ok(nodes)
+}
+
+pub(super) async fn submission_versions(req: &GqlRequest, sub: &ggdb::SubmissionForCommentsRow)
+    -> Result<Vec<SubmissionVersion>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let scope = GroupScope {
+        users: vec![UserId(req.user_id), UserId(sub.submission_user_id)],
+        courses: vec![CourseId(sub.course_id)], ..Default::default()
+    };
+    let mut facts = load_groups(pool, &scope).await.map_err(super::raised::db_err)?;
+    let cw = CourseworkScope { submissions: vec![sub.submission_id], assignments: vec![sub.assignment_id], ..Default::default() };
+    coursework_facts::load(pool, &mut facts, &cw).await.map_err(super::raised::db_err)?;
+    history_rows(req, sub, &facts, true).await
 }
 
 async fn next_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
@@ -9643,6 +9718,39 @@ pub(super) async fn enrollment_readable_users(req: &GqlRequest, course_id: i64, 
 }
 
 /// Default SubmissionInterface comment scope and moderation visibility.
+async fn comment_name(req: &GqlRequest, sub: &ggdb::SubmissionForCommentsRow, access: &CommentAccess, comment: &ggdb::SubmissionCommentRow) -> Result<String, Fallback> {
+    use super::raised::db_err;
+    let Some(id) = comment.author_id else { return Ok("Someone".into()) };
+    let name = || comment.author_short_name.clone().or_else(|| comment.author_name.clone()).unwrap_or_default();
+    if id == req.user_id || (!sub.moderated_grading && access.can_read_author(req.user_id, sub, comment)) {
+        return Ok(name());
+    }
+    let pool = req.call.ctx.app.db.default_pool();
+    if sub.moderated_grading && id != sub.submission_user_id {
+        let (manage, view) = super::ops_reads::course_rights_pair(req, sub.course_id, "manage_grades", "view_all_grades").await?;
+        if manage || view {
+            let visible = if sub.grades_published_at.is_some() {
+                true
+            } else if sub.final_grader_id == Some(req.user_id) {
+                ggdb::grader_names_visible_to_final_grader(pool, sub.assignment_id).await.map_err(db_err)?
+            } else {
+                access.rights.read_all_comments || (sub.grader_comments_visible_to_graders &&
+                    canvas_db::serializer_assignment_rows::assignments(pool, &[sub.assignment_id]).await.map_err(db_err)?
+                    .first().is_some_and(|a| a.graders_anonymous_to_graders != Some(true)))
+            };
+            if visible { return Ok(name()) }
+        }
+        let graders = ggdb::slot_taking_moderation_grader_ids(pool, sub.assignment_id).await.map_err(db_err)?;
+        let index = graders.iter().position(|&uid| uid == id)
+            .ok_or_else(|| Fallback::raised("NoMethodError", "undefined method '[]' for nil".into()))?;
+        return Ok(format!("Grader {}", index + 1));
+    }
+    if sub.moderated_grading && (!sub.anonymous_grading || sub.grades_published_at.is_some()) { return Ok(name()) }
+    let students = submissions_rows::anonymous_student_identities(pool, sub.assignment_id).await.map_err(db_err)?;
+    Ok(students.iter().position(|&(uid, _)| uid == id).map(|i| format!("Student {}", i + 1))
+        .unwrap_or_else(|| "Anonymous Student".into()))
+}
+
 pub(super) async fn node_comments(
     req: &GqlRequest,
     sub: &ggdb::SubmissionForCommentsRow,
@@ -9678,16 +9786,9 @@ pub(super) async fn node_comments(
             None
         };
         let html = crate::user_content::sanitize(c.comment.as_deref().unwrap_or(""))?;
-        let visible_author = if !visible_name {
-            None
-        } else if c.author_id.is_none() {
-            Some("Someone")
-        } else if c.author_id == Some(req.user_id) || (!sub.moderated_grading && author.is_some()) {
-            c.author_short_name.as_deref().or(c.author_name.as_deref())
-        } else {
-            // Anonymous names need the assignment's ordered identity map.
-            return Err(Fallback::NOT_FOUND);
-        };
+        let visible_author = if visible_name {
+            Some(comment_name(req, sub, &access, c).await?)
+        } else { None };
         let ids: Vec<i64> = c.attachment_ids.as_deref().unwrap_or_default().split(',')
             .filter_map(|id| id.trim().parse().ok()).collect();
         let files = ggdb::comment_attachments_for_assignment(pool, sub.assignment_id, &ids)

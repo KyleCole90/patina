@@ -162,6 +162,25 @@ impl Issues {
     }
 }
 
+pub(in super::super) async fn submission_issues(
+    req: &GqlRequest,
+    id: i64,
+) -> Result<Vec<String>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let sub = db::find_submission_by_id(pool, id)
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback::NOT_FOUND)?;
+    let locale =
+        crate::api::locale::infer(&req.call.ctx, crate::api::locale::Context::None).await?;
+    let mut issues = Issues {
+        locale,
+        errors: vec![],
+    };
+    issues.submission(req, &sub).await?;
+    Ok(issues.errors)
+}
+
 pub(super) async fn apply(req: &GqlRequest, field: &Sel, input: &Value) -> Outcome {
     let raw = helpers::id_text(&input["submissionId"]);
     let id = match helpers::prepare_relay_or_legacy_id(&raw, "Submission") {

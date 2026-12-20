@@ -1458,6 +1458,9 @@ pub async fn lti_asset_processors_for_assignments(
 /// Active LTI asset reports for submissions (`SubmissionLtiAssetReportsLoader`).
 #[derive(Clone, Debug, FromRow)]
 pub struct LtiAssetReportRow {
+    pub asset_id: i64,
+    pub asset_submission_id: i64,
+    pub report_type: String,
     pub id: i64,
     pub submission_id: i64,
     pub comment: Option<String>,
@@ -1491,7 +1494,7 @@ pub async fn lti_asset_reports_for_submissions(
     sqlx::query_as(
         // The loader concatenates the primary submission's reports before
         // each group mate's, preserving newest asset first within a submission.
-        "SELECT r.id, requested.id AS submission_id, r.comment, r.error_code, r.indication_alt,
+        "SELECT r.id, la.id AS asset_id, la.submission_id AS asset_submission_id, r.report_type, requested.id AS submission_id, r.comment, r.error_code, r.indication_alt,
                 r.indication_color, r.priority, r.processing_progress,
                 r.lti_asset_processor_id, r.result, r.title, r.visible_to_owner,
                 la.attachment_id, att.display_name AS attachment_name,

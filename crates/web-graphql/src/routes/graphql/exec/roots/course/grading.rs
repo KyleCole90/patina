@@ -1,6 +1,7 @@
 //! Projections for grading objects reached through a visible Course list.
 //! The parent connection has already applied row visibility and pagination.
 use super::*;
+mod attempts;
 
 mod assignment_fields;
 use crate::routes::graphql::ops_w31_assignments as teacher;
@@ -21,8 +22,12 @@ fn nested(kind: &str, name: &str) -> Option<&'static str> {
     Some(match (kind, name) {
         ("Assignment" | "Quiz", "submissionsConnection") => "Submission",
         ("AssignmentGroup", "assignmentsConnection") => "Assignment",
-        ("Submission", "commentsConnection") => "SubmissionComment",
-        ("Submission", "rubricAssessmentsConnection") => "RubricAssessment",
+        ("Submission", "submissionHistoriesConnection") => "SubmissionHistory",
+        ("Submission", "submissionQuizHistoriesConnection") => "QuizSubmission",
+        ("Submission", "auditEventsConnection") => "AuditEvent",
+        ("Submission", "ltiAssetReportsConnection") => "LtiAssetReport",
+        ("Submission" | "SubmissionHistory", "commentsConnection") => "SubmissionComment",
+        ("Submission" | "SubmissionHistory", "rubricAssessmentsConnection") => "RubricAssessment",
         ("Submission", "provisionalGradesConnection") => "ProvisionalGrade",
         _ => return None,
     })
@@ -30,8 +35,21 @@ fn nested(kind: &str, name: &str) -> Option<&'static str> {
 
 pub(in super::super) fn supported(kind: &str, f: &Sel) -> bool {
     let name = f.name.as_str();
+    if kind == "SubmissionHistory" {
+        return name == "rootId" || supported("Submission", f);
+    }
+    if matches!(kind, "AuditEvent" | "QuizSubmission" | "LtiAssetReport") {
+        return f.args.is_empty();
+    }
     if let Some(child) = nested(kind, name) {
-        return f.args.iter().all(|(k, _)| PAGING.contains(&k.as_str())) && connection_supported(child, f);
+        let mut page = f.clone();
+        page.args.retain(|(key, _)| {
+            !matches!(
+                (child, key.as_str()),
+                ("SubmissionHistory", "filter" | "orderBy") | ("LtiAssetReport", "latest")
+            )
+        });
+        return page.args.iter().all(|(k, _)| PAGING.contains(&k.as_str())) && connection_supported(child, &page);
     }
     if kind == "Assignment" && assignment_fields::supported(f) {
         return true;
@@ -146,15 +164,10 @@ pub(in super::super) fn supported(kind: &str, f: &Sel) -> bool {
             ) => typename_only(f),
             (
                 "Submission",
-                "assignedAssessments"
-                | "submissionDraft"
-                | "turnitinData"
-                | "vericiteData"
-                | "aiGradeResult"
-                | "autoGradeEligibility"
-                | "autoGradeSubmissionIssues"
-                | "subAssignmentSubmissions",
-            ) => typename_only(f),
+                "submissionDraft" | "turnitinData" | "vericiteData" | "aiGradeResult" | "subAssignmentSubmissions",
+            ) => true,
+            ("Submission", "assignedAssessments") => typename_only(f),
+            ("Submission", "autoGradeEligibility" | "autoGradeSubmissionIssues") => true,
 
             ("Rubric", "rubricAssociationForContext") => f.children.iter().all(|c| {
                 plain(c)
@@ -676,10 +689,10 @@ async fn assignment(req: &GqlRequest, id: i64, sel: &Sel) -> Result<Value, Fallb
                         let supported = classic
                             || (new
                                 && feature(req, None, None, "new_quizzes_grade_by_question_in_speedgrader").await?);
-                        if supported && c.name == "gradeByQuestionEnabled" && req.authenticated {
-                            return Err(unported(c));
-                        }
-                        json!(supported && c.name == "supportsGradeByQuestion")
+                        json!(
+                            supported
+                                && (c.name == "supportsGradeByQuestion" || attempts::grade_by_question(req).await?)
+                        )
                     }
                 }
             }
@@ -829,7 +842,19 @@ async fn submission(req: &GqlRequest, id: i64, sel: &Sel) -> Result<Value, Fallb
         .map_err(db_err)?
         .ok_or_else(|| unported(sel))?;
     let (_, read_grade) = ops_reads::submission_rights(req, a.context_id, a.id, &s).await?;
-    let mut attrs = Box::pin(ops_reads::submission_fields(req, &a, &s, read_grade, true)).await?;
+    submission_attributes(req, sel, &a, &s, read_grade).await
+}
+
+async fn submission_attributes(
+    req: &GqlRequest,
+    sel: &Sel,
+    a: &reads::StudentAsgRow,
+    s: &reads::StudentSubRow,
+    read_grade: bool,
+) -> Result<Value, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let id = s.id;
+    let mut attrs = Box::pin(ops_reads::submission_fields(req, a, s, read_grade, true)).await?;
     let extra = rows::submission_node(pool, id).await.map_err(db_err)?;
     let hide_user = if s.user_id != req.user_id
         && sel
@@ -858,37 +883,13 @@ async fn submission(req: &GqlRequest, id: i64, sel: &Sel) -> Result<Value, Fallb
     };
     for c in &sel.children {
         attrs[&c.name] = match c.name.as_str() {
-            name if connection_type("Submission", name).is_some() => {
-                let visible = match name {
-                    "enrollmentsConnection" => {
-                        let course = Course::load(req, a.context_id).await?.ok_or_else(|| unported(c))?;
-                        if !course.any(req, ROSTER).await? {
-                            // The Rails resolver returns from an already completed promise block.
-                            return Err(Fallback::raised("LocalJumpError", "unexpected return".into()));
-                        }
-                        true
-                    }
-                    "auditEventsConnection" => {
-                        ops_reads::course_rights_pair(req, a.context_id, "view_audit_trail", "read")
-                            .await?
-                            .0
-                    }
-                    "submissionQuizHistoriesConnection" => extra.quiz_submission_id.is_some(),
-                    "ltiAssetReportsConnection" => {
-                        ops_reads::flag_on(req, extra.root_account_id, "lti_asset_processor").await?
-                            && matches!(
-                                ops_reads::course_rights_pair(req, a.context_id, "manage_grades", "view_all_grades")
-                                    .await?,
-                                (true, _) | (_, true)
-                            )
-                    }
-                    _ => true,
-                };
-                if visible {
-                    json!({"__typename":connection_type("Submission",name)})
-                } else {
-                    Value::Null
+            "rootId" => json!(id.to_string()),
+            "enrollmentsConnection" => {
+                let course = Course::load(req, a.context_id).await?.ok_or_else(|| unported(c))?;
+                if !course.any(req, ROSTER).await? {
+                    return Err(Fallback::raised("LocalJumpError", "unexpected return".into()));
                 }
+                json!({"__typename":"EnrollmentConnection"})
             }
             "hasUnreadRubricAssessment" => json!(
                 !reads::unread_rubric_submission_ids(pool, &[id])
@@ -905,12 +906,8 @@ async fn submission(req: &GqlRequest, id: i64, sel: &Sel) -> Result<Value, Fallb
             "aiGradeResult" => {
                 let (manage, view) =
                     ops_reads::course_rights_pair(req, a.context_id, "manage_grades", "view_all_grades").await?;
-                if (manage || view)
-                    && rows::submission_has_auto_grade_result(pool, id, s.attempt)
-                        .await
-                        .map_err(db_err)?
-                {
-                    json!({"__typename":"AiGradeResult"})
+                if manage || view {
+                    attempts::ai_result(req, id, s.attempt).await?
                 } else {
                     Value::Null
                 }
@@ -923,14 +920,35 @@ async fn submission(req: &GqlRequest, id: i64, sel: &Sel) -> Result<Value, Fallb
                         .first()
                         .is_some_and(|a| a.vericite_enabled) =>
             {
-                return Err(unported(c));
+                attempts::vericite(req, a, s).await?
             }
             "submissionCommentDownloadUrl" => json!(format!("/submissions/{id}/comments.pdf")),
             "autoGradeSubmissionErrors" | "autoGradeSubmissionIssues" | "autoGradeEligibility" => {
-                auto_grade(req, a.context_id, c).await?
+                if ops_reads::flag_on_course(req, a.context_id, "project_lhotse").await? {
+                    let messages = super::super::preferences::auto_grade::submission_issues(req, id).await?;
+                    match c.name.as_str() {
+                        "autoGradeSubmissionErrors" => json!(messages),
+                        "autoGradeSubmissionIssues" => messages
+                            .first()
+                            .map(|m| json!({"__typename":"EligibilityIssue","level":"error","message":m}))
+                            .unwrap_or_default(),
+                        _ => {
+                            json!({"__typename":"AutoGradeEligibility","issues":messages.iter().map(|m|json!({"__typename":"AutoGradeIssue","message":m})).collect::<Vec<_>>()})
+                        }
+                    }
+                } else if c.name == "autoGradeSubmissionErrors" {
+                    json!([])
+                } else {
+                    Value::Null
+                }
             }
             "hasSubAssignmentSubmissions" | "subAssignmentSubmissions" if a.has_sub_assignments == Some(true) => {
-                return Err(unported(c));
+                let children = grades::checkpoint_nodes(req, a.context_id, a.id, s.user_id).await?;
+                if c.name == "hasSubAssignmentSubmissions" {
+                    json!(children.as_array().is_some_and(|v| !v.is_empty()))
+                } else {
+                    children
+                }
             }
             "hasSubAssignmentSubmissions" => json!(false),
             "subAssignmentTag" => json!(
@@ -940,13 +958,27 @@ async fn submission(req: &GqlRequest, id: i64, sel: &Sel) -> Result<Value, Fallb
                     .first()
                     .and_then(|a| a.sub_assignment_tag.clone())
             ),
+            "previewUrl" | "externalToolUrl" if s.submission_type.as_deref() == Some("basic_lti_launch") => {
+                attempts::launch(req, a, s, c.name == "previewUrl").await?
+            }
             "previewUrl" if s.submission_type.is_some() => {
-                if a.anonymous_grading == Some(true)
-                    || a.moderated_grading == Some(true)
-                    || s.submission_type.as_deref() == Some("basic_lti_launch")
+                let path = if a.anonymous_grading == Some(true)
+                    && teacher::anonymize_students(
+                        pool,
+                        &teacher_db::teacher_assignment(pool, a.id)
+                            .await
+                            .map_err(db_err)?
+                            .ok_or_else(|| unported(c))?,
+                    )
+                    .await?
                 {
-                    return Err(unported(c));
-                }
+                    format!(
+                        "anonymous_submissions/{}",
+                        extra.anonymous_id.as_deref().ok_or_else(|| unported(c))?
+                    )
+                } else {
+                    format!("submissions/{}", s.user_id)
+                };
                 let version = s.attempt.map(|n| {
                     if n > 0 && s.submission_type.as_deref() != Some("online_quiz") {
                         n - 1
@@ -955,8 +987,8 @@ async fn submission(req: &GqlRequest, id: i64, sel: &Sel) -> Result<Value, Fallb
                     }
                 });
                 let mut url = format!(
-                    "{}/courses/{}/assignments/{}/submissions/{}?preview=1",
-                    req.call.origin, a.context_id, a.id, s.user_id
+                    "{}/courses/{}/assignments/{}/{path}?preview=1",
+                    req.call.origin, a.context_id, a.id
                 );
                 if s.submission_type.as_deref() == Some("discussion_topic") {
                     url.push_str("&show_full_discussion_immediately=true")
@@ -965,9 +997,6 @@ async fn submission(req: &GqlRequest, id: i64, sel: &Sel) -> Result<Value, Fallb
                     url.push_str(&format!("&version={n}"))
                 }
                 json!(url)
-            }
-            "externalToolUrl" if s.submission_type.as_deref() == Some("basic_lti_launch") => {
-                return Err(unported(c));
             }
             "assignmentId" => json!(a.id.to_string()),
             "assignment" => assignment(req, a.id, c).await?,
@@ -1010,13 +1039,22 @@ async fn submission(req: &GqlRequest, id: i64, sel: &Sel) -> Result<Value, Fallb
     Ok(attrs)
 }
 
-async fn feedback(req: &GqlRequest, id: i64, kind: &str, sel: &Sel) -> Result<Option<Vec<(i64, Value)>>, Fallback> {
+async fn feedback(
+    req: &GqlRequest,
+    op: &Op,
+    id: i64,
+    kind: &str,
+    sel: &Sel,
+) -> Result<Option<Vec<(i64, Value)>>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let sub = rows::find_submission_for_comments(pool, id)
         .await
         .map_err(db_err)?
         .ok_or_else(|| unported(sel))?;
     let items = match kind {
+        "AuditEvent" | "QuizSubmission" | "LtiAssetReport" => {
+            return attempts::related(req, op, &sub, kind, sel).await;
+        }
         "SubmissionComment" => {
             grades::node_comments(
                 req,
@@ -1241,13 +1279,7 @@ pub(super) async fn project(
                             };
                         }
                         "assignedToDates" => {
-                            if quizzes::quiz_has_active_overrides(pool, id, q.assignment_id)
-                                .await
-                                .map_err(db_err)?
-                            {
-                                return Err(unported(c));
-                            }
-                            attrs["assignedToDates"] = json!([{"__typename":"DateHash","id":null,"base":true,"dueAt":opt_iso8601(q.due_at),"lockAt":opt_iso8601(q.lock_at),"unlockAt":opt_iso8601(q.unlock_at)}]);
+                            attrs["assignedToDates"] = attempts::quiz_dates(req, &q).await?;
                         }
                         _ => (),
                     }
@@ -1303,6 +1335,7 @@ pub(super) async fn project(
         }
     }
     let mut out = node(kind, id, &attrs, sel);
+    let mut history = None;
     if kind == "Assignment" {
         Box::pin(assignment_fields::connections(req, op, id, sel, &mut out)).await?;
     }
@@ -1342,7 +1375,9 @@ pub(super) async fn project(
                     )
                 })
                 .collect()
-        } else if let Some(items) = feedback(req, id, child, c).await? {
+        } else if child == "SubmissionHistory" {
+            attempts::history(req, op, id, c, &mut history).await?
+        } else if let Some(items) = feedback(req, op, id, child, c).await? {
             items
         } else {
             out[&c.key] = Value::Null;

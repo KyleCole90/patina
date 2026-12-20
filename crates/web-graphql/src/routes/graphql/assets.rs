@@ -162,20 +162,8 @@ pub(super) fn reports<'a>(
         if for_student && row.processing_progress != "Processed" {
             continue;
         }
-        if latest
-            && row.discussion_entry_version_id.is_none()
-            && row.submission_attempt != row.sub_attempt
-        {
-            let attached = row.attachment_id.is_some_and(|id| {
-                row.sub_attachment_ids
-                    .as_deref()
-                    .unwrap_or_default()
-                    .split(',')
-                    .any(|s| s == id.to_string())
-            });
-            if !attached {
-                continue;
-            }
+        if latest && !current_attempt(row) {
+            continue;
         }
         if nodes.len() == limit {
             more = true;
@@ -198,6 +186,13 @@ pub(super) fn reports<'a>(
     Value::Object(conn)
 }
 
+pub(super) fn current_attempt(row: &LtiAssetReportRow) -> bool {
+    row.discussion_entry_version_id.is_some() || row.submission_attempt == row.sub_attempt ||
+        row.attachment_id.is_some_and(|id| {
+            row.sub_attachment_ids.as_deref().unwrap_or_default().split(',').any(|s| s == id.to_string())
+        })
+}
+
 const REPORT_PROGRESSES: &[&str] = &[
     "Processed",
     "Processing",
@@ -209,7 +204,7 @@ const REPORT_PROGRESSES: &[&str] = &[
 ];
 
 /// `LtiAssetReportType` for the `LtiAssetReportCommonFields` fragment.
-fn asset_report_json(r: &LtiAssetReportRow, view: View, with_typename: bool) -> Value {
+pub(super) fn asset_report_json(r: &LtiAssetReportRow, view: View, with_typename: bool) -> Value {
     let progress = r.processing_progress.as_str();
     let opt = |v: &Option<String>| v.clone().map(Value::String).unwrap_or(Value::Null);
     let mut asset = Map::new();
