@@ -362,6 +362,12 @@ class InstFsHandler(JsonHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/_admin/bytes":
+            with LOCK:
+                return self._send_json(200, [
+                    [name, ct, base64.b64encode(data).decode()]
+                    for data, ct, name in STATE["instfs"]["files"].values()
+                ])
         if parsed.path == "/_admin/state":
             with LOCK:
                 files = {

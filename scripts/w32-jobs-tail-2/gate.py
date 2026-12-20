@@ -25,6 +25,8 @@ CASES = sorted(f[:-3] for f in os.listdir(f"{W}/cases") if f.endswith(".rb") and
 
 
 def mounts(case):
+    if case == "copy_instfs_folder":
+        case = "copy_instfs"
     os.makedirs(f"{REPO}/config/locales/generated", exist_ok=True)
     m = ["-v", f"{REPO}:/usr/src/app",
          "-v", "canvas-lms_bundler:/home/docker/.bundle", "-v", "canvas-lms_canvas-docker-gems:/home/docker/.gem",
@@ -129,6 +131,8 @@ FAKE_SEEDS = {  # case: [(port, path, body)] applied after every reset
                          (9003, "/_admin/fail_uploads", {"n": 99})],
 }
 
+
+FAKE_SEEDS["copy_instfs_folder"] = FAKE_SEEDS["copy_instfs"]
 
 def reset_fakes(case=None):
     for port in (9002, 9003, 9004, 9006, 9007, 80):
@@ -271,6 +275,55 @@ def collect(d, label):
     return {"fakes": ext, "redis": keys, "mail": mail, "tables": norm(gate_db.tables(snap))}
 
 
+# Ruby's Dir.mktmpdir suffix varies in length. A one-character difference
+# changes template size by four bytes and also changes ZIP compression.
+# Check stored sizes and digests against the actual bytes before comparing
+# every archive member with only the temporary path randomness removed.
+def copy_payloads(case, d, tables):
+    import base64, hashlib, io, zipfile
+
+    template = case == "copy_template"
+    if template:
+        file = next(Path(d).glob("files/*/*/*/course_export.json"))
+        files = [(file.name, "application/json", file.read_bytes())]
+    else:
+        files = [(name, ct, base64.b64decode(data)) for name, ct, data in fake(9003, "/_admin/bytes")]
+
+    def stable(data):
+        data = re.sub(rb"(/tmp/job-\d+-w32\.worker\.1-\d{8}-1-)[a-z0-9]{1,7}/", rb"\1RAND/", data)
+        return re.sub(rb"/export_\d{1,4}(?=/|\")", b"/export_RAND", data) if template else data
+
+    def digest(name, data):
+        if data.startswith(b"PK"):
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                return sorted((item.filename, digest(item.filename, archive.read(item))) for item in archive.infolist())
+        return hashlib.sha256(stable(data) if name.endswith(".json") else data).hexdigest()
+
+    cols, rows = tables["attachments"]
+    names = [c.strip() for c in cols.split(",")]
+    for i, row in enumerate(rows):
+        fields = row.split("\t")
+        name = fields[names.index("filename")]
+        if name == "notes.txt":
+            continue
+        data, = [data for path, _, data in files if Path(path).name == name]
+        checksum = hashlib.md5(data) if template else hashlib.sha512(data)
+        if fields[names.index("md5")] != checksum.hexdigest() or int(fields[names.index("size")]) != len(data):
+            raise ValueError(f"{name} attachment size or digest differs from stored bytes")
+        if name in ("overview.json", "course_export.json", "exported_data_cm_1.zip"):
+            fields[names.index("size")] = str(len(stable(data))) if name.endswith(".json") else str(
+                sum(len(stable(zip_entry)) for zip_entry in zip_entries(data)))
+            rows[i] = "\t".join(fields)
+    return [(stable(name.encode()).decode(), ct, digest(name, data)) for name, ct, data in files]
+
+
+def zip_entries(data):
+    import io, zipfile
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        for item in archive.infolist():
+            yield archive.read(item)
+
+
 def diff_tables(t1, t2, tr):
     diffs = []
     for tbl in sorted(set(t1) | set(t2) | set(tr)):
@@ -293,6 +346,8 @@ def diff_tables(t1, t2, tr):
 
 def compare(r1, r2, rr):
     out = []
+    if r1.get("uploads") != r2.get("uploads") or r1.get("uploads") != rr.get("uploads"):
+        out.append("course copy upload paths, types or payloads differ")
     for key in ("fakes", "redis", "mail"):
         if r1[key] != r2[key]:
             out.append(f"  (note NONDETERMINISTIC rails {key})")
@@ -351,6 +406,8 @@ def main():
             print(f"[{case}] {label}: {out.strip()[:600]}", flush=True)
             time.sleep(1)
             res[label] = collect(d, label)
+            if case in ("copy_template", "copy_instfs", "copy_instfs_folder"):
+                res[label]["uploads"] = copy_payloads(case, d, res[label]["tables"])
         if "rust" not in res:
             continue
         diffs = compare(res["rails1"], res["rails2"], res["rust"])

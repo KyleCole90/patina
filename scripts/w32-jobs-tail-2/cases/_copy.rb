@@ -7,6 +7,7 @@ require "/gate/case_helper"
 #   plain            - an ordinary course copy of the same source (control)
 #   plain_invalid    - the plain copy with invalid date shift options: every cm.save fails
 #   instfs           - the plain copy with InstFS on (the loopback fake) and a course file in it
+#   instfs_folder    - the same file in a hidden folder, linked from a page
 #   instfs_fail      - the same, while the fake answers 503 to every upload
 gate_case do
   account = Account.default; teacher = User.find(W[:teacher])
@@ -29,6 +30,14 @@ gate_case do
                            md5: Digest::MD5.hexdigest("data"), workflow_state: "processed", file_state: "available")
       att.instfs_uuid = "cccccccc-0000-4000-8000-000000000001"
       att.save!(validate: false)
+      if mode == "instfs_folder"
+        folder = Folder.assert_path("course files/Readings", source)
+        folder.update!(workflow_state: "hidden")
+        att.update!(folder:)
+        page = source.wiki_pages.first
+        page.updating_user = teacher
+        page.update!(body: %(<a href="/courses/#{source.id}/files/#{att.id}/download">Notes</a>))
+      end
     end
     dest = Course.create!(account:, name: "Copy target")
     cm = dest.content_migrations.create!(user: teacher, migration_type: "course_copy_importer", workflow_state: "created",
