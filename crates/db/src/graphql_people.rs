@@ -52,6 +52,10 @@ pub struct CourseUsersQuery<'a> {
     pub root_account_id: i64,
     pub visibility: VisibilityFilter<'a>,
     pub role_ids: Option<&'a [i64]>,
+    pub states: Option<&'a [String]>,
+    pub types: Option<&'a [String]>,
+    pub user_ids: Option<&'a [i64]>,
+    pub exclude_test_students: bool,
     pub search_term: Option<&'a str>,
     pub search_id: Option<i64>,
     pub include_login_search: bool,
@@ -107,48 +111,42 @@ pub async fn query_course_people_users(
     let c = q.course_id;
     let ra = q.root_account_id;
 
-    // `Course#users_visible_to(searcher, include_inactive: true)`
-    let enr_where = match q.visibility {
-        VisibilityFilter::Full => format!(
-            "\"enrollments\".\"course_id\" = {c} \
-             AND (enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted'))"
-        ),
-        VisibilityFilter::Sections(sids) => {
-            if sids.is_empty() {
-                return Ok(Vec::new());
-            }
-            format!(
-                "\"enrollments\".\"course_id\" = {c} \
-                 AND (enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted')) \
-                 AND \"enrollments\".\"course_section_id\" IN ({})",
-                in_i64(sids)
-            )
+    // Explicit states replace the default current-enrollment scope.
+    let mut enr_where = format!("enrollments.course_id = {c}");
+    let enum_list = |values: &[String]| values.iter().map(|s| pg_quote(s)).collect::<Vec<_>>().join(", ");
+    match q.states {
+        Some([]) => return Ok(Vec::new()),
+        Some(states) => enr_where.push_str(&format!(" AND enrollments.workflow_state IN ({})", enum_list(states))),
+        None => {
+            let limited = matches!(q.visibility, VisibilityFilter::Limited | VisibilityFilter::SectionsLimited(_));
+            let extra = if limited { ", 'inactive'" } else { "" };
+            enr_where.push_str(&format!(" AND enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted'{extra})"));
         }
-        VisibilityFilter::Limited => format!(
-            "\"enrollments\".\"course_id\" = {c} \
-             AND (enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')) \
-             AND \"enrollments\".\"type\" IN ('StudentEnrollment', 'TeacherEnrollment', 'TaEnrollment', 'StudentViewEnrollment')"
-        ),
-        VisibilityFilter::SectionsLimited(sids) => {
-            if sids.is_empty() {
-                return Ok(Vec::new());
-            }
-            format!(
-                "\"enrollments\".\"course_id\" = {c} \
-                 AND (enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')) \
-                 AND \"enrollments\".\"course_section_id\" IN ({}) \
-                 AND \"enrollments\".\"type\" IN ('StudentEnrollment', 'TeacherEnrollment', 'TaEnrollment', 'StudentViewEnrollment')",
-                in_i64(sids)
-            )
-        }
-    };
+    }
+    if let VisibilityFilter::Sections(ids) | VisibilityFilter::SectionsLimited(ids) = q.visibility {
+        enr_where.push_str(&format!(" AND enrollments.course_section_id IN ({})", in_i64(ids)));
+    }
+    if matches!(q.visibility, VisibilityFilter::Limited | VisibilityFilter::SectionsLimited(_)) {
+        enr_where.push_str(" AND enrollments.type IN ('StudentEnrollment', 'TeacherEnrollment', 'TaEnrollment', 'StudentViewEnrollment')");
+    }
 
-    let role_clause = match q.role_ids {
-        None => String::new(),
+    let mut role_clause = match q.role_ids {
+        None => match q.types {
+            None => String::new(),
+            Some([]) => return Ok(Vec::new()),
+            Some(types) => format!(" AND enrollments.type IN ({})", enum_list(types)),
+        },
         Some([]) => return Ok(Vec::new()),
         Some([one]) => format!(" AND \"enrollments\".\"role_id\" = {one}"),
         Some(many) => format!(" AND \"enrollments\".\"role_id\" IN ({})", in_i64(many)),
     };
+
+    if let Some(ids) = q.user_ids.filter(|ids| !ids.is_empty()) {
+        role_clause.push_str(&format!(" AND users.id IN ({})", in_i64(ids)));
+    }
+    if q.exclude_test_students {
+        role_clause.push_str(" AND enrollments.type <> 'StudentViewEnrollment'");
+    }
 
     let order_tail = if q.sort_desc { " DESC NULLS LAST, id DESC" } else { "" };
     let (select_extra, order_clause) = match q.sort_field {
@@ -296,7 +294,6 @@ pub async fn query_course_people_users(
     let sql = format!(
         "SELECT DISTINCT users.*{select_extra} {from_sql} \
          WHERE {enr_where}{role_clause} \
-         AND (enrollments.type <> 'StudentViewEnrollment') \
          ORDER BY {order_clause} LIMIT {} OFFSET 0",
         q.limit
     );

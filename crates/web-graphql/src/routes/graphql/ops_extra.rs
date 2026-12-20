@@ -288,8 +288,7 @@ fn sub_is_graded(s: &gdb::StudentSubmissionStatRow) -> bool {
 }
 
 fn sub_is_submitted(s: &gdb::StudentSubmissionStatRow) -> bool {
-    s.submitted_at.is_some()
-        || matches!(s.workflow_state.as_str(), "submitted" | "pending_review")
+    s.workflow_state == "submitted"
 }
 
 fn sub_expects_submission(s: &gdb::StudentSubmissionStatRow) -> bool {
@@ -326,21 +325,52 @@ fn sub_is_missing(s: &gdb::StudentSubmissionStatRow, now: chrono::NaiveDateTime)
     sub_expects_submission(s)
 }
 
-/// `SubmissionStatisticsType`'s `missingSubmissionsCount` and
-/// `submissionsDueThisWeekCount` for the viewer (or the observed student
-/// the cookie selects).
-pub(super) async fn course_submission_counts(req: &GqlRequest, course_id: i64, root_account_id: i64) -> Result<(i64, i64), Fallback> {
+#[derive(Default)]
+pub(super) struct SubmissionStatistics {
+    submissions: Vec<gdb::StudentSubmissionStatRow>,
+    current_period: Option<i64>,
+}
+
+impl SubmissionStatistics {
+    pub(super) fn count(
+        &self, name: &str, now: chrono::NaiveDateTime, only_current: bool,
+        range: Option<(chrono::NaiveDateTime, chrono::NaiveDateTime)>,
+    ) -> usize {
+        self.submissions.iter().filter(|s| {
+            let due = s.cached_due_date;
+            if let Some((start, end)) = range
+                && !due.is_some_and(|d| (start..=end).contains(&d))
+            {
+                return false;
+            }
+            let missing = sub_is_missing(s, now);
+            let graded = sub_is_graded(s);
+            let submitted = sub_is_submitted(s);
+            let outstanding = !submitted && !graded && !missing;
+            match name {
+                "missingSubmissionsCount" => missing && (!only_current || self.current_period.is_none_or(|p| Some(p) == s.grading_period_id)),
+                "submissionsDueThisWeekCount" => outstanding && due.is_some_and(|d| d >= now && d <= now + TimeDelta::days(7)),
+                "submissionsDueCount" => outstanding && due.is_some_and(|d| d > now),
+                "submissionsOverdueCount" => outstanding && due.is_some_and(|d| d < now),
+                "submittedSubmissionsCount" | "submissionsSubmittedCount" => !missing && (submitted || graded),
+                "submittedAndGradedCount" => graded,
+                "submittedNotGradedCount" => !graded && (submitted || s.workflow_state == "pending_review"),
+                _ => unreachable!("validated submission statistic"),
+            }
+        }).count()
+    }
+}
+
+/// Load once for all counts. An explicit student must be observed by this viewer.
+pub(super) async fn course_submission_stats(
+    req: &GqlRequest, course_id: i64, root_account_id: i64, observed_id: Option<&str>,
+) -> Result<Option<SubmissionStatistics>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
-    let end_date = now + TimeDelta::days(7);
     Ok(match req.viewer_id() {
-        None => (0, 0),
+        None => observed_id.is_none().then(SubmissionStatistics::default),
         Some(viewer_id) => {
-            // `CourseType#submission_statistics`: if observer has observed students,
-            // load the selected observed student's submissions via cookie; otherwise
-            // load viewer's own submissions (or empty if lone observer without students?
-            // Note: `CourseType#submission_statistics` uses `CourseSubmissionDataLoader`
-            // whenever `observed_students.empty?`, NOT `ObserverCourseSubmissionDataLoader`!).
+            // Prefer an explicit observed student, then the cookie selection.
             let observed = canvas_db::graphql_dashboard::observed_students_in_courses(
                 pool,
                 viewer_id,
@@ -349,7 +379,12 @@ pub(super) async fn course_submission_counts(req: &GqlRequest, course_id: i64, r
             .await
             .map_err(super::raised::db_err)?;
             let obs_ids: Vec<i64> = observed.into_iter().map(|(_, uid)| uid).collect();
-            let target_uid = if !obs_ids.is_empty() {
+            let target_uid = if let Some(id) = observed_id {
+                let Some(uid) = obs_ids.iter().find(|uid| uid.to_string() == id) else {
+                    return Ok(None);
+                };
+                Some(*uid)
+            } else if !obs_ids.is_empty() {
                 super::helpers::selected_observed_student(
                     req.cookie_header.as_deref(),
                     viewer_id,
@@ -383,28 +418,7 @@ pub(super) async fn course_submission_counts(req: &GqlRequest, course_id: i64, r
                     None
                 };
 
-            let mut missing_count: i64 = 0;
-            let mut due_this_week_count: i64 = 0;
-            for s in &subs {
-                let missing = sub_is_missing(s, now);
-                if missing
-                    && current_period.is_none_or(|gp_id| s.grading_period_id == Some(gp_id))
-                {
-                    missing_count += 1;
-                }
-                if let Some(due) = s.cached_due_date {
-                    if due >= now
-                        && due <= end_date
-                        && !sub_is_submitted(s)
-                        && !sub_is_graded(s)
-                        && !sub_is_excused(s)
-                        && !missing
-                    {
-                        due_this_week_count += 1;
-                    }
-                }
-            }
-            (missing_count, due_this_week_count)
+            Some(SubmissionStatistics { submissions: subs, current_period })
         }
     })
 }
@@ -420,7 +434,10 @@ async fn get_course_student(req: &GqlRequest) -> Outcome {
         return null_field(req, "legacyNode");
     };
 
-    let (missing_count, due_this_week_count) = course_submission_counts(req, course.id, course.root_account_id).await?;
+    let stats = course_submission_stats(req, course.id, course.root_account_id, None).await?.unwrap_or_default();
+    let now = req.call.ctx.clock.now_naive();
+    let missing_count = stats.count("missingSubmissionsCount", now, true, None);
+    let due_this_week_count = stats.count("submissionsDueThisWeekCount", now, true, None);
 
     let mut stats = Map::new();
     stats.insert(

@@ -87,6 +87,10 @@ fn argument(req: &GqlRequest, op: &Op, value: &GValue) -> Option<Value> {
     match value {
         GValue::Variable(n) => req.variables.get(n.as_str())
             .or(op.vars.get(n.as_str())?.1.as_ref()).cloned(),
+        GValue::Object(fields) => Some(Value::Object(fields.iter().filter_map(|(name, v)| {
+            argument(req, op, v).map(|value| (name.to_string(), value))
+        }).collect())),
+        GValue::List(values) => Some(Value::Array(values.iter().map(|v| argument(req, op, v).unwrap_or_default()).collect())),
         _ => value.clone().into_json().ok(),
     }
 }
@@ -610,7 +614,7 @@ async fn resolve_node(req: &GqlRequest, op: &Op, field: &Sel, kind: &str, id: i6
                     course_ctx = course::Course::load(req, id).await?;
                 }
                 match course_ctx.as_mut() {
-                    Some(course) => Box::pin(course::resolve(req, op, course, child, errors)).await?,
+                    Some(course) => Box::pin(course::resolve(req, op, course, &field.key, child, errors)).await?,
                     None => Value::Null,
                 }
             }

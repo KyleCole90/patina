@@ -16,6 +16,9 @@ use canvas_flags::Target;
 use canvas_policy::facts::Facts;
 use serde_json::{Map, json};
 
+mod args;
+
+const MANAGE_TAGS: &[&str] = &["manage_tags_add", "manage_tags_manage", "manage_tags_delete"];
 const PAGING: &[&str] = &["after", "before", "first", "last"];
 const MANAGE_ASSIGNMENTS: &[&str] = &["manage_assignments_add", "manage_assignments_edit", "manage_assignments_delete"];
 const MANAGE_GROUPS: &[&str] = &["manage_groups_add", "manage_groups_manage", "manage_groups_delete"];
@@ -34,10 +37,6 @@ const PROGRESSIONS: &[(&str, Option<&str>)] = &[
     ("inProgressModulesCount", Some("started")),
     ("lockedModulesCount", Some("locked")),
 ];
-const STATISTICS: &[&str] =
-    &["submissionsDueThisWeekCount", "missingSubmissionsCount", "submittedSubmissionsCount", "submissionsDueCount"];
-/// The statistics `ops_extra::course_submission_counts` computes.
-const OWN_STATISTICS: &[&str] = &["missingSubmissionsCount", "submissionsDueThisWeekCount", "__typename"];
 const ALIGNMENT_STATS: &[&str] = &[
     "totalOutcomes", "alignedOutcomes", "totalAlignments", "totalArtifacts", "alignedArtifacts", "artifactAlignments",
     "__typename",
@@ -124,7 +123,7 @@ fn nil_user_method(name: &str) -> Option<&'static str> {
     Some(match name {
         // `can_current_user_read_given_user_submissions`: `user.id`
         "assignmentsConnection" => "id",
-        "discussionsConnection" | "pagesConnection" | "filesConnection" | "quizzesConnection" => {
+        "discussionsConnection" | "pagesConnection" | "quizzesConnection" => {
             "can_current_user_view_as_user"
         }
         "courseNickname" => "course_nickname",
@@ -209,15 +208,17 @@ fn known_object(field: &Sel, known: &[&str], obj: &Value) -> Result<Value, Fallb
 /// checked by [`filter`] when the field resolves).
 fn connection_args(kind: &str) -> &'static [&'static str] {
     match kind {
-        "Enrollment" => &["filter"],
-        "Submission" => &["filter", "studentIds"],
+        "Enrollment" | "File" => &["filter"],
+        "User" => &["filter", "sort", "userIds"],
+        "Group" | "GroupSet" => &["includeNonCollaborative"],
+        "Submission" => &["filter", "studentIds", "orderBy"],
         _ => &[],
     }
 }
 
 /// A connection's `filter` argument as JSON, with only `keys`. `None`
 /// when absent or `null`; the 500 for unported fields when it holds
-/// anything else or a nested variable.
+/// anything else.
 fn filter(req: &GqlRequest, op: &Op, field: &Sel, keys: &[&str]) -> Result<Option<Map<String, Value>>, Fallback> {
     let Some((_, v)) = field.args.iter().find(|(k, _)| k == "filter") else {
         return Ok(None);
@@ -245,12 +246,26 @@ fn strings(v: Option<&Value>, field: &Sel) -> Result<Option<Vec<String>>, Fallba
 }
 
 /// `relay_or_legacy_ids_prepare_func(kind)` over a list input value.
-fn id_list(v: Option<&Value>, kind: &str, field: &Sel) -> Result<Option<Vec<i64>>, Fallback> {
-    let Some(raw) = strings(v, field)? else {
-        return Ok(None);
-    };
-    // a bad id is a `GraphQL::ExecutionError` Rails reports in `errors`
-    raw.iter().map(|r| helpers::parse_relay_or_legacy_id(r, kind).map_err(|_| unported(field))).collect::<Result<_, _>>().map(Some)
+fn id_list(input: Option<&Value>, kind: &str, field: &Sel, root: &str, errors: &mut Vec<Value>) -> Result<Option<Vec<i64>>, Fallback> {
+    let Some(input) = input.filter(|v| !v.is_null()) else { return Ok(None) };
+    let values = input.as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(input));
+    let mut ids = Vec::new();
+    for value in values {
+        if let Some(id) = value.as_i64() {
+            ids.push(id);
+            continue;
+        }
+        let raw = value.as_str().ok_or_else(|| unported(field))?;
+        match helpers::list_id(raw, kind) {
+            helpers::ListId::Id(id) => ids.push(id),
+            helpers::ListId::WrongType => return Err(helpers::prepared_list_error()),
+            helpers::ListId::InvalidInput => {
+                args::error(root, field, errors, &format!("Invalid input: {}", crate::api::raised::ruby_inspect_str(raw)));
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(ids))
 }
 
 pub(super) fn connection_supported(kind: &str, f: &Sel) -> bool {
@@ -319,7 +334,7 @@ pub(super) fn supported(f: &Sel, anonymous: bool) -> bool {
     }
     match name {
         "createdAt" | "updatedAt" | "syllabusBody" | "imageUrl" | "courseNickname" | "applyGroupWeights" | "horizonCourse" | "gradeStatuses"
-        | "sisId" | "allowFinalGradeOverride" | "careerLearningLibraryOnly" | "usersConnectionCount"
+        | "sisId" | "allowFinalGradeOverride" | "careerLearningLibraryOnly"
         | "availableModeratorsCount" => plain(f),
         "account" | "term" | "gradingStandard" => {
             let kind = match name {
@@ -330,17 +345,15 @@ pub(super) fn supported(f: &Sel, anonymous: bool) -> bool {
             f.sub && f.args.is_empty() && f.children.iter().all(|c| node_supported(kind, c))
         }
         "assignmentGroups" => f.sub && f.args.is_empty() && f.children.iter().all(|c| node_supported("AssignmentGroup", c)),
-        "groupSets" => f.sub && f.args.is_empty() && f.children.iter().all(|c| node_supported("GroupSet", c)),
+        "usersConnectionCount" => !f.sub && f.args.iter().all(|(k, _)| connection_args("User").contains(&k.as_str())),
+        "groupSets" => f.sub && f.args.iter().all(|(k, _)| k == "includeNonCollaborative") && f.children.iter().all(|c| node_supported("GroupSet", c)),
         "permissions" => {
             f.sub
                 && f.args.is_empty()
                 && f.children.iter().all(|c| plain(c) && (c.name == "__typename" || PERMISSIONS.iter().any(|(k, _)| *k == c.name)))
         }
-        "submissionStatistics" => {
-            f.sub
-                && f.args.is_empty()
-                && f.children.iter().all(|c| plain(c) && (c.name == "__typename" || STATISTICS.contains(&c.name.as_str())))
-        }
+        "submissionStatistics" => f.sub && f.args.iter().all(|(k, _)| k == "observedUserId")
+            && f.children.iter().all(args::statistic_supported),
         // `canEdit` reads the viewer's rights in the group's context
         "rootOutcomeGroup" => {
             f.sub
@@ -556,36 +569,6 @@ async fn visibility(req: &GqlRequest, course: &Course) -> Result<helpers::Enroll
     helpers::EnrollmentVisibility::load(pool, course.row.id, req.viewer_id().unwrap_or_default(), read_roster, admin).await
 }
 
-/// `UserSearch.scope_for(course, current_user, include_inactive_enrollments:
-/// true)`, by `sortable_name`.
-async fn course_users(req: &GqlRequest, course: &Course) -> Result<Vec<(i64, Option<String>)>, Fallback> {
-    use canvas_db::graphql_people as gp;
-    let pool = req.call.ctx.app.db.default_pool();
-    let admin = course.any(req, GRADER_ADMIN).await?;
-    let limits = super::super::super::ops_people::section_limits(pool, course.row.id, req.viewer_id().unwrap_or_default()).await?;
-    let visibility = match (&limits, admin) {
-        (Some(sids), true) => gp::VisibilityFilter::Sections(sids),
-        (Some(sids), false) => gp::VisibilityFilter::SectionsLimited(sids),
-        (None, true) => gp::VisibilityFilter::Full,
-        (None, false) => gp::VisibilityFilter::Limited,
-    };
-    let query = gp::CourseUsersQuery {
-        course_id: course.row.id,
-        root_account_id: course.row.root_account_id,
-        visibility,
-        role_ids: None,
-        search_term: None,
-        search_id: None,
-        include_login_search: false,
-        include_sis_search: false,
-        include_email_search: false,
-        sort_field: "",
-        sort_desc: false,
-        limit: i64::from(i32::MAX),
-    };
-    Ok(gp::query_course_people_users(pool, &query).await.map_err(db_err)?.into_iter().map(|u| (u.id, u.name)).collect())
-}
-
 /// `CourseSettingsType`: `course_settings_json`'s answer, plus the
 /// settings it doesn't carry.
 async fn course_settings(req: &GqlRequest, id: i64, field: &Sel) -> Result<Value, Fallback> {
@@ -679,6 +662,7 @@ pub(super) async fn resolve(
     req: &GqlRequest,
     op: &Op,
     course: &mut Course,
+    root: &str,
     field: &Sel,
     errors: &mut Vec<Value>,
 ) -> Result<Value, Fallback> {
@@ -785,8 +769,10 @@ pub(super) async fn resolve(
             let f = filter(req, op, field, &["states", "types", "userIds", "associatedUserIds"])?.unwrap_or_default();
             let states = strings(f.get("states"), field)?.filter(|s| !s.is_empty());
             let types = strings(f.get("types"), field)?.filter(|s| !s.is_empty());
-            let users = id_list(f.get("userIds"), "User", field)?.filter(|s| !s.is_empty());
-            let associated = id_list(f.get("associatedUserIds"), "User", field)?.filter(|s| !s.is_empty());
+            let before = errors.len();
+            let users = id_list(f.get("userIds"), "User", field, root, errors)?.filter(|s| !s.is_empty());
+            let associated = id_list(f.get("associatedUserIds"), "User", field, root, errors)?.filter(|s| !s.is_empty());
+            if errors.len() != before { return Ok(Value::Null); }
             let vis = visibility(req, course).await?;
             let rows = db::all_enrollments(pool, id).await.map_err(db_err)?;
             let items = rows
@@ -804,10 +790,9 @@ pub(super) async fn resolve(
             listed(req, op, "Enrollment", items, field).await
         }
         "usersConnection" | "usersConnectionCount" => {
-            if !course.any(req, ROSTER).await? {
+            let Some(users) = args::course_users(req, op, course, root, field, errors).await? else {
                 return Ok(Value::Null);
-            }
-            let users = course_users(req, course).await?;
+            };
             if name == "usersConnectionCount" {
                 return Ok(json!(users.len()));
             }
@@ -817,7 +802,8 @@ pub(super) async fn resolve(
             if !course.any(req, &["read_roster"]).await? {
                 return Ok(Value::Null);
             }
-            let groups = db::active_groups(pool, id).await.map_err(db_err)?;
+            let tags = args::include_tags(req, op, course, field).await?;
+            let groups = db::active_groups(pool, id, tags).await.map_err(db_err)?;
             listed(req, op, "Group", named(groups), field).await
         }
         "relevantGradingPeriodGroup" => {
@@ -834,10 +820,11 @@ pub(super) async fn resolve(
             }
         }
         "groupSets" | "groupSetsConnection" => {
-            // `get_group_sets`: `[]` unless the viewer manages groups, then the
-            // collaborative sets (`include_non_collaborative` isn't ported)
-            let sets = if course.any(req, MANAGE_GROUPS).await? {
-                named(db::group_sets(pool, id, Some(false)).await.map_err(db_err)?)
+            let groups = course.any(req, MANAGE_GROUPS).await?;
+            let tags = args::include_tags(req, op, course, field).await?;
+            let sets = if groups || tags {
+                let non_collaborative = (groups != tags).then_some(tags);
+                named(db::group_sets(pool, id, non_collaborative).await.map_err(db_err)?)
             } else {
                 Vec::new()
             };
@@ -855,16 +842,20 @@ pub(super) async fn resolve(
             listed(req, op, "GroupSet", sets, field).await
         }
         "submissionsConnection" => {
-            // `filter` beyond `states` (sections, dates, peer reviews) isn't ported
-            let f = filter(req, op, field, &["states"])?.unwrap_or_default();
+            let f = filter(req, op, field, &["states", "sectionIds", "gradedSince", "submittedSince",
+                "updatedSince", "includePeerReviewSubmissions", "dueBetween"])?.unwrap_or_default();
+            let criteria = args::submission_filter(req, op, id, field, &f).await?;
             let states = match strings(f.get("states"), field)? {
                 Some(states) => states,
                 None => SUBMISSION_STATES.iter().map(|s| s.to_string()).collect(),
             };
+            let before = errors.len();
             let students = match field.args.iter().find(|(k, _)| k == "studentIds") {
-                Some((_, v)) => id_list(argument(req, op, v).as_ref(), "User", field)?,
+                Some((_, v)) => id_list(argument(req, op, v).as_ref(), "User", field, root, errors)?,
                 None => None,
             };
+            id_list(f.get("sectionIds"), "Section", field, root, errors)?;
+            if errors.len() != before { return Ok(Value::Null); }
             let mut users = if course.any(req, &["manage_grades", "view_all_grades"]).await? {
                 // `CourseVisibleStudentUserIdsLoader`
                 visibility(req, course).await?.visible_student_user_ids(pool, id).await?
@@ -882,33 +873,11 @@ pub(super) async fn resolve(
             let rows = if users.is_empty() {
                 Vec::new()
             } else {
-                db::course_submissions(pool, id, &users, &states).await.map_err(db_err)?
+                db::course_submissions(pool, id, &users, &states, &criteria).await.map_err(db_err)?
             };
             listed(req, op, "Submission", ids(rows), field).await
         }
-        "submissionStatistics" => {
-            if let Some(user) = req.viewer_id()
-                && db::viewer_has_course_work(pool, user, id).await.map_err(db_err)?
-            {
-                if !field.children.iter().all(|c| plain(c) && OWN_STATISTICS.contains(&c.name.as_str())) {
-                    return Err(unported(field));
-                }
-                let (missing, due) =
-                    super::super::super::ops_extra::course_submission_counts(req, id, course.row.root_account_id).await?;
-                return Ok(settings::select(
-                    field,
-                    &json!({"__typename": "SubmissionStatistics", "missingSubmissionsCount": missing,
-                        "submissionsDueThisWeekCount": due}),
-                ));
-            }
-            // `CourseSubmissionDataLoader` and `ObservedStudentsLoader` find
-            // nothing for this viewer: every count is 0
-            Ok(settings::select(
-                field,
-                &json!({"__typename": "SubmissionStatistics", "submissionsDueThisWeekCount": 0,
-                    "missingSubmissionsCount": 0, "submittedSubmissionsCount": 0, "submissionsDueCount": 0}),
-            ))
-        }
+        "submissionStatistics" => args::statistics(req, op, course, field).await,
         "permissions" => {
             let mut out = Map::new();
             for c in &field.children {
@@ -1135,14 +1104,9 @@ pub(super) async fn resolve(
             Ok(json!(canvas_db::courses_rows::course_nickname_for_user(pool, user, id).await.map_err(db_err)?))
         }
         "filesConnection" => {
-            // A connection's type resolves without materializing the lazy attachment scope.
-            if field.children.iter().all(|c| c.name == "__typename") {
-                return Ok(settings::select(field, &json!({"__typename": "FileConnection"})));
-            }
-            if !course.any(req, &["read_as_admin"]).await? {
-                return Err(files_visibility_error(id));
-            }
-            let rows = db::course_attachments(pool, id).await.map_err(db_err)?;
+            let Some(rows) = args::files(req, op, course, root, field, errors).await? else {
+                return Ok(Value::Null);
+            };
             let items = rows.into_iter().map(|(aid, name)| (aid, json!({"displayName": name}))).collect();
             listed(req, op, "File", items, field).await
         }

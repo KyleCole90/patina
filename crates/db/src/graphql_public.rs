@@ -60,25 +60,6 @@ pub async fn grading_standard_title(pool: &PgPool, id: i64) -> Result<Option<Opt
         .await
 }
 
-/// Whether `CourseSubmissionDataLoader` or `ObservedStudentsLoader` can find
-/// anything for this user in this course: a submission to a published
-/// assignment, or an observer enrollment.
-pub async fn viewer_has_course_work(pool: &PgPool, user_id: i64, course_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1 FROM submissions s JOIN assignments a ON a.id = s.assignment_id
-             WHERE s.user_id = $1 AND a.context_type = 'Course' AND a.context_id = $2
-               AND a.workflow_state = 'published')
-         OR EXISTS (
-             SELECT 1 FROM enrollments
-             WHERE user_id = $1 AND course_id = $2 AND type = 'ObserverEnrollment')",
-    )
-    .bind(user_id)
-    .bind(course_id)
-    .fetch_one(pool)
-    .await
-}
-
 /// `CourseModuleProgressionDataLoader`: the workflow states of the user's
 /// current or evaluated progressions on the course's modules.
 pub async fn module_progression_states(pool: &PgPool, user_id: i64, course_id: i64) -> Result<Vec<String>, sqlx::Error> {
@@ -172,17 +153,18 @@ pub async fn participating_instructors(pool: &PgPool, course_id: i64) -> Result<
     .await
 }
 
-/// `active_groups` (collaborative, not deleted) by group set then group,
+/// Active groups, optionally including differentiation tags, by group set then group,
 /// each by `best_unicode_collation_key(name), id` (`id`, `name`).
-pub async fn active_groups(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+pub async fn active_groups(pool: &PgPool, course_id: i64, include_tags: bool) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         r#"SELECT g.id, g.name FROM groups g
            LEFT OUTER JOIN group_categories gc ON gc.id = g.group_category_id
            WHERE g.context_type = 'Course' AND g.context_id = $1
-             AND g.workflow_state <> 'deleted' AND g.non_collaborative = false
+             AND g.workflow_state <> 'deleted' AND ($2 OR g.non_collaborative = false)
            ORDER BY gc.name COLLATE public."und-u-kn-true", gc.id, g.name COLLATE public."und-u-kn-true", g.id"#,
     )
     .bind(course_id)
+    .bind(include_tags)
     .fetch_all(pool)
     .await
 }
@@ -201,6 +183,22 @@ pub async fn group_sets(pool: &PgPool, course_id: i64, non_collaborative: Option
     .await
 }
 
+#[derive(Default)]
+pub struct SubmissionFilter {
+    pub peer_reviews: bool,
+    pub submitted_since: Option<chrono::NaiveDateTime>,
+    pub graded_since: Option<chrono::NaiveDateTime>,
+    pub updated_since: Option<chrono::NaiveDateTime>,
+    pub due_start: Option<chrono::NaiveDateTime>,
+    pub due_end: Option<chrono::NaiveDateTime>,
+    pub order: Vec<(SubmissionOrder, bool)>,
+}
+
+pub enum SubmissionOrder {
+    Id,
+    GradedAt,
+}
+
 /// `CourseType#submissions_connection`: active submissions of `users` to
 /// the course's published assignments in `states`. Rails plucks the
 /// assignment ids first and inlines them, so this does too.
@@ -209,11 +207,17 @@ pub async fn course_submissions(
     course_id: i64,
     users: &[i64],
     states: &[&str],
+    filter: &SubmissionFilter,
 ) -> Result<Vec<i64>, sqlx::Error> {
-    let assignments: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM assignments WHERE type = 'Assignment' AND context_type = 'Course'
-           AND context_id = $1 AND workflow_state = 'published'",
-    )
+    let kind = if filter.peer_reviews {
+        "type IN ('Assignment', 'PeerReviewSubAssignment')"
+    } else {
+        "type = 'Assignment'"
+    };
+    let assignments: Vec<i64> = sqlx::query_scalar(&format!(
+        "SELECT id FROM assignments WHERE {kind} AND context_type = 'Course'
+           AND context_id = $1 AND workflow_state = 'published'"
+    ))
     .bind(course_id)
     .fetch_all(pool)
     .await?;
@@ -241,17 +245,41 @@ pub async fn course_submissions(
         list(&assignments)
     );
     use sqlx::Row;
-    Ok(sqlx::query(&sql).fetch_all(pool).await?.iter().map(|r| r.get::<i64, _>("id")).collect())
+    let mut query = sqlx::QueryBuilder::new(sql);
+    for (predicate, date) in [
+        ("submitted_at >", filter.submitted_since),
+        ("graded_at >", filter.graded_since),
+        ("updated_at >", filter.updated_since),
+        ("cached_due_date >=", filter.due_start),
+        ("cached_due_date <=", filter.due_end),
+    ] {
+        if let Some(date) = date {
+            query.push(" AND submissions.").push(predicate).push(" ").push_bind(date);
+        }
+    }
+    for (i, (order, descending)) in filter.order.iter().enumerate() {
+        query.push(if i == 0 { " ORDER BY " } else { ", " });
+        query.push(match order {
+            SubmissionOrder::Id => "submissions.id",
+            SubmissionOrder::GradedAt => "submissions.graded_at",
+        });
+        if *descending {
+            query.push(" DESC NULLS LAST");
+        }
+    }
+    Ok(query.build().fetch_all(pool).await?.iter().map(|r| r.get::<i64, _>("id")).collect())
 }
 
 /// `course.attachments.not_deleted.reorder(id: :asc)` (`id`, `display_name`).
-pub async fn course_attachments(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+pub async fn course_attachments(pool: &PgPool, course_id: i64, search: Option<&str>) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, display_name FROM attachments
          WHERE context_type = 'Course' AND context_id = $1 AND file_state <> 'deleted'
+           AND ($2::text IS NULL OR strpos(lower(display_name),lower($2)) > 0)
          ORDER BY id",
     )
     .bind(course_id)
+    .bind(search)
     .fetch_all(pool)
     .await
 }
