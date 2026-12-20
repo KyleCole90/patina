@@ -771,6 +771,86 @@ pub fn encode_settings(ms: Vec<(RubyValue, RubyValue)>) -> String {
     encode_hwia(ms)
 }
 
+pub fn default_migration_settings(
+    mut ms: Vec<(RubyValue, RubyValue)>,
+    mtype: &str,
+    context_type: Option<&str>,
+    id: i64,
+    root_account_settings: Option<&str>,
+) -> Vec<(RubyValue, RubyValue)> {
+    // `set_default_settings`
+    if let Some(YVal::Hash(acc_entries)) | Some(YVal::HashWithIndifferentAccess(acc_entries)) =
+        parse_yaml_doc(root_account_settings)
+    {
+        for (k, v) in &acc_entries {
+            if matches!(k, YVal::Str(s) | YVal::Symbol(s) if s == "default_migration_settings") {
+                if let YVal::Hash(def_entries) | YVal::HashWithIndifferentAccess(def_entries) = v {
+                    let mut merged: Vec<(RubyValue, RubyValue)> = def_entries
+                        .iter()
+                        .map(|(dk, dv)| (yval_to_ruby(dk), yval_to_ruby(dv)))
+                        .collect();
+                    for (mk, mv) in ms {
+                        let key_str = match &mk {
+                            RubyValue::Str(s) | RubyValue::Symbol(s) => s.clone(),
+                            _ => continue,
+                        };
+                        hash_set_str(&mut merged, &key_str, mv);
+                    }
+                    ms = merged;
+                }
+            }
+        }
+    }
+
+    if hash_get(&ms, "overwrite_quizzes").is_none() {
+        let default_ow = mtype == "course_copy_importer"
+            || mtype == "master_course_import"
+            || mtype == "canvas_cartridge_importer";
+        hash_set_str(&mut ms, "overwrite_quizzes", RubyValue::Bool(default_ow));
+    }
+    if mtype == "common_cartridge_importer" && hash_get(&ms, "prefer_existing_tools").is_none() {
+        // reverse_merge! prepends the default to the serialized hash.
+        ms.insert(0, (RubyValue::Str("prefer_existing_tools".into()), RubyValue::Bool(true)));
+    }
+    // `check_quiz_id_prepender` (Course and Account respond_to?(:assessment_questions))
+    if matches!(context_type, Some("Course") | Some("Account")) {
+        let has_prepender = hash_get(&ms, "id_prepender")
+            .is_some_and(|v| !matches!(v, RubyValue::Nil | RubyValue::Bool(false)));
+        let ow_q = ruby_truthy(hash_get(&ms, "overwrite_questions"));
+        let ow_qz = ruby_truthy(hash_get(&ms, "overwrite_quizzes"));
+        if !has_prepender && (!ow_q || !ow_qz) {
+            // `id` under the migration's shard: its local id
+            hash_set_str(&mut ms, "id_prepender", RubyValue::Int(canvas_core::id::GlobalId(id).local()));
+        }
+    }
+
+    ms
+}
+
+/// ContentMigration#valid_date_shift_options. A normal save returns false
+/// on these errors. A template copy uses save! and reports both messages.
+pub fn date_shift_errors(shift: bool, remove: bool, notify: bool) -> Vec<&'static str> {
+    let mut errors = Vec::new();
+    if shift && remove {
+        errors.push("cannot specify shift_dates and remove_dates simultaneously");
+    }
+    if notify && (shift || remove) {
+        errors.push("shift_dates or remove_dates cannot be combined with send_item_notifications");
+    }
+    errors
+}
+
+pub fn migration_date_errors(ms: &[(RubyValue, RubyValue)]) -> Vec<&'static str> {
+    let Some(RubyValue::Hash(ds) | RubyValue::HashWithIndifferentAccess(ds)) = hash_get(ms, "date_shift_options") else {
+        return Vec::new();
+    };
+    date_shift_errors(
+        ruby_truthy(hash_get(ds, "shift_dates")),
+        ruby_truthy(hash_get(ds, "remove_dates")),
+        ruby_truthy(hash_get(ms, "send_item_notifications")),
+    )
+}
+
 pub async fn queue_migration_core(
     pool: &canvas_db::PgPool,
     now: chrono::NaiveDateTime,
@@ -844,6 +924,9 @@ pub async fn queue_migration_attempt(
                     if let Some(progress) = progress_row {
                         db::fail_progress(pool, progress.id, now).await?;
                     }
+                    if !migration_date_errors(&ms).is_empty() {
+                        return Ok(Ok(()));
+                    }
                     let was_failed = cm.workflow_state == "failed";
                     let context_type = ct.clone();
                     *cm = db::update_content_migration(
@@ -855,21 +938,13 @@ pub async fn queue_migration_attempt(
                     }
                     return Ok(Ok(()));
                 }
-                cm.workflow_state = "queued".into();
-                let ms_yaml = encode_settings(ms);
-                *cm = db::update_content_migration(
-                    pool,
-                    cm.id,
-                    &cm.workflow_state,
-                    Some(&ms_yaml),
-                    cm.started_at,
-                    cm.finished_at,
-                    cm.source_course_id,
-                    cm.attachment_id,
-                    cm.progress,
-                    now,
-                )
-                .await?;
+                if migration_date_errors(&ms).is_empty() {
+                    let ms_yaml = encode_settings(ms);
+                    *cm = db::update_content_migration(
+                        pool, cm.id, "queued", Some(&ms_yaml), cm.started_at, cm.finished_at,
+                        cm.source_course_id, cm.attachment_id, cm.progress, now,
+                    ).await?;
+                }
                 let delay_mins: i64 =
                     db::setting_value(pool, "content_migration_requeue_delay_minutes")
                         .await?
@@ -905,51 +980,7 @@ pub async fn queue_migration_attempt(
     // Clear previous issues
     db::delete_migration_issues(pool, cm.id).await?;
 
-    // `set_default_settings`
-    if let Some(YVal::Hash(acc_entries)) | Some(YVal::HashWithIndifferentAccess(acc_entries)) =
-        parse_yaml_doc(root_account_settings)
-    {
-        for (k, v) in &acc_entries {
-            if matches!(k, YVal::Str(s) | YVal::Symbol(s) if s == "default_migration_settings") {
-                if let YVal::Hash(def_entries) | YVal::HashWithIndifferentAccess(def_entries) = v {
-                    let mut merged: Vec<(RubyValue, RubyValue)> = def_entries
-                        .iter()
-                        .map(|(dk, dv)| (yval_to_ruby(dk), yval_to_ruby(dv)))
-                        .collect();
-                    for (mk, mv) in ms {
-                        let key_str = match &mk {
-                            RubyValue::Str(s) | RubyValue::Symbol(s) => s.clone(),
-                            _ => continue,
-                        };
-                        hash_set_str(&mut merged, &key_str, mv);
-                    }
-                    ms = merged;
-                }
-            }
-        }
-    }
-
-    if hash_get(&ms, "overwrite_quizzes").is_none() {
-        let default_ow = mtype == "course_copy_importer"
-            || mtype == "master_course_import"
-            || mtype == "canvas_cartridge_importer";
-        hash_set_str(&mut ms, "overwrite_quizzes", RubyValue::Bool(default_ow));
-    }
-    if mtype == "common_cartridge_importer" && hash_get(&ms, "prefer_existing_tools").is_none() {
-        // reverse_merge! prepends the default to the serialized hash.
-        ms.insert(0, (RubyValue::Str("prefer_existing_tools".into()), RubyValue::Bool(true)));
-    }
-    // `check_quiz_id_prepender` (Course and Account respond_to?(:assessment_questions))
-    if matches!(cm.context_type.as_deref(), Some("Course") | Some("Account")) {
-        let has_prepender = hash_get(&ms, "id_prepender")
-            .is_some_and(|v| !matches!(v, RubyValue::Nil | RubyValue::Bool(false)));
-        let ow_q = ruby_truthy(hash_get(&ms, "overwrite_questions"));
-        let ow_qz = ruby_truthy(hash_get(&ms, "overwrite_quizzes"));
-        if !has_prepender && (!ow_q || !ow_qz) {
-            // `id` under the migration's shard: its local id
-            hash_set_str(&mut ms, "id_prepender", RubyValue::Int(canvas_core::id::GlobalId(cm.id).local()));
-        }
-    }
+    ms = default_migration_settings(ms, mtype, cm.context_type.as_deref(), cm.id, root_account_settings);
 
     // Build queue_opts: strand or n_strand
     let strand = if let Some(RubyValue::Str(s)) = hash_get(&ms, "strand") {
@@ -1020,10 +1051,9 @@ pub async fn queue_migration_attempt(
             return Ok(Ok(()));
         }
     };
-    let ms_yaml = encode_settings(ms);
-
-    if ready_to_import {
-        cm.workflow_state = "importing".into();
+    if migration_date_errors(&ms).is_empty() {
+        let ms_yaml = encode_settings(ms);
+        cm.workflow_state = if ready_to_import { "importing" } else { "exporting" }.into();
         if cm.started_at.is_none() {
             cm.started_at = Some(now);
         }
@@ -1040,6 +1070,8 @@ pub async fn queue_migration_attempt(
             now,
         )
         .await?;
+    }
+    if ready_to_import {
         let job = RubyJob::PerformableMethod(
             PerformableMethod::on_record("ContentMigration", cm.id, "import_content")
                 .permanent_fail_cb("fail_with_error!"),
@@ -1049,23 +1081,6 @@ pub async fn queue_migration_attempt(
             .await
             .map_err(Fallback::after_write)?;
     } else {
-        cm.workflow_state = "exporting".into();
-        if cm.started_at.is_none() {
-            cm.started_at = Some(now);
-        }
-        *cm = db::update_content_migration(
-            pool,
-            cm.id,
-            &cm.workflow_state,
-            Some(&ms_yaml),
-            cm.started_at,
-            cm.finished_at,
-            cm.source_course_id,
-            cm.attachment_id,
-            cm.progress,
-            now,
-        )
-        .await?;
         let job = RubyJob::MigrationWorker {
             class: worker_class,
             migration_id: cm.id,

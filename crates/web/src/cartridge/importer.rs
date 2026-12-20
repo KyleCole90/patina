@@ -308,32 +308,29 @@ fn is_course_template(settings: &V, cm: &Migration) -> bool {
 /// `t(:unexpected_error)`, `fail_with_error!`'s issue without an `error_message:`.
 const UNEXPECTED_ERROR: &str = "There was an unexpected error, please contact support.";
 
-/// `ContentMigration#valid?` (`valid_date_shift_options`). Rails' `save`
-/// of an invalid migration writes nothing and returns false.
-fn cm_valid(settings: &V) -> bool {
-    let Some(ds) = settings.get("date_shift_options").filter(|v| !v.is_null()) else {
-        return true;
+fn date_shift_errors(settings: &V) -> Vec<&'static str> {
+    let Some(ds) = settings.get("date_shift_options") else {
+        return Vec::new();
     };
-    let shift = is_truthy(ds.get("shift_dates"));
-    let remove = is_truthy(ds.get("remove_dates"));
-    let notify = is_truthy(settings.get("send_item_notifications"));
-    !(shift && remove) && !(notify && (shift || remove))
+    let enabled = |v: Option<&V>| match v {
+        Some(V::String(s)) => yaml_settings::value_to_boolean(Some(s)),
+        other => is_truthy(other),
+    };
+    yaml_settings::date_shift_errors(
+        enabled(ds.get("shift_dates")),
+        enabled(ds.get("remove_dates")),
+        enabled(settings.get("send_item_notifications")),
+    )
 }
 
-/// `ActiveRecord::RecordInvalid` from `ContentMigration#save!` on an
-/// invalid migration, with the first message as `errors.full_messages`
-/// joins them.
+fn cm_valid(settings: &V) -> bool {
+    date_shift_errors(settings).is_empty()
+}
+
 fn cm_record_invalid(settings: &V) -> JobError {
-    let ds = settings.get("date_shift_options");
-    let shift = is_truthy(ds.and_then(|d| d.get("shift_dates")));
-    let remove = is_truthy(ds.and_then(|d| d.get("remove_dates")));
-    let mut errors = Vec::new();
-    if shift && remove {
-        errors.push("Date shift options cannot specify shift_dates and remove_dates simultaneously");
-    }
-    if is_truthy(settings.get("send_item_notifications")) && (shift || remove) {
-        errors.push("Date shift options shift_dates or remove_dates cannot be combined with send_item_notifications");
-    }
+    let errors = date_shift_errors(settings).into_iter()
+        .map(|message| format!("Date shift options {message}"))
+        .collect::<Vec<_>>();
     JobError::raised("ActiveRecord::RecordInvalid", format!("Validation failed: {}", errors.join(", ")))
 }
 
@@ -836,19 +833,21 @@ async fn run_cc_worker_inner(
     }
     let updated_settings = update_yaml_settings(cm.migration_settings.as_deref(), &updates);
 
-    sqlx::query(
-        "UPDATE content_migrations
-         SET overview_attachment_id=$2, exported_attachment_id=$3, migration_settings=$4,
-             workflow_state='exported', progress=100, updated_at=$5
-         WHERE id=$1",
-    )
-    .bind(cm.id)
-    .bind(ov_att_id)
-    .bind(exp_att_id)
-    .bind(&updated_settings)
-    .bind(now)
-    .execute(env.pool)
-    .await?;
+    if cm_valid(settings) {
+        sqlx::query(
+            "UPDATE content_migrations
+             SET overview_attachment_id=$2, exported_attachment_id=$3, migration_settings=$4,
+                 workflow_state='exported', progress=100, updated_at=$5
+             WHERE id=$1",
+        )
+        .bind(cm.id)
+        .bind(ov_att_id)
+        .bind(exp_att_id)
+        .bind(&updated_settings)
+        .bind(now)
+        .execute(env.pool)
+        .await?;
+    }
 
     if import_immediately && !for_course_copy {
         perform_import_content(env, cm.id, job_id).await?;
@@ -931,19 +930,21 @@ pub async fn perform_qti_worker_enabled(
             updates.push(("files_import_root_path", R::Str(root_path.to_string())));
         }
         let updated_settings = update_yaml_settings(cm.migration_settings.as_deref(), &updates);
-        sqlx::query(
-            "UPDATE content_migrations
-             SET overview_attachment_id=$2, exported_attachment_id=$3, migration_settings=$4,
-                 progress=100, updated_at=$5
-             WHERE id=$1",
-        )
-        .bind(cm.id)
-        .bind(ov_att_id)
-        .bind(exp_att_id)
-        .bind(&updated_settings)
-        .bind(now)
-        .execute(env.pool)
-        .await?;
+        if cm_valid(&settings) {
+            sqlx::query(
+                "UPDATE content_migrations
+                 SET overview_attachment_id=$2, exported_attachment_id=$3, migration_settings=$4,
+                     progress=100, updated_at=$5
+                 WHERE id=$1",
+            )
+            .bind(cm.id)
+            .bind(ov_att_id)
+            .bind(exp_att_id)
+            .bind(&updated_settings)
+            .bind(now)
+            .execute(env.pool)
+            .await?;
+        }
 
         perform_import_content(env, cm.id, job_id).await?;
         Ok::<(), JobError>(())
@@ -1147,7 +1148,7 @@ pub async fn perform_course_copy_worker(
                 .bind(cm.id)
                 .fetch_one(env.pool)
                 .await?;
-        if current_state == "exported" {
+        if valid && current_state == "exported" {
             sqlx::query(
                 "UPDATE content_migrations SET workflow_state='pre_processed', updated_at=$2 WHERE id=$1",
             )
@@ -1611,16 +1612,18 @@ async fn import_content_after_copy(
     }
 
     let captured = capture_cm_job_id(cm.migration_settings.as_deref(), job_id);
-    sqlx::query(
-        "UPDATE content_migrations
-         SET workflow_state='importing', migration_settings=$2, started_at=COALESCE(started_at, $3), updated_at=$3
-         WHERE id=$1",
-    )
-    .bind(cm.id)
-    .bind(&captured)
-    .bind(now)
-    .execute(env.pool)
-    .await?;
+    if cm_valid(&settings) {
+        sqlx::query(
+            "UPDATE content_migrations
+             SET workflow_state='importing', migration_settings=$2, started_at=COALESCE(started_at, $3), updated_at=$3
+             WHERE id=$1",
+        )
+        .bind(cm.id)
+        .bind(&captured)
+        .bind(now)
+        .execute(env.pool)
+        .await?;
+    }
     cm.migration_settings = Some(captured);
 
     let run = run_import_content_inner(
@@ -1660,7 +1663,7 @@ async fn run_import_content_inner(
     if cm.context_type.as_deref() == Some("Course") {
         if let Some(app) = crate::job_handlers::try_app() {
             let course_id = cm.context_id;
-            let shard = canvas_db::shards::default_shard_id(env.pool).await?;
+            let shard = env.current_shard_id().await?;
             let key = app.encryption_keys.current();
             let opaque = canvas_web_core::routes::lti::crypto::hmac_sha1_hex(
                 &format!("course_{}", canvas_db::shards::global_id(shard, course_id)),
@@ -1730,7 +1733,7 @@ async fn run_import_content_inner(
         ) {
             state.master_ctx = Some(
                 super::blueprint::MasterImportContext::load(
-                    env.pool,
+                    env,
                     sub_id,
                     mm_id,
                     cm.root_account_id.unwrap_or_default(),
@@ -1866,22 +1869,26 @@ async fn run_import_content_inner(
     let mut updates = Vec::new();
     if let Some(ids) = copy_with_additions(cm.migration_settings.as_deref(), &state.copy_added) {
         updates.push(("migration_ids_to_import", ids));
+    } else if for_master_course && settings.get("migration_ids_to_import").is_none() {
+        updates.push(("migration_ids_to_import", R::Hash(vec![(R::Symbol("copy".into()), R::Hash(vec![]))])));
     }
     updates.push(("imported_assets", imported_assets_ruby));
     updates.push(("attachment_path_id_lookup", path_lookup_ruby));
     let updated_settings = update_yaml_settings(cm.migration_settings.as_deref(), &updates);
 
-    sqlx::query(
-        "UPDATE content_migrations
-         SET workflow_state='imported', progress=100, migration_settings=$2,
-             finished_at=COALESCE(finished_at, $3), updated_at=$3
-         WHERE id=$1",
-    )
-    .bind(cm.id)
-    .bind(&updated_settings)
-    .bind(now)
-    .execute(env.pool)
-    .await?;
+    if cm_valid(settings) {
+        sqlx::query(
+            "UPDATE content_migrations
+             SET workflow_state='imported', progress=100, migration_settings=$2,
+                 finished_at=COALESCE(finished_at, $3), updated_at=$3
+             WHERE id=$1",
+        )
+        .bind(cm.id)
+        .bind(&updated_settings)
+        .bind(now)
+        .execute(env.pool)
+        .await?;
+    }
 
     for w in &state.warnings {
         add_migration_issue(env.pool, cm.id, w, "warning", None, now).await?;
@@ -5820,11 +5827,10 @@ async fn import_wiki_pages(
     wiki_id: i64,
 ) -> Result<(), JobError> {
     let wikis = data.get("wikis").and_then(V::as_array);
-    if wikis.is_some_and(|a| !a.is_empty()) {
-        if let Some(mctx) = state.master_ctx.as_mut() {
-            mctx.ensure_child_tag(pool, "Wiki", wiki_id, None, state.now)
-                .await?;
-        }
+    // A blueprint sync tags the child wiki even when it has no pages.
+    if let Some(mctx) = state.master_ctx.as_mut() {
+        mctx.ensure_child_tag(pool, "Wiki", wiki_id, None, state.now)
+            .await?;
     }
     for w in wikis.into_iter().flatten() {
         if w.is_null() {
@@ -8235,4 +8241,25 @@ async fn enqueue_smart_search_embeddings_if_needed(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod date_shift_tests {
+    use super::*;
+
+    #[test]
+    fn copy_rejects_conflicting_plugin_boolean_options() {
+        for option in ["shift_dates", "remove_dates"] {
+            assert!(!cm_valid(&serde_json::json!({
+                "date_shift_options": { (option): "Y" }, "send_item_notifications": "True"
+            })));
+        }
+        assert!(!cm_valid(&serde_json::json!({
+            "date_shift_options": {"shift_dates": "t", "remove_dates": 1}
+        })));
+        assert!(cm_valid(&serde_json::json!({
+            "date_shift_options": {"shift_dates": true, "remove_dates": "off"},
+            "send_item_notifications": "0"
+        })));
+    }
 }

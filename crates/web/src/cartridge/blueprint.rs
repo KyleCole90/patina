@@ -333,7 +333,7 @@ impl MasterExportContext {
             "INSERT INTO master_courses_master_content_tags
              (master_template_id, content_type, content_id, migration_id, restrictions,
               use_default_restrictions, root_account_id, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, '--- {}\n', false, $5, $6, $6)
+             VALUES ($1, $2, $3, $4, NULL, false, $5, $6, $6)
              ON CONFLICT (master_template_id, content_type, content_id) DO NOTHING
              RETURNING migration_id",
         )
@@ -866,15 +866,15 @@ async fn perform_exports_inner(
     .await?
     .flatten();
 
-    let shard_id = canvas_db::default_shard_id(pool).await?;
-    let shard_label = mdb::default_shard_label(pool).await?;
+    let shard_id = env.current_shard_id().await?;
+    let shard_label = if shard_id > 0 { shard_id.to_string() } else { "default".into() };
     let history_limit = setting_i64(pool, "master_courses_history_count", 150)
         .await?
         .max(0) as usize;
     let ms_entries = parse_yaml_entries(mm.migration_settings.as_deref());
     let copy_settings_override = entry_get(&ms_entries, "copy_settings").map(|v| ruby_truthy(Some(v)));
     let send_item_notifications = ruby_truthy(entry_get(&ms_entries, "send_item_notifications"));
-    let publish_after_initial_sync = ruby_truthy(entry_get(&ms_entries, "publish_after_initial_sync"));
+    let publish_after_initial_sync = entry_get(&ms_entries, "publish_after_initial_sync");
     let syllabus_updated_at = course_syllabus_updated_at(master_course_settings.as_deref());
 
     let mut queued_cms: Vec<(i64, i64, i64)> = Vec::new(); // (cm_id, child_course_id, child_root_account_id)
@@ -912,24 +912,27 @@ async fn perform_exports_inner(
         let dels_json = deletions.as_ref().map(deletions_to_json);
 
         // Create ContentExport row
-        let ce_settings = R::Hash(vec![
-            (R::Symbol("master_migration_type".into()), R::Symbol(type_sym.into())),
-            (R::Symbol("master_migration_id".into()), R::Int(mm.id)),
-            (R::Symbol("primary_master_migration".into()), R::Bool(is_primary)),
+        let ce_settings_yaml = yaml_settings::encode_settings(vec![
+            (R::Str("master_migration_type".into()), R::Symbol(type_sym.into())),
+            (R::Str("master_migration_id".into()), R::Str(mm.id.to_string())),
+            (R::Str("primary_master_migration".into()), R::Bool(is_primary)),
             (
-                R::Symbol("selected_content".into()),
-                R::Hash(vec![
-                    (R::Symbol("all_course_settings".into()), R::Bool(copy_settings)),
-                    (R::Symbol("syllabus_body".into()), R::Bool(export_syllabus)),
+                R::Str("selected_content".into()),
+                R::HashWithIndifferentAccess(vec![
+                    (R::Str("all_course_settings".into()), R::Bool(copy_settings)),
+                    (R::Str("syllabus_body".into()), R::Bool(export_syllabus)),
                 ]),
             ),
         ]);
-        let ce_settings_yaml = encode_ruby(&ce_settings);
         let ce_id: i64 = sqlx::query_scalar(
             "INSERT INTO content_exports
              (context_type, context_id, export_type, settings, user_id, workflow_state,
-              created_at, updated_at)
-             VALUES ('Course', $1, 'master_course_copy', $2, $3, 'created', $4, $4)
+              global_identifiers, created_at, updated_at)
+             VALUES ('Course', $1, 'master_course_copy', $2, $3, 'created',
+               NOT EXISTS (SELECT 1 FROM content_exports
+                 WHERE context_type='Course' AND context_id=$1 AND global_identifiers=false
+                   AND export_type IN ('common_cartridge','course_copy','master_course_copy','qti','quizzes2')),
+               $4, $4)
              RETURNING id",
         )
         .bind(master_course_id)
@@ -996,7 +999,7 @@ async fn perform_exports_inner(
             let mut s_entries = parse_yaml_entries(cur_settings.as_deref());
             entry_set_sym(&mut s_entries, "referenced_user_file_ids", R::Array(user_file_ids));
             entry_set_sym(&mut s_entries, "referenced_file_migration_ids", R::Array(file_mig_ids));
-            let s_yaml = encode_ruby(&R::Hash(s_entries));
+            let s_yaml = yaml_settings::encode_settings(s_entries);
             sqlx::query("UPDATE content_exports SET settings = $2, updated_at = $3 WHERE id = $1")
                 .bind(ce_id)
                 .bind(&s_yaml)
@@ -1044,9 +1047,9 @@ async fn perform_exports_inner(
                 }
                 cm_ms.push((
                     R::Symbol("publish_after_completion".into()),
-                    R::Bool(!is_selective && publish_after_initial_sync),
+                    if is_selective { R::Bool(false) } else { publish_after_initial_sync.cloned().unwrap_or(R::Nil) },
                 ));
-                let cm_ms_yaml = encode_ruby(&R::Hash(cm_ms));
+                let cm_ms_yaml = yaml_settings::encode_settings(cm_ms);
                 let cm_id: i64 = sqlx::query_scalar(
                     "INSERT INTO content_migrations
                      (context_type, context_id, migration_type, migration_settings,
@@ -1071,7 +1074,7 @@ async fn perform_exports_inner(
                     "INSERT INTO master_courses_migration_results
                      (master_migration_id, content_migration_id, import_type, child_subscription_id,
                       state, results, root_account_id, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, 'queued', '--- {}\n', $5, $6, $6)",
+                     VALUES ($1, $2, $3, $4, 'queued', NULL, $5, $6, $6)",
                 )
                 .bind(mm.id)
                 .bind(cm_id)
@@ -1190,14 +1193,17 @@ async fn queue_master_import_cm(
             shard_id: job_shard_id,
             ..RubyOptions::default()
         };
-        let mut conn = pool.acquire().await?;
+        let mut conn = env.job_tx().await?;
         ruby_jobs::enqueue(&mut conn, &job, &opts, now)
             .await
             .map_err(|e| JobError::new(format!("enqueue retry queue_migration: {e:?}")))?;
+        conn.commit().await?;
         return Ok(());
     }
 
-    // Clear migration_issues, set_default_settings (`overwrite_quizzes: true`, `import_immediately: true`)
+    // MigrationPluginStub selects the import job immediately. It does not
+    // set migration_settings[:import_immediately], which would leave the
+    // progress record for an enclosing conversion worker to complete.
     sqlx::query("DELETE FROM migration_issues WHERE content_migration_id = $1")
         .bind(cm_id)
         .execute(pool)
@@ -1208,24 +1214,29 @@ async fn queue_master_import_cm(
             .fetch_optional(pool)
             .await?
             .flatten();
-    let mut ms = parse_yaml_entries(raw_ms.as_deref());
-    if entry_get(&ms, "overwrite_quizzes").is_none() {
-        entry_set_sym(&mut ms, "overwrite_quizzes", R::Bool(true));
+    let defaults: Option<String> = sqlx::query_scalar("SELECT settings FROM accounts WHERE id=$1")
+        .bind(child_root_account_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+    let ms = yaml_settings::default_migration_settings(
+        parse_yaml_entries(raw_ms.as_deref()), "master_course_import", Some("Course"), cm_id, defaults.as_deref(),
+    );
+    if yaml_settings::migration_date_errors(&ms).is_empty() {
+        let ms_yaml = yaml_settings::encode_settings(ms);
+        sqlx::query(
+            "UPDATE content_migrations
+             SET workflow_state = 'importing', migration_settings = $2, updated_at = $3
+             WHERE id = $1",
+        )
+        .bind(cm_id)
+        .bind(&ms_yaml)
+        .bind(now)
+        .execute(pool)
+        .await?;
     }
-    entry_set_sym(&mut ms, "import_immediately", R::Bool(true));
-    let ms_yaml = encode_ruby(&R::Hash(ms));
-    sqlx::query(
-        "UPDATE content_migrations
-         SET workflow_state = 'importing', migration_settings = $2, updated_at = $3
-         WHERE id = $1",
-    )
-    .bind(cm_id)
-    .bind(&ms_yaml)
-    .bind(now)
-    .execute(pool)
-    .await?;
 
-    let shard_id_num = canvas_db::default_shard_id(pool).await?;
+    let shard_id_num = env.current_shard_id().await?;
     let acct_gid = format_global_id(shard_id_num, child_root_account_id);
     let job = RubyJob::PerformableMethod(
         PerformableMethod::on_record("ContentMigration", cm_id, "import_content")
@@ -1242,10 +1253,11 @@ async fn queue_master_import_cm(
         shard_id: job_shard_id,
         ..RubyOptions::default()
     };
-    let mut conn = pool.acquire().await?;
+    let mut conn = env.job_tx().await?;
     ruby_jobs::enqueue(&mut conn, &job, &opts, now)
         .await
         .map_err(|e| JobError::new(format!("enqueue import_content: {e:?}")))?;
+    conn.commit().await?;
     Ok(())
 }
 
@@ -1478,11 +1490,12 @@ fn encode_downstream_changes(cols: &[String]) -> String {
 
 impl MasterImportContext {
     pub async fn load(
-        pool: &PgPool,
+        env: &Env<'_>,
         child_subscription_id: i64,
         master_migration_id: i64,
         root_account_id: i64,
     ) -> Result<Self, JobError> {
+        let pool = env.pool;
         let master_template_id: i64 = sqlx::query_scalar(
             "SELECT master_template_id FROM master_courses_child_subscriptions WHERE id = $1",
         )
@@ -1491,8 +1504,8 @@ impl MasterImportContext {
         .await?
         .ok_or_else(|| JobError::not_found("MasterCourses::ChildSubscription"))?;
 
-        let shard_id = canvas_db::default_shard_id(pool).await?;
-        let shard_label = mdb::default_shard_label(pool).await?;
+        let shard_id = env.current_shard_id().await?;
+        let shard_label = if shard_id > 0 { shard_id.to_string() } else { "default".into() };
 
         // Preload master restrictions (`master_template.preload_restrictions!`)
         let r_rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
@@ -1608,7 +1621,7 @@ impl MasterImportContext {
                 "INSERT INTO master_courses_child_content_tags
                  (child_subscription_id, content_type, content_id, migration_id,
                   downstream_changes, root_account_id, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, '--- []\n', $5, $6, $6)
+                 VALUES ($1, $2, $3, $4, NULL, $5, $6, $6)
                  ON CONFLICT (content_type, content_id) DO NOTHING
                  RETURNING id",
             )
@@ -2450,6 +2463,12 @@ impl MasterImportContext {
             imported_attachments.push(final_id);
         }
 
+        // copy_attachments_for_migration always opens the destination
+        // media folder, even when the export references no user files.
+        files::get_or_create_unique_folder(
+            pool, "Course", dest_course_id, self.root_account_id, "media", "Uploaded Media", now,
+        ).await?;
+
         // Invalidate `locked_folder_ids_for_master_courses` cache key
         let gid = format_global_id(self.shard_id, dest_course_id);
         let key = format!("locked_folder_ids_for_master_courses/{gid}");
@@ -2706,7 +2725,7 @@ pub async fn update_import_state(
                 .collect();
             entry_set_sym(&mut r_entries, "skipped", R::Array(arr));
         }
-        let r_yaml = encode_ruby(&R::Hash(r_entries));
+        let r_yaml = (!r_entries.is_empty()).then(|| encode_ruby(&R::Hash(r_entries)));
         sqlx::query(
             "UPDATE master_courses_migration_results
              SET state = $2, results = $3, updated_at = $4

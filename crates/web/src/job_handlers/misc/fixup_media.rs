@@ -432,7 +432,7 @@ async fn replace_mo_html(
                     .bind(&ct_val)
                     .bind(&u)
                     .bind(now)
-                    .bind(crate::job_handlers::job_root_account(env).await?)
+                    .bind(canvas_jobs::worker::job_root_account(env.pool).await?)
                     .fetch_one(pool)
                     .await?;
                     (new_id, Some(ct_val), Some(ctx_type.to_string()), Some(u))

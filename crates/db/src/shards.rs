@@ -516,15 +516,13 @@ pub async fn with_base_write_pool<F: std::future::Future>(base: PgPool, f: F) ->
 /// writable tables, and never fall through to public for a missing schema.
 async fn transaction(pool: &PgPool, id: Option<i64>, read_only: bool) -> Result<Transaction, sqlx::Error> {
     if id.is_none() {
-        let write_pool = if read_only {
-            pool.clone()
-        } else {
-            BASE_WRITE_POOL.try_with(Clone::clone).unwrap_or_else(|_| pool.clone())
-        };
-        let mut tx = write_pool.begin().await?;
-        if read_only {
-            sqlx::query("SET TRANSACTION READ ONLY").execute(&mut *tx).await?;
+        if !read_only {
+            // A local ID can belong to an explicit job shard. Only a
+            // projection pool needs the request's base write connection.
+            return begin_write(pool).await;
         }
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION READ ONLY").execute(&mut *tx).await?;
         pin_search_path(&mut tx).await?;
         return Ok(tx);
     }

@@ -237,6 +237,20 @@ fn effective_job_id(real_id: i64) -> i64 {
         .unwrap_or(real_id)
 }
 
+/// A job's default account is on the login shard. Return its ID relative
+/// to the active shard, including for attachment writers with only a pool.
+pub async fn job_root_account(pool: &PgPool) -> Result<Option<i64>, sqlx::Error> {
+    let login = LOGIN_POOL.try_with(Clone::clone).unwrap_or_else(|_| pool.clone());
+    let Some(account) = canvas_db::accounts::special(&login, "default").await? else {
+        return Ok(None);
+    };
+    let Some(active) = ACTIVE_SHARD.try_with(|id| *id).ok().flatten() else {
+        return Ok(Some(account.id));
+    };
+    let source = canvas_db::default_shard_id(&login).await?;
+    canvas_db::shards::relative_to(account.id, source, active).map(Some)
+}
+
 impl Env<'_> {
     pub fn now(&self) -> NaiveDateTime {
         (self.now)()

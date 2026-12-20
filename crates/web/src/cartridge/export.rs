@@ -198,6 +198,9 @@ fn parse_asset_string_id(tag: &str, expected_prefix: &str) -> Option<i64> {
 
 pub(super) struct ExportSelection {
     pub(super) is_selective: bool,
+    /// The original selective_export? flag before a blueprint replaces
+    /// object filtering with its own last-export cutoff.
+    record_additions: bool,
     /// `selected_content.empty?`
     content_empty: bool,
     selected: HashMap<String, HashSet<String>>,
@@ -252,6 +255,7 @@ impl ExportSelection {
         };
         Self {
             is_selective,
+            record_additions: is_selective,
             content_empty: sc_entries.is_empty(),
             selected,
             all_flags,
@@ -291,7 +295,7 @@ impl ExportSelection {
     }
 
     fn add_item(&mut self, table: &str, mig_key: String) {
-        if !self.content_empty && !self.all_flags.contains("everything") {
+        if self.record_additions {
             self.added.push((table.to_string(), mig_key.clone()));
         }
         if !self.is_selective {
@@ -521,7 +525,8 @@ async fn save_export_attachment(
     workflow_state: &str,
     bytes: &[u8],
 ) -> Result<i64, JobError> {
-    let (root_account_id, namespace) = job_root_account(env, root_account_id).await?;
+    let root_account_id = crate::job_handlers::attachment_root(env.pool, root_account_id).await?;
+    let namespace = format!("account_{root_account_id}");
     let filename = fs::sanitize_filename(display_name);
     let md5 = fs::md5_hex(bytes);
     let row = files::insert_attachment_at_position(
@@ -556,24 +561,6 @@ async fn save_export_attachment(
         return Err(instfs_error(&e.to_string()));
     }
     Ok(row.id)
-}
-
-/// `Attachment.current_root_account`, which a job sets to `job.account`
-/// (`Account.default` here), and its `file_namespace` on the shard the
-/// export runs on: `account_<local id>` on the default shard, the global
-/// asset string elsewhere. Without a default account, the context's.
-async fn job_root_account(env: &Env<'_>, context_root: i64) -> Result<(i64, String), JobError> {
-    let login = env.login_pool();
-    let Some(default) = canvas_db::accounts::special(&login, "default").await? else {
-        return Ok((context_root, format!("account_{context_root}")));
-    };
-    let login_shard = canvas_db::default_shard_id(&login).await?;
-    let id = if env.current_shard_id().await? == login_shard {
-        default.id
-    } else {
-        canvas_db::shards::relative_to(default.id, login_shard, 0)?
-    };
-    Ok((id, format!("account_{id}")))
 }
 
 /// The `InstFS.direct_upload` error class for a failed store.
@@ -1006,7 +993,8 @@ async fn export_zip(
     }
     let zip_bytes = buf.into_inner();
     let zip_md5 = fs::md5_hex(&zip_bytes);
-    let (_, zip_ns) = job_root_account(env, root_account_id).await?;
+    let zip_root = crate::job_handlers::attachment_root(env.pool, root_account_id).await?;
+    let zip_ns = format!("account_{zip_root}");
     let dedup_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM attachments WHERE md5=$1 AND namespace=$2 AND workflow_state<>'deleted')",
     )

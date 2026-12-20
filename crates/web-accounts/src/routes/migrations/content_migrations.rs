@@ -598,10 +598,15 @@ async fn create_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
         .as_ref()
         .is_some_and(|l| matches!(l.source, Source::Session));
     let initiated_source = if in_app { "api_in_app" } else { "api" };
-    let initial_ms = encode_hwia(vec![(
+    let initial_ms = vec![(
         RubyValue::Str("initiated_source".into()),
         RubyValue::Symbol(initiated_source.into()),
-    )]);
+    )];
+    let ms = match requested_settings(&call, resolved_source_course.as_ref(), initial_ms) {
+        Ok(settings) => settings,
+        Err(error) => return Ok(call.error(error)),
+    };
+    let initial_ms = encode_hwia(ms.clone());
 
     let mut cm = db::insert_content_migration(
         pool,
@@ -621,7 +626,7 @@ async fn create_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
     )
     .await?;
 
-    finish_update_migration(&call, &mut perm, &ctx, &mut cm, plugin, resolved_source_course, true).await.map_err(Fallback::after_write)
+    finish_update_migration(&call, &mut perm, &ctx, &mut cm, plugin, resolved_source_course, true, ms).await.map_err(Fallback::after_write)
 }
 
 async fn update_action(call: Call, kind: &str, ctx_raw: String, id_raw: String) -> Outcome {
@@ -678,27 +683,25 @@ async fn update_action(call: Call, kind: &str, ctx_raw: String, id_raw: String) 
         return Err(nil_raise("settings"));
     };
 
-    finish_update_migration(&call, &mut perm, &ctx, &mut cm, plugin, resolved_source_course, false).await
+    let ms = match requested_settings(&call, resolved_source_course.as_ref(), yaml_hash_entries(cm.migration_settings.as_deref())) {
+        Ok(settings) => settings,
+        Err(error) => return Ok(call.error(error)),
+    };
+    finish_update_migration(&call, &mut perm, &ctx, &mut cm, plugin, resolved_source_course, false, ms).await
 }
 
-async fn finish_update_migration(
+// Validate before the initial INSERT as well as before updates. An
+// invalid Rails migration never gets an ID or leaves a created row.
+fn requested_settings(
     call: &Call,
-    perm: &mut Perm<'_>,
-    ctx: &MigContext,
-    cm: &mut ContentMigrationRow,
-    plugin: super::MigrationPluginDef,
-    resolved_source_course: Option<MigrationCourseRow>,
-    is_create: bool,
-) -> Outcome {
-    let pool = call.ctx.app.db.default_pool();
-    let now = call.ctx.clock.now_naive();
-    let mut ms = yaml_hash_entries(cm.migration_settings.as_deref());
-
+    resolved_source_course: Option<&MigrationCourseRow>,
+    mut ms: Vec<(RubyValue, RubyValue)>,
+) -> Result<Vec<(RubyValue, RubyValue)>, ApiError> {
     // `update_migration_settings(params[:settings])`
     if let Some(Param::Hash(settings_map)) = call.params.value("settings") {
         for (k, v) in settings_map {
             if k == "source_course_id" {
-                if let Some(ref sc) = resolved_source_course {
+                if let Some(sc) = resolved_source_course {
                     hash_set_str(&mut ms, "source_course_id", RubyValue::Int(sc.id));
                     continue;
                 }
@@ -728,32 +731,35 @@ async fn finish_update_migration(
                     ds_entries.push((RubyValue::Str(k.clone()), param_to_ruby_value(v)));
                 }
             }
-            hash_set_str(&mut ms, "date_shift_options", RubyValue::Hash(ds_entries));
+            hash_set_str(&mut ms, "date_shift_options", RubyValue::HashWithIndifferentAccess(ds_entries));
         }
     }
 
-    // Validate `date_shift_options`
-    if let Some(RubyValue::Hash(ds_entries) | RubyValue::HashWithIndifferentAccess(ds_entries)) =
-        hash_get(&ms, "date_shift_options")
-    {
-        let shift = ruby_truthy(hash_get(ds_entries, "shift_dates"));
-        let remove = ruby_truthy(hash_get(ds_entries, "remove_dates"));
-        let send_notifs = ruby_truthy(hash_get(&ms, "send_item_notifications"));
-        let mut errs: Vec<&str> = Vec::new();
-        if shift && remove {
-            errs.push("cannot specify shift_dates and remove_dates simultaneously");
-        }
-        if send_notifs && (shift || remove) {
-            errs.push("shift_dates or remove_dates cannot be combined with send_item_notifications");
-        }
-        if !errs.is_empty() {
-            return Ok(call.error(ApiError::Json(
-                StatusCode::BAD_REQUEST,
-                json!({ "date_shift_options": errs }),
-            )));
-        }
+    let errs = canvas_web_core::routes::migrations::migration_date_errors(&ms);
+    if !errs.is_empty() {
+        let errors: Vec<_> = errs.into_iter().map(|message| {
+            json!({"attribute": "date_shift_options", "message": message, "type": message})
+        }).collect();
+        return Err(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({"errors": {"date_shift_options": errors}}),
+        ));
     }
+    Ok(ms)
+}
 
+async fn finish_update_migration(
+    call: &Call,
+    perm: &mut Perm<'_>,
+    ctx: &MigContext,
+    cm: &mut ContentMigrationRow,
+    plugin: super::MigrationPluginDef,
+    resolved_source_course: Option<MigrationCourseRow>,
+    is_create: bool,
+    mut ms: Vec<(RubyValue, RubyValue)>,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
     let selective_import = !plugin.no_selective_import
         && param_to_boolean(call.params.value("selective_import"));
     let mut do_not_run = call.params.has("do_not_run")

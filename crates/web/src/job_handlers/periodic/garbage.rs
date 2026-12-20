@@ -165,7 +165,7 @@ async fn make_childless(
             )
             .bind(child)
             .bind(now)
-            .bind(crate::job_handlers::job_root_account(env).await?)
+            .bind(canvas_jobs::worker::job_root_account(env.pool).await?)
             .execute(env.pool)
             .await?;
             // after_save ContentTag.update_for(child): Attachment tags keep
@@ -273,7 +273,7 @@ async fn copy_to_child(env: &Env<'_>, store: &Store, row: &AttachmentRow, child:
     .bind(now)
     .bind(stored.as_ref().map(|(md5, _)| md5.as_str()))
     .bind(stored.as_ref().map(|(_, size)| *size))
-    .bind(crate::job_handlers::job_root_account(env).await?)
+    .bind(canvas_jobs::worker::job_root_account(env.pool).await?)
     .fetch_one(env.pool)
     .await?;
     sqlx::query("UPDATE attachments SET root_attachment_id=$2 WHERE root_attachment_id=$1 AND id<>$2")

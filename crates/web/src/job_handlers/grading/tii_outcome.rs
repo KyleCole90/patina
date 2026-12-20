@@ -381,7 +381,7 @@ pub(in crate::job_handlers) async fn update_attachment(
     .bind(download.body.len() as i64)
     .bind(file_store::md5_hex(&download.body))
     .bind(user)
-    .bind(crate::job_handlers::job_root_account(env).await?)
+    .bind(canvas_jobs::worker::job_root_account(env.pool).await?)
     .bind(env.now())
     .execute(pool)
     .await?;

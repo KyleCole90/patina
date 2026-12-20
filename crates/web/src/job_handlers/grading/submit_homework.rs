@@ -556,7 +556,7 @@ pub(in crate::job_handlers) async fn clone_url(
     // set_root_account supplies the job account for a legacy attachment.
     let root = match att.root_account_id {
         Some(id) => Some(id),
-        None => crate::job_handlers::job_root_account(env).await?,
+        None => canvas_jobs::worker::job_root_account(env.pool).await?,
     };
     match clone_url_inner(env, att, exec, root).await {
         Ok(final_att) => Ok(CloneUrlOutcome {

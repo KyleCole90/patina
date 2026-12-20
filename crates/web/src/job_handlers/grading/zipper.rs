@@ -281,7 +281,7 @@ pub(super) async fn perform(env: &Env<'_>, call: &Call) -> Result<(), JobError> 
     let root = if att.root_account_id.is_none()
         && matches!(att.context_type.as_deref(), Some("Assignment" | "Quizzes::Quiz"))
     {
-        crate::job_handlers::job_root_account(env).await?
+        canvas_jobs::worker::job_root_account(env.pool).await?
     } else {
         None
     };

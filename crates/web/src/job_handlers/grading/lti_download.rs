@@ -76,7 +76,7 @@ async fn download(
             sqlx::query("UPDATE attachments SET modified_at=$2,root_account_id=COALESCE(root_account_id,$3) WHERE id=$1")
                 .bind(att.id)
                 .bind(att.modified_at)
-                .bind(crate::job_handlers::job_root_account(env).await?)
+                .bind(canvas_jobs::worker::job_root_account(env.pool).await?)
                 .execute(pool)
                 .await?;
             let (quota, used) = files::get_quota(
@@ -154,7 +154,7 @@ async fn download(
         }
     };
     sqlx::query("UPDATE attachments SET file_state='errored',workflow_state='errored',upload_error_message=$2,updated_at=$3,root_account_id=COALESCE(root_account_id,$4) WHERE id=$1")
-        .bind(att.id).bind(message).bind(now).bind(crate::job_handlers::job_root_account(env).await?).execute(pool).await?;
+        .bind(att.id).bind(message).bind(now).bind(canvas_jobs::worker::job_root_account(env.pool).await?).execute(pool).await?;
     if att.context_type.as_deref() == Some("User") {
         sqlx::query("UPDATE users SET updated_at=$2 WHERE id=$1")
             .bind(att.context_id)
