@@ -44,3 +44,5 @@ CASES.append(("tool-fields", f"""{{ course(id:"{C}") {{ externalToolsConnection 
   nodes {{ _id name description domain url type published createdAt updatedAt
            labelFor(placement:homework_submission) settings {{ __typename text }}
            placements {{ __typename }} }} }} }} }}""", {}, T, "w", SEED))
+CASES.append(("tool-state", f"""{{ c: course(id:"{C}") {{ tools: externalToolsConnection {{
+  edges {{ node {{ status: state }} }} }} }} }}""", {}, T, "w", SEED))

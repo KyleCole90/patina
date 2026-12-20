@@ -204,6 +204,23 @@ pub(super) fn supported(kind: &str, f: &Sel) -> bool {
     }
 }
 
+// ExternalTool.state exposes workflow_state through a privacy enum. The
+// first visible tool fails coercion, so the Rails error path uses index 0
+// for each enclosing list. Keep the response keys (including aliases).
+fn tool_state_path(fields: &[Sel], state: &Sel) -> Option<String> {
+    fields.iter().find_map(|field| {
+        if std::ptr::eq(field, state) {
+            return Some(field.key.clone());
+        }
+        let rest = tool_state_path(&field.children, state)?;
+        let index = match field.name.as_str() {
+            "allCourses" | "edges" | "nodes" => ".0",
+            _ => "",
+        };
+        Some(format!("{}{index}.{rest}", field.key))
+    })
+}
+
 async fn resolve(
     req: &GqlRequest,
     op: &Op,
@@ -218,6 +235,22 @@ async fn resolve(
             .iter()
             .any(|s| s.name == name && applies(s, kind))
     };
+    if kind == "ExternalTool"
+        && let Some(state) = sel
+            .children
+            .iter()
+            .find(|f| f.name == "state" && applies(f, kind))
+        && let Some(name) = attrs["state"].as_str()
+        && !matches!(name, "anonymous" | "name_only" | "email_only" | "public")
+    {
+        let path = tool_state_path(&op.root, state).unwrap_or_else(|| state.key.clone());
+        return Err(Fallback::raised(
+            "Types::ExternalToolStateType::UnresolvedValueError",
+            format!(
+                "`ExternalTool.state` returned `{name:?}` at `{path}`, but this isn't a valid value for `ExternalToolState`. Update the field or resolver to return one of `ExternalToolState`'s values instead."
+            ),
+        ));
+    }
     let mut out = Map::new();
     if kind == "Folder" && (wants("files") || wants("subFolders")) {
         let scope = canvas_policy::files_facts::FilesScope {
