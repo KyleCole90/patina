@@ -2050,7 +2050,7 @@ fn parse_blti_link(root: Node<'_, '_>) -> V {
             }));
         }
     }
-    if !extensions.is_empty() {
+    if !extensions.is_empty() || tool.get("settings").is_some() {
         tool["extensions"] = V::Array(extensions);
     }
     if let Some(icon) = text_val(link, "icon") {

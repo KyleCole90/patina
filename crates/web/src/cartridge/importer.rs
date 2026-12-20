@@ -1803,6 +1803,17 @@ async fn run_import_content_inner(
             let course_start = dest_start.map(|d| d.date()).or(data_min).or(src_start);
             let course_end = dest_end.map(|d| d.date()).or(data_max).or(src_end);
             state.date_shift = DateShiftOptions::from_settings(ds_val, course_start, course_end);
+            // Unlike the bounds used to scale due dates, course defaults only
+            // come from explicit dates, interpreted in the migration zone.
+            if state.date_shift.as_ref().is_some_and(|opts| !opts.remove_dates) {
+                use canvas_web_core::time_parse::{account_zone, chrono_zone_parse, known_zone};
+                let root_zone = canvas_db::modules_rows::account_default_time_zone(env.pool, state.root_account_id).await?;
+                let zone = ds_val.get("time_zone").and_then(V::as_str).and_then(known_zone)
+                    .unwrap_or_else(|| account_zone(Some(root_zone.as_deref().unwrap_or("America/Denver"))));
+                let parse = |key: &str| ds_val.get(key).and_then(V::as_str).filter(|s| !s.is_empty())
+                    .and_then(|raw| chrono_zone_parse(&zone, raw, now).ok().flatten());
+                state.course_dates = (parse("new_start_date"), parse("new_end_date"));
+            }
         }
     }
 
@@ -2076,6 +2087,7 @@ struct ImportState {
     copy_options: V,
     explicit_copy_options: Option<V>,
     date_shift: Option<DateShiftOptions>,
+    course_dates: (Option<NaiveDateTime>, Option<NaiveDateTime>),
     insert_into_module_id: Option<i64>,
     move_to_assignment_group_id: Option<i64>,
     files_import_root_path: Option<String>,
@@ -2083,7 +2095,7 @@ struct ImportState {
     lti_assignment_quiz_set: Vec<(i64, i64)>,
     // Migration ID -> newly created/updated DB ID maps
     attachments: HashMap<String, i64>,
-    attachment_path_id_lookup: BTreeMap<String, String>,
+    attachment_path_id_lookup: indexmap::IndexMap<String, String>,
     question_banks: HashMap<String, i64>,
     assessment_questions: HashMap<String, i64>,
     learning_outcomes: HashMap<String, i64>,
@@ -2198,6 +2210,7 @@ impl ImportState {
             copy_options,
             explicit_copy_options,
             date_shift,
+            course_dates: (None, None),
             insert_into_module_id: settings.get("insert_into_module_id").and_then(V::as_i64),
             move_to_assignment_group_id: settings
                 .get("move_to_assignment_group_id")
@@ -2209,7 +2222,7 @@ impl ImportState {
             now,
             lti_assignment_quiz_set: Vec::new(),
             attachments: HashMap::new(),
-            attachment_path_id_lookup: BTreeMap::new(),
+            attachment_path_id_lookup: indexmap::IndexMap::new(),
             question_banks: HashMap::new(),
             assessment_questions: HashMap::new(),
             learning_outcomes: HashMap::new(),
@@ -2541,8 +2554,8 @@ async fn import_course_content(
                     });
                 }
             } else {
-                let (cur_body, cur_settings): (Option<String>, Option<String>) =
-                    sqlx::query_as("SELECT syllabus_body, settings FROM courses WHERE id=$1")
+                let (cur_body, cur_settings, account_id): (Option<String>, Option<String>, i64) =
+                    sqlx::query_as("SELECT syllabus_body, settings, account_id FROM courses WHERE id=$1")
                         .bind(course_id)
                         .fetch_one(pool)
                         .await?;
@@ -2560,6 +2573,11 @@ async fn import_course_content(
                     }
                     encode_ruby(&R::Hash(entries))
                 });
+                let version = new_settings.is_some() && super::blueprint::feature_enabled(
+                    env, canvas_db::feature_flags::ContextRef::Account(account_id),
+                    state.root_account_id, "syllabus_versioning",
+                ).await?;
+                let mut tx = pool.begin().await?;
                 sqlx::query(
                     "UPDATE courses SET syllabus_body=$2, updated_at=$3, settings=COALESCE($4, settings) WHERE id=$1",
                 )
@@ -2567,8 +2585,16 @@ async fn import_course_content(
                 .bind(syl)
                 .bind(now)
                 .bind(new_settings)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
+                if version {
+                    canvas_web_core::routes::courses::writes::save_syllabus_versions_in(
+                        &mut tx, course_id, cur_body.as_deref(), state.user_id.unwrap_or(0),
+                        &["group_weighting_scheme", "allow_student_wiki_edits", "default_view", "template", "locale"],
+                        now, &canvas_web_core::routes::calendar::tz::CalTz::utc(),
+                    ).await.map_err(|e| JobError::new(e.0))?;
+                }
+                tx.commit().await?;
                 state.html_targets.push(HtmlTarget {
                     table: "courses",
                     column: "syllabus_body",
@@ -2580,26 +2606,52 @@ async fn import_course_content(
         }
     }
 
-    if let Some(opts) = &state.date_shift {
-        if !opts.remove_dates {
-            let def_start = opts.new_start_date.and_then(|d| d.and_hms_opt(0, 0, 0));
-            let def_end = opts.new_end_date.and_then(|d| d.and_hms_opt(0, 0, 0));
-            if def_start.is_some() || def_end.is_some() {
-                sqlx::query(
-                    "UPDATE courses
-                     SET start_at = COALESCE(start_at, $2),
-                         conclude_at = COALESCE(conclude_at, $3),
-                         updated_at = $4
-                     WHERE id = $1",
-                )
-                .bind(course_id)
-                .bind(def_start)
-                .bind(def_end)
-                .bind(now)
-                .execute(pool)
-                .await?;
+    // CourseContentImporter.adjust_dates saves copied files even when
+    // both dates are nil. Package imports already shift dates on insert.
+    if state.for_course_copy {
+        if let (Some(opts), Some(ids)) = (&state.date_shift, state.imported_assets.get("Attachment")) {
+            use canvas_db::civil_date::WideTime;
+            let shift = |time: Option<WideTime>| match time.and_then(WideTime::naive) {
+                Some(dt) => opts.shift(Some(dt)).map(WideTime::from),
+                None if opts.remove_dates => None,
+                None => time,
+            };
+            for file in files::attachments_by_ids(pool, ids).await? {
+                let dates = (shift(file.lock_at), shift(file.unlock_at));
+                if dates != (file.lock_at, file.unlock_at) {
+                    sqlx::query("UPDATE attachments SET lock_at=$2, unlock_at=$3, updated_at=$4 WHERE id=$1")
+                        .bind(file.id)
+                        .bind(dates.0)
+                        .bind(dates.1)
+                        .bind(now)
+                        .execute(pool)
+                        .await?;
+                }
+                if file.encoding.is_none() && file.content_type.as_deref().is_some_and(|s| s.contains("text")) {
+                    fs::enqueue_infer_encoding(&mut *pool.acquire().await?, file.id, state.shard_id, now)
+                        .await.map_err(|e| JobError::new(e.0))?;
+                }
             }
         }
+    }
+
+    let (start, end) = state.course_dates;
+    if start.is_some() || end.is_some() {
+        sqlx::query(
+            "UPDATE courses SET start_at=COALESCE(start_at,$2), conclude_at=COALESCE(conclude_at,$3),
+               stuck_sis_fields=(SELECT string_agg(DISTINCT field, ',' ORDER BY field)
+                 FROM unnest(string_to_array(stuck_sis_fields, ',') || ARRAY[
+                   CASE WHEN start_at IS NULL AND $2 IS NOT NULL THEN 'start_at' END,
+                   CASE WHEN conclude_at IS NULL AND $3 IS NOT NULL THEN 'conclude_at' END]) AS field),
+               updated_at=$4 WHERE id=$1 AND ((start_at IS NULL AND $2 IS NOT NULL)
+                 OR (conclude_at IS NULL AND $3 IS NOT NULL))",
+        )
+        .bind(course_id)
+        .bind(start)
+        .bind(end)
+        .bind(now)
+        .execute(pool)
+        .await?;
     }
 
     // 17. Resolve content links & create attachment_associations
@@ -4382,286 +4434,8 @@ fn grading_standard_data_yaml(json: &str, version: i32) -> Option<String> {
     Some(canvas_core::yaml::encode(&Y::Array(out)))
 }
 
-async fn import_external_tools(
-    pool: &PgPool,
-    state: &mut ImportState,
-    data: &V,
-) -> Result<(), JobError> {
-    for t in data
-        .get("external_tools")
-        .and_then(V::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let Some(mig_id) = t.get("migration_id").and_then(V::as_str) else {
-            continue;
-        };
-        if !state.import_object("context_external_tools", mig_id)
-            && !state.import_object("external_tools", mig_id)
-        {
-            continue;
-        }
-        let name = t.get("title").and_then(V::as_str).unwrap_or("External Tool");
-        let url = t.get("url").and_then(V::as_str).filter(|s| !s.is_empty());
-        let domain = t.get("domain").and_then(V::as_str).filter(|s| !s.is_empty());
-        let client_id: Option<i64> = t
-            .get("settings")
-            .and_then(|s| s.get("client_id"))
-            .and_then(|v| {
-                v.as_i64()
-                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-            });
-        let lti_version = t
-            .get("lti_version")
-            .and_then(V::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| client_id.map(|_| "1.3"))
-            .unwrap_or("1.1");
-        if url.is_none() && domain.is_none() && client_id.is_none() && lti_version != "1.3" {
-            continue;
-        }
-        let desc = t.get("description").and_then(V::as_str);
-        let consumer_key = t.get("consumer_key").and_then(V::as_str).unwrap_or("fake");
-        let shared_secret = t.get("shared_secret").and_then(V::as_str).unwrap_or("fake");
-        let wf = t
-            .get("privacy_level")
-            .and_then(V::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("name_only");
-        let not_sel = is_truthy(t.get("not_selectable"));
-        let lti_registration_id: Option<i64> = if let Some(dk_id) = client_id {
-            sqlx::query_scalar::<_, Option<i64>>(
-                "SELECT lti_registration_id FROM developer_keys WHERE id=$1 LIMIT 1",
-            )
-            .bind(dk_id)
-            .fetch_optional(pool)
-            .await?
-            .flatten()
-        } else {
-            None
-        };
-        let settings_yaml = encode_ruby(&json_to_ruby(t.get("settings").unwrap_or(&json!({}))));
-        let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM context_external_tools
-             WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
-             LIMIT 1",
-        )
-        .bind(state.context_id)
-        .bind(mig_id)
-        .fetch_optional(pool)
-        .await?;
-        let tid = if let Some(id) = existing {
-            sqlx::query(
-                "UPDATE context_external_tools
-                 SET name=$2, description=$3, url=$4, domain=$5, settings=$6,
-                     not_selectable=$7, lti_version=$8,
-                     developer_key_id=COALESCE($9, developer_key_id),
-                     lti_registration_id=COALESCE($10, lti_registration_id),
-                     app_id=COALESCE($10, app_id),
-                     updated_at=$11
-                 WHERE id=$1",
-            )
-            .bind(id)
-            .bind(name)
-            .bind(desc)
-            .bind(url)
-            .bind(domain)
-            .bind(&settings_yaml)
-            .bind(not_sel)
-            .bind(lti_version)
-            .bind(client_id)
-            .bind(lti_registration_id)
-            .bind(state.now)
-            .execute(pool)
-            .await?;
-            id
-        } else {
-            sqlx::query_scalar(
-                "INSERT INTO context_external_tools
-                 (context_type, context_id, name, description, url, domain, consumer_key,
-                  shared_secret, settings, workflow_state, migration_id, not_selectable,
-                  tool_id, lti_version, developer_key_id, lti_registration_id, app_id,
-                  root_account_id, created_at, updated_at)
-                 VALUES ('Course', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15, $16, $17, $17)
-                 RETURNING id",
-            )
-            .bind(state.context_id)
-            .bind(name)
-            .bind(desc)
-            .bind(url)
-            .bind(domain)
-            .bind(consumer_key)
-            .bind(shared_secret)
-            .bind(&settings_yaml)
-            .bind(wf)
-            .bind(mig_id)
-            .bind(not_sel)
-            .bind(t.get("tool_id").and_then(V::as_str))
-            .bind(lti_version)
-            .bind(client_id)
-            .bind(lti_registration_id)
-            .bind(state.root_account_id)
-            .bind(state.now)
-            .fetch_one(pool)
-            .await?
-        };
-        state.external_tools.insert(mig_id.to_string(), tid);
-        state.record_imported("ContextExternalTool", tid);
-    }
-    Ok(())
-}
-
-async fn calculate_course_control_path(pool: &PgPool, course_id: i64) -> Result<String, JobError> {
-    let mut chain = Vec::new();
-    let mut cur: Option<i64> = sqlx::query_scalar("SELECT account_id FROM courses WHERE id=$1")
-        .bind(course_id)
-        .fetch_optional(pool)
-        .await?;
-    let mut depth = 0;
-    while let Some(aid) = cur {
-        chain.push(aid);
-        depth += 1;
-        if depth > 32 {
-            break;
-        }
-        cur = sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT parent_account_id FROM accounts WHERE id=$1",
-        )
-        .bind(aid)
-        .fetch_optional(pool)
-        .await?
-        .flatten();
-    }
-    chain.reverse();
-    let mut path = String::new();
-    for aid in chain {
-        path.push('a');
-        path.push_str(&aid.to_string());
-        path.push('.');
-    }
-    path.push('c');
-    path.push_str(&course_id.to_string());
-    path.push('.');
-    Ok(path)
-}
-
-async fn import_lti_context_controls(
-    pool: &PgPool,
-    state: &mut ImportState,
-    data: &V,
-) -> Result<(), JobError> {
-    let Some(controls) = data.get("lti_context_controls").and_then(V::as_array) else {
-        return Ok(());
-    };
-    if controls.is_empty() {
-        return Ok(());
-    }
-    let path = calculate_course_control_path(pool, state.context_id).await?;
-    for ctrl in controls {
-        let Some(dep_mig_id) = ctrl
-            .get("deployment_migration_id")
-            .and_then(V::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let Some(available) = ctrl.get("available").and_then(V::as_bool) else {
-            continue;
-        };
-        if !state.import_object("context_external_tools", dep_mig_id)
-            && !state.import_object("external_tools", dep_mig_id)
-        {
-            continue;
-        }
-        let tool_row: Option<(i64, Option<i64>, Option<i64>)> = if let Some(&tid) =
-            state.external_tools.get(dep_mig_id)
-        {
-            sqlx::query_as(
-                "SELECT id, lti_registration_id, developer_key_id
-                 FROM context_external_tools
-                 WHERE id=$1 AND workflow_state<>'deleted'
-                 LIMIT 1",
-            )
-            .bind(tid)
-            .fetch_optional(pool)
-            .await?
-        } else {
-            sqlx::query_as(
-                "SELECT id, lti_registration_id, developer_key_id
-                 FROM context_external_tools
-                 WHERE context_type='Course' AND context_id=$1 AND migration_id=$2
-                   AND workflow_state<>'deleted'
-                 LIMIT 1",
-            )
-            .bind(state.context_id)
-            .bind(dep_mig_id)
-            .fetch_optional(pool)
-            .await?
-        };
-        let Some((deployment_id, tool_reg_id, dk_id)) = tool_row else {
-            continue;
-        };
-        let reg_id = match tool_reg_id {
-            Some(rid) => Some(rid),
-            None => match dk_id {
-                Some(dk) => sqlx::query_scalar::<_, Option<i64>>(
-                    "SELECT lti_registration_id FROM developer_keys WHERE id=$1 LIMIT 1",
-                )
-                .bind(dk)
-                .fetch_optional(pool)
-                .await?
-                .flatten(),
-                None => None,
-            },
-        };
-        let Some(registration_id) = reg_id else {
-            continue;
-        };
-        let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM lti_context_controls
-             WHERE course_id=$1 AND deployment_id=$2
-             LIMIT 1",
-        )
-        .bind(state.context_id)
-        .bind(deployment_id)
-        .fetch_optional(pool)
-        .await?;
-        let cid = if let Some(id) = existing {
-            sqlx::query(
-                "UPDATE lti_context_controls
-                 SET available=$2, workflow_state='active', updated_by_id=$3, updated_at=$4
-                 WHERE id=$1",
-            )
-            .bind(id)
-            .bind(available)
-            .bind(state.user_id)
-            .bind(state.now)
-            .execute(pool)
-            .await?;
-            id
-        } else {
-            sqlx::query_scalar(
-                "INSERT INTO lti_context_controls
-                 (course_id, deployment_id, registration_id, app_id, available, workflow_state,
-                  created_by_id, updated_by_id, root_account_id, path, created_at, updated_at)
-                 VALUES ($1, $2, $3, $3, $4, 'active', $5, $5, $6, $7, $8, $8)
-                 RETURNING id",
-            )
-            .bind(state.context_id)
-            .bind(deployment_id)
-            .bind(registration_id)
-            .bind(available)
-            .bind(state.user_id)
-            .bind(state.root_account_id)
-            .bind(&path)
-            .bind(state.now)
-            .fetch_one(pool)
-            .await?
-        };
-        state.record_imported("Lti::ContextControl", cid);
-    }
-    Ok(())
-}
+mod tools;
+use tools::{import_external_tools, import_lti_context_controls};
 
 async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Result<(), JobError> {
     let Some(list) = data
@@ -6174,7 +5948,6 @@ async fn import_assignments(
     else {
         return Ok(());
     };
-    let default_ag_id = ensure_default_assignment_group(pool, state).await?;
     for a in list {
         let Some(mig_id) = a.get("migration_id").and_then(V::as_str) else {
             continue;
@@ -6209,8 +5982,13 @@ async fn import_assignments(
             .filter(|s| !s.is_empty())
             .unwrap_or("none");
         // `skip_assignment_group_for_wiki_page?`
-        let ag_id = (!(sub_types == "wiki_page" && state.wiki_page_no_group && state.conditional_release))
-            .then(|| ag_id_opt.unwrap_or(default_ag_id));
+        let ag_id = if sub_types == "wiki_page" && state.wiki_page_no_group && state.conditional_release {
+            None
+        } else if ag_id_opt.is_some() {
+            ag_id_opt
+        } else {
+            Some(ensure_default_assignment_group(pool, state).await?)
+        };
         let gs_id = a
             .get("grading_standard_migration_id")
             .and_then(V::as_str)
@@ -6472,10 +6250,12 @@ async fn import_assignments(
 
         // External tool tag on external_tool assignments
         if let Some(ext_url) = a.get("external_tool_url").and_then(V::as_str).filter(|s| !s.is_empty()) {
+            let tool_id = a.get("external_tool_migration_id").and_then(V::as_str)
+                .and_then(|key| state.external_tools.get(key)).copied();
             let ex_tag: Option<i64> = sqlx::query_scalar(
                 "SELECT id FROM content_tags
                  WHERE context_type='Assignment' AND context_id=$1
-                   AND tag_type='external_tool' AND workflow_state<>'deleted'
+                   AND content_type='ContextExternalTool' AND workflow_state<>'deleted'
                  LIMIT 1",
             )
             .bind(asgn_id)
@@ -6483,21 +6263,22 @@ async fn import_assignments(
             .await?;
             let ct_id: i64 = if let Some(tid) = ex_tag {
                 sqlx::query(
-                    "UPDATE content_tags SET url=$2, new_tab=$3, updated_at=$4 WHERE id=$1",
+                    "UPDATE content_tags SET url=$2, new_tab=$3, updated_at=$4, content_id=COALESCE($5,content_id) WHERE id=$1",
                 )
                 .bind(tid)
                 .bind(ext_url)
                 .bind(flag("external_tool_new_tab"))
                 .bind(state.now)
+                .bind(tool_id)
                 .execute(pool)
                 .await?;
                 tid
             } else {
                 sqlx::query_scalar(
                     "INSERT INTO content_tags
-                     (context_type, context_id, context_code, content_type, tag_type,
+                     (context_type, context_id, context_code, content_type, tag_type, content_id, title, comments,
                       url, new_tab, migration_id, workflow_state, root_account_id, created_at, updated_at)
-                     VALUES ('Assignment', $1, $2, 'ContextExternalTool', 'external_tool',
+                     VALUES ('Assignment', $1, $2, 'ContextExternalTool', 'default', $8, 'No title', '',
                              $3, $4, $5, 'active', $6, $7, $7)
                      RETURNING id",
                 )
@@ -6508,6 +6289,7 @@ async fn import_assignments(
                 .bind(mig_id)
                 .bind(state.root_account_id)
                 .bind(state.now)
+                .bind(tool_id)
                 .fetch_one(pool)
                 .await?
             };
