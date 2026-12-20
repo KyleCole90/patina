@@ -361,7 +361,7 @@ pub async fn map_courses_for_menu_parts(
         obj.insert("pagesUrl".into(), json!(format!("{origin}/courses/{}/pages", c.id)));
         // `course&.wiki` creates a missing wiki (`Wiki.wiki_for_context`);
         // GraphQL's `frontPageTitle` loads the association, which does not
-        if c.wiki_id.is_none() {
+        if c.wiki_id.is_none() && c.primary_enrollment_id != 0 {
             // write-safety: a lazy find-or-create; Rails' rerun finds the row
             canvas_db::pages_store::ensure_wiki_for_context(pool, "Course", c.id, c.name.as_deref().unwrap_or(""), c.root_account_id, now)
                 .await?;

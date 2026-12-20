@@ -17,6 +17,8 @@ pub struct Channel {
     pub id: i64,
     pub path: String,
     pub path_type: String,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -25,6 +27,8 @@ pub struct Policy {
     pub notification_id: Option<i64>,
     pub communication_channel_id: i64,
     pub frequency: Option<String>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -49,7 +53,7 @@ pub async fn notifications_in_category(pool: &PgPool, category: &str) -> Result<
 /// `user.communication_channels.supported.unretired`.
 pub async fn channels(pool: &PgPool, user_id: i64) -> Result<Vec<Channel>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, path, path_type FROM communication_channels
+        "SELECT id, path, path_type, created_at, updated_at FROM communication_channels
          WHERE user_id = $1 AND path_type <> 'sms' AND workflow_state <> 'retired'
          ORDER BY communication_channels.position ASC",
     )
@@ -69,7 +73,7 @@ pub async fn channel_owner(pool: &PgPool, cc_id: i64) -> Result<Option<i64>, sql
 /// `communication_channel.notification_policies.to_a`.
 pub async fn policies(pool: &PgPool, cc_id: i64) -> Result<Vec<Policy>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, notification_id, communication_channel_id, frequency
+        "SELECT id, notification_id, communication_channel_id, frequency, created_at, updated_at
          FROM notification_policies WHERE communication_channel_id = $1",
     )
     .bind(cc_id)
@@ -80,7 +84,7 @@ pub async fn policies(pool: &PgPool, cc_id: i64) -> Result<Vec<Policy>, sqlx::Er
 /// `communication_channel.notification_policies.where(notification_id:).first`.
 pub async fn policy_for(pool: &PgPool, cc_id: i64, notification_id: i64) -> Result<Option<Policy>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, notification_id, communication_channel_id, frequency
+        "SELECT id, notification_id, communication_channel_id, frequency, created_at, updated_at
          FROM notification_policies
          WHERE communication_channel_id = $1 AND notification_id = $2
          ORDER BY id ASC LIMIT 1",
@@ -105,7 +109,7 @@ pub async fn create_policy(
          (notification_id, communication_channel_id, frequency, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $4)
          ON CONFLICT DO NOTHING
-         RETURNING id, notification_id, communication_channel_id, frequency",
+         RETURNING id, notification_id, communication_channel_id, frequency, created_at, updated_at",
     )
     .bind(notification_id)
     .bind(scope.stored(cc_id)?)
@@ -143,7 +147,7 @@ pub async fn update_policy_frequency(
 /// `channel.notification_policy_overrides.where(context_id:, context_type: "Account")`.
 pub async fn account_overrides(pool: &PgPool, cc_id: i64, account_id: i64) -> Result<Vec<Policy>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, notification_id, communication_channel_id, frequency
+        "SELECT id, notification_id, communication_channel_id, frequency, created_at, updated_at
          FROM notification_policy_overrides
          WHERE communication_channel_id = $1 AND context_id = $2 AND context_type = 'Account'",
     )

@@ -6020,3 +6020,24 @@ pub async fn todo_peer_reviews(
     .fetch_all(pool)
     .await
 }
+
+/// A Course returned by the GraphQL course loader has no menu enrollment.
+/// Keep its enrollment fields empty even when the viewer is enrolled.
+pub async fn dashboard_course(pool: &PgPool, id: i64) -> Result<Option<MenuCourseRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.id,c.name,c.course_code,c.workflow_state,c.account_id,c.root_account_id,
+                c.enrollment_term_id,et.name AS term_name,c.default_view,c.homeroom_course,
+                c.horizon_course,c.template,c.settings,c.tab_configuration,c.time_zone,c.wiki_id,
+                wp.title AS front_page_title,0::bigint AS primary_enrollment_id,
+                ''::text AS primary_enrollment_type,0::bigint AS primary_enrollment_role_id,
+                NULL::text AS primary_enrollment_role_name,0 AS primary_enrollment_rank,
+                ''::text AS primary_enrollment_state,NULL::timestamp AS primary_enrollment_date
+         FROM courses c LEFT JOIN enrollment_terms et ON et.id=c.enrollment_term_id
+         LEFT JOIN wikis w ON w.id=c.wiki_id
+         LEFT JOIN wiki_pages wp ON wp.wiki_id=w.id AND wp.url=w.front_page_url AND wp.workflow_state<>'deleted'
+         WHERE c.id=$1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}

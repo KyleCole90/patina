@@ -2020,7 +2020,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
 // Wave 11: GetEducatorCourses
 // ============================================================================
 
-async fn get_educator_courses(req: &GqlRequest, apollo: bool) -> Outcome {
+pub(super) async fn all_courses(req: &GqlRequest) -> Result<Vec<gw10::EducatorCourseRow>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let mut courses = gw10::currentish_courses_for_user(pool, req.user_id)
         .await
@@ -2086,6 +2086,12 @@ async fn get_educator_courses(req: &GqlRequest, apollo: bool) -> Outcome {
         }
     }
 
+    Ok(courses)
+}
+
+async fn get_educator_courses(req: &GqlRequest, apollo: bool) -> Outcome {
+    let pool = req.call.ctx.app.db.default_pool();
+    let courses = all_courses(req).await?;
     let cids_with_sis: Vec<CourseId> = courses
         .iter()
         .filter(|c| c.sis_source_id.is_some())

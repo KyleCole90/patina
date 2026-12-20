@@ -2524,7 +2524,7 @@ pub(super) async fn inbox_participant_json(
 }
 
 /// `Conversation#replies_locked_for?(user, audience_ids)` matching `app/models/conversation.rb`.
-async fn replies_locked_for(
+pub(super) async fn replies_locked_for(
     call: &Call,
     pool: &PgPool,
     conv: &ConversationRow,
@@ -2708,7 +2708,7 @@ async fn replies_locked_for(
 }
 
 /// `ConversationType#context_name` & `context_asset_string` (`load_association(:context)`).
-async fn resolve_conversation_context(
+pub(super) async fn resolve_conversation_context(
     pool: &PgPool,
     conv: &ConversationRow,
 ) -> Result<(Option<String>, Option<String>), Fallback> {

@@ -46,7 +46,9 @@ const STREAM_SUMMARY: &[&str] = &["type", "count", "unreadCount", "notificationC
 /// `CourseDashboardCardType` fields answered from the course and viewer.
 const CARD: &[&str] = &[
     "shortName", "originalName", "longName", "courseCode", "assetString", "href", "isHomeroom", "published", "isFavorited",
-    "__typename",
+    "subtitle", "enrollmentState", "enrollmentType", "observee", "isK5Subject", "useClassicFont",
+    "canManage", "canReadAnnouncements", "image", "color", "position", "canChangeCoursePublishState",
+    "defaultView", "pagesUrl", "frontPageTitle", "__typename",
 ];
 const GRADER_ADMIN: &[&str] =
     &["read_as_admin", "view_all_grades", "manage_grades", "manage_students", "allow_course_admin_actions"];
@@ -140,12 +142,12 @@ fn plain(f: &Sel) -> bool {
 
 /// Fields of a node this module renders.
 fn node_supported(kind: &str, f: &Sel) -> bool {
+    if super::people::supported(kind, f) { return true; }
     if f.name == "__typename" {
         return plain(f);
     }
     if matches!(f.name.as_str(), "_id" | "id") {
-        // `GradingStandard.default_instance` has no id to encode
-        return plain(f) && !(kind == "GradingStandard" && f.name == "id");
+        return plain(f);
     }
     if super::content::supported(kind, f) {
         return true;
@@ -171,6 +173,7 @@ fn node_supported(kind: &str, f: &Sel) -> bool {
 /// kinds `node_supported` admits whatever the selection (their lists are
 /// empty or `nil` for a viewer without the right).
 fn rendered(kind: &str, f: &Sel) -> bool {
+    if super::people::supported(kind, f) { return true; }
     if matches!(f.name.as_str(), "__typename" | "_id" | "id") {
         return plain(f);
     }
@@ -270,10 +273,10 @@ pub(super) fn connection_supported(kind: &str, f: &Sel) -> bool {
                         c.sub
                             && c.children.iter().all(|p| {
                                 plain(p)
-                                    && matches!(
+                                    && (matches!(kind, "User" | "Enrollment") && matches!(p.name.as_str(), "totalCount" | "totalNrOfPages") || matches!(
                                         p.name.as_str(),
                                         "startCursor" | "endCursor" | "hasNextPage" | "hasPreviousPage" | "__typename"
-                                    )
+                                    ))
                             })
                     }
                     _ => false,
@@ -289,7 +292,11 @@ pub(super) fn supported(f: &Sel, anonymous: bool) -> bool {
         return f.args.iter().all(|(k, _)| PAGING.contains(&k.as_str()));
     }
     if name == "dashboardCard" {
-        return f.sub && f.args.is_empty() && f.children.iter().all(|c| plain(c) && CARD.contains(&c.name.as_str()));
+        return f.sub && f.args.is_empty() && f.children.iter().all(|c| match c.name.as_str() {
+            "links" => c.children.iter().all(|l| plain(l) && matches!(l.name.as_str(), "cssClass" | "hidden" | "icon" | "label" | "path" | "__typename")),
+            "term" => c.children.iter().all(|t| plain(t) && matches!(t.name.as_str(), "_id" | "id" | "name" | "__typename")),
+            _ => plain(c) && CARD.contains(&c.name.as_str()),
+        });
     }
     if name == "settings" {
         return f.sub
@@ -415,7 +422,10 @@ fn node(kind: &str, id: i64, attrs: &Value, sel: &Sel) -> Value {
 }
 
 /// The attributes `objects::attributes` reads for a node, when it selects any.
-async fn attributes(req: &GqlRequest, kind: &str, id: i64, sel: &Sel, attrs: Value) -> Result<Value, Fallback> {
+async fn attributes(req: &GqlRequest, op: &Op, kind: &str, id: i64, sel: &Sel, attrs: Value) -> Result<Value, Fallback> {
+    if sel.children.iter().any(|c| super::people::supported(kind, c) && attrs.get(&c.name).is_none()) {
+        return Box::pin(super::people::attributes(req, op, kind, id, sel, attrs["courseId"].as_i64())).await;
+    }
     let own = |c: &Sel| !matches!(c.name.as_str(), "__typename" | "id" | "_id");
     if matches!(kind, "Module" | "AssignmentGroup" | "Folder" | "Term") && sel.children.iter().any(own) {
         return objects::attributes(req, kind, id, sel).await;
@@ -427,7 +437,7 @@ async fn connection_node(req: &GqlRequest, op: &Op, kind: &str, id: i64, sel: &S
     if kind == "ModuleItem" || sel.children.iter().any(|c| super::content::supported(kind, c)) {
         return Box::pin(super::content::project(req, op, kind, id, sel)).await;
     }
-    let attrs = attributes(req, kind, id, sel, attrs.clone()).await?;
+    let attrs = attributes(req, op, kind, id, sel, attrs.clone()).await?;
     Ok(node(kind, id, &attrs, sel))
 }
 
@@ -483,8 +493,7 @@ pub(super) async fn connection(
             }
             _ => settings::select(
                 c,
-                &json!({"__typename": "PageInfo", "startCursor": page.start_cursor, "endCursor": page.end_cursor,
-                    "hasNextPage": page.has_next_page, "hasPreviousPage": page.has_previous_page}),
+                &super::people::page_info(kind, items.len(), first.as_ref(), &page),
             ),
         };
         out.insert(c.key.clone(), v);
@@ -519,6 +528,10 @@ async fn users_granted(req: &GqlRequest, course_id: i64, users: &[i64], right: &
         })
         .await
         .map_err(db_err)
+}
+
+fn roster(course_id: i64, rows: Vec<(i64, Option<String>)>) -> Vec<(i64, Value)> {
+    rows.into_iter().map(|(id, name)| (id, json!({"name": name, "courseId": course_id}))).collect()
 }
 
 /// A connection of nodes with `name` attributes.
@@ -626,42 +639,25 @@ async fn course_settings(req: &GqlRequest, id: i64, field: &Sel) -> Result<Value
 
 /// `CourseDashboardCardType`'s fields that read the course and viewer.
 async fn dashboard_card(req: &GqlRequest, id: i64, field: &Sel) -> Result<Value, Fallback> {
-    use canvas_web_core::routes::courses::settings as cs;
-    let pool = req.call.ctx.app.db.default_pool();
-    let Some(full) = canvas_db::courses_rows::course_by_id(pool, id).await? else {
+    use crate::routes::dashboard::cards::map_courses_for_menu_parts;
+    let ctx = &req.call.ctx;
+    let pool = ctx.app.db.default_pool();
+    let Some(row) = canvas_db::dashboard_rows::dashboard_course(pool, id).await? else {
         return Ok(Value::Null);
     };
-    let user = req.viewer_id().unwrap_or_default();
-    let raw = canvas_policy::facts::Settings::parse(full.settings.as_deref());
-    // `nickname_for`: `friendly_name` (elementary accounts' `alt_name`),
-    // else the viewer's nickname, else the name
-    let chain = canvas_db::courses_rows::account_chain(pool, full.account_id).await?;
-    let friendly = if cs::resolve_inherited_bool(&chain, "enable_as_k5_account", false)?.0 {
-        cs::str_setting(&raw, "alt_name")?
-    } else {
-        None
-    };
-    let short_name = match friendly {
-        Some(name) => Some(name),
-        None => canvas_db::courses_rows::course_nickname_for_user(pool, user, id).await.map_err(db_err)?.or(full.name.clone()),
-    };
-    let mut out = Map::new();
-    for c in &field.children {
-        let v = match c.name.as_str() {
-            "shortName" => json!(short_name),
-            "originalName" => json!(full.name),
-            "longName" => json!(format!("{} - {}", full.name.as_deref().unwrap_or(""), full.course_code.as_deref().unwrap_or(""))),
-            "courseCode" => json!(full.course_code),
-            "assetString" => json!(format!("course_{id}")),
-            "href" => json!(format!("/courses/{id}")),
-            "isHomeroom" => json!(full.homeroom_course),
-            "published" => json!(matches!(full.workflow_state.as_str(), "available" | "completed")),
-            "isFavorited" => json!(db::course_favorited(pool, user, id).await.map_err(db_err)?),
-            _ => json!("CourseDashboardCard"),
-        };
-        out.insert(c.key.clone(), v);
-    }
-    Ok(Value::Object(out))
+    let locale = crate::api::locale::select(ctx, crate::api::locale::Context::None).await?;
+    let origin = crate::notifications::base_url(ctx);
+    let tabs = field.children.iter().any(|c| c.name == "links");
+    let mut cards = map_courses_for_menu_parts(
+        &ctx.app, locale, ctx.domain_root_account.id, ctx.clock.now_naive(), &origin,
+        req.user_id, std::slice::from_ref(&row), &Default::default(), tabs,
+    ).await?;
+    let Some(Value::Object(mut card)) = cards.pop() else {return Ok(Value::Null)};
+    card.insert("enrollmentType".into(), Value::Null);
+    card.insert("enrollmentState".into(), Value::Null);
+    card.insert("isFavorited".into(), json!(db::course_favorited(pool, req.user_id, id).await.map_err(db_err)?));
+    let value = super::super::super::ops_w31_gradebook::dashboard::graphql_card(&row, card);
+    Ok(settings::select(field, &value))
 }
 
 /// `files_scope` for a viewer without `read_as_admin` filters on
@@ -775,7 +771,7 @@ pub(super) async fn resolve(
             if name == "availableModeratorsCount" {
                 return Ok(json!(moderators.len()));
             }
-            listed(req, op, "User", named(moderators), field).await
+            listed(req, op, "User", roster(id, moderators), field).await
         }
         "enrollmentsConnection" => {
             if !course.any(req, ROSTER).await? {
@@ -803,7 +799,7 @@ pub(super) async fn resolve(
                 .filter(|e| associated.as_ref().is_none_or(|a| e.associated_user_id.is_some_and(|u| a.contains(&u))))
                 .filter(|e| users.as_ref().is_none_or(|u| u.contains(&e.user_id)))
                 .filter(|e| types.as_ref().is_none_or(|t| t.contains(&e.kind)))
-                .map(|e| (e.id, json!({"type": e.kind, "state": e.workflow_state})))
+                .map(|e| (e.id, json!({"courseId": id, "type": e.kind, "state": e.workflow_state})))
                 .collect();
             listed(req, op, "Enrollment", items, field).await
         }
@@ -815,7 +811,7 @@ pub(super) async fn resolve(
             if name == "usersConnectionCount" {
                 return Ok(json!(users.len()));
             }
-            listed(req, op, "User", named(users), field).await
+            listed(req, op, "User", roster(id, users), field).await
         }
         "groupsConnection" => {
             if !course.any(req, &["read_roster"]).await? {
@@ -849,7 +845,12 @@ pub(super) async fn resolve(
                 if !sets.is_empty() && !field.children.iter().all(|c| rendered("GroupSet", c)) {
                     return Err(unported(field));
                 }
-                return Ok(Value::Array(sets.iter().map(|(gid, attrs)| node("GroupSet", *gid, attrs, field)).collect()));
+                let mut nodes = Vec::new();
+                for (gid, attrs) in sets {
+                    let attrs = attributes(req, op, "GroupSet", gid, field, attrs).await?;
+                    nodes.push(node("GroupSet", gid, &attrs, field));
+                }
+                return Ok(Value::Array(nodes));
             }
             listed(req, op, "GroupSet", sets, field).await
         }
@@ -964,7 +965,7 @@ pub(super) async fn resolve(
             let Some(term) = course.fields(req).await?.enrollment_term_id else {
                 return Ok(Value::Null);
             };
-            let attrs = attributes(req, "Term", term, field, Value::Null).await?;
+            let attrs = attributes(req, op, "Term", term, field, Value::Null).await?;
             if attrs.is_null() && field.children.iter().any(|c| !matches!(c.name.as_str(), "__typename" | "id" | "_id")) {
                 return Ok(Value::Null);
             }
@@ -1000,6 +1001,7 @@ pub(super) async fn resolve(
                 let v = match c.name.as_str() {
                     "__typename" => json!("GradingStandard"),
                     "_id" => json!(standard.map(|gs| gs.to_string())),
+                    "id" => json!(helpers::encode_relay_id("GradingStandard", standard.map(|gs| gs.to_string()).unwrap_or_default())),
                     _ => title.clone(),
                 };
                 out.insert(c.key.clone(), v);
@@ -1031,7 +1033,7 @@ pub(super) async fn resolve(
             if name == "assignmentGroups" {
                 let mut out = Vec::new();
                 for (gid, attrs) in items {
-                    let attrs = attributes(req, "AssignmentGroup", gid, field, attrs).await?;
+                    let attrs = attributes(req, op, "AssignmentGroup", gid, field, attrs).await?;
                     out.push(node("AssignmentGroup", gid, &attrs, field));
                 }
                 return Ok(Value::Array(out));
@@ -1133,6 +1135,10 @@ pub(super) async fn resolve(
             Ok(json!(canvas_db::courses_rows::course_nickname_for_user(pool, user, id).await.map_err(db_err)?))
         }
         "filesConnection" => {
+            // A connection's type resolves without materializing the lazy attachment scope.
+            if field.children.iter().all(|c| c.name == "__typename") {
+                return Ok(settings::select(field, &json!({"__typename": "FileConnection"})));
+            }
             if !course.any(req, &["read_as_admin"]).await? {
                 return Err(files_visibility_error(id));
             }
@@ -1141,7 +1147,7 @@ pub(super) async fn resolve(
             listed(req, op, "File", items, field).await
         }
         "settings" => course_settings(req, id, field).await,
-        "dashboardCard" => dashboard_card(req, id, field).await,
+        "dashboardCard" => Box::pin(dashboard_card(req, id, field)).await,
         "pagesConnection" => {
             let rows = ops_modules::course_pages(req, &course.row, &course.facts, None).await?;
             let items = rows

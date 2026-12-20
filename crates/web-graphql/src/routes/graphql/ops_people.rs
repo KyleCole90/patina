@@ -187,7 +187,7 @@ fn typename(map: &mut Map<String, Value>, include: bool, name: &str) {
     }
 }
 
-fn sis_type_for(kind: &str) -> &'static str {
+pub(super) fn sis_type_for(kind: &str) -> &'static str {
     match kind {
         "TeacherEnrollment" => "teacher",
         "TaEnrollment" => "ta",

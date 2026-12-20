@@ -303,7 +303,7 @@ pub(super) async fn users(req: &GqlRequest) -> Outcome {
 
 /// `AvatarHelper.avatar_url_for_user(user, request, root_account:,
 /// use_fallback: false)` for each of `users`.
-async fn avatar_urls(req: &GqlRequest, users: &[&db::RosterUser]) -> Result<HashMap<i64, Option<String>>, Fallback> {
+pub(crate) async fn avatar_urls(req: &GqlRequest, users: &[&db::RosterUser]) -> Result<HashMap<i64, Option<String>>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let root = req.call.ctx.domain_root_account.id;
     let layout = canvas_db::accounts::layout(pool, root).await.map_err(db_err)?;

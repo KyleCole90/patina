@@ -539,7 +539,7 @@ async fn pref_fields(
 }
 
 /// `target.grants_all_rights?(current_user, :read_profile, :read_email_addresses)`.
-async fn can_read_user_notif_prefs(req: &GqlRequest, target_user_id: i64) -> Result<bool, Fallback> {
+pub(super) async fn can_read_user_notif_prefs(req: &GqlRequest, target_user_id: i64) -> Result<bool, Fallback> {
     if target_user_id == req.user_id {
         return Ok(true);
     }
@@ -1303,4 +1303,53 @@ mod tests {
         assert_eq!(active_support_titleize("DiscussionEntry"), "Discussion Entry");
         assert_eq!(active_support_titleize("Confirm SMS Communication Channel"), "Confirm Sms Communication Channel");
     }
+}
+
+/// UserType#notification_preferences. Only traversing notificationPolicies
+/// triggers Rails' lazy creation of default policies.
+pub(super) async fn node_preferences(
+    req: &GqlRequest,
+    user: i64,
+    channels: bool,
+    policies: bool,
+) -> Result<Value, Fallback> {
+    use super::helpers::{encode_relay_id, opt_iso8601};
+    if !can_read_user_notif_prefs(req, user).await? {
+        return Ok(Value::Null);
+    }
+    let pool = req.call.ctx.app.db.default_pool();
+    let (prefs, shared) = load_for_user(req, user).await?;
+    let mut out = Map::new();
+    out.insert("__typename".into(), json!("NotificationPreferences"));
+    pref_fields(req, user, &prefs, &mut out).await?;
+    out.insert("readPrivacyNoticeDate".into(), json!(prefs.get("read_notification_privacy_info").map(yaml_to_s)));
+    if channels {
+        let push = push_enabled(req).await?;
+        let mut items = Vec::new();
+        for cc in db::channels(pool, user).await?.into_iter().filter(|c| push || c.path_type != "push") {
+            let mut channel = json!({
+                "__typename":"CommunicationChannel", "_id":cc.id.to_string(),
+                "id":encode_relay_id("CommunicationChannel",cc.id), "path":cc.path, "pathType":cc.path_type,
+                "createdAt":opt_iso8601(cc.created_at), "updatedAt":opt_iso8601(cc.updated_at)
+            });
+            if policies {
+                let mut rows = Vec::new();
+                for p in find_all_for(req, &shared, cc.id).await? {
+                    let notification = p.notification_id.and_then(|id| shared.by_id.get(&id)).map(|n| json!({
+                        "__typename":"Notification", "_id":n.id.to_string(), "id":encode_relay_id("Notification",n.id),
+                        "name":n.name, "category":n.category
+                    }));
+                    rows.push(json!({
+                        "__typename":"NotificationPolicy", "_id":p.id.to_string(), "id":encode_relay_id("NotificationPolicy",p.id),
+                        "communicationChannelId":cc.id.to_string(),"frequency":p.frequency,"notification":notification,
+                        "createdAt":opt_iso8601(p.created_at),"updatedAt":opt_iso8601(p.updated_at)
+                    }));
+                }
+                channel["notificationPolicies"] = Value::Array(rows);
+            }
+            items.push(channel);
+        }
+        out.insert("channels".into(), Value::Array(items));
+    }
+    Ok(Value::Object(out))
 }

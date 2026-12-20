@@ -526,3 +526,176 @@ pub async fn user_enrollments_any_course(
     .fetch_all(pool)
     .await
 }
+
+#[derive(FromRow)]
+pub struct EnrollmentNode {
+    pub user_id: i64,
+    pub course_id: i64,
+    pub course_section_id: i64,
+    pub associated_user_id: Option<i64>,
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub course: Option<String>,
+    pub section: Option<String>,
+    pub user_name: Option<String>,
+    pub associated_name: Option<String>,
+    pub kind: String,
+    pub workflow_state: String,
+    pub deleted_context: bool,
+    pub limit_privileges_to_course_section: bool,
+    pub role_id: i64,
+    pub role_name: Option<String>,
+    pub built_in: bool,
+    pub uuid: Option<String>,
+    pub sis_batch_id: Option<i64>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub start_at: Option<NaiveDateTime>,
+    pub end_at: Option<NaiveDateTime>,
+    pub restricted_end: Option<NaiveDateTime>,
+    pub last_activity_at: Option<NaiveDateTime>,
+    pub total_activity_time: Option<i32>,
+}
+
+pub async fn enrollment_node(pool: &PgPool, id: i64) -> Result<Option<EnrollmentNode>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.user_id,e.course_id,e.course_section_id,e.associated_user_id,c.account_id,e.root_account_id,
+                c.name AS course,s.name AS section,u.name AS user_name,a.name AS associated_name,
+                e.type AS kind,e.workflow_state,
+                (c.workflow_state='deleted' OR s.workflow_state='deleted') AS deleted_context,
+                e.limit_privileges_to_course_section,e.role_id,r.name AS role_name,
+                r.workflow_state='built_in' AS built_in,e.uuid,e.sis_batch_id,e.created_at,e.updated_at,
+                e.start_at,e.end_at,e.last_activity_at,e.total_activity_time,
+                CASE WHEN s.restrict_enrollments_to_section_dates AND s.end_at IS NOT NULL THEN s.end_at
+                     WHEN c.restrict_enrollments_to_course_dates THEN c.conclude_at END AS restricted_end
+         FROM enrollments e JOIN courses c ON c.id=e.course_id
+         JOIN course_sections s ON s.id=e.course_section_id JOIN roles r ON r.id=e.role_id
+         JOIN users u ON u.id=e.user_id LEFT JOIN users a ON a.id=e.associated_user_id WHERE e.id=$1",
+    ).bind(id).fetch_optional(pool).await
+}
+
+#[derive(FromRow)]
+pub struct SectionNode {
+    pub name: Option<String>,
+    pub course_id: i64,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub sis_source_id: Option<String>,
+    pub user_count: i64,
+}
+
+pub async fn section_node(pool: &PgPool, id: i64) -> Result<Option<SectionNode>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.name,s.course_id,s.created_at,s.updated_at,s.sis_source_id,
+            (SELECT count(DISTINCT e.user_id) FROM enrollments e
+             JOIN enrollment_states es ON es.enrollment_id=e.id
+             WHERE e.course_section_id=s.id AND e.type <> 'StudentViewEnrollment'
+              AND es.state IN ('active','invited','creation_pending')) AS user_count
+         FROM course_sections s WHERE s.id=$1",
+    ).bind(id).fetch_optional(pool).await
+}
+
+pub async fn section_students(pool: &PgPool, id: i64, all: bool) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT u.id,u.name FROM enrollments e JOIN users u ON u.id=e.user_id
+         WHERE e.course_section_id=$1 AND e.type IN ('StudentEnrollment','StudentViewEnrollment')
+         AND e.workflow_state <> 'deleted' AND ($2 OR e.workflow_state NOT IN ('completed','rejected','inactive'))",
+    ).bind(id).bind(all).fetch_all(pool).await
+}
+
+#[derive(FromRow)]
+pub struct GroupNode {
+    pub name: Option<String>,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub sis_source_id: Option<String>,
+    pub root_account_id: i64,
+    pub non_collaborative: bool,
+    pub members_count: i64,
+    pub group_category_id: Option<i64>,
+    pub category_name: Option<String>,
+}
+
+pub async fn group_node(pool: &PgPool, id: i64) -> Result<Option<GroupNode>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT g.name,g.workflow_state,g.created_at,g.updated_at,g.sis_source_id,g.root_account_id,
+                g.non_collaborative,g.group_category_id,c.name AS category_name,
+                (SELECT count(*) FROM group_memberships m WHERE m.group_id=g.id AND m.workflow_state='accepted') AS members_count
+         FROM groups g LEFT JOIN group_categories c ON c.id=g.group_category_id WHERE g.id=$1",
+    ).bind(id).fetch_optional(pool).await
+}
+
+pub async fn group_members(pool: &PgPool, id: i64) -> Result<Vec<(i64, i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id,user_id,workflow_state FROM group_memberships WHERE group_id=$1
+         AND workflow_state IN ('accepted','invited','requested')",
+    ).bind(id).fetch_all(pool).await
+}
+
+#[derive(FromRow)]
+pub struct GroupSetNode {
+    pub name: Option<String>,
+    pub group_limit: Option<i32>,
+    pub self_signup: Option<String>,
+    pub auto_leader: Option<String>,
+    pub non_collaborative: bool,
+    pub sis_source_id: Option<String>,
+    pub root_account_id: i64,
+    pub context_id: i64,
+    pub context_type: String,
+    pub single_tag: bool,
+}
+
+pub async fn group_set_node(pool: &PgPool, id: i64) -> Result<Option<GroupSetNode>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.name,c.group_limit,c.self_signup,c.auto_leader,c.non_collaborative,c.sis_source_id,
+                c.root_account_id,c.context_id,c.context_type,
+                (SELECT count(*)=1 AND bool_and(g.name=c.name) FROM groups g WHERE g.group_category_id=c.id) AS single_tag
+         FROM group_categories c WHERE c.id=$1",
+    ).bind(id).fetch_optional(pool).await
+}
+
+pub async fn set_groups(pool: &PgPool, id: i64, viewer: i64) -> Result<Vec<(i64, Option<String>, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT g.id,g.name,EXISTS(SELECT 1 FROM group_memberships m WHERE m.group_id=g.id
+          AND m.user_id=$2 AND m.workflow_state='accepted') FROM groups g
+         WHERE g.group_category_id=$1 AND g.workflow_state='available'
+         ORDER BY g.name COLLATE \"public\".\"und-u-kn-true\",g.id",
+    ).bind(id).bind(viewer).fetch_all(pool).await
+}
+
+pub async fn user_updated_at(pool: &PgPool, id: i64) -> Result<NaiveDateTime, sqlx::Error> {
+    sqlx::query_scalar("SELECT updated_at FROM users WHERE id=$1").bind(id).fetch_one(pool).await
+}
+
+pub async fn term_courses(pool:&PgPool,id:i64)->Result<Vec<(i64,Option<String>)>,sqlx::Error>{
+    sqlx::query_as("SELECT id,name FROM courses WHERE enrollment_term_id=$1").bind(id).fetch_all(pool).await
+}
+
+pub async fn user_memberships(pool:&PgPool,id:i64)->Result<Vec<(i64,i64,String)>,sqlx::Error>{
+    sqlx::query_as("SELECT id,group_id,workflow_state FROM group_memberships WHERE user_id=$1").bind(id).fetch_all(pool).await
+}
+
+pub async fn user_enrollment_ids(pool:&PgPool,id:i64,connection:bool)->Result<Vec<(i64,i64,i64)>,sqlx::Error>{
+    sqlx::query_as("SELECT e.id,e.course_id,e.root_account_id FROM enrollments e JOIN courses c ON c.id=e.course_id
+         WHERE e.user_id=$1 AND ($2 OR (e.workflow_state <> 'deleted' AND c.workflow_state <> 'deleted')) ORDER BY e.id")
+        .bind(id).bind(connection).fetch_all(pool).await
+}
+
+pub async fn section_grades(pool:&PgPool,section:i64,assignment:i64)->Result<Option<(bool,bool)>,sqlx::Error>{
+    sqlx::query_as("SELECT COALESCE(bool_or(s.excused OR (s.score IS NOT NULL AND s.workflow_state='graded')),false),
+           COALESCE(NOT bool_or((s.excused OR (s.score IS NOT NULL AND s.workflow_state='graded')) AND s.posted_at IS NULL),false)
+         FROM assignments a JOIN course_sections cs ON cs.course_id=a.context_id AND cs.root_account_id=a.root_account_id
+         LEFT JOIN enrollments e ON e.course_section_id=cs.id AND e.workflow_state<>'deleted' AND e.type<>'StudentViewEnrollment'
+         LEFT JOIN submissions s ON s.user_id=e.user_id AND s.assignment_id=a.id
+         WHERE cs.id=$1 AND a.id=$2 GROUP BY a.id").bind(section).bind(assignment).fetch_optional(pool).await
+}
+
+
+pub async fn user_differentiation_tags(pool:&PgPool,user:i64,course:i64)->Result<Vec<(i64,String)>,sqlx::Error>{
+    sqlx::query_as("SELECT m.id,m.workflow_state FROM group_memberships m JOIN groups g ON g.id=m.group_id
+        WHERE m.user_id=$1 AND m.workflow_state='accepted' AND g.workflow_state<>'deleted'
+        AND g.context_type='Course' AND g.context_id=$2 AND g.non_collaborative")
+        .bind(user).bind(course).fetch_all(pool).await
+}

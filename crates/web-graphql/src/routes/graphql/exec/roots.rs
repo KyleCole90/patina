@@ -12,6 +12,7 @@ mod outcome_groups;
 mod objects;
 mod outcomes;
 mod preferences;
+mod people;
 mod settings;
 mod tags;
 
@@ -49,7 +50,7 @@ struct Root<'a> {
 /// the 500 for unported fields.
 const ANONYMOUS_KINDS: &[&str] = &[
     "Course", "CourseBySis", "Account", "AccountBySis", "User", "Assignment", "AssignmentGroup",
-    "AssignmentGroupBySis", "Term", "TermBySis", "Section", "Group", "InternalSetting",
+    "AssignmentGroupBySis", "Term", "TermBySis", "Section", "Group", "GroupSet", "Conversation", "InternalSetting",
     "InternalSettingByName", "Module", "ModuleItem", "Discussion", "DiscussionEntry", "Page",
     "File", "Folder", "MediaObject", "LearningOutcome", "LearningOutcomeGroup",
 ];
@@ -93,7 +94,7 @@ fn supported(kind: &str, field: &Sel) -> bool {
     if kind == "LearningOutcome" {
         return learning::supported(field);
     }
-    if content::supported(kind, field) || outcomes::supported(kind, field) || objects::supported(kind, field) {
+    if people::supported(kind, field) || content::supported(kind, field) || outcomes::supported(kind, field) || objects::supported(kind, field) {
         return true;
     }
     if field.sub || !field.args.is_empty() {
@@ -111,6 +112,13 @@ fn supported(kind: &str, field: &Sel) -> bool {
 }
 
 fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel, anonymous: bool) -> Option<Root<'a>> {
+    if !anonymous && field.args.is_empty() && field.sub
+        && matches!(field.name.as_str(), "allCourses" | "enrollmentInvitations")
+    {
+        let kind = if field.name == "allCourses" { "Course" } else { "Enrollment" };
+        let complete = field.children.iter().all(|c| supported(kind, c) || (kind == "Course" && course::supported(c, false)));
+        return Some(Root { field, kind: kind.into(), id: String::new(), complete });
+    }
     if anonymous && field.name == "auditLogs" {
         return None;
     }
@@ -291,6 +299,11 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel, anonymous:
     } else {
         (kind.to_owned(), id)
     };
+    // These Relay types expose IDs through notification preferences but
+    // GraphQLNodeLoader has no loader for either type.
+    if field.name == "node" && matches!(loader.as_str(), "CommunicationChannel" | "NotificationPolicy") {
+        return Some(Root { field, kind: loader, id, complete: true });
+    }
     if !field.sub || !helpers::NODE_LOADER_TYPES.contains(&loader.as_str()) {
         return None;
     }
@@ -316,8 +329,11 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel, anonymous:
             complete &= (matches!(kind, "Module" | "ModuleItem" | "LearningOutcome" | "LearningOutcomeGroup")
                 && supported(kind, f))
                 || anonymous_supported(kind, f)
+                || (matches!(kind, "GroupSet" | "Group" | "Section" | "Term") && people::supported(kind, f))
                 || course_field
                 || (kind == "Course" && outcomes::supported(kind, f));
+        } else if kind == "Conversation" && !supported(kind, f) {
+            complete = false;
         } else if !supported(kind, f) && !course_field {
             return None;
         }
@@ -357,6 +373,9 @@ async fn resolve(
     errors: &mut Vec<Value>,
 ) -> Result<Value, Fallback> {
     let Root { field, kind, id, complete } = root;
+    if matches!(kind.as_str(), "CommunicationChannel" | "NotificationPolicy") {
+        return Err(Fallback::raised("GraphQLNodeLoader::UnsupportedTypeError", format!("don't know how to load {kind}")));
+    }
     if kind == "AuditLogs" {
         return audit::resolve(req, op, field, errors).await;
     }
@@ -389,6 +408,20 @@ async fn resolve(
                 .collect(),
         ));
     }
+    if field.name == "allCourses" || field.name == "enrollmentInvitations" {
+        let ids: Vec<i64> = if field.name == "allCourses" {
+            super::super::ops_wave10::all_courses(req).await?.into_iter().map(|c| c.id).collect()
+        } else {
+            canvas_db::dashboard_rows::dashboard_invitations(req.call.ctx.app.db.default_pool(), req.user_id)
+                .await?.into_iter().map(|e| e.id).collect()
+        };
+        let mut nodes = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !complete { return Err(unported(field)); }
+            nodes.push(Box::pin(resolve_node(req, op, field, &kind, id, &id.to_string(), complete, errors)).await?);
+        }
+        return Ok(Value::Array(nodes));
+    }
     let raw = match field.name.as_str() {
         "node" | "legacyNode" => id,
         _ if kind.ends_with("BySis") || kind == "InternalSettingByName" => id,
@@ -409,6 +442,11 @@ async fn resolve(
         },
     };
     let (kind, id) = helpers::node_key(req, &kind, &raw).await?;
+    Box::pin(resolve_node(req, op, field, kind, id, &raw, complete, errors)).await
+}
+
+async fn resolve_node(req: &GqlRequest, op: &Op, field: &Sel, kind: &str, id: i64, raw: &str,
+    complete: bool, errors: &mut Vec<Value>) -> Result<Value, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let attrs = match kind {
         "InternalSetting" => {
@@ -431,10 +469,14 @@ async fn resolve(
             if !complete {
                 return Err(unported(field));
             }
-            let Some(user) = canvas_db::users::profile(pool, id).await.map_err(db_err)? else {
-                return Ok(Value::Null);
-            };
-            json!({"name":user.name, "shortName":user.short_name(), "pronouns":user.pronouns})
+            if field.children.iter().any(|c| !anonymous_supported(kind, c) && people::supported(kind, c)) {
+                Box::pin(people::attributes(req, op, kind, id, field, None)).await?
+            } else {
+                let Some(user) = canvas_db::users::profile(pool, id).await.map_err(db_err)? else {
+                    return Ok(Value::Null);
+                };
+                json!({"name":user.name, "shortName":user.short_name(), "pronouns":user.pronouns})
+            }
         }
         "Account" => {
             if !helpers::membership_visible(req, kind, id).await? {
@@ -452,7 +494,7 @@ async fn resolve(
             json!({"name":row.name, "workflowState":row.workflow_state})
         }
         "Course" => {
-            if !ops_reads::course_rights_pair(req, id, "read", "read_as_admin")
+            if field.name != "allCourses" && !ops_reads::course_rights_pair(req, id, "read", "read_as_admin")
                 .await?
                 .0
             {
@@ -485,7 +527,11 @@ async fn resolve(
             {
                 return Ok(Value::Null);
             }
-            let node = helpers::other_node(req, kind, id, false).await?;
+            let node = if field.name == "enrollmentInvitations" {
+                json!({})
+            } else {
+                helpers::other_node(req, kind, id, false).await?
+            };
             if node.is_null() {
                 return Ok(Value::Null);
             }
@@ -504,7 +550,9 @@ async fn resolve(
             if matches!(kind, "OutcomeProficiency" | "OutcomeCalculationMethod") {
                 return outcomes::resolve(req, op, kind, id, field).await;
             }
-            if field
+            if field.children.iter().any(|c| people::supported(kind, c)) {
+                Box::pin(people::attributes(req, op, kind, id, field, None)).await?
+            } else if field
                 .children
                 .iter()
                 .any(|c| applies(c, kind) && objects::supported(kind, c))
@@ -522,6 +570,11 @@ async fn resolve(
     let mut result = Map::new();
     let mut course_ctx = None;
     for child in field.children.iter().filter(|c| applies(c, kind)) {
+        if kind == "User" && matches!(child.name.as_str(), "notificationPreferencesEnabled" | "totalRecipients") && attrs[&child.name].is_null() {
+            errors.push(json!({"message":format!("Cannot return null for non-nullable field User.{}", child.name),
+                "locations":[{"line":child.pos.line,"column":child.pos.column}],"path":[field.key,child.key]}));
+            return Ok(Value::Null);
+        }
         let value = match child.name.as_str() {
             "__typename" => json!(kind),
             // PeerReviewSubAssignment inherits AssignmentType's global_id_field.
@@ -542,6 +595,7 @@ async fn resolve(
                     None => Value::Null,
                 }
             }
+            name if people::supported(kind, child) => settings::select(child, &attrs[name]),
             name if child.sub && !attrs[name].is_null() => Value::Object(
                 child
                     .children
@@ -690,7 +744,7 @@ pub(in super::super) async fn execute(
                     Read::Direct(root) => {
                         data.insert(
                             root.field.key.clone(),
-                            resolve(req, &op, root, &mut errors).await?,
+                            Box::pin(resolve(req, &op, root, &mut errors)).await?,
                         );
                     }
                     Read::Meta(key) => {

@@ -6,7 +6,7 @@
 
 pub(super) mod dashboard;
 mod gradebook;
-mod people;
+pub(super) mod people;
 mod scheme;
 
 use std::collections::HashMap;

@@ -99,12 +99,12 @@ pub(super) async fn cards(req: &GqlRequest, full: bool) -> Outcome {
 }
 
 /// `CourseForMenuPresenter#to_h` as a `CourseDashboardCard`.
-fn graphql_card(c: &MenuCourseRow, mut card: Map<String, Value>) -> Value {
+pub(crate) fn graphql_card(c: &MenuCourseRow, mut card: Map<String, Value>) -> Value {
     card.remove("id");
     card.insert("__typename".into(), json!("CourseDashboardCard"));
     card.insert(
         "term".into(),
-        json!({"__typename": "Term", "name": c.term_name, "id": encode_relay_id("Term", c.enrollment_term_id)}),
+        json!({"__typename": "Term", "_id": c.enrollment_term_id.to_string(), "name": c.term_name, "id": encode_relay_id("Term", c.enrollment_term_id)}),
     );
     // `course.published?`
     card.insert("published".into(), json!(matches!(c.workflow_state.as_str(), "available" | "completed")));
@@ -143,7 +143,11 @@ pub(super) async fn stream_summary(req: &GqlRequest, full: bool) -> Outcome {
 /// One course's stream item counts by type: the first category seen, the
 /// count, and the unread count; announcements split off discussion topics.
 pub(crate) async fn course_summary(pool: &canvas_db::PgPool, user_id: i64, course_id: i64) -> Result<Vec<Value>, Fallback> {
-    let (rows, announcements) = ddb::stream_summary_counts(pool, user_id, Some(("Course", course_id)), None).await?;
+    stream_summary_for(pool, user_id, Some(("Course", course_id))).await
+}
+
+pub(crate) async fn stream_summary_for(pool: &canvas_db::PgPool, user_id: i64, context: Option<(&str, i64)>) -> Result<Vec<Value>, Fallback> {
+    let (rows, announcements) = ddb::stream_summary_counts(pool, user_id, context, None).await?;
     let mut full: Vec<((String, Option<String>, String), i64)> = Vec::new();
     for r in rows {
         let key = (r.asset_type, r.notification_category, r.workflow_state);
