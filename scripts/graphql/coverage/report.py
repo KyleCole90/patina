@@ -18,6 +18,7 @@ def reached(data, field):
 def compare(pattern, arguments):
     schema = json.loads((OUT / "schema.json").read_text())
     stats = defaultdict(Counter)
+    roles = defaultdict(Counter)
     total = Counter()
     with (OUT / "rails.jsonl").open() as rails, (OUT / "rust.jsonl").open() as rust, \
             (OUT / "differences.jsonl").open("w") as diff:
@@ -26,7 +27,7 @@ def compare(pattern, arguments):
                 raise ValueError("incomplete replay or incorrect filter")
             name, field, role, doc, _ = case
             a, b = json.loads(left), json.loads(right)
-            if a[5:] != b[5:] or a[:3] != b[:3] or a[:3] != [name, field, role]:
+            if a[5:] != [doc] or b[5:] != [doc] or a[:3] != b[:3] or a[:3] != [name, field, role]:
                 raise ValueError(f"case mismatch for {case}")
             same = a[3] == b[3] and probe.norm(a[4]) == probe.norm(b[4])
             result = "same" if same else "error" if b[3] >= 500 else "diff"
@@ -34,16 +35,31 @@ def compare(pattern, arguments):
                 print(json.dumps([name, field, role, doc, a[3:5], b[3:5]]), file=diff)
             counts = stats[name]
             counts[result] += 1
+            if field is not None:
+                roles[role][result] += 1
             if field is None:
                 counts["shape"] += 1
             elif a[3] == 200 and reached(json.loads(a[4]).get("data"), field):
+                roles[role]["seen"] += 1
+                roles[role]["seen_same"] += same
                 counts["seen"] += 1
                 counts["anon_seen"] += role == "anonymous"
             if role == "anonymous":
                 counts["anon"] += 1
                 counts["anon_same"] += same
 
+    if not stats:
+        raise ValueError("no matching cases")
     print("# GraphQL field coverage\n")
+    print("See the [replay instructions](../scripts/graphql/coverage/README.md) for seed, role and comparison details.\n")
+    if roles:
+        print("## Read requests by role\n")
+        print("| Role | Identical | Differ | Rust error | Identical where Rails returned the key / keys seen |")
+        print("|---|---:|---:|---:|---:|")
+        for role, c in roles.items():
+            print(f"| {role} | {c['same']} | {c['diff']} | {c['error']} | {c['seen_same']} / {c['seen']} |")
+        print()
+    print("## Requests by type\n")
     print("Each read selects one field per role. Shape rows compare the declared fields of a type with no query path, without running mutations.\n")
     print("Identical includes matching errors, null parents and empty lists. Seen counts read responses containing the selected key in Rails data. Rust error counts differing HTTP 5xx responses. Anonymous counts are subsets.\n")
     print("| Type | Mode | Identical | Differ | Rust error | Seen | Anonymous identical / attempts | Anonymous seen |")
@@ -61,7 +77,7 @@ def compare(pattern, arguments):
     differences = probe.db_diff(*tables)
     (OUT / "db.diff").write_text("\n".join(differences))
     print("\nPublic tables differing after replay with the w30 masks applied — " +
-          (", ".join(line.split()[1] for line in differences) or "none") + ".")
+          (", ".join(line.split()[1].rstrip(":") for line in differences) or "none") + ".")
     return bool(total["diff"] or total["error"] or differences)
 
 
