@@ -1,10 +1,12 @@
 //! Shared field resolution after the root loader or list scope has checked visibility.
+mod module_items;
 use super::super::super::{media, ops_discussions, ops_modules};
 use super::{GqlRequest, Op, Sel, Value, applies, course, helpers, objects, settings};
 use crate::api::{Fallback, raised::db_err};
 use canvas_db::{
     graphql_discussions as discussions, graphql_modules_rows as rows, modules_rows as modules,
 };
+pub(super) use module_items::progression_node;
 use serde_json::{Map, json};
 
 pub(super) fn supported(kind: &str, f: &Sel) -> bool {
@@ -95,7 +97,15 @@ pub(super) fn supported(kind: &str, f: &Sel) -> bool {
         }
         ("Discussion" | "Page" | "File" | "ExternalTool", "canManageAssignTo") => simple,
         ("ModuleItem", "masterCourseRestrictions") => f.sub && f.children.iter().all(|c| !c.sub),
-        ("ModuleItem", "masteryPaths") => identity,
+        ("ModuleItem", "masteryPaths") | ("Module", "submissionStatistics") => {
+            f.sub && f.children.iter().all(|c| !c.sub)
+        }
+        ("ModuleProgression", "contextModule" | "user") => identity,
+        ("ModuleProgression", "requirementsMet" | "incompleteRequirements") => {
+            f.sub && f.children.iter().all(|c| !c.sub)
+        }
+        ("ModuleProgression", "module" | "incompleteItemsConnection") => f.sub,
+        ("ModuleProgression", _) => simple,
 
         ("Module", "moduleItemsConnection")
         | ("ModuleItem", "nextItemsConnection" | "previousItemsConnection") => {
@@ -110,8 +120,25 @@ pub(super) fn supported(kind: &str, f: &Sel) -> bool {
         ("Module", "prerequisites" | "completionRequirements") => {
             f.sub && f.args.is_empty() && f.children.iter().all(|c| !c.sub)
         }
-        ("Module", "submissionStatistics" | "progression") => identity,
-        ("ModuleItem", "content") => identity,
+        ("Module", "progression") => {
+            f.sub
+                && f.children.iter().all(|c| {
+                    !matches!(c.name.as_str(), "module" | "incompleteItemsConnection")
+                        && supported("ModuleProgression", c)
+                })
+        }
+        ("ModuleItem", "content") => {
+            f.sub
+                && f.children.iter().all(|c| {
+                    matches!(c.name.as_str(), "__typename" | "id" | "_id")
+                        || (matches!(
+                            c.scope.as_str(),
+                            "ExternalUrl" | "ModuleExternalTool" | "SubHeader"
+                        ) && (!c.sub
+                            || (c.name == "modules"
+                                && c.children.iter().all(|m| super::supported("Module", m)))))
+                })
+        }
         ("ModuleItem", "estimatedDuration") => simple,
         (
             "Discussion",
@@ -445,9 +472,19 @@ async fn resolve(
                         }
                     };
                 }
-                attrs["progression"] = json!(p.map(|p| reference("ModuleProgression", p.id)));
+                if let Some(p) = p {
+                    attrs["progression"] = module_items::progression(
+                        &p,
+                        sel.children
+                            .iter()
+                            .filter(|f| f.name == "progression")
+                            .flat_map(|f| &f.children),
+                    )?;
+                }
             }
-            attrs["submissionStatistics"] = json!({"__typename":"ModuleStatistics"});
+            if wants("submissionStatistics") {
+                attrs["submissionStatistics"] = module_items::statistics(req, id).await?;
+            }
         } else if wants("nextItemsConnection")
             || wants("previousItemsConnection")
             || wants("content")
@@ -531,11 +568,15 @@ async fn resolve(
                         )
                         .await?
                     {
-                        attrs["masteryPaths"] = json!({"__typename":"ModuleItemMasteryPathInfo"});
+                        attrs["masteryPaths"] = module_items::mastery_paths(req, &t, aid).await?;
                     }
                 }
-                let ty = ops_modules::content_type_name(t.content_type.as_deref(), t.content_id);
-                attrs["content"] = reference(ty, t.content_id.unwrap_or(id));
+                for field in sel.children.iter().filter(|f| f.name == "content") {
+                    out.insert(
+                        field.key.clone(),
+                        Box::pin(module_items::content(req, op, &t, field)).await?,
+                    );
+                }
             }
         }
         if wants("estimatedDuration") {

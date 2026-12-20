@@ -65,7 +65,7 @@ pub(super) async fn visible(req: &GqlRequest, kind: &str, id: i64) -> Result<boo
         Some((name, _)) => return Err(helpers::missing_context_type(name)),
     }
     let mut perm = Perm::load(&req.call, &scope).await?;
-    perm.ask(|p| {
+    let visible = perm.ask(|p| {
         let grants = |right: &str| match context {
             Some(("Course", cid)) => p
                 .facts
@@ -118,14 +118,19 @@ pub(super) async fn visible(req: &GqlRequest, kind: &str, id: i64) -> Result<boo
             .into_iter()
             .any(grants),
             "ModuleProgression" => {
-                grants("read") && (row.owner == Some(req.user_id) || grants("view_all_grades"))
+                // The loader reads current_user.id only after the course read check.
+                grants("read") && (viewer.is_none() || row.owner == Some(req.user_id) || grants("view_all_grades"))
             }
             "PostPolicy" | "ScheduledPost" => grants("manage_grades"),
             "CustomGradeStatus" | "StandardGradeStatus" => grants("manage"),
             _ => grants("read"),
         }
     })
-    .await
+    .await?;
+    if kind == "ModuleProgression" && visible && viewer.is_none() {
+        return Err(Fallback::nil_method("id"));
+    }
+    Ok(visible)
 }
 
 pub(super) async fn page(req: &GqlRequest, id: i64) -> Result<bool, Fallback> {

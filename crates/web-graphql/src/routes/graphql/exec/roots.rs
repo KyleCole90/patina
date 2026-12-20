@@ -53,7 +53,7 @@ struct Root<'a> {
 const ANONYMOUS_KINDS: &[&str] = &[
     "Course", "CourseBySis", "Account", "AccountBySis", "User", "Assignment", "AssignmentGroup",
     "AssignmentGroupBySis", "Term", "TermBySis", "Section", "Group", "GroupSet", "Conversation", "InternalSetting",
-    "InternalSettingByName", "Module", "ModuleItem", "Discussion", "DiscussionEntry", "Page",
+    "InternalSettingByName", "Module", "ModuleItem", "ModuleProgression", "Discussion", "DiscussionEntry", "Page",
     "File", "Folder", "MediaObject", "LearningOutcome", "LearningOutcomeGroup",
     "InstitutionalTag", "InstitutionalTagCategory", "PeerReviewSubAssignment", "Submission", "Rubric",
     "OutcomeCalculationMethod", "OutcomeProficiency", "Quiz", "GradingPeriod", "PostPolicy",
@@ -563,6 +563,9 @@ async fn resolve_node(req: &GqlRequest, op: &Op, field: &Sel, kind: &str, id: i6
             }
             if course::grading::root_kind(kind) {
                 return Box::pin(course::grading::root(req, op, kind, id, field, errors)).await;
+            }
+            if kind == "ModuleProgression" {
+                return content::progression_node(req, id, field, errors).await;
             }
             if field.children.iter().any(|c| applies(c, kind) && content::supported(kind, c)) {
                 return Box::pin(content::project(req, op, kind, id, field)).await;

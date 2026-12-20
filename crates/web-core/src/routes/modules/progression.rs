@@ -245,6 +245,8 @@ pub fn evaluate_progression<'a>(
         let saved = if changed {
             mdb::save_evaluated_progression(pool, &prog, now).await?
         } else {
+            // ActiveRecord runs after_save even when no columns changed.
+            mdb::touch_user(pool, uid, now).await?;
             prog
         };
 

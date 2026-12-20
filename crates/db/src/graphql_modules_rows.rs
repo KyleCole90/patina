@@ -985,3 +985,14 @@ pub async fn blueprint_item(pool: &PgPool, kind: &str, id: i64) -> Result<Option
         .fetch_optional(pool)
         .await
 }
+
+/// A Relay node identifies a saved progression directly, independent of the viewer.
+pub async fn module_progression(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<crate::modules_rows::ProgressionRow>, sqlx::Error> {
+    sqlx::query_as("SELECT * FROM context_module_progressions WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}

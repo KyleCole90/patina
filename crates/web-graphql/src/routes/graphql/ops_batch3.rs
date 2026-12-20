@@ -1007,6 +1007,27 @@ fn parse_prog_reqs(
     raw: Option<&str>,
     errors: &mut Vec<Value>,
 ) -> Result<Value, Fallback> {
+    let values = progression_requirements(column, raw)?;
+    for (index, value) in values.as_array().into_iter().flatten().enumerate() {
+        if value["id"].is_null() || value["type"].is_null() {
+            // Both fields are non-null. GraphQL bubbles the error through
+            // the list's non-null elements to the nullable list itself.
+            let leaf = if value["id"].is_null() { "id" } else { "type" };
+            let path = ["legacyNode", "modulesConnection", "edges", "node", "progression", field, leaf];
+            let doc = req.incoming_query.as_deref().unwrap_or(&req.raw_query);
+            let (line, column) = super::helpers::field_path_pos(doc, &path).unwrap_or((1, 1));
+            errors.push(json!({
+                "message": format!("Cannot return null for non-nullable field Requirement.{leaf}"),
+                "locations": [{"line": line, "column": column}],
+                "path": ["legacyNode", "modulesConnection", "edges", edge, "node", "progression", field, index, leaf],
+            }));
+            return Ok(Value::Null);
+        }
+    }
+    Ok(values)
+}
+
+pub(super) fn progression_requirements(column: &str, raw: Option<&str>) -> Result<Value, Fallback> {
     let items = crate::api::raised::yaml_array(column, raw)?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
@@ -1066,22 +1087,8 @@ fn parse_prog_reqs(
                 _ => {}
             }
         }
-        let (Some(id), Some(kind)) = (&id_val, &kind) else {
-            // Both fields are non-null. GraphQL bubbles the error through
-            // the list's non-null elements to the nullable list itself.
-            let leaf = if id_val.is_none() { "id" } else { "type" };
-            let path = ["legacyNode", "modulesConnection", "edges", "node", "progression", field, leaf];
-            let doc = req.incoming_query.as_deref().unwrap_or(&req.raw_query);
-            let (line, column) = super::helpers::field_path_pos(doc, &path).unwrap_or((1, 1));
-            errors.push(json!({
-                "message": format!("Cannot return null for non-nullable field Requirement.{leaf}"),
-                "locations": [{"line": line, "column": column}],
-                "path": ["legacyNode", "modulesConnection", "edges", edge, "node", "progression", field, out.len(), leaf],
-            }));
-            return Ok(Value::Null);
-        };
         let mut rm = Map::new();
-        rm.insert("id".into(), json!(id));
+        rm.insert("id".into(), json!(id_val));
         rm.insert(
             "minPercentage".into(),
             min_pct
@@ -1109,7 +1116,7 @@ fn parse_prog_reqs(
     Ok(Value::Array(out))
 }
 
-fn mod_stat_is_missing(s: &gdb::ModuleSubmissionStatRow, now: NaiveDateTime) -> bool {
+pub(super) fn mod_stat_is_missing(s: &gdb::ModuleSubmissionStatRow, now: NaiveDateTime) -> bool {
     if s.excused.unwrap_or(false) {
         return false;
     }
