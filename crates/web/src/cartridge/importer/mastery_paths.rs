@@ -351,16 +351,14 @@ pub(super) async fn overrides(
             sqlx::query("UPDATE assignment_overrides SET assignment_version=$2, quiz_version=$3 WHERE id=$1")
                 .bind(row.id).bind(assignment_version).bind(quiz_version).execute(pool).await?;
         }
-        version_override(
-            pool,
-            row.id,
-            before.as_ref().map(|v| (v, &["title"][..])),
-            &super::CalTz::utc(),
-            &[],
-            state.now,
-        )
-        .await
-        .map_err(|e| JobError::new(format!("{e:?}")))?;
+        if let Some(before) = before.as_ref() {
+            version_override(pool, row.id, Some((before, &["title"])), &super::CalTz::utc(), &[], state.now)
+                .await
+                .map_err(|e| JobError::new(format!("{e:?}")))?;
+        } else {
+            let attrs = av::load_override_attrs(pool, row.id).await.map_err(|e| JobError::new(format!("{e:?}")))?;
+            av::insert_typed_version_now(pool, "AssignmentOverride", row.id, &attrs.imported_override_yaml(), av::OVERRIDE_KEEP, state.now).await?;
+        }
         if old.and_then(|r| r.due_at) != row.due_at
             && let Some(assignment) = row.assignment_id
             && canvas_db::checkpoint_writes::assignment_workflow_state(pool, assignment)
@@ -408,7 +406,8 @@ pub(super) async fn overrides(
                 )",
             )
             .bind(id).bind(visible).bind(category).execute(pool).await?;
-            if added || result.rows_affected() > 0 {
+            // A group-less page has no position to apply on the second save.
+            if (added && !(wiki && state.wiki_page_no_group)) || result.rows_affected() > 0 {
                 let attrs = av::load_attrs(pool, id)
                     .await
                     .map_err(|e| JobError::new(format!("{e:?}")))?;

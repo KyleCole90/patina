@@ -2641,7 +2641,7 @@ async fn import_course_content(
                 .await?;
                 if version {
                     canvas_web_core::routes::courses::writes::save_syllabus_versions_in(
-                        &mut tx, course_id, cur_body.as_deref(), state.user_id.unwrap_or(0),
+                        &mut tx, course_id, cur_body.as_deref(), None,
                         &["group_weighting_scheme", "allow_student_wiki_edits", "default_view", "template", "locale"],
                         now, &canvas_web_core::routes::calendar::tz::CalTz::utc(),
                     ).await.map_err(|e| JobError::new(e.0))?;
@@ -5490,7 +5490,15 @@ async fn import_discussions_and_announcements(
                     .execute(pool)
                     .await?;
                     if reset.rows_affected() > 0 {
-                        discussions::version_changes(pool, state, eid, &["title", "migration_id", "description"]).await?;
+                        discussions::version_changes(pool, state, eid, &[
+                            "title", "migration_id", "description", "submission_types", "grading_type",
+                            "points_possible", "assignment_group_id", "due_at", "workflow_state",
+                            "only_visible_to_overrides", "moderated_grading", "anonymous_grading",
+                            "final_grader_id", "grader_count", "grader_names_visible_to_final_grader",
+                            "grader_comments_visible_to_graders", "graders_anonymous_to_graders",
+                            "group_category_id", "turnitin_enabled", "vericite_enabled", "lti_context_id",
+                            "peer_review_count", "peer_reviews", "context_type",
+                        ]).await?;
                     }
                     sqlx::query(
                         "UPDATE assignments
@@ -5722,13 +5730,24 @@ async fn import_discussions_and_announcements(
                 if existing_asgn_id.is_none() {
                     sqlx::query("UPDATE assignments SET has_sub_assignments=$2, position=$3 WHERE id=$1")
                         .bind(parent_aid).bind(has_subs).bind(position).execute(pool).await?;
-                    discussions::version_changes(pool, state, parent_aid, &["has_sub_assignments", "parent_assignment_id"]).await?;
+                    discussions::version_changes(pool, state, parent_aid, ASSIGNMENT_SAVE_FIELDS).await?;
                 }
                 // Saving the linked topic synchronizes the assignment description.
                 let changed = sqlx::query("UPDATE assignments SET description=$2 WHERE id=$1 AND description IS DISTINCT FROM $2")
                     .bind(parent_aid).bind(msg_present.then_some(&final_msg)).execute(pool).await?;
                 if changed.rows_affected() > 0 {
-                    discussions::version_changes(pool, state, parent_aid, &["has_sub_assignments", "parent_assignment_id"]).await?;
+                    // The second import of a linked assignment touches its
+                    // visibility and grading settings before the topic save.
+                    let mut leading = ASSIGNMENT_SAVE_FIELDS.to_vec();
+                    if existing_asgn_id.is_some() {
+                        leading.truncate(leading.iter().position(|&k| k == "post_to_sis").unwrap());
+                        leading.extend([
+                            "due_at", "workflow_state", "only_visible_to_overrides", "moderated_grading",
+                            "anonymous_grading", "final_grader_id", "group_category_id", "turnitin_enabled",
+                            "vericite_enabled", "lti_context_id", "title", "context_type", "points_possible",
+                        ]);
+                    }
+                    discussions::version_changes(pool, state, parent_aid, &leading).await?;
                 }
                 associate_assignment_rubric(pool, state, parent_aid, a_title, da).await?;
                 mastery_paths::overrides(pool, state, da, Owner::Assignment(parent_aid)).await?;
@@ -6091,8 +6110,12 @@ async fn save_assignment_versions(
     if let Some(position) = initial_position {
         initial.set("position", Y::Int(position.into()));
     }
+    let needs_final = !defer_final && !initial.same_except_updated_at(attrs);
+    if let Some(Y::Str(html)) = attrs.get("description") {
+        initial.set("description", Y::Str(super::links::placeholder_html(html)));
+    }
     assignment_versions::insert_version(tx, attrs.id, &initial.new_record_version_yaml(), now).await?;
-    if !defer_final && !initial.same_except_updated_at(attrs) {
+    if needs_final {
         let mut leading = Vec::new();
         for name in ["grading_standard_id", "due_at", "lock_at", "unlock_at", "peer_reviews_due_at"] {
             if attrs.get(name) != initial.get(name) {
@@ -7625,6 +7648,33 @@ async fn import_late_policy(pool: &PgPool, state: &mut ImportState, data: &V) ->
 // Content Link Resolution & Attachment Associations
 // =========================================================================
 
+/// CanvasImportedHtmlConverter#rewrite_item_version! replaces the current
+/// model after update_columns. Reload after module locks, before associations.
+async fn rewrite_item_version(
+    conn: &mut canvas_db::PgConnection,
+    table: &'static str,
+    kind: &str,
+    id: i64,
+) -> Result<(), JobError> {
+    let version: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM versions WHERE versionable_type=$1 AND versionable_id=$2
+         ORDER BY number DESC LIMIT 1 FOR UPDATE",
+    ).bind(kind).bind(id).fetch_optional(&mut *conn).await?;
+    let Some(version) = version else { return Ok(()) };
+    let attrs = if table == "wiki_pages" {
+        let page = sqlx::query_as("SELECT * FROM wiki_pages WHERE id=$1")
+            .bind(id).fetch_one(&mut *conn).await?;
+        canvas_web_core::routes::pages::json::page_version_attrs(&page, None)
+    } else {
+        assignment_versions::load_row_attrs(conn, table, id)
+            .await.map_err(|e| JobError::new(format!("{e:?}")))?
+    };
+    sqlx::query("UPDATE versions SET yaml=$2 WHERE id=$1 AND versionable_type=$3 AND versionable_id=$4")
+        .bind(version).bind(attrs.reloaded_version_yaml()).bind(kind).bind(id)
+        .execute(conn).await?;
+    Ok(())
+}
+
 async fn resolve_all_content_links(pool: &PgPool, state: &mut ImportState) -> Result<(), JobError> {
     if state.html_targets.is_empty() {
         return Ok(());
@@ -7639,16 +7689,26 @@ async fn resolve_all_content_links(pool: &PgPool, state: &mut ImportState) -> Re
             target.column,
         );
         if changed {
-            let sql = format!(
-                "UPDATE {} SET {}=$2, updated_at=$3 WHERE id=$1",
-                target.table, target.column
-            );
-            sqlx::query(&sql)
-                .bind(target.id)
-                .bind(&resolved)
-                .bind(state.now)
-                .execute(pool)
-                .await?;
+            let mut tx = pool.begin().await?;
+            let sql = format!("UPDATE {} SET {}=$2 WHERE id=$1", target.table, target.column);
+            sqlx::query(&sql).bind(target.id).bind(&resolved).execute(&mut *tx).await?;
+            if matches!(target.table, "assignments" | "quizzes" | "wiki_pages") {
+                rewrite_item_version(&mut tx, target.table, target.context_type, target.id).await?;
+            }
+            // Graded topics and quizzes also store their HTML on the assignment.
+            if matches!(target.table, "discussion_topics" | "quizzes") {
+                let sql = format!(
+                    "UPDATE assignments SET description=$2
+                     WHERE id=(SELECT assignment_id FROM {} WHERE id=$1)
+                       AND description=$3 RETURNING id", target.table
+                );
+                if let Some(id) = sqlx::query_scalar(&sql).bind(target.id).bind(&resolved)
+                    .bind(&target.html).fetch_optional(&mut *tx).await?
+                {
+                    rewrite_item_version(&mut tx, "assignments", "Assignment", id).await?;
+                }
+            }
+            tx.commit().await?;
         }
     }
     // CanvasImportedHtmlConverter visits the syllabus first, then groups

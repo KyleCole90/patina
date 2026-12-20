@@ -182,16 +182,28 @@ impl RowAttrs {
 
     /// The version yaml, with `leading` attributes first.
     pub fn version_yaml(&self, leading: &[&str]) -> String {
-        self.yaml(leading, false)
+        self.yaml(leading, false, false)
     }
 
     /// A new record's version yaml: `created_at` and `updated_at` were set
     /// from one `Time`, which Psych writes once and aliases.
     pub fn new_record_version_yaml(&self) -> String {
-        self.yaml(&[], true)
+        self.yaml(&[], true, false)
     }
 
-    fn yaml(&self, leading: &[&str], shared_timestamps: bool) -> String {
+    /// Imported override dates share a zone distinct from the save timestamps.
+    pub fn imported_override_yaml(&self) -> String {
+        self.yaml(&[], true, true)
+    }
+
+    /// SimplyVersioned::Version#model= serializes the reloaded attributes
+    /// without running the version creation callbacks.
+    pub fn reloaded_version_yaml(mut self) -> String {
+        self.associations = None;
+        self.version_yaml(&[])
+    }
+
+    fn yaml(&self, leading: &[&str], shared_timestamps: bool, imported_dates: bool) -> String {
         let mut entries: Vec<(String, Yaml)> = self.attrs.clone();
         let mut ordered = Vec::with_capacity(entries.len() + VIRTUAL_NIL_ATTRS.len() + 1);
         for name in leading {
@@ -213,6 +225,7 @@ impl RowAttrs {
         let same_time = self.same_time.filter(|(from, to)| {
             matches!((self.get(from), self.get(to)), (Some(Yaml::Time(a)), Some(Yaml::Time(b))) if a == b)
         });
+        let mut date_zone = None;
         let mut shared_object: Option<u32> = None;
         let mut out: Vec<(R, R)> = ordered
             .into_iter()
@@ -237,7 +250,14 @@ impl RowAttrs {
                             (true, "updated_at", Some(a)) => R::Alias(a),
                             _ => R::Time(t),
                         };
-                        z.time_with_zone(utc, t)
+                        if imported_dates && matches!(k.as_str(), "due_at" | "unlock_at" | "lock_at") {
+                            std::mem::swap(&mut z.zone, &mut date_zone);
+                            let value = z.time_with_zone(utc, t);
+                            std::mem::swap(&mut z.zone, &mut date_zone);
+                            value
+                        } else {
+                            z.time_with_zone(utc, t)
+                        }
                     }
                     other => R::from(other),
                 };

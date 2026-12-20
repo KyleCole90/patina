@@ -185,6 +185,10 @@ fn link_rewriting_and_date_shifting_work() {
     assert!(!ctx.referenced_file_ids.contains(&21));
     let portable = ctx.rewrite_html(file);
     assert!(portable.contains("$CANVAS_COURSE_REFERENCE$/file_ref/g_att_20/download"));
+    assert_eq!(
+        crate::cartridge::links::placeholder_html(&portable),
+        r#"<a href="LINK.PLACEHOLDER_c23323bebbe6ad3251243a582af04b0e">read</a>"#,
+    );
     let (copied, _) = resolver.resolve_html(&portable, "Assignment", 7, "description");
     assert_eq!(copied, r#"<a href="/courses/99/files/888/download">read</a>"#);
     assert_eq!(resolver.linked_attachments.last(), Some(&("Assignment".into(), 7, 888)));

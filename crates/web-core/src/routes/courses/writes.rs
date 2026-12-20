@@ -10,7 +10,7 @@ pub async fn save_syllabus_versions_in(
     conn: &mut canvas_db::PgConnection,
     course_id: i64,
     old_body: Option<&str>,
-    user_id: i64,
+    user_id: impl Into<Option<i64>>,
     leading: &[&str],
     now: NaiveDateTime,
     zone: &crate::routes::calendar::tz::CalTz,
@@ -22,7 +22,7 @@ pub async fn save_syllabus_versions_in(
         let original = course_version_yaml(&row, old_body, None, leading, zone, None)?;
         cdb::insert_course_version(conn, course_id, &original, 5, now).await?;
     }
-    let current = course_version_yaml(&row, row.syllabus_body.as_deref(), Some(user_id), leading, zone, Some(attachments))
+    let current = course_version_yaml(&row, row.syllabus_body.as_deref(), user_id.into(), leading, zone, Some(attachments))
         .map_err(crate::api::Fallback::after_write)?;
     cdb::insert_course_version(conn, course_id, &current, 5, now).await?;
     Ok(())

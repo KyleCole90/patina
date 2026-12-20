@@ -318,7 +318,20 @@ pub async fn page_version_yaml(
     leading: &[&str],
     zone: &crate::routes::calendar::tz::CalTz,
 ) -> Result<String, Fallback> {
-    use canvas_db::assignment_versions::{RowAttrs, attachment_association_rows, yaml_time};
+    let assocs = canvas_db::assignment_versions::attachment_association_rows(conn, "WikiPage", page.id).await?;
+    let mut row = page_version_attrs(page, Some(assocs));
+    if !zone.is_utc() {
+        row.in_zone(&zone.iana, |t| zone.utc_to_local(t));
+    }
+    Ok(if new_record { row.new_record_version_yaml() } else { row.version_yaml(leading) })
+}
+
+/// A direct replacement of a version's model skips the association callback.
+pub fn page_version_attrs(
+    page: &WikiPageRow,
+    associations: Option<Vec<Vec<(String, YVal)>>>,
+) -> canvas_db::assignment_versions::RowAttrs {
+    use canvas_db::assignment_versions::{RowAttrs, yaml_time};
     let s = |o: &Option<String>| o.clone().map_or(YVal::Nil, YVal::Str);
     let i = |o: Option<i64>| o.map_or(YVal::Nil, YVal::Int);
     let b = |o: Option<bool>| o.map_or(YVal::Nil, YVal::Bool);
@@ -352,12 +365,7 @@ pub async fn page_version_yaml(
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
     .collect();
-    let assocs = attachment_association_rows(&mut *conn, "WikiPage", page.id).await?;
-    let mut row = RowAttrs::from_parts("wiki_pages", page.id, attrs, Some(assocs));
-    if !zone.is_utc() {
-        row.in_zone(&zone.iana, |t| zone.utc_to_local(t));
-    }
-    Ok(if new_record { row.new_record_version_yaml() } else { row.version_yaml(leading) })
+    RowAttrs::from_parts("wiki_pages", page.id, attrs, associations)
 }
 
 pub fn opt_str(s: Option<&str>) -> Value {

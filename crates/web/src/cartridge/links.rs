@@ -180,6 +180,49 @@ impl ExportLinkContext {
     }
 }
 
+/// The first save precedes link resolution. Earlier versions retain
+/// CanvasLinkMigrator::LinkParser's digest of each portable URL.
+pub(crate) fn placeholder_html(html: &str) -> String {
+    map_import_urls(html, |url| {
+        let token = url.replace("%24", "$");
+        [OBJECT_TOKEN, COURSE_TOKEN, WIKI_TOKEN, WEB_CONTENT_TOKEN, "$IMS_CC_FILEBASE$"]
+            .iter()
+            .any(|prefix| token.starts_with(*prefix))
+            .then(|| format!("LINK.PLACEHOLDER_{}", canvas_web_core::file_store::md5_hex(url.as_bytes())))
+    }).0
+}
+
+fn map_import_urls(html: &str, mut replace: impl FnMut(&str) -> Option<String>) -> (String, bool) {
+    if !html.contains('$') && !html.contains("%24") {
+        return (html.to_string(), false);
+    }
+    let mut out = html.to_string();
+    let mut changed = false;
+
+    for attr in ["href=\"", "src=\""] {
+        let mut cursor = 0usize;
+        while let Some(rel) = out[cursor..].find(attr) {
+            let val_start = cursor + rel + attr.len();
+            let Some(val_end_rel) = out[val_start..].find('"') else {
+                break;
+            };
+            let val_end = val_start + val_end_rel;
+            let raw = &out[val_start..val_end];
+            if let Some(resolved) = replace(raw) {
+                if resolved != raw {
+                    out.replace_range(val_start..val_end, &resolved);
+                    changed = true;
+                    cursor = val_start + resolved.len() + 1;
+                    continue;
+                }
+            }
+            cursor = val_end + 1;
+        }
+    }
+    (out, changed)
+}
+
+
 /// Resolution map built during `ContentMigration#import_content` to resolve all
 /// placeholder tokens into concrete destination course URLs.
 #[derive(Default)]
@@ -302,33 +345,7 @@ impl ImportLinkResolver {
         owner_id: i64,
         field: &str,
     ) -> (String, bool) {
-        if !html.contains('$') && !html.contains("%24") {
-            return (html.to_string(), false);
-        }
-        let mut out = html.to_string();
-        let mut changed = false;
-
-        for attr in ["href=\"", "src=\""] {
-            let mut cursor = 0usize;
-            while let Some(rel) = out[cursor..].find(attr) {
-                let val_start = cursor + rel + attr.len();
-                let Some(val_end_rel) = out[val_start..].find('"') else {
-                    break;
-                };
-                let val_end = val_start + val_end_rel;
-                let raw = out[val_start..val_end].to_string();
-                if let Some(resolved) = self.resolve_token_url(&raw, owner_type, owner_id, field) {
-                    if resolved != raw {
-                        out.replace_range(val_start..val_end, &resolved);
-                        changed = true;
-                        cursor = val_start + resolved.len() + 1;
-                        continue;
-                    }
-                }
-                cursor = val_end + 1;
-            }
-        }
-        (out, changed)
+        map_import_urls(html, |url| self.resolve_token_url(url, owner_type, owner_id, field))
     }
 
     fn resolve_token_url(
