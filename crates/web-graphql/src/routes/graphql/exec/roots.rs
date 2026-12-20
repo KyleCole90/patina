@@ -340,8 +340,8 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel, anonymous:
                 || anonymous_supported(kind, f)
                 || (matches!(kind, "GroupSet" | "Group" | "Section" | "Term") && people::supported(kind, f))
                 || course_field
-                || (kind == "Course" && outcomes::supported(kind, f));
-        } else if kind == "Conversation" && !supported(kind, f) {
+                || (matches!(kind, "Course" | "OutcomeProficiency" | "OutcomeCalculationMethod") && outcomes::supported(kind, f));
+        } else if matches!(kind, "Conversation" | "InstitutionalTag" | "InstitutionalTagCategory") && !supported(kind, f) {
             complete = false;
         } else if !supported(kind, f) && !course_field {
             return None;
@@ -744,7 +744,13 @@ pub(in super::super) async fn execute(
     // An argument error root answers whatever it selects, so the document
     // must pass static validation first (graphql-ruby validates before
     // any resolver runs).
-    if (anonymous || roots.iter().any(|r| matches!(r, Read::Direct(root) if root.kind.is_empty() || matches!(root.kind.as_str(), "Course" | "Account" | "AccountBySis" | "Collection"))))
+    let validate = anonymous || roots.iter().any(|r| {
+        matches!(r, Read::Direct(root) if root.kind.is_empty() || matches!(
+            root.kind.as_str(),
+            "Course" | "Account" | "AccountBySis" | "Collection" | "InstitutionalTag" | "InstitutionalTagCategory"
+        ))
+    });
+    if validate
         && super::super::validate::errors(&req.raw_query, None, Some(&req.variables), super::super::validate::Tuning::DEFAULT)
             .is_some()
     {
