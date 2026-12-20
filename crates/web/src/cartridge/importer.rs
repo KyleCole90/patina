@@ -2925,7 +2925,13 @@ async fn generate_asset_map(
     if cm.asset_map_attachment_id.is_some() || cm.context_type.as_deref() != Some("Course") {
         return Ok(());
     }
-    let source = cm.source_course_id;
+    let (source_pool, source, source_shard) = match cm.source_course_id {
+        Some(id) => {
+            let (pool, local, shard) = record_home(env, id).await?;
+            (pool, Some(local), shard)
+        }
+        None => (env.pool.clone(), None, state.shard_id),
+    };
     let pool = env.pool;
     if !is_truthy(settings.get("import_quizzes_next")) && !is_truthy(settings.get("quiz_next_imported"))
         && !sqlx::query_scalar::<_, bool>(
@@ -2934,7 +2940,7 @@ async fn generate_asset_map(
              JOIN context_external_tools tool ON tool.id=t.content_id
              WHERE a.context_type='Course' AND a.context_id=$1 AND a.workflow_state<>'deleted'
                AND a.submission_types='external_tool' AND tool.tool_id='Quizzes 2')",
-        ).bind(source).fetch_one(pool).await?
+        ).bind(source).fetch_one(&source_pool).await?
     {
         return Ok(());
     }
@@ -2942,19 +2948,21 @@ async fn generate_asset_map(
     let verifiers = super::blueprint::feature_enabled(
         env, canvas_db::feature_flags::ContextRef::Account(root), root, "file_verifiers_for_quiz_links",
     ).await?;
-    let mapping = canvas_web_accounts::routes::migrations::asset_mapping(pool, cm, verifiers).await?;
+    let mapping = canvas_web_accounts::routes::migrations::asset_mapping(
+        pool, cm, verifiers, &source_pool, source_shard,
+    ).await?;
     let user_uuid = sqlx::query_scalar::<_, Option<String>>("SELECT uuid FROM users WHERE id=$1")
         .bind(cm.user_id).fetch_optional(pool).await?.flatten();
     let src_root: Option<i64> = sqlx::query_scalar("SELECT root_account_id FROM courses WHERE id=$1")
-        .bind(source).fetch_optional(pool).await?;
+        .bind(source).fetch_optional(&source_pool).await?;
     let host = crate::job_handlers::reports::resolve_host(pool, root).await;
     let source_host = match src_root {
-        Some(id) => Some(crate::job_handlers::reports::resolve_host(pool, id).await),
+        Some(id) => Some(crate::job_handlers::reports::resolve_host(&source_pool, id).await),
         None => None,
     };
     let folder = files::get_or_create_root_folder(pool, "Course", cm.context_id, root, state.now).await?;
     let payload = json!({
-        "source_host": source_host, "source_course": source.map(|id| id.to_string()), "resource_mapping": mapping,
+        "source_host": source_host, "source_course": cm.source_course_id.map(|id| id.to_string()), "resource_mapping": mapping,
         "migration_user_uuid": user_uuid, "destination_course": cm.context_id.to_string(),
         "destination_hosts": [host.split(':').next()], "attachment_path_id_lookup": state.attachment_path_id_lookup,
         "destination_root_folder": format!("{}/", folder.name.as_deref().unwrap_or("course files")),
@@ -5402,10 +5410,6 @@ async fn import_discussions_and_announcements(
                 .bind(expanded_locked)
                 .fetch_one(pool)
                 .await?;
-                if let Some(mctx) = state.master_ctx.as_mut() {
-                    mctx.ensure_child_tag(pool, "DiscussionTopic", new_tid, Some(mig_id), state.now)
-                        .await?;
-                }
                 (new_tid, None)
             };
 
@@ -5713,6 +5717,7 @@ async fn import_discussions_and_announcements(
                             pool, "SubAssignment", sid, state.root_account_id,
                             sa_due.filter(|_| sa_wf == "published"), state.now,
                         ).await?;
+                        state.record_imported("SubAssignment", sid);
                         sub_ids.push(sid);
                     }
                     if a_wf == "published" {
@@ -5754,6 +5759,13 @@ async fn import_discussions_and_announcements(
                 state.record_imported("Assignment", parent_aid);
             }
 
+            // Rails saves the checkpoint assignments before tagging their topic.
+            if existing.is_none() {
+                if let Some(mctx) = state.master_ctx.as_mut() {
+                    mctx.ensure_child_tag(pool, "DiscussionTopic", tid, Some(mig_id), state.now)
+                        .await?;
+                }
+            }
             let send_to_stream = existing.as_ref().is_none_or(|(_, _, title, message, workflow)| {
                 title.as_deref() != Some(&final_title)
                     || message.as_deref().unwrap_or_default() != final_msg

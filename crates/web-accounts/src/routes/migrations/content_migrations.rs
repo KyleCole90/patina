@@ -2068,7 +2068,7 @@ async fn asset_id_mapping_action(call: Call, course_id_raw: String, id_raw: Stri
     if cm.workflow_state != "imported" {
         return Ok(bad_request_msg(&call, "Migration is incomplete"));
     }
-    if cm.source_course_id.is_none() {
+    let Some(source_id) = cm.source_course_id else {
         return Ok(bad_request_msg(
             &call,
             "Migration is not course copy or blueprint",
@@ -2082,7 +2082,14 @@ async fn asset_id_mapping_action(call: Call, course_id_raw: String, id_raw: Stri
         )
         .await?;
 
-    Ok(call.json(asset_mapping(pool, &cm, file_verifiers).await?))
+    let login = call.ctx.app.db.login_pool();
+    let shard = canvas_core::id::GlobalId(source_id).shard();
+    let (source_pool, source_shard) = if shard == 0 {
+        (login.clone(), canvas_db::default_shard_id(login).await?)
+    } else {
+        (canvas_db::shards::shard_pool(login, shard).await?.unwrap_or_else(|| login.clone()), shard)
+    };
+    Ok(call.json(asset_mapping(pool, &cm, file_verifiers, &source_pool, source_shard).await?))
 }
 
 /// Shared by the API and ContentMigration#generate_asset_map.
@@ -2090,6 +2097,8 @@ pub async fn asset_mapping(
     pool: &canvas_db::PgPool,
     cm: &ContentMigrationRow,
     file_verifiers: bool,
+    source_pool: &canvas_db::PgPool,
+    source_shard: i64,
 ) -> Result<Value, canvas_db::Error> {
     let master_template_id = if cm.migration_type.as_deref() == Some("master_course_import") {
         if let Some(sub_id) = cm.child_subscription_id {
@@ -2103,9 +2112,19 @@ pub async fn asset_mapping(
         None
     };
 
-    let global_ids =
-        master_template_id.is_some() || compute_use_global_identifiers(pool, cm, None).await?;
-    let default_shard = canvas_db::default_shard_id(pool).await?;
+    // Source rows and their CC keys use the source course's local coordinates.
+    let source_id = cm.source_course_id.map(|id| canvas_core::id::GlobalId(id).local());
+    let global_ids = if master_template_id.is_some() {
+        true
+    } else if let Some(export) =
+        db::find_content_export_for_migration(pool, cm.id, cm.source_course_id, cm.attachment_id).await?
+    {
+        export.global_identifiers
+    } else if let Some(id) = source_id {
+        !db::has_local_identifier_cc_export(source_pool, "Course", id).await?
+    } else {
+        false
+    };
 
     let mut mapping: Map<String, Value> = Map::new();
     let asset_types = [
@@ -2172,12 +2191,13 @@ pub async fn asset_mapping(
             f
         };
 
-        if let (Some(tid), Some(source_course_id)) = (master_template_id, cm.source_course_id) {
+        if let (Some(tid), Some(source_course_id)) = (master_template_id, source_id) {
+            let tid = canvas_core::id::GlobalId(tid).local();
             if asset_type == "ContentTag" {
-                let src_ids = db::source_context_module_tag_ids(pool, source_course_id).await?;
-                let prefix = format!("mastercourse_{default_shard}_{tid}_");
+                let src_ids = db::source_context_module_tag_ids(source_pool, source_course_id).await?;
+                let prefix = format!("mastercourse_{source_shard}_{tid}_");
                 for src_id in src_ids {
-                    let gs = format!("content_tag_{src_id}");
+                    let gs = format!("content_tag_{}", canvas_db::shards::global_id(source_shard, src_id));
                     let mig_id = format!("{prefix}{}", super::md5_hex(gs.as_bytes()));
                     if let Some(drow) = dest_by_mig.get(&mig_id) {
                         key_map.insert(src_id.to_string(), json!(drow.id.to_string()));
@@ -2193,7 +2213,7 @@ pub async fn asset_mapping(
             } else {
                 let mig_keys: Vec<String> = dest_by_mig.keys().cloned().collect();
                 let src_rows =
-                    db::blueprint_source_rows_for_mig_ids(pool, tid, asset_type, &mig_keys).await?;
+                    db::blueprint_source_rows_for_mig_ids(source_pool, tid, asset_type, &mig_keys).await?;
                 let mut assignment_pairs: Vec<(String, i64, i64)> = Vec::new();
                 for srow in &src_rows {
                     let Some(ref mig_id) = srow.migration_id else {
@@ -2238,14 +2258,14 @@ pub async fn asset_mapping(
                 }
             }
         } else {
-            let src_rows = match cm.source_course_id {
-                Some(id) => db::asset_map_source_rows(pool, id, asset_type).await?,
+            let src_rows = match source_id {
+                Some(id) => db::asset_map_source_rows(source_pool, id, asset_type).await?,
                 None => Vec::new(),
             };
             let mut src_by_mig: HashMap<String, &db::AssetMapRow> = HashMap::new();
             for srow in &src_rows {
                 let asset_str = format!("{asset_prefix}_{}", srow.id);
-                let mig_id = super::cc_create_key_on(&asset_str, "", global_ids, default_shard);
+                let mig_id = super::cc_create_key_on(&asset_str, "", global_ids, source_shard);
                 src_by_mig.insert(mig_id, srow);
             }
             for (mig_id, drow) in &dest_by_mig {

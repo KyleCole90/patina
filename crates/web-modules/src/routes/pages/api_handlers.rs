@@ -295,7 +295,8 @@ pub(crate) async fn index(
         false
     };
     let mc_by_page: HashMap<i64, Map<String, Value>> = if let Some(cid) = mc_course_id {
-        load_pages_mc_api_data(pool, cid, &pages).await?
+        // setup_master_course_restrictions runs after leaving the course shard.
+        load_pages_mc_api_data(call.ctx.app.db.login_pool(), cid, &pages).await?
     } else {
         HashMap::new()
     };

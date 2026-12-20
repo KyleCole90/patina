@@ -922,7 +922,7 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
 
     // `setup_master_course_restrictions` (needs read_as_admin) only when a manager sees assignments.
     let mc_status = if !candidate_asgs.is_empty() && can_manage_asgs && read_as_admin {
-        master_course_status(&rows, course.id)
+        master_course_status(call.ctx.app.db.login_pool(), &rows, course.id).await?
     } else {
         None
     };
@@ -1543,7 +1543,7 @@ pub(super) async fn assignments_action_for_user(
     }
     crate::user_content::prerender_assignments(&call, &mut rows, subject).await;
 
-    let mc_status = if read_as_admin { master_course_status(&rows, course.id) } else { None };
+    let mc_status = if read_as_admin { master_course_status(call.ctx.app.db.login_pool(), &rows, course.id).await? } else { None };
 
     if let Some(d) = rows.discussion_rows.as_deref_mut() {
         crate::user_content::prerender_discussions(&call, d, subject).await;
@@ -1665,17 +1665,29 @@ fn parse_param(seg: &str) -> Option<i64> {
 }
 
 /// `setup_master_course_restrictions`' status once the caller has checked `read_as_admin`.
-fn master_course_status(
+async fn master_course_status(
+    login: &canvas_db::PgPool,
     rows: &AssignmentRows,
     course_id: i64,
-) -> Option<canvas_serializers::assignment::MasterCourseStatus> {
+) -> Result<Option<canvas_serializers::assignment::MasterCourseStatus>, Fallback> {
     use canvas_serializers::assignment::MasterCourseStatus;
-    let ce = rows.course_extras.get(&course_id)?;
-    if ce.is_master_course {
-        Some(MasterCourseStatus::Master)
-    } else if ce.is_child_course {
-        Some(MasterCourseStatus::Child)
-    } else {
-        None
+    use canvas_db::page_env_store::{BlueprintStatus, course_blueprint_status};
+    // Rails checks subscriptions on the active shard, outside the course
+    // shard scope used to load assignments.
+    if GlobalId(course_id).shard() != 0 {
+        return Ok(match course_blueprint_status(login, course_id).await? {
+            BlueprintStatus::Master => Some(MasterCourseStatus::Master),
+            BlueprintStatus::Child => Some(MasterCourseStatus::Child),
+            BlueprintStatus::None => None,
+        });
     }
+    Ok(rows.course_extras.get(&course_id).and_then(|ce| {
+        if ce.is_master_course {
+            Some(MasterCourseStatus::Master)
+        } else if ce.is_child_course {
+            Some(MasterCourseStatus::Child)
+        } else {
+            None
+        }
+    }))
 }
