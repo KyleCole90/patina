@@ -5206,6 +5206,8 @@ async fn import_quizzes(pool: &PgPool, state: &mut ImportState, data: &V) -> Res
     Ok(())
 }
 
+mod discussions;
+
 async fn import_discussions_and_announcements(
     pool: &PgPool,
     state: &mut ImportState,
@@ -5255,8 +5257,8 @@ async fn import_discussions_and_announcements(
                 .and_then(V::as_str)
                 .and_then(|m| state.external_feeds.get(m).copied());
 
-            let existing: Option<(i64, Option<i64>)> = sqlx::query_as(
-                "SELECT id, assignment_id FROM discussion_topics
+            let existing: Option<(i64, Option<i64>, Option<String>, Option<String>, String)> = sqlx::query_as(
+                "SELECT id, assignment_id, title, message, workflow_state FROM discussion_topics
                  WHERE context_type='Course' AND context_id=$1 AND migration_id=$2 AND workflow_state<>'deleted'
                  LIMIT 1",
             )
@@ -5285,7 +5287,8 @@ async fn import_discussions_and_announcements(
             let mut final_msg = message.to_string();
             let mut final_title = title.to_string();
             let mut final_wf = wf.to_string();
-            let (tid, existing_asgn_id) = if let Some((id, ex_asgn)) = existing {
+            let (tid, existing_asgn_id) = if let Some((id, ex_asgn, ..)) = existing.as_ref() {
+                let (id, ex_asgn) = (*id, *ex_asgn);
                 let mut u_dt = discussion_type.to_string();
                 let mut u_pinned = pinned_in;
                 let mut u_req_init = req_init_in;
@@ -5523,7 +5526,19 @@ async fn import_discussions_and_announcements(
                     (None, None) => None,
                 };
 
+                let position = da.get("position").and_then(V::as_i64).and_then(|p| i32::try_from(p).ok());
                 let parent_aid = if let Some(eid) = existing_asgn_id {
+                    // AssignmentImporter saves its own description before the
+                    // linked topic synchronizes the message on its final save.
+                    let reset = sqlx::query(
+                        "UPDATE assignments SET description='' WHERE id=$1 AND description IS DISTINCT FROM ''",
+                    )
+                    .bind(eid)
+                    .execute(pool)
+                    .await?;
+                    if reset.rows_affected() > 0 {
+                        discussions::version_changes(pool, state, eid, &["title", "migration_id", "description"]).await?;
+                    }
                     sqlx::query(
                         "UPDATE assignments
                          SET title=$2, assignment_group_id=$3, points_possible=$4, grading_type=$5,
@@ -5548,6 +5563,7 @@ async fn import_discussions_and_announcements(
                 } else {
                     let uuid = canvas_web_core::routes::assignments::random_uuid_v4()
                         .map_err(|e| JobError::new(e.0))?;
+                    let initial_position = assignments_store::next_assignment_position(pool, a_ag_id).await?;
                     let mut tx = pool.begin().await?;
                     let created_id = assignments_store::create_assignment_in(
                         &mut tx,
@@ -5557,7 +5573,7 @@ async fn import_discussions_and_announcements(
                             assignment_group_id: a_ag_id,
                             title: a_title,
                             description: Some(""),
-                            position: None,
+                            position: Some(initial_position),
                             points_possible: a_pts,
                             grading_type: a_gt,
                             grading_standard_id: None,
@@ -5599,7 +5615,7 @@ async fn import_discussions_and_announcements(
                     )
                     .bind(created_id)
                     .bind(a_mig)
-                    .bind(has_subs)
+                    .bind(false)
                     .execute(&mut *tx)
                     .await?;
                     sqlx::query(
@@ -5611,6 +5627,7 @@ async fn import_discussions_and_announcements(
                     .execute(&mut *tx)
                     .await?;
                     tx.commit().await?;
+                    discussions::assignment_created(pool, state, created_id, da).await?;
                     created_id
                 };
                 // `Submittable#default_submission_values`: the topic points at
@@ -5625,6 +5642,11 @@ async fn import_discussions_and_announcements(
                 .execute(pool)
                 .await?;
 
+                let position = match position {
+                    Some(value) => Some(value),
+                    None => sqlx::query_scalar("SELECT position FROM assignments WHERE id=$1")
+                        .bind(parent_aid).fetch_one(pool).await?,
+                };
                 // Upsert SubAssignments (discussion checkpoints) & create student submissions
                 let mut sub_ids = Vec::new();
                 if let Some(subs) = sub_arr {
@@ -5652,39 +5674,21 @@ async fn import_discussions_and_announcements(
                         .fetch_optional(pool)
                         .await?;
                         let sid = if let Some(sid) = ex_sub {
-                            sqlx::query(
-                                "UPDATE assignments
-                                 SET title=$2, points_possible=$3, grading_type=$4, workflow_state=$5,
-                                     due_at=$6, lock_at=$7, unlock_at=$8,
-                                     migration_id=COALESCE($9, migration_id), updated_at=$10
-                                 WHERE id=$1",
-                            )
-                            .bind(sid)
-                            .bind(sa_title)
-                            .bind(sa_pts)
-                            .bind(sa_gt)
-                            .bind(sa_wf)
-                            .bind(sa_due)
-                            .bind(sa_lock)
-                            .bind(sa_unlock)
-                            .bind(sa_mig)
-                            .bind(state.now)
-                            .execute(pool)
-                            .await?;
                             sid
                         } else {
                             let uuid = canvas_web_core::routes::assignments::random_uuid_v4()
                                 .map_err(|e| JobError::new(e.0))?;
+                            let initial_position = assignments_store::next_assignment_position(pool, a_ag_id).await?;
                             let sid: i64 = sqlx::query_scalar(
                                 "INSERT INTO assignments
                                  (context_type, context_id, root_account_id, assignment_group_id,
                                   title, description, points_possible, grading_type, submission_types,
-                                  workflow_state, due_at, lock_at, unlock_at, lti_context_id,
+                                  workflow_state, lti_context_id,
                                   type, parent_assignment_id, sub_assignment_tag, has_sub_assignments,
-                                  migration_id, muted, created_at, updated_at)
+                                  migration_id, muted, created_at, updated_at, position)
                                  VALUES ('Course', $1, $2, $3, $4, $5, $6, $7, 'discussion_topic',
-                                         $8, $9, $10, $11, $12, 'SubAssignment', $13, $14, false,
-                                         $15, true, $16, $16)
+                                         $8, $9, 'SubAssignment', $10, $11, false,
+                                         $12, true, $13, $13, $14)
                                  RETURNING id",
                             )
                             .bind(state.context_id)
@@ -5695,14 +5699,12 @@ async fn import_discussions_and_announcements(
                             .bind(sa_pts)
                             .bind(sa_gt)
                             .bind(sa_wf)
-                            .bind(sa_due)
-                            .bind(sa_lock)
-                            .bind(sa_unlock)
                             .bind(&uuid)
                             .bind(parent_aid)
                             .bind(tag)
                             .bind(sa_mig)
                             .bind(state.now)
+                            .bind(initial_position)
                             .fetch_one(pool)
                             .await?;
                             if let Some(mctx) = state.master_ctx.as_mut() {
@@ -5717,6 +5719,39 @@ async fn import_discussions_and_announcements(
                             }
                             sid
                         };
+                        if ex_sub.is_none() {
+                            discussions::assignment_created(pool, state, sid, sa).await?;
+                        }
+                        sqlx::query(
+                            "UPDATE assignments
+                             SET title=$2, points_possible=$3, grading_type=$4, workflow_state=$5,
+                                 due_at=$6, lock_at=$7, unlock_at=$8,
+                                 migration_id=COALESCE($9, migration_id), updated_at=$10,
+                                 position=COALESCE($11, position), all_day_date=$6::timestamp::date,
+                                 all_day=$12
+                             WHERE id=$1",
+                        )
+                        .bind(sid)
+                        .bind(sa_title)
+                        .bind(sa_pts)
+                        .bind(sa_gt)
+                        .bind(sa_wf)
+                        .bind(sa_due)
+                        .bind(sa_lock)
+                        .bind(sa_unlock)
+                        .bind(sa_mig)
+                        .bind(state.now)
+                        .bind(position)
+                        .bind(canvas_web_core::routes::assignments::all_day_interpretation(sa_due, None, false, None).0)
+                        .execute(pool)
+                        .await?;
+                        if ex_sub.is_none() {
+                            discussions::version_changes(pool, state, sid, &["due_at", "lock_at", "unlock_at", "peer_reviews_due_at"]).await?;
+                        }
+                        assignments_store::sync_due_date_smart_alert_for_type(
+                            pool, "SubAssignment", sid, state.root_account_id,
+                            sa_due.filter(|_| sa_wf == "published"), state.now,
+                        ).await?;
                         sub_ids.push(sid);
                     }
                     if a_wf == "published" {
@@ -5731,11 +5766,30 @@ async fn import_discussions_and_announcements(
                         .await?;
                     }
                 }
+                if existing_asgn_id.is_none() {
+                    sqlx::query("UPDATE assignments SET has_sub_assignments=$2, position=$3 WHERE id=$1")
+                        .bind(parent_aid).bind(has_subs).bind(position).execute(pool).await?;
+                    discussions::version_changes(pool, state, parent_aid, &["has_sub_assignments", "parent_assignment_id"]).await?;
+                }
+                // Saving the linked topic synchronizes the assignment description.
+                let changed = sqlx::query("UPDATE assignments SET description=$2 WHERE id=$1 AND description IS DISTINCT FROM $2")
+                    .bind(parent_aid).bind(msg_present.then_some(&final_msg)).execute(pool).await?;
+                if changed.rows_affected() > 0 {
+                    discussions::version_changes(pool, state, parent_aid, &["has_sub_assignments", "parent_assignment_id"]).await?;
+                }
                 associate_assignment_rubric(pool, state, parent_aid, a_title, da).await?;
                 mastery_paths::overrides(pool, state, da, Owner::Assignment(parent_aid)).await?;
                 state.record_imported("Assignment", parent_aid);
             }
 
+            let send_to_stream = existing.as_ref().is_none_or(|(_, _, title, message, workflow)| {
+                title.as_deref() != Some(&final_title)
+                    || message.as_deref().unwrap_or_default() != final_msg
+                    || workflow != &final_wf
+            });
+            if send_to_stream {
+                discussions::saved_topic(pool, state, tid, existing.is_none()).await?;
+            }
             state.html_targets.push(HtmlTarget {
                 table: "discussion_topics",
                 column: "message",

@@ -2918,27 +2918,92 @@ pub async fn ensure_checkpoint_submissions(
     if student_ids.is_empty() {
         return Ok(());
     }
-    let mut all_aids = vec![parent_assignment_id];
-    all_aids.extend_from_slice(sub_assignment_ids);
+    if !sub_assignment_ids.is_empty() {
+        use canvas_db::submissions_grading as grade;
+        // The first checkpoint creates its aggregate parent. Rails versions
+        // the parent before the checkpoint that caused it to be created.
+        let visible = canvas_db::modules_rows::visible_students_for_assignment(
+            pool,
+            course_id,
+            &student_ids,
+            parent_assignment_id,
+        )
+        .await?;
+        let mut inserted = false;
+        for &aid in sub_assignment_ids {
+            for &uid in student_ids.iter().filter(|&uid| visible.contains(uid)) {
+                if grade::load_submission_any_state(pool, aid, uid).await?.is_some() {
+                    continue;
+                }
+                let row =
+                    grade::find_or_create_submission_full(pool, course_id, aid, uid, root_account_id, now)
+                        .await?;
+                sqlx::query(
+                    "UPDATE submissions s SET cached_due_date=a.due_at
+                     FROM assignments a WHERE s.id=$1 AND a.id=s.assignment_id",
+                )
+                .bind(row.id)
+                .execute(pool)
+                .await?;
+                if grade::load_submission_any_state(pool, parent_assignment_id, uid)
+                    .await?
+                    .is_none()
+                {
+                    let parent = grade::find_or_create_submission_full(
+                        pool,
+                        course_id,
+                        parent_assignment_id,
+                        uid,
+                        root_account_id,
+                        now,
+                    )
+                    .await?;
+                    sqlx::query("UPDATE submissions SET excused=false WHERE id=$1")
+                        .bind(parent.id)
+                        .execute(pool)
+                        .await?;
+                    let parent = grade::load_submission_by_id(pool, parent.id)
+                        .await?
+                        .ok_or(sqlx::Error::RowNotFound)?;
+                    grade::version_empty_submission(pool, &parent, now).await?;
+                }
+                let row = grade::load_submission_by_id(pool, row.id)
+                    .await?
+                    .ok_or(sqlx::Error::RowNotFound)?;
+                grade::version_empty_submission(pool, &row, now).await?;
+                inserted = true;
+            }
+        }
+        if inserted {
+            canvas_db::submission_callbacks::touch_graders(pool, course_id, now).await?;
+        }
+        canvas_db::grade_calculator::recompute_final_score(
+            pool,
+            &student_ids,
+            course_id,
+            now,
+            Default::default(),
+        )
+        .await?;
+        return Ok(());
+    }
     let mut inserted = 0;
-    for aid in all_aids {
-        for &uid in &student_ids {
-            inserted += sqlx::query(
-                "INSERT INTO submissions
+    for &uid in &student_ids {
+        inserted += sqlx::query(
+            "INSERT INTO submissions
                  (assignment_id, user_id, course_id, root_account_id, workflow_state,
                   grade_matches_current_submission, created_at, updated_at, lti_id)
                  VALUES ($1, $2, $3, $4, 'unsubmitted', TRUE, $5, $5, gen_random_uuid()::text)
                  ON CONFLICT (assignment_id, user_id) DO NOTHING",
-            )
-            .bind(aid)
-            .bind(uid)
-            .bind(course_id)
-            .bind(root_account_id)
-            .bind(now)
-            .execute(pool)
-            .await?
-            .rows_affected();
-        }
+        )
+        .bind(parent_assignment_id)
+        .bind(uid)
+        .bind(course_id)
+        .bind(root_account_id)
+        .bind(now)
+        .execute(pool)
+        .await?
+        .rows_affected();
     }
     if inserted > 0 {
         // Submission after_save :touch_graders
