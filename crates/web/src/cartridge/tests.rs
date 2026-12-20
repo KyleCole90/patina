@@ -194,3 +194,23 @@ async fn selecting_an_assignment_brings_only_its_group() {
         json!({"AssignmentGroup":"7","Assignment":"8"})
     );
 }
+
+#[test]
+fn qti_packages_unlisted_files_from_the_package_root() {
+    let manifest = r#"<manifest xmlns:qti="http://www.imsglobal.org/xsd/imsqti_v2p1"><resources/></manifest>"#;
+    let mut archive = convert::ArchiveContents::from_bytes(manifest.as_bytes(), "imsmanifest.xml").unwrap();
+    archive.files.insert("notes.txt".into(), b"outside".to_vec());
+    for web in [false, true] {
+        if web {
+            archive.files.insert("web_resources/readme.txt".into(), b"inside".to_vec());
+        }
+        let output = convert::convert_archive(&archive, &convert::PackageType::Qti, &Default::default()).unwrap();
+        let files = members(output.all_files_zip.unwrap());
+        if web {
+            assert_eq!(files, BTreeMap::from([("readme.txt".into(), "inside".into())]));
+        } else {
+            assert_eq!(files["notes.txt"], "outside");
+            assert_eq!(files["imsmanifest.xml"], manifest);
+        }
+    }
+}

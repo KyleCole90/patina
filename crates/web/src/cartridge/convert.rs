@@ -3170,7 +3170,7 @@ fn convert_qti_archive(
     for (k, v) in &pkg.file_map {
         file_map.insert(k.clone(), v.clone());
     }
-    let all_files_zip = package_course_files_bytes(&file_map, archive)?;
+    let all_files_zip = package_package_root_files(archive)?;
     let folder = &opts.export_folder_path;
     let mut full = json!({
         "file_map": file_map,
