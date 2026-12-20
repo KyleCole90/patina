@@ -147,7 +147,8 @@ fn repair_kind(raw: &str) -> Result<Option<RepairKind>, Fallback> {
 
 async fn repair(call: &Call, fixer: Tii, assignment: Option<i64>) -> Result<(), Fallback> {
     let after = after_time(call).await?;
-    fix(call, fixer, assignment, after).await.map(|_| ())
+    let before = call.ctx.clock.now_naive() - chrono::TimeDelta::hours(1);
+    fix(call, fixer, assignment, after, before).await.map(|_| ())
 }
 
 /// The fixer's `fix`. Returns `broken_count`, which `broken_objects`
@@ -157,8 +158,11 @@ async fn fix(
     fixer: Tii,
     assignment: Option<i64>,
     after: crate::time_parse::WideTime,
+    before: NaiveDateTime,
 ) -> Result<usize, Fallback> {
-    let before = call.ctx.clock.now_naive() - chrono::TimeDelta::hours(1);
+    // Nested AssignmentFixers are created during the job, after the outer
+    // fixer's window was frozen at enqueue time.
+    let nested_before = call.ctx.clock.now_naive() - chrono::TimeDelta::hours(1);
     let pool = call.ctx.app.db.default_pool();
     let mut pending = Vec::new();
     let mut checks = Vec::new();
@@ -177,19 +181,27 @@ async fn fix(
                 if let Some(Some(account)) = sdb::support_assignment_account(pool, id).await? {
                     if !tii::turnitin_settings(pool, account).await? { continue }
                     repairs.push((id, if matches!(fixer, Tii::Md5) { Fix::Md5 } else { Fix::Create }));
-                    for row in tii::broken_submissions(pool, Some(id), after, before, &["%error%"]).await? {
+                    for row in tii::broken_submissions(pool, Some(id), after, nested_before, &["%error%"]).await? {
                         if repair_kind(&row.turnitin_data)?.is_some() { pending.push(row); }
                     }
                 }
             }
         }
         Tii::Shard => {
-            let rows = tii::broken_submissions(pool, assignment, after, before, &["%error%"]).await?;
+            let cutoff = if assignment.is_some() { before } else { nested_before };
+            let mut rows = tii::broken_submissions(pool, assignment, after, cutoff, &["%error%"]).await?;
+            if assignment.is_none() {
+                // ShardFixer selects assignments in its original window. Each
+                // nested fixer then sees all eligible rows of that assignment.
+                let assignments: std::collections::HashSet<_> = rows.iter()
+                    .filter(|row| row.updated_at < before)
+                    .map(|row| row.assignment_id)
+                    .collect();
+                broken = assignments.len();
+                rows.retain(|row| assignments.contains(&row.assignment_id));
+            }
             let mut kinds = std::collections::HashMap::new();
-            let mut assignments = std::collections::HashSet::new();
             for row in rows {
-                // ShardFixer counts assignments; AssignmentFixer its bad submissions
-                assignments.insert(row.assignment_id);
                 let Some(kind) = repair_kind(&row.turnitin_data)? else { continue };
                 if assignment.is_some() {
                     broken += 1;
@@ -205,9 +217,6 @@ async fn fix(
                         pending.push(row);
                     }
                 }
-            }
-            if assignment.is_none() {
-                broken = assignments.len();
             }
         }
         Tii::Pending | Tii::Expired => {
@@ -260,6 +269,7 @@ pub async fn run_tii_fix(
     name: &str,
     assignment: Option<i64>,
     after: crate::time_parse::WideTime,
+    before: NaiveDateTime,
 ) -> Result<String, Fallback> {
     let (fixer, object) = match name {
         "MD5Fixer" => (Tii::Md5, "assignment"),
@@ -272,7 +282,7 @@ pub async fn run_tii_fix(
     };
     // AssignmentFixer#fix returns early without Turnitin settings; `fix`
     // skips those rows too, and counts the same bad submissions
-    let n = fix(call, fixer, assignment.filter(|_| name == "AssignmentFixer"), after).await?;
+    let n = fix(call, fixer, assignment.filter(|_| name == "AssignmentFixer"), after, before).await?;
     Ok(pretty(n, object))
 }
 

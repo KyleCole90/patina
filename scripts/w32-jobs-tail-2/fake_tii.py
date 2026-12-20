@@ -38,7 +38,6 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def legacy(self, params):
-        params = {k: v for k, v in params.items() if k != "md5"}
         fid = params.get("fid", "")
         LOG.append({"path": "/api.asp", "method": self.command, "params": params})
         queue = SEEDED.get(fid) or []

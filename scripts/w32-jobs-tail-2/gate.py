@@ -106,11 +106,13 @@ def fake_state():
         try:
             st = fake(port, "/_admin/state")
         except Exception:
+            if port == 80:
+                raise
             continue
         st = json.loads(UUIDRE.sub("UUID", re.sub(r"(token|X-Amz-[A-Za-z-]+)=[^&\"]*", r"\1=X", json.dumps(st, sort_keys=True))))
-        # request logs compare as multisets: Rails' collectors use threads
+        # Turnitin retries are ordered. Other collectors use threads.
         for k, v in st.items():
-            if isinstance(v, list):
+            if port != 80 and isinstance(v, list):
                 st[k] = sorted(v, key=lambda x: json.dumps(x, sort_keys=True))
         out[str(port)] = st
     return out
@@ -133,7 +135,8 @@ def reset_fakes(case=None):
         try:
             fake(port, "/_admin/reset", {})
         except Exception:
-            pass
+            if port == 80:
+                raise
     for port, path, body in FAKE_SEEDS.get(case, []):
         fake(port, path, body)
 

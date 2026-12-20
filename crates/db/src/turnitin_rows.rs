@@ -288,6 +288,7 @@ pub async fn broken_assignments(pool: &PgPool, pattern: &str, after: crate::civi
 
 #[derive(FromRow)]
 pub struct Repair {
+    pub updated_at: NaiveDateTime,
     pub id: i64,
     pub assignment_id: i64,
     pub account_id: i64,
@@ -296,6 +297,8 @@ pub struct Repair {
     pub turnitin_data: String,
 }
 
+/// Keep the relation unordered like Rails. Processing order determines
+/// which submission gets the first version and follow-up job IDs.
 pub async fn broken_submissions(
     pool: &PgPool,
     assignment: Option<i64>,
@@ -304,12 +307,12 @@ pub async fn broken_submissions(
     patterns: &[&str],
 ) -> Result<Vec<Repair>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT s.id, s.assignment_id, c.account_id, c.id AS course_id,
+        "SELECT s.updated_at, s.id, s.assignment_id, c.account_id, c.id AS course_id,
                 COALESCE(a.turnitin_enabled, false) AS turnitin_enabled, s.turnitin_data
            FROM submissions s JOIN assignments a ON a.id = s.assignment_id
            JOIN courses c ON c.id = a.context_id AND a.context_type = 'Course'
           WHERE s.updated_at > $1::text::timestamp AND s.updated_at < $2 AND s.turnitin_data LIKE ANY($3)
-            AND ($4::bigint IS NULL OR s.assignment_id = $4) ORDER BY s.id",
+            AND ($4::bigint IS NULL OR s.assignment_id = $4)",
     )
     .bind(after.pg_literal())
     .bind(before)

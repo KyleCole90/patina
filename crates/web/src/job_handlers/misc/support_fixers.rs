@@ -65,20 +65,10 @@ fn ivar_str<'a>(call: &'a Call, name: &str) -> Option<&'a str> {
     }
 }
 
-fn ivar_after_time(call: &Call, now: NaiveDateTime) -> NaiveDateTime {
-    let default = now
-        .checked_sub_months(Months::new(2))
-        .unwrap_or(NaiveDateTime::MIN);
-    match ivar(call, "after_time") {
-        Some(R::Time(t)) => chrono::NaiveDate::from_ymd_opt(t.year, t.month.into(), t.day.into())
-            .and_then(|d| d.and_hms_nano_opt(t.hour.into(), t.min.into(), t.sec.into(), t.nsec))
-            .and_then(|d| d.checked_sub_signed(TimeDelta::seconds(t.utc_offset.into())))
-            .unwrap_or(default),
-        Some(R::Str(s)) => canvas_web_core::time_parse::chrono_db_cast(s)
-            .ok()
-            .flatten()
-            .unwrap_or(default),
-        _ => default,
+fn ivar_time(call: &Call, name: &str) -> Option<NaiveDateTime> {
+    match ivar(call, name)? {
+        R::Str(s) => canvas_web_core::time_parse::chrono_db_cast(s).ok().flatten(),
+        value => crate::job_handlers::grading::scheduled::timestamp(value),
     }
 }
 
@@ -363,7 +353,10 @@ async fn tii_fixer(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
         .tag
         .trim_start_matches("SupportHelpers::Tii::")
         .trim_end_matches("#monitor_and_fix");
-    let after = ivar_after_time(call, start);
+    let after = ivar_time(call, "after_time").unwrap_or_else(|| {
+        start.checked_sub_months(Months::new(2)).unwrap_or(NaiveDateTime::MIN)
+    });
+    let before = ivar_time(call, "buffer_time").unwrap_or_else(|| start - TimeDelta::hours(1));
     let Some(root) = canvas_db::accounts::special(env.pool, "default").await? else {
         return Err(JobError::not_found("Account"));
     };
@@ -384,6 +377,7 @@ async fn tii_fixer(env: &Env<'_>, call: &Call) -> Result<(), JobError> {
             name,
             assignment,
             after.into(),
+            before,
         )
         .await
         .map_err(|e| match after_write::raised_exception() {

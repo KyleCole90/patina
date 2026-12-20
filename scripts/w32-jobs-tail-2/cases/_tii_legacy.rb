@@ -4,6 +4,7 @@ require "/gate/case_helper"
 # fixer and the broken state it finds; the job mails the fixer result.
 gate_case do
   mode = ENV.fetch("TII_MODE")
+  delayed = ENV["TII_DELAYED"]
   account = Account.default
   account.turnitin_account_id = "100"
   account.turnitin_shared_secret = "legacy-secret"
@@ -36,18 +37,29 @@ gate_case do
                        submitted_at: 3.hours.ago, workflow_state: "submitted", attempt: 1)
     # a real submitted row: an lti_id and its first version
     sub.with_versioning(explicit: true) { sub.save! }
-    sub.update_columns(updated_at: 2.hours.ago)
+    updated = 2.hours.ago
+    updated = mode == "shard" ? 4.hours.ago : 4.days.ago if delayed && i.zero?
+    sub.update_columns(updated_at: updated)
     if raw
       text = (mode == "pending" && i == 1) ? "--- \n:last_processed_attempt: 1\nattachment_12345678: \n  :status: pending\n  :object_id: \"900100200\"\n" : raw
       Submission.where(id: sub).update_all(["turnitin_data = ?", text])
-    elsif i.zero? || mode != "shard"
+    elsif i.zero? || mode != "shard" || delayed
       sub.update_columns(turnitin_data: data)
     end
+  end
+  if delayed && mode == "shard"
+    # Only the first assignment has an error old enough at enqueue. Both
+    # of its submissions are eligible when the nested AssignmentFixer runs.
+    Submission.find(W[:sub]).update_columns(turnitin_data: data, updated_at: 2.hours.ago)
   end
   Delayed::Job.delete_all
   name = { "md5" => "MD5Fixer", "2305" => "Error2305Fixer", "2305_broken" => "Error2305Fixer", "shard" => "ShardFixer",
            "assignment" => "AssignmentFixer", "pending" => "StuckInPendingFixer", "expired" => "ExpiredAccountFixer" }.fetch(mode)
   klass = SupportHelpers::Tii.const_get(name)
-  fixer = mode == "assignment" ? klass.new("support@example.com", 3.days.ago, assignment.id) : klass.new("support@example.com", 3.days.ago)
-  fixer.delay.monitor_and_fix
+  # A delayed worker must use the cutoff captured by TiiFixer#initialize.
+  Timecop.freeze(delayed ? 2.hours.ago : Time.now) do
+    args = ["support@example.com", 3.days.ago]
+    args << assignment.id if mode == "assignment"
+    klass.new(*args).delay.monitor_and_fix
+  end
 end
