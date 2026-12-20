@@ -192,7 +192,7 @@ pub(super) async fn rubric(req: &GqlRequest, id: i64) -> Result<bool, Fallback> 
             .outcomes_rubrics
             .rubrics
             .get(&id)
-            .is_some_and(|r| p.grants(r, Some(me), "read"))
+            .is_some_and(|r| p.grants(r, req.viewer_id().map(UserId), "read"))
     })
     .await
 }
@@ -426,7 +426,7 @@ pub(super) async fn tag(req: &GqlRequest, kind: &str, id: i64) -> Result<bool, F
     perm.ask(|p| {
         p.grants(
             p.account(AccountId(root)),
-            Some(me),
+            req.viewer_id().map(UserId),
             "manage_institutional_tags_view",
         )
     })

@@ -969,6 +969,50 @@ pub(super) fn submission_is_graded(excused: Option<bool>, score: Option<f64>, wo
 // 1. GetDashboardNotifications
 // ============================================================================
 
+pub(super) fn notification_fields(
+    n: &canvas_db::accounts_ext_rows::AccountNotificationRow,
+    account_name: Value,
+    is_site_admin: bool,
+    include_typename: bool,
+) -> Map<String, Value> {
+    let notif_type = match n.icon.as_deref() {
+        Some("calendar") => "calendar",
+        Some("error") => "error",
+        Some("question") => "question",
+        Some("warning") => "warning",
+        _ => "info",
+    };
+    let mut obj = Map::new();
+    obj.insert(
+        "id".into(),
+        Value::String(encode_relay_id("AccountNotification", n.id)),
+    );
+    obj.insert("_id".into(), Value::String(n.id.to_string()));
+    obj.insert(
+        "subject".into(),
+        Value::String(n.subject.clone().unwrap_or_default()),
+    );
+    obj.insert(
+        "message".into(),
+        Value::String(n.message.clone().unwrap_or_default()),
+    );
+    obj.insert("startAt".into(), Value::String(iso8601(n.start_at)));
+    obj.insert("endAt".into(), Value::String(iso8601(n.end_at)));
+    obj.insert("accountName".into(), account_name);
+    obj.insert("siteAdmin".into(), Value::Bool(is_site_admin));
+    obj.insert(
+        "notificationType".into(),
+        Value::String(notif_type.to_string()),
+    );
+    if include_typename {
+        obj.insert(
+            "__typename".into(),
+            Value::String("AccountNotification".into()),
+        );
+    }
+    obj
+}
+
 async fn handle_get_dashboard_notifications(req: &GqlRequest, include_typename: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
 
@@ -1027,41 +1071,7 @@ async fn handle_get_dashboard_notifications(req: &GqlRequest, include_typename: 
                 .map(|s| Value::String(s.to_string()))
                 .unwrap_or(Value::Null)
         };
-        let notif_type = match n.icon.as_deref() {
-            Some("calendar") => "calendar",
-            Some("error") => "error",
-            Some("question") => "question",
-            Some("warning") => "warning",
-            _ => "info",
-        };
-        let mut obj = Map::new();
-        obj.insert(
-            "id".into(),
-            Value::String(encode_relay_id("AccountNotification", n.id)),
-        );
-        obj.insert("_id".into(), Value::String(n.id.to_string()));
-        obj.insert(
-            "subject".into(),
-            Value::String(n.subject.clone().unwrap_or_default()),
-        );
-        obj.insert(
-            "message".into(),
-            Value::String(n.message.clone().unwrap_or_default()),
-        );
-        obj.insert("startAt".into(), Value::String(iso8601(n.start_at)));
-        obj.insert("endAt".into(), Value::String(iso8601(n.end_at)));
-        obj.insert("accountName".into(), account_name);
-        obj.insert("siteAdmin".into(), Value::Bool(is_site_admin));
-        obj.insert(
-            "notificationType".into(),
-            Value::String(notif_type.to_string()),
-        );
-        if include_typename {
-            obj.insert(
-                "__typename".into(),
-                Value::String("AccountNotification".into()),
-            );
-        }
+        let obj = notification_fields(n, account_name, is_site_admin, include_typename);
         notif_json.push(Value::Object(obj));
     }
 
@@ -2434,6 +2444,20 @@ async fn handle_get_course_instructors(req: &GqlRequest, include_typename: bool)
         .await
         .map_err(db_err)?;
 
+    let conn = instructor_connection(req, &flat_rows, first, after, include_typename, false).await?;
+    let mut data = Map::new();
+    data.insert("courseInstructorsConnection".into(), conn);
+    Ok(req.call.json(data_response(data)))
+}
+
+pub(super) async fn instructor_connection(
+    req: &GqlRequest,
+    flat_rows: &[gdb_dash::CourseInstructorEnrollmentRow],
+    first: Option<i64>,
+    after: Option<&str>,
+    include_typename: bool,
+    extended: bool,
+) -> Result<Value, Fallback> {
     // Group rows by instructor user_id preserving `users.sortable_name ASC` order.
     struct InstructorGroup<'a> {
         first: &'a gdb_dash::CourseInstructorEnrollmentRow,
@@ -2441,7 +2465,7 @@ async fn handle_get_course_instructors(req: &GqlRequest, include_typename: bool)
     }
     let mut groups: Vec<InstructorGroup<'_>> = Vec::new();
     let mut group_idx: HashMap<i64, usize> = HashMap::new();
-    for r in &flat_rows {
+    for r in flat_rows {
         if let Some(&idx) = group_idx.get(&r.user_id) {
             groups[idx].enrollments.push(r);
         } else {
@@ -2605,6 +2629,18 @@ async fn handle_get_course_instructors(req: &GqlRequest, include_typename: bool)
     }
 
     let mut conn = Map::new();
+    if extended {
+        page_info.insert("totalNrOfPages".into(), if page_size == 0 {
+            Value::Null
+        } else {
+            json!(total_count.div_ceil(page_size))
+        });
+        let edges: Vec<_> = nodes_json.iter().enumerate().map(|(i, node)| {
+            json!({"__typename":"InstructorWithEnrollmentsEdge",
+                "cursor":encode_cursor(offset + i + 1), "node":node})
+        }).collect();
+        conn.insert("edges".into(), Value::Array(edges));
+    }
     conn.insert("nodes".into(), Value::Array(nodes_json));
     conn.insert("pageInfo".into(), Value::Object(page_info));
     if include_typename {
@@ -2614,9 +2650,7 @@ async fn handle_get_course_instructors(req: &GqlRequest, include_typename: bool)
         );
     }
 
-    let mut data = Map::new();
-    data.insert("courseInstructorsConnection".into(), Value::Object(conn));
-    Ok(req.call.json(data_response(data)))
+    Ok(Value::Object(conn))
 }
 
 fn ok_empty_instructors(req: &GqlRequest, include_typename: bool) -> Outcome {

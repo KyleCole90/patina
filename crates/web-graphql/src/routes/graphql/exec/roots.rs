@@ -3,11 +3,13 @@
 
 #[cfg(test)]
 mod coverage;
+mod account;
 mod audit;
 mod content;
 mod course;
 mod grading_settings;
 mod learning;
+mod lists;
 mod outcome_groups;
 mod objects;
 mod outcomes;
@@ -53,6 +55,8 @@ const ANONYMOUS_KINDS: &[&str] = &[
     "AssignmentGroupBySis", "Term", "TermBySis", "Section", "Group", "GroupSet", "Conversation", "InternalSetting",
     "InternalSettingByName", "Module", "ModuleItem", "Discussion", "DiscussionEntry", "Page",
     "File", "Folder", "MediaObject", "LearningOutcome", "LearningOutcomeGroup",
+    "InstitutionalTag", "InstitutionalTagCategory", "PeerReviewSubAssignment", "Submission", "Rubric",
+    "OutcomeCalculationMethod", "OutcomeProficiency",
 ];
 
 /// Scalars a root resolves without reading the viewer.
@@ -88,6 +92,9 @@ fn argument(req: &GqlRequest, op: &Op, value: &GValue) -> Option<Value> {
 }
 
 fn supported(kind: &str, field: &Sel) -> bool {
+    if kind == "Account" && account::supported(field) {
+        return true;
+    }
     if kind == "LearningOutcomeGroup" {
         return outcome_groups::supported(field);
     }
@@ -119,8 +126,8 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel, anonymous:
         let complete = field.children.iter().all(|c| supported(kind, c) || (kind == "Course" && course::supported(c, false)));
         return Some(Root { field, kind: kind.into(), id: String::new(), complete });
     }
-    if anonymous && field.name == "auditLogs" {
-        return None;
+    if lists::supported(field) {
+        return Some(Root { field, kind: "Collection".into(), id: String::new(), complete: true });
     }
     if field.name == "auditLogs" && audit::supported(field) {
         return Some(Root { field, kind: "AuditLogs".into(), id: String::new(), complete: true });
@@ -240,6 +247,8 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel, anonymous:
                 "assignment" => "Assignment",
                 "node" if k == "id" => "Node",
                 "user" if k == "id" => "User",
+                "submission" if k == "id" => "Submission",
+                "rubric" if k == "id" => "Rubric",
                 "folder" if k == "id" => "Folder",
                 "institutionalTag" if k == "id" => "InstitutionalTag",
                 "institutionalTagCategory" if k == "id" => "InstitutionalTagCategory",
@@ -278,7 +287,7 @@ fn prepare<'a>(op: &'a Op, vars: &Map<String, Value>, field: &'a Sel, anonymous:
                 }
             } else if ty != "ID!"
                 && !(ty == "ID"
-                    && (matches!(kind, "Account" | "Course" | "AssignmentGroup" | "Term")
+                    && (matches!(kind, "Account" | "Course" | "AssignmentGroup" | "Term" | "Submission")
                         || default.is_some()))
             {
                 return None;
@@ -376,6 +385,9 @@ async fn resolve(
     if matches!(kind.as_str(), "CommunicationChannel" | "NotificationPolicy") {
         return Err(Fallback::raised("GraphQLNodeLoader::UnsupportedTypeError", format!("don't know how to load {kind}")));
     }
+    if kind == "Collection" {
+        return Box::pin(lists::resolve(req, op, field, errors)).await;
+    }
     if kind == "AuditLogs" {
         return audit::resolve(req, op, field, errors).await;
     }
@@ -448,6 +460,7 @@ async fn resolve(
 async fn resolve_node(req: &GqlRequest, op: &Op, field: &Sel, kind: &str, id: i64, raw: &str,
     complete: bool, errors: &mut Vec<Value>) -> Result<Value, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
+    let mut account_row = None;
     let attrs = match kind {
         "InternalSetting" => {
             if id == crate::api::find::NO_ROW {
@@ -491,7 +504,9 @@ async fn resolve_node(req: &GqlRequest, op: &Op, field: &Sel, kind: &str, id: i6
             else {
                 return Ok(Value::Null);
             };
-            json!({"name":row.name, "workflowState":row.workflow_state})
+            let attrs = json!({"name":row.name, "workflowState":row.workflow_state});
+            account_row = Some(row);
+            attrs
         }
         "Course" => {
             if field.name != "allCourses" && !ops_reads::course_rights_pair(req, id, "read", "read_as_admin")
@@ -585,6 +600,10 @@ async fn resolve_node(req: &GqlRequest, op: &Op, field: &Sel, kind: &str, id: i6
             "_id" => json!(id.to_string()),
             name if outcomes::kind(kind, name).is_some() => {
                 outcomes::resolve(req, op, kind, id, child).await?
+            }
+            _ if kind == "Account" && account::supported(child) => {
+                let row = account_row.as_ref().ok_or(Fallback::NOT_FOUND)?;
+                account::resolve(req, op, row, field, child, errors).await?
             }
             _ if kind == "Course" && course::supported(child, !req.authenticated) => {
                 if course_ctx.is_none() {
@@ -725,7 +744,7 @@ pub(in super::super) async fn execute(
     // An argument error root answers whatever it selects, so the document
     // must pass static validation first (graphql-ruby validates before
     // any resolver runs).
-    if (anonymous || roots.iter().any(|r| matches!(r, Read::Direct(root) if root.kind.is_empty() || root.kind == "Course")))
+    if (anonymous || roots.iter().any(|r| matches!(r, Read::Direct(root) if root.kind.is_empty() || matches!(root.kind.as_str(), "Course" | "Account" | "AccountBySis" | "Collection"))))
         && super::super::validate::errors(&req.raw_query, None, Some(&req.variables), super::super::validate::Tuning::DEFAULT)
             .is_some()
     {

@@ -2982,6 +2982,7 @@ pub(super) async fn submission_permission(
     use canvas_policy::coursework_facts::{self, CourseworkScope};
     let pool = req.call.ctx.app.db.default_pool();
     let me = UserId(req.user_id);
+    let viewer = req.viewer_id().map(UserId);
     let scope = GroupScope {
         users: vec![me, UserId(s.user_id)],
         courses: vec![CourseId(course_id)],
@@ -3001,7 +3002,7 @@ pub(super) async fn submission_permission(
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             match facts.coursework.submissions.get(&s.id) {
-                Some(sf) => (p.grants(sf, Some(me), permission), p.submission_user_can_read_grade(sf, Some(me), false)),
+                Some(sf) => (p.grants(sf, viewer, permission), p.submission_user_can_read_grade(sf, viewer, false)),
                 None => (false, false),
             }
         })

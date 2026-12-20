@@ -172,3 +172,14 @@ pub async fn membership(
         .map(Some)
     }
 }
+
+pub async fn active_ids(pool: &PgPool, root: i64, categories: bool) -> Result<Vec<i64>, Error> {
+    let sql = if categories {
+        "SELECT id FROM institutional_tag_categories
+         WHERE account_id = $1 AND workflow_state = 'active' ORDER BY name"
+    } else {
+        "SELECT id FROM institutional_tags
+         WHERE root_account_id = $1 AND workflow_state = 'active' ORDER BY name"
+    };
+    sqlx::query_scalar(sql).bind(root).fetch_all(pool).await
+}

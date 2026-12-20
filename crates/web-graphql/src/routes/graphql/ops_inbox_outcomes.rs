@@ -3828,6 +3828,7 @@ pub(super) async fn authorize_outcome_group_read(
 ) -> Result<bool, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let me = UserId(req.user_id);
+    let viewer = req.viewer_id().map(UserId);
     match (group.context_type.as_deref(), group.context_id) {
         (Some("Account"), Some(aid)) => {
             let scope = GroupScope {
@@ -3836,7 +3837,7 @@ pub(super) async fn authorize_outcome_group_read(
                 ..Default::default()
             };
             let mut perm = GqlPerm::load(&req.call, scope, &OutcomesRubricsScope::default()).await?;
-            perm.account_grants(aid, me, "read_outcomes").await
+            perm.ask(|p| p.grants(p.account(AccountId(aid)), viewer, "read_outcomes")).await
         }
         (Some("Course"), Some(cid)) => {
             let Some(course) = or_db::find_course(pool, cid)
@@ -3852,7 +3853,7 @@ pub(super) async fn authorize_outcome_group_read(
                 ..Default::default()
             };
             let mut perm = GqlPerm::load(&req.call, scope, &OutcomesRubricsScope::default()).await?;
-            perm.course_grants(cid, me, "read_outcomes").await
+            perm.ask(|p| p.facts.courses.get(&CourseId(cid)).is_some_and(|c| p.grants(c, viewer, "read_outcomes"))).await
         }
         (None, None) | (_, None) => {
             let scope = GroupScope {
@@ -3860,7 +3861,7 @@ pub(super) async fn authorize_outcome_group_read(
                 ..Default::default()
             };
             let mut perm = GqlPerm::load(&req.call, scope, &OutcomesRubricsScope::default()).await?;
-            perm.site_admin_grants(me, "read_global_outcomes").await
+            perm.ask(|p| p.grants(p.account(p.facts.site_admin), viewer, "read_global_outcomes")).await
         }
         (Some("User" | "Group"), _) | (None, _) => Ok(false),
         (Some(kind), _) => Err(super::helpers::missing_context_type(kind)),

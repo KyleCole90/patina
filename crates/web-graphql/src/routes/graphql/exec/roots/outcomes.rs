@@ -20,7 +20,7 @@ const RATINGS: &str = "proficiencyRatingsConnection";
 
 pub(super) fn kind(parent: &str, name: &str) -> Option<&'static str> {
     match (parent, name) {
-        ("Account" | "Course", "outcomeProficiency") => Some(SCALE),
+        ("Account", RATINGS) | ("Account" | "Course", "outcomeProficiency") => Some(SCALE),
         ("Account" | "Course", "outcomeCalculationMethod") => Some(METHOD),
         _ => None,
     }
@@ -28,12 +28,12 @@ pub(super) fn kind(parent: &str, name: &str) -> Option<&'static str> {
 
 pub(super) fn supported(parent: &str, field: &Sel) -> bool {
     let name = field.name.as_str();
-    if let Some(child_type) = kind(parent, name) {
+    if let Some(child_type) = kind(parent, name).filter(|_| name != RATINGS) {
         return field.args.is_empty()
             && field.sub
             && field.children.iter().all(|c| supported(child_type, c));
     }
-    if parent == SCALE && name == RATINGS {
+    if matches!(parent, SCALE | "Account") && name == RATINGS {
         return field.sub
             && field
                 .args
@@ -164,6 +164,9 @@ pub(super) async fn resolve(
         let Some(value) = resolved_outcome_proficiency(&req.call, &perm, &ctx).await? else {
             return Ok(Value::Null);
         };
+        if parent == "Account" && field.name == RATINGS {
+            return Ok(settings::select(field, &connection(req, op, field, &value)));
+        }
         if value.mastery_points().is_none()
             && field.children.iter().any(|x| x.name == "masteryPoints")
         {

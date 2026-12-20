@@ -268,7 +268,7 @@ pub(super) async fn resolve(
         .ask(|p| {
             p.grants(
                 p.account(AccountId(account)),
-                Some(me),
+                req.viewer_id().map(UserId),
                 "manage_account_settings",
             )
         })

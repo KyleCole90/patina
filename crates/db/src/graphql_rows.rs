@@ -2219,3 +2219,15 @@ pub async fn delete_scale(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<
         .await?;
     scope.tx.commit().await
 }
+
+/// Account#associated_courses excludes cross-listed sections on subaccounts.
+pub async fn associated_course_ids(pool: &PgPool, account: i64, root: bool) -> Result<Vec<i64>, sqlx::Error> {
+    let sql = if root {
+        "SELECT id FROM courses WHERE root_account_id = $1"
+    } else {
+        "SELECT id FROM courses WHERE EXISTS (
+            SELECT 1 FROM course_account_associations
+            WHERE account_id = $1 AND course_id = courses.id AND course_section_id IS NULL)"
+    };
+    sqlx::query_scalar(sql).bind(account).fetch_all(pool).await
+}
