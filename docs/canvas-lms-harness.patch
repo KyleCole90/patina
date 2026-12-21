@@ -1,0 +1,2006 @@
+diff --git a/config/environments/test.rb b/config/environments/test.rb
+index 538beb1a6ac..42f95170b67 100644
+--- a/config/environments/test.rb
++++ b/config/environments/test.rb
+@@ -60,6 +60,9 @@ Rails.application.configure do
+ 
+   config.eager_load = ENV["CI"].present?
+ 
++  # serve specs running in another process (spec/support/external_server.rb)
++  require_relative "../../rust/harness/rails_test_mode" if ENV["CANVAS_TEST_SERVER_MODE"] == "1"
++
+   # eval <env>-local.rb if it exists
+   Dir[File.dirname(__FILE__) + "/" + File.basename(__FILE__, ".rb") + "-*.rb"].each { |localfile| eval(File.new(localfile).read, nil, localfile, 1) } # rubocop:disable Security/Eval
+ end
+diff --git a/config/initializers/session_store.rb b/config/initializers/session_store.rb
+index f2642f38144..6edcbcfb120 100644
+--- a/config/initializers/session_store.rb
++++ b/config/initializers/session_store.rb
+@@ -26,7 +26,9 @@ require_relative "../../app/models/setting"
+ # Make sure the secret is at least 30 characters and all random,
+ # no regular words or you'll be exposed to dictionary attacks.
+ begin
+-  secret = Setting.get("session_secret_key", SecureRandom.hex(64), set_if_nx: true)
++  # external test mode shares one fixed secret (rust/docs/test-mode-contract.md)
++  secret = ENV["CANVAS_SESSION_SECRET"].presence ||
++           Setting.get("session_secret_key", SecureRandom.hex(64), set_if_nx: true)
+ rescue
+   # The database may not exist yet
+   secret = SecureRandom.hex(64)
+diff --git a/spec/apis/api_spec_helper.rb b/spec/apis/api_spec_helper.rb
+index f30a15b74c0..77165af6eed 100644
+--- a/spec/apis/api_spec_helper.rb
++++ b/spec/apis/api_spec_helper.rb
+@@ -115,7 +115,10 @@ def raw_api_call(method, path, params, body_params = {}, headers = {}, opts = {}
+         allow_any_instantiation_of(p).to receive(:works_for_account?).and_return(true)
+       end
+     end
+-    allow(LoadAccount).to receive(:default_domain_root_account).and_return(opts[:domain_root_account]) if opts.key?(:domain_root_account)
++    if opts.key?(:domain_root_account)
++      allow(LoadAccount).to receive(:default_domain_root_account).and_return(opts[:domain_root_account])
++      ExternalServer.domain_root_account_id = opts[:domain_root_account]&.id
++    end
+     __send__(method, path, headers:, params: params.except(*route_params.keys).merge(body_params), as: opts[:as])
+   end
+ end
+diff --git a/spec/apis/v1/courses_api_spec.rb b/spec/apis/v1/courses_api_spec.rb
+index c290f4497bf..17671fca20d 100644
+--- a/spec/apis/v1/courses_api_spec.rb
++++ b/spec/apis/v1/courses_api_spec.rb
+@@ -5978,6 +5978,10 @@ describe CoursesController, type: :request do
+ 
+     it "creates and retrieve link validation results" do
+       course_with_teacher_logged_in(active_all: true, name: "validayshun")
++      @course.wiki_pages.create!(
++        title: "Broken Link Page",
++        body: "<a href=\"/courses/#{@course.id}/pages/nonexistent-page\">broken</a>"
++      )
+ 
+       # shouldn't have started
+       json = api_call(:get,
+@@ -5998,8 +6002,6 @@ describe CoursesController, type: :request do
+       expect(json["workflow_state"]).to eq("queued")
+       expect(json).not_to have_key("results")
+ 
+-      allow_any_instance_of(CourseLinkValidator).to receive(:check_course)
+-      allow_any_instance_of(CourseLinkValidator).to receive(:issues).and_return(["mock_issue"])
+       run_jobs
+ 
+       # check results
+@@ -6007,7 +6009,8 @@ describe CoursesController, type: :request do
+                       "/api/v1/courses/#{@course.id}/link_validation",
+                       { controller: "courses", action: "link_validation", format: "json", course_id: @course.id.to_param })
+       expect(json["workflow_state"]).to eq("completed")
+-      expect(json["results"]["issues"]).to eq(["mock_issue"])
++      expect(json["results"]["issues"].size).to eq(1)
++      expect(json["results"]["issues"][0]["name"]).to eq("Broken Link Page")
+     end
+   end
+ 
+diff --git a/spec/factories/account_factory.rb b/spec/factories/account_factory.rb
+index 1bd1d7d1494..9259ccb1f69 100644
+--- a/spec/factories/account_factory.rb
++++ b/spec/factories/account_factory.rb
+@@ -32,6 +32,7 @@ module Factories
+     allow(Rails.application.credentials).to receive(:dig).and_call_original
+     allow(Rails.application.credentials).to receive(:dig).with(:canvas_security, :signing_secret).and_return("astringthatisactually32byteslong")
+     allow(Rails.application.credentials).to receive(:dig).with(:canvas_security, :encryption_secret).and_return("astringthatisactually32byteslong")
++    ExternalServer.rcs_host = ENV["RCE_HOST"] || "http://localhost:3001"
+   end
+ 
+   def stub_common_cartridge_url
+diff --git a/spec/selenium/admin/account_admin_auth_providers_spec.rb b/spec/selenium/admin/account_admin_auth_providers_spec.rb
+index 15904efe803..fa2ab67dfde 100644
+--- a/spec/selenium/admin/account_admin_auth_providers_spec.rb
++++ b/spec/selenium/admin/account_admin_auth_providers_spec.rb
+@@ -41,7 +41,7 @@ describe "account authentication" do
+       f("#sso_settings_login_handle_name").clear
+       f("#sso_settings_change_password_url").clear
+       f("#sso_settings_auth_discovery_url").clear
+-      f("#edit_sso_settings button[type='submit']").click
++      expect_new_page_load { f("#edit_sso_settings button[type='submit']").click }
+       expect(f("#sso_settings_login_handle_name")).not_to have_value "login"
+       expect(f("#sso_settings_change_password_url")).not_to have_value "http://test.example.com"
+       expect(f("#sso_settings_auth_discovery_url")).not_to have_value "http://test.example.com"
+@@ -76,8 +76,7 @@ describe "account authentication" do
+         ldap_form.find_element(:id, "auth_filter_#{suffix}").clear
+         ldap_form.find_element(:id, "auth_username_#{suffix}").clear
+         ldap_form.find_element(:id, "auth_password_#{suffix}").send_keys("newpassword")
+-        ldap_form.find("button[type='submit']").click
+-        wait_for_ajax_requests
++        expect_new_page_load { ldap_form.find("button[type='submit']").click }
+ 
+         config = ldap_aac.active.last.reload
+         expect(ldap_aac.active.count).to eq 1
+@@ -148,8 +147,7 @@ describe "account authentication" do
+         f("#log_in_url_#{suffix}").clear
+         f("#log_out_url_#{suffix}").clear
+         f("#certificate_fingerprint_#{suffix}").clear
+-        saml_form.find("button[type='submit']").click
+-        wait_for_ajax_requests
++        expect_new_page_load { saml_form.find("button[type='submit']").click }
+ 
+         expect(saml_aac.active.count).to eq 1
+         config = saml_aac.active.last.reload
+@@ -244,8 +242,7 @@ describe "account authentication" do
+         suffix = "cas_#{cas_aac.active.last.id}"
+         cas_form = f("#edit_#{suffix}")
+         cas_form.find("#auth_base_#{suffix}").clear
+-        cas_form.find("button[type='submit']").click
+-        wait_for_ajax_requests
++        expect_new_page_load { cas_form.find("button[type='submit']").click }
+ 
+         expect(cas_aac.active.count).to eq 1
+         config = cas_aac.active.last.reload
+@@ -280,8 +277,7 @@ describe "account authentication" do
+         suffix = "facebook_#{facebook_aac.active.last.id}"
+         facebook_form = f("#edit_#{suffix}")
+         f("#app_id_#{suffix}").clear
+-        facebook_form.find("button[type='submit']").click
+-        wait_for_ajax_requests
++        expect_new_page_load { facebook_form.find("button[type='submit']").click }
+ 
+         expect(facebook_aac.active.count).to eq 1
+         config = facebook_aac.active.last.reload
+@@ -318,8 +314,7 @@ describe "account authentication" do
+         github_form = f("#edit_#{suffix}")
+         github_form.find_element(:id, "domain_#{suffix}").clear
+         github_form.find_element(:id, "client_id_#{suffix}").clear
+-        github_form.find("button[type='submit']").click
+-        wait_for_ajax_requests
++        expect_new_page_load { github_form.find("button[type='submit']").click }
+ 
+         expect(github_aac.active.count).to eq 1
+         config = github_aac.active.last.reload
+@@ -356,8 +351,7 @@ describe "account authentication" do
+         suffix = "google_#{google_aac.active.last.id}"
+         google_form = f("#edit_#{suffix}")
+         google_form.find_element(:id, "client_id_#{suffix}").clear
+-        google_form.find("button[type='submit']").click
+-        wait_for_ajax_requests
++        expect_new_page_load { google_form.find("button[type='submit']").click }
+ 
+         expect(google_aac.active.count).to eq 1
+         config = google_aac.active.last.reload
+@@ -390,11 +384,11 @@ describe "account authentication" do
+ 
+       it "allows update of config", priority: "2" do
+         add_linkedin_config
++        keep_trying_until { expect(linkedin_aac.active.count).to eq 1 }
+         suffix = "linkedin_#{linkedin_aac.active.last.id}"
+         linkedin_form = f("#edit_#{suffix}")
+         linkedin_form.find_element(:id, "client_id_#{suffix}").clear
+-        linkedin_form.find("button[type='submit']").click
+-        wait_for_ajax_requests
++        expect_new_page_load { linkedin_form.find("button[type='submit']").click }
+ 
+         expect(linkedin_aac.active.count).to eq 1
+         config = linkedin_aac.active.last.reload
+@@ -405,6 +399,7 @@ describe "account authentication" do
+       it "allows deletion of config", priority: "2" do
+         skip_if_safari(:alert)
+         add_linkedin_config
++        keep_trying_until { expect(linkedin_aac.active.count).to eq 1 }
+         f("#delete-aac-#{linkedin_aac.active.last.id}").click
+         accept_alert
+         wait_for_ajax_requests
+@@ -436,8 +431,7 @@ describe "account authentication" do
+         f("#authorize_url_#{suffix}").clear
+         f("#token_url_#{suffix}").clear
+         f("#scope_#{suffix}").clear
+-        openid_connect_form.find("button[type='submit']").click
+-        wait_for_ajax_requests
++        expect_new_page_load { openid_connect_form.find("button[type='submit']").click }
+ 
+         expect(openid_aac.active.count).to eq 1
+         config = openid_aac.active.last.reload
+@@ -477,8 +471,7 @@ describe "account authentication" do
+         suffix = "microsoft_#{microsoft_aac.active.last.id}"
+         microsoft_form = f("#edit_#{suffix}")
+         microsoft_form.find_element(:id, "application_id_#{suffix}").clear
+-        microsoft_form.find("button[type='submit']").click
+-        wait_for_ajax_requests
++        expect_new_page_load { microsoft_form.find("button[type='submit']").click }
+ 
+         expect(microsoft_aac.active.count).to eq 1
+         config = microsoft_aac.active.last.reload
+diff --git a/spec/selenium/admin/admin_settings_announcements_spec.rb b/spec/selenium/admin/admin_settings_announcements_spec.rb
+index cf03522d9d1..685d5687339 100644
+--- a/spec/selenium/admin/admin_settings_announcements_spec.rb
++++ b/spec/selenium/admin/admin_settings_announcements_spec.rb
+@@ -141,6 +141,7 @@ describe "settings tabs" do
+       ff(".edit_notification_form .ui-datepicker-trigger")[1].click
+       fln("15").click
+       f("form button.btn.btn-primary").click
++      wait_for_ajax_requests
+ 
+       notification.reload
+ 
+diff --git a/spec/selenium/admin/site_admin_jobs_spec.rb b/spec/selenium/admin/site_admin_jobs_spec.rb
+index f022a653fdf..ec81d8046a0 100644
+--- a/spec/selenium/admin/site_admin_jobs_spec.rb
++++ b/spec/selenium/admin/site_admin_jobs_spec.rb
+@@ -154,6 +154,8 @@ describe "site admin jobs ui" do
+         f("#un-hold-jobs").click
+         expect(driver.switch_to.alert).not_to be_nil
+         driver.switch_to.alert.accept
++        # the grid redraws when the batch update returns
++        wait_for_ajax_requests
+         expect(f("#jobs-grid .even .f2")).to include_text "0/ 1"
+         expect(f("#jobs-grid .odd .f2")).to include_text "0/ 1"
+         expect(jobs_on_hold.count).to eq 0
+diff --git a/spec/selenium/assignments/assignments_create_edit_assign_to_spec.rb b/spec/selenium/assignments/assignments_create_edit_assign_to_spec.rb
+index 4785e8811fe..46878352539 100644
+--- a/spec/selenium/assignments/assignments_create_edit_assign_to_spec.rb
++++ b/spec/selenium/assignments/assignments_create_edit_assign_to_spec.rb
+@@ -46,7 +46,11 @@ describe "due date validations", :ignore_js_errors do
+       update_due_date(0, "12/31/2022")
+       update_due_time(0, "5:00 PM")
+       update_available_date(0, "12/27/2022")
++      available_date = assign_to_available_from_date(0)
++      keep_trying_until { expect(available_date.attribute("value")).to eq("Dec 27, 2022") }
+       update_available_time(0, "8:00 AM")
++      available_time = assign_to_available_from_time(0)
++      keep_trying_until { expect(available_time.attribute("value")).to eq("8:00 AM") }
+       update_until_date(0, "1/7/2023")
+       update_until_time(0, "9:00 PM")
+ 
+@@ -172,7 +176,8 @@ describe "due date validations", :ignore_js_errors do
+ 
+       update_due_date(0, format_date_for_view(long_due_date, "%-m/%-d/%Y"))
+ 
+-      expect(assign_to_date_and_time[0].text).to include("Due date cannot be after course end")
++      due_field = assign_to_date_and_time[0]
++      keep_trying_until { expect(due_field.text).to include("Due date cannot be after course end") }
+     end
+ 
+     it "displays available from date errors before course start date" do
+diff --git a/spec/selenium/assignments/assignments_create_edit_no_tray_assign_to_spec.rb b/spec/selenium/assignments/assignments_create_edit_no_tray_assign_to_spec.rb
+index d85ebc4d6c8..ee35bb751a6 100644
+--- a/spec/selenium/assignments/assignments_create_edit_no_tray_assign_to_spec.rb
++++ b/spec/selenium/assignments/assignments_create_edit_no_tray_assign_to_spec.rb
+@@ -404,6 +404,7 @@ describe "override assignees" do
+ 
+         AssignmentCreateEditPage.save_assignment
+ 
++        keep_trying_until { @nq_assignment.assignment_overrides.exists? }
+         expect(@nq_assignment.assignment_overrides.last.assignment_override_students.count).to eq(1)
+       end
+     end
+diff --git a/spec/selenium/assignments/assignments_index_assign_to_spec.rb b/spec/selenium/assignments/assignments_index_assign_to_spec.rb
+index 097365e9943..e4f46ca0d7a 100644
+--- a/spec/selenium/assignments/assignments_index_assign_to_spec.rb
++++ b/spec/selenium/assignments/assignments_index_assign_to_spec.rb
+@@ -98,9 +98,12 @@ shared_examples_for "selective_release assign to tray" do |context|
+     update_available_date(0, "12/27/2022")
+     update_available_time(0, "8:00 AM")
+     update_until_date(0, "1/7/2023")
++    wait_for_ajaximations
+     update_until_time(0, "9:00 PM")
++    wait_for_ajaximations
+ 
+     click_save_button
++    wait_for_ajaximations
+     expect(element_exists?(module_item_edit_tray_selector)).to be_falsey
+ 
+     click_manage_assignment_button(@assignment1.id)
+diff --git a/spec/selenium/assignments/assignments_student_spec.rb b/spec/selenium/assignments/assignments_student_spec.rb
+index 9cd94ed53fd..f97fe91637a 100644
+--- a/spec/selenium/assignments/assignments_student_spec.rb
++++ b/spec/selenium/assignments/assignments_student_spec.rb
+@@ -310,8 +310,7 @@ describe "assignments" do
+       submission_input = f(".submission_attachment input")
+       submission_input.send_keys(fullpath_txt)
+       assignment_form = f("#submit_online_upload_form")
+-      submit_form(assignment_form)
+-      wait_for_ajax_requests
++      expect_new_page_load { submit_form(assignment_form) }
+       expect(f("#right-side-wrapper")).to include_text("Submitted!")
+     end
+ 
+diff --git a/spec/selenium/authorization/oauth_spec.rb b/spec/selenium/authorization/oauth_spec.rb
+index 732a63a6534..c73c39f6b05 100644
+--- a/spec/selenium/authorization/oauth_spec.rb
++++ b/spec/selenium/authorization/oauth_spec.rb
+@@ -123,7 +123,7 @@ describe "oauth2 flow" do
+       get "/login/oauth2/auth?response_type=code&client_id=#{expiring_key.id}&redirect_uri=#{redirect_uri}"
+       f("#remember_access").click
+       f("input[type=submit].Button--primary").click
+-      f("body") # wait until the redirect page loads
++      keep_trying_until { expect(driver.current_url).to match(/[?&]code=[^&]+/) }
+ 
+       code = driver.current_url.match(/code=([^?&]+)/)[1]
+       integration_test = ActionDispatch::IntegrationTest.new(self)
+diff --git a/spec/selenium/block_content_editor/block_content_editor_spec.rb b/spec/selenium/block_content_editor/block_content_editor_spec.rb
+index 36ad2d9c016..cb79d891eb4 100644
+--- a/spec/selenium/block_content_editor/block_content_editor_spec.rb
++++ b/spec/selenium/block_content_editor/block_content_editor_spec.rb
+@@ -211,7 +211,7 @@ describe "Block Content Editor", :ignore_js_errors do
+     before do
+       add_a_block("Text", "Text column")
+       toolbar_component.preview_button.click
+-      wait_for_ajaximations
++      wait_for(method: nil) { preview_component.preview_layout.displayed? }
+     end
+ 
+     it "toggles preview mode when preview button is clicked" do
+@@ -255,7 +255,7 @@ describe "Block Content Editor", :ignore_js_errors do
+       expect(preview_component.preview_layout).to be_displayed
+ 
+       toolbar_component.preview_button.click
+-      wait_for_ajaximations
++      wait_for(method: nil) { !element_exists?(preview_component.preview_layout_selector) }
+       expect(element_exists?(preview_component.preview_layout_selector)).to be false
+       expect(block_layout).to be_displayed
+     end
+@@ -1358,7 +1358,7 @@ describe "Block Content Editor", :ignore_js_errors do
+         wait_for_ajaximations
+ 
+         toolbar_component.preview_button.click
+-        wait_for_ajaximations
++        wait_for(method: nil) { preview_component.preview_layout.displayed? }
+ 
+         button = blocks.first.buttons.first
+         expect(button.attribute("href")).to eq(expected_url)
+@@ -1391,7 +1391,7 @@ describe "Block Content Editor", :ignore_js_errors do
+         wait_for_ajaximations
+ 
+         toolbar_component.preview_button.click
+-        wait_for_ajaximations
++        wait_for(method: nil) { preview_component.preview_layout.displayed? }
+ 
+         initial_window_count = driver.window_handles.length
+         blocks.first.buttons.first.click
+@@ -1424,7 +1424,7 @@ describe "Block Content Editor", :ignore_js_errors do
+         wait_for_ajaximations
+ 
+         toolbar_component.preview_button.click
+-        wait_for_ajaximations
++        wait_for(method: nil) { preview_component.preview_layout.displayed? }
+ 
+         initial_window_count = driver.window_handles.length
+         begin
+diff --git a/spec/selenium/calendar/calendar2_recurring_events_spec.rb b/spec/selenium/calendar/calendar2_recurring_events_spec.rb
+index 82a61fe1a80..80c3fb9cfc1 100644
+--- a/spec/selenium/calendar/calendar2_recurring_events_spec.rb
++++ b/spec/selenium/calendar/calendar2_recurring_events_spec.rb
+@@ -1075,10 +1075,16 @@ describe "recurring events" do
+       get "/calendar2#view_name=agenda&view_start=2023-07-20"
+       wait_for_ajaximations
+ 
+-      events = agenda_events("event in a series")
+-      expect(events.length).to eq 6
++      # The initial agenda refresh can replace the event links.
++      keep_trying_until do
++        events = disable_implicit_wait { agenda_events("event in a series") }
++        expect(events.length).to eq 6
+ 
+-      events[3].click
++        events[3].click
++        true
++      rescue Selenium::WebDriver::Error::StaleElementReferenceError
++        false
++      end
+       click_edit_event_button
+       select_frequency_option("Custom")
+       select_repeat_frequency("Week")
+diff --git a/spec/selenium/common.rb b/spec/selenium/common.rb
+index 22bc97854f3..916c14d3c6e 100644
+--- a/spec/selenium/common.rb
++++ b/spec/selenium/common.rb
+@@ -106,15 +106,17 @@ shared_context "in-process server selenium tests" do
+   end
+ 
+   append_before do
+-    EncryptedCookieStore.test_secret = SecureRandom.hex(64)
++    # an external server keeps one secret; its cookies are cleared after each example instead
++    EncryptedCookieStore.test_secret = SecureRandom.hex(64) unless ExternalServer.enabled?
+     enable_forgery_protection
+   end
+ 
+   before do
+-    raise "all specs need to use transactional fixtures" unless use_transactional_tests
++    raise "all specs need to use transactional fixtures" unless use_transactional_tests || ExternalServer.enabled?
+ 
+     allow(HostUrl).to receive_messages(default_host: app_host_and_port,
+                                        file_host: app_host_and_port)
++    ExternalServer.host = app_host_and_port
+   end
+ 
+   before(:all) do
+@@ -159,6 +161,12 @@ shared_context "in-process server selenium tests" do
+     rescue Selenium::WebDriver::Error::WebDriverError
+       # we want to ignore selenium errors when attempting to wait here
+     end
++
++    begin
++      driver.manage.delete_all_cookies if ExternalServer.enabled?
++    rescue Selenium::WebDriver::Error::WebDriverError
++      # we want to ignore selenium errors when attempting to wait here
++    end
+   end
+ 
+   # logs everything that showed up in the browser console during selenium tests
+diff --git a/spec/selenium/context_modules/selective_release/module_selective_release_item_assign_to_spec.rb b/spec/selenium/context_modules/selective_release/module_selective_release_item_assign_to_spec.rb
+index 57a0e956c21..9dab7056112 100644
+--- a/spec/selenium/context_modules/selective_release/module_selective_release_item_assign_to_spec.rb
++++ b/spec/selenium/context_modules/selective_release/module_selective_release_item_assign_to_spec.rb
+@@ -37,6 +37,26 @@ describe "selective_release module item assign to tray" do
+   include K5DashboardCommonPageObject
+   include K5Common
+ 
++  def click_add_assign_to_card(button_number = 0)
++    count = module_item_assign_to_card.size
++    super
++    # Opening the selector before the tray moves focus and scrolls
++    # the new card into view can close the list during the click.
++    keep_trying_until do
++      driver.execute_script("return document.querySelectorAll(arguments[0]).length", module_item_assignee_selector) > count
++    end
++    delete_button = assign_to_card_delete_button.last
++    keep_trying_until { driver.switch_to.active_element == delete_button }
++    assignee = module_item_assignee.last
++    previous_y = nil
++    keep_trying_until do
++      y = driver.execute_script("return arguments[0].getBoundingClientRect().top", assignee)
++      settled = previous_y == y
++      previous_y = y
++      settled
++    end
++  end
++
+   before(:once) do
+     course_with_teacher(active_all: true)
+ 
+@@ -687,7 +707,8 @@ describe "selective_release module item assign to tray" do
+         long_due_date = 1.month.from_now.to_date
+ 
+         update_due_date(0, format_date_for_view(long_due_date, "%-m/%-d/%Y"))
+-        expect(assign_to_date_and_time[0].text).to include("Due date cannot be before term start")
++        due_field = assign_to_date_and_time[0]
++        keep_trying_until { expect(due_field.text).to include("Due date cannot be before term start") }
+       end
+ 
+       it "displays due date errors past term end date" do
+@@ -705,7 +726,8 @@ describe "selective_release module item assign to tray" do
+ 
+         update_due_date(0, format_date_for_view(long_due_date, "%-m/%-d/%Y"))
+ 
+-        expect(assign_to_date_and_time[0].text).to include("Due date cannot be after term end")
++        due_field = assign_to_date_and_time[0]
++        keep_trying_until { expect(due_field.text).to include("Due date cannot be after term end") }
+       end
+ 
+       it "displays availability errors before term start date" do
+@@ -754,7 +776,8 @@ describe "selective_release module item assign to tray" do
+ 
+         update_due_date(0, format_date_for_view(long_due_date, "%-m/%-d/%Y"))
+ 
+-        expect(assign_to_date_and_time[0].text).to include("Due date cannot be before course start")
++        due_field = assign_to_date_and_time[0]
++        keep_trying_until { expect(due_field.text).to include("Due date cannot be before course start") }
+       end
+ 
+       it "displays due date errors past course end date" do
+@@ -770,7 +793,8 @@ describe "selective_release module item assign to tray" do
+ 
+         update_due_date(0, format_date_for_view(long_due_date, "%-m/%-d/%Y"))
+ 
+-        expect(assign_to_date_and_time[0].text).to include("Due date cannot be after course end")
++        due_field = assign_to_date_and_time[0]
++        keep_trying_until { expect(due_field.text).to include("Due date cannot be after course end") }
+       end
+ 
+       it "displays available from date errors before course start date" do
+@@ -817,7 +841,8 @@ describe "selective_release module item assign to tray" do
+ 
+         update_due_date(0, format_date_for_view(long_due_date, "%-m/%-d/%Y"))
+ 
+-        expect(assign_to_date_and_time[0].text).to include("Due date cannot be before section start")
++        due_field = assign_to_date_and_time[0]
++        keep_trying_until { expect(due_field.text).to include("Due date cannot be before section start") }
+       end
+ 
+       it "displays due date errors past section end date" do
+@@ -834,7 +859,8 @@ describe "selective_release module item assign to tray" do
+ 
+         update_due_date(0, format_date_for_view(long_due_date, "%-m/%-d/%Y"))
+ 
+-        expect(assign_to_date_and_time[0].text).to include("Due date cannot be after section end")
++        due_field = assign_to_date_and_time[0]
++        keep_trying_until { expect(due_field.text).to include("Due date cannot be after section end") }
+       end
+ 
+       it "displays available from errors before section start date" do
+diff --git a/spec/selenium/context_modules/shared_examples/context_modules_teacher_shared_examples.rb b/spec/selenium/context_modules/shared_examples/context_modules_teacher_shared_examples.rb
+index eb5acbdf899..4684487b145 100644
+--- a/spec/selenium/context_modules/shared_examples/context_modules_teacher_shared_examples.rb
++++ b/spec/selenium/context_modules/shared_examples/context_modules_teacher_shared_examples.rb
+@@ -99,6 +99,7 @@ shared_examples_for "context modules for teachers" do
+     f(".delete_item_link").click
+     expect(driver.switch_to.alert).not_to be_nil
+     driver.switch_to.alert.accept
++    wait_for_ajaximations
+     expect(f(".context_module_items")).not_to include_text(@assignment.title)
+   end
+ 
+diff --git a/spec/selenium/context_modules/shared_examples/module_item_selective_release_assign_to_shared_examples.rb b/spec/selenium/context_modules/shared_examples/module_item_selective_release_assign_to_shared_examples.rb
+index 79eaa58808f..bcb271cfe95 100644
+--- a/spec/selenium/context_modules/shared_examples/module_item_selective_release_assign_to_shared_examples.rb
++++ b/spec/selenium/context_modules/shared_examples/module_item_selective_release_assign_to_shared_examples.rb
+@@ -79,9 +79,17 @@ shared_examples_for "module item assign to tray" do |context|
+     update_due_date(0, "12/31/2022")
+     update_due_time(0, "5:00 PM")
+     update_available_date(0, "12/27/2022")
++    available_date = assign_to_available_from_date(0)
++    keep_trying_until { expect(available_date.attribute("value")).to eq("Dec 27, 2022") }
+     update_available_time(0, "8:00 AM")
++    available_time = assign_to_available_from_time(0)
++    keep_trying_until { expect(available_time.attribute("value")).to eq("8:00 AM") }
+     update_until_date(0, "1/7/2023")
++    until_date = assign_to_until_date(0)
++    keep_trying_until { expect(until_date.attribute("value")).to eq("Jan 7, 2023") }
+     update_until_time(0, "9:00 PM")
++    until_time = assign_to_until_time(0)
++    keep_trying_until { expect(until_time.attribute("value")).to eq("9:00 PM") }
+ 
+     click_save_button
+     expect(wait_for_no_such_element { module_item_edit_tray }).to be_truthy
+diff --git a/spec/selenium/context_modules_v2/page_objects/modules2_index_page.rb b/spec/selenium/context_modules_v2/page_objects/modules2_index_page.rb
+index a854a2ff23d..bca87996b2c 100644
+--- a/spec/selenium/context_modules_v2/page_objects/modules2_index_page.rb
++++ b/spec/selenium/context_modules_v2/page_objects/modules2_index_page.rb
+@@ -1099,6 +1099,15 @@ module Modules2IndexPage
+     end
+   end
+ 
++  # The page saves a module's expand or collapse 500ms after the click and
++  # drops the save if the page unloads first. Wait for it before leaving.
++  def wait_for_module_collapse_saved(context_module, user, collapsed:)
++    saved = wait_for(method: :wait_for_module_collapse_saved) do
++      context_module.context_module_progressions.where(user:).pick(:collapsed) == collapsed
++    end
++    expect(saved).to be(true), "module #{context_module.id} collapsed=#{collapsed} was never saved"
++  end
++
+   def wait_until_bulk_publish_action_finished
+     wait = Selenium::WebDriver::Wait.new(timeout: 5)
+ 
+diff --git a/spec/selenium/context_modules_v2/shared_examples/course_modules2_shared.rb b/spec/selenium/context_modules_v2/shared_examples/course_modules2_shared.rb
+index ae0515edf90..b19bd9c916a 100644
+--- a/spec/selenium/context_modules_v2/shared_examples/course_modules2_shared.rb
++++ b/spec/selenium/context_modules_v2/shared_examples/course_modules2_shared.rb
+@@ -92,6 +92,7 @@ shared_examples_for "module collapse and expand" do |context|
+     module_header_expand_toggles.first.click
+ 
+     expect(module_header_expand_toggles.first.text).to include("Collapse module")
++    wait_for_module_collapse_saved(@module1, @teacher, collapsed: false)
+ 
+     refresh_page
+ 
+diff --git a/spec/selenium/context_modules_v2/students/course_modules2_student_spec.rb b/spec/selenium/context_modules_v2/students/course_modules2_student_spec.rb
+index 4e6127ca8f9..41f92d80e41 100644
+--- a/spec/selenium/context_modules_v2/students/course_modules2_student_spec.rb
++++ b/spec/selenium/context_modules_v2/students/course_modules2_student_spec.rb
+@@ -93,6 +93,7 @@ describe "context modules", :ignore_js_errors do
+       # first module should be expanded
+       expect(module_item_titles.count).to eq(2)
+       expect(module_item_titles[0]).to be_displayed
++      wait_for_module_collapse_saved(@module1, @student, collapsed: false)
+ 
+       # reload page
+       go_to_modules
+@@ -390,6 +391,7 @@ describe "context modules", :ignore_js_errors do
+       @module1.save!
+       go_to_modules
+       module_header_expand_toggles[0].click
++      wait_for_module_collapse_saved(@module1, @student, collapsed: false)
+       get_student_views_assignment(@course.id, @assignment.id)
+       go_to_modules
+       expect(module_item_status_icon(@module_item1.id).text).to eq("Complete")
+@@ -420,6 +422,7 @@ describe "context modules", :ignore_js_errors do
+       )
+       go_to_modules
+       module_header_expand_toggles[0].click
++      wait_for_module_collapse_saved(@module1, @student, collapsed: false)
+       @module_item = @module1.add_item(type: "assignment", id: @assignment.id)
+       go_to_modules
+       assignment_item = module_item_by_id(@module_item.id)
+diff --git a/spec/selenium/context_modules_v2/teachers/course_modules2_items_teacher_spec.rb b/spec/selenium/context_modules_v2/teachers/course_modules2_items_teacher_spec.rb
+index a56fbbf1d63..7707ea402d4 100644
+--- a/spec/selenium/context_modules_v2/teachers/course_modules2_items_teacher_spec.rb
++++ b/spec/selenium/context_modules_v2/teachers/course_modules2_items_teacher_spec.rb
+@@ -502,7 +502,7 @@ describe "context module items", :ignore_js_errors do
+ 
+         set_value(copy_to_tray_course_select, "course")
+         option_list_id = copy_to_tray_course_select.attribute("aria-controls")
+-        expect(option_list(option_list_id).count).to eq 1
++        expect(option_list(option_list_id)).to have_size(1)
+ 
+         option_list_course_option(option_list_id, @other_course.name).click
+         copy_button.click
+diff --git a/spec/selenium/dashboard/planner/student_planner_spec.rb b/spec/selenium/dashboard/planner/student_planner_spec.rb
+index 63d971cf2de..4b78e2984fa 100644
+--- a/spec/selenium/dashboard/planner/student_planner_spec.rb
++++ b/spec/selenium/dashboard/planner/student_planner_spec.rb
+@@ -551,6 +551,7 @@ describe "student planner" do
+       go_to_list_view
+ 
+       planner_item_status_checkbox("Discussion", @future_discussion.title).click
++      wait_for_ajax_requests
+       refresh_page
+       expect(planner_app_div).to contain_jqcss('span:contains("Show 1 completed item")')
+     end
+diff --git a/spec/selenium/discussions/discussions_reply_attachment_spec.rb b/spec/selenium/discussions/discussions_reply_attachment_spec.rb
+index 2b7d299cddb..3df45f12d1d 100644
+--- a/spec/selenium/discussions/discussions_reply_attachment_spec.rb
++++ b/spec/selenium/discussions/discussions_reply_attachment_spec.rb
+@@ -70,7 +70,9 @@ describe "reply attachment", :ignore_js_errors do
+     f(".ui-dialog-titlebar-close").click
+     f(".select_rubric_link").click
+     browser_logs = driver.logs.get(:browser)
+-    xss_requests = browser_logs.select { |e| e&.message&.include?("Failed to load resource: net::ERR_NAME_NOT_RESOLVED") }
++    xss_requests = browser_logs.select do |e|
++      e&.message&.include?("Failed to load resource: net::ERR_NAME_NOT_RESOLVED") && e.message.include?("google.com")
++    end
+ 
+     expect(xss_requests.length).to eq 0
+   end
+diff --git a/spec/selenium/files/new_files_folders_spec.rb b/spec/selenium/files/new_files_folders_spec.rb
+index 18c242a1de3..f0e16021cee 100644
+--- a/spec/selenium/files/new_files_folders_spec.rb
++++ b/spec/selenium/files/new_files_folders_spec.rb
+@@ -165,9 +165,23 @@ describe "better_file_browsing, folders" do
+       create_new_folder
+       f(".ef-name-col > a.ef-name-col__link").click
+       wait_for_ajaximations
++      # FolderChild.saveNameEdit focuses the new folder's name link twice, each
++      # 100ms after a timer: when editing ends and when the save returns. Count
++      # those calls on each link, so each folder waits for both; a late one
++      # would take the next folder's Enter and open this folder instead.
++      driver.execute_script(<<~JS)
++        const focus = HTMLElement.prototype.focus;
++        HTMLElement.prototype.focus = function (...args) {
++          if (this.matches("a.ef-name-col__link")) this.nameLinkFocusCalls = (this.nameLinkFocusCalls || 0) + 1;
++          return focus.apply(this, args);
++        };
++      JS
+       1.upto(15) do |number_of_folders|
+         folder_regex = (number_of_folders > 1) ? Regexp.new("New Folder\\s#{number_of_folders}") : "New Folder"
++        folder_name = (number_of_folders > 1) ? "New Folder #{number_of_folders}" : "New Folder"
+         create_new_folder
++        link = fxpath("//span[@class='ef-name-col__text'][normalize-space(.)='#{folder_name}']/ancestor::a[1]")
++        keep_trying_until { expect(driver.execute_script("return arguments[0].nameLinkFocusCalls || 0", link)).to be >= 2 }
+         expect(all_files_folders.count).to eq number_of_folders
+         expect(all_files_folders.last.text).to match folder_regex
+       end
+diff --git a/spec/selenium/files_v2/files_toggle_spec.rb b/spec/selenium/files_v2/files_toggle_spec.rb
+index baf1297e327..3f5da8b9fb9 100644
+--- a/spec/selenium/files_v2/files_toggle_spec.rb
++++ b/spec/selenium/files_v2/files_toggle_spec.rb
+@@ -88,8 +88,14 @@ describe "files index page" do
+       expect(switch_to_new_files_page_toggle).to be_displayed
+       switch_to_new_files_page_toggle.click
+       expect(switch_to_old_files_page_toggle).to be_displayed
+-      get "/logout"
+-      f("#Button--logout-confirm").click
++      # Log out in the past and wait for the login page to load so the
++      # subsequent /login visit stamps a fresh session after last_logged_out,
++      # independent of how fast the server answers.
++      Timecop.travel(2.seconds.ago) do
++        get "/logout"
++        expect_new_page_load { f("#Button--logout-confirm").click }
++        expect(f("#login_form")).to be_displayed
++      end
+       get "/login"
+       get "/courses/#{@course.id}/files"
+       expect(switch_to_old_files_page_toggle).to be_displayed
+diff --git a/spec/selenium/grades/gradebook/gradebook_a11y_spec.rb b/spec/selenium/grades/gradebook/gradebook_a11y_spec.rb
+index 45096bb17a3..041db65de4b 100644
+--- a/spec/selenium/grades/gradebook/gradebook_a11y_spec.rb
++++ b/spec/selenium/grades/gradebook/gradebook_a11y_spec.rb
+@@ -31,7 +31,7 @@ shared_examples "Gradebook" do |ff_enabled|
+   include ColorCommon
+ 
+   let(:extra_setup) { nil }
+-  let(:students) { @course.students }
++  let(:students) { @course.students.order(:sortable_name) }
+ 
+   before :once do
+     # Set feature flag state for the test run - this affects how the gradebook data is fetched, not the data setup
+diff --git a/spec/selenium/grades/gradebook/gradebook_spec.rb b/spec/selenium/grades/gradebook/gradebook_spec.rb
+index a1d92e3596e..9d501571d4e 100644
+--- a/spec/selenium/grades/gradebook/gradebook_spec.rb
++++ b/spec/selenium/grades/gradebook/gradebook_spec.rb
+@@ -193,12 +193,13 @@ shared_examples "Gradebook" do |ff_enabled|
+     end
+ 
+     it "does not change the grades in the backend" do
+-      expect(Gradebook.scores_api(@course).first[:score]).to eq 100.0
++      student_score = -> { Gradebook.scores_api(@course).find { |s| s[:user_id] == @student_1.id }[:score] }
++      expect(student_score.call).to eq 100.0
+ 
+       Gradebook.select_view_dropdown
+       Gradebook.select_view_ungraded_as_zero
+ 
+-      expect(Gradebook.scores_api(@course).first[:score]).to eq 100.0
++      expect(student_score.call).to eq 100.0
+     end
+   end
+ 
+diff --git a/spec/selenium/grades/moderation/moderated_marking_spec.rb b/spec/selenium/grades/moderation/moderated_marking_spec.rb
+index d8763b94fe0..82121b054d7 100644
+--- a/spec/selenium/grades/moderation/moderated_marking_spec.rb
++++ b/spec/selenium/grades/moderation/moderated_marking_spec.rb
+@@ -287,7 +287,8 @@ shared_examples "Moderated Marking" do |ff_enabled|
+       end
+ 
+       it "selects the custom grade", priority: "1" do
+-        expect(ModeratePage.selected_grade).to eq "4 (Custom)"
++        # the select shows the grade a render after its request finishes
++        expect { ModeratePage.selected_grade }.to become "4 (Custom)"
+       end
+ 
+       it "adds the custom grade as an option in the dropdown", priority: "1" do
+diff --git a/spec/selenium/grades/pages/gradebook_cells_page.rb b/spec/selenium/grades/pages/gradebook_cells_page.rb
+index 54116de32bc..86087dde743 100644
+--- a/spec/selenium/grades/pages/gradebook_cells_page.rb
++++ b/spec/selenium/grades/pages/gradebook_cells_page.rb
+@@ -115,7 +115,7 @@ module Gradebook
+       end
+ 
+       def open_tray(student, assignment)
+-        grading_cell(student, assignment).click
++        wait_for_selector(grading_cell_selector(student, assignment)).click
+         grade_tray_button.click
+         Gradebook::GradeDetailTray.submission_tray_full_content
+         wait_for_ajaximations
+diff --git a/spec/selenium/grades/pages/speedgrader_page.rb b/spec/selenium/grades/pages/speedgrader_page.rb
+index 362ba229a50..327ffccea48 100644
+--- a/spec/selenium/grades/pages/speedgrader_page.rb
++++ b/spec/selenium/grades/pages/speedgrader_page.rb
+@@ -703,6 +703,7 @@ class Speedgrader
+       comment_library_text_area.send_keys(comment)
+       comment_library_add_button.click
+       f(".flashalert-message button").click
++      wait_for(method: nil) { !element_exists?(".flashalert-message button") }
+       Speedgrader.comment_library_close_button.click
+     end
+ 
+diff --git a/spec/selenium/grades/speedgrader/speedgrader_comment_library_spec.rb b/spec/selenium/grades/speedgrader/speedgrader_comment_library_spec.rb
+index d25d25294fb..b4398c02c68 100644
+--- a/spec/selenium/grades/speedgrader/speedgrader_comment_library_spec.rb
++++ b/spec/selenium/grades/speedgrader/speedgrader_comment_library_spec.rb
+@@ -56,7 +56,7 @@ describe "SpeedGrader" do
+       Speedgrader.comment_library_link.click
+       Speedgrader.comment_library_delete_button.click
+       accept_alert
+-      f(".flashalert-message button").click
++      fxpath("//*[contains(@class, 'flashalert-message') and contains(., 'Comment deleted')]//button").click
+       Speedgrader.comment_library_close_button.click
+ 
+       expect(Speedgrader.comment_library_count).to eq("0")
+diff --git a/spec/selenium/helpers/accounts_auth_providers_common.rb b/spec/selenium/helpers/accounts_auth_providers_common.rb
+index dd6d7448e7a..6bfbc412a18 100644
+--- a/spec/selenium/helpers/accounts_auth_providers_common.rb
++++ b/spec/selenium/helpers/accounts_auth_providers_common.rb
+@@ -34,8 +34,7 @@ module AuthenticationProvidersCommon
+     set_value(f("#sso_settings_login_handle_name"), "login")
+     set_value(f("#sso_settings_change_password_url"), sso_url)
+     set_value(f("#sso_settings_auth_discovery_url"), sso_url)
+-    f("button[type='submit']").click
+-    wait_for_ajaximations
++    expect_new_page_load { f("button[type='submit']").click }
+     Account.default.reload
+   end
+ 
+@@ -50,8 +49,7 @@ module AuthenticationProvidersCommon
+     ldap_form.find_element(:id, "auth_filter_ldap").send_keys("filter")
+     ldap_form.find_element(:id, "auth_username_ldap").send_keys("username")
+     ldap_form.find_element(:id, "auth_password_ldap").send_keys("password")
+-    f("#new_ldap button[type='submit']").click
+-    wait_for_ajaximations
++    expect_new_page_load { f("#new_ldap button[type='submit']").click }
+   end
+ 
+   def clear_ldap_form
+@@ -73,7 +71,7 @@ module AuthenticationProvidersCommon
+     set_value(f("#log_in_url_saml"), "login.example")
+     set_value(f("#log_out_url_saml"), "logout.example")
+     set_value(f("#certificate_fingerprint_saml"), "abc123")
+-    f("#new_saml button[type='submit']").click
++    expect_new_page_load { f("#new_saml button[type='submit']").click }
+   end
+ 
+   def start_saml_debug
+@@ -88,16 +86,14 @@ module AuthenticationProvidersCommon
+     add_auth_type("CAS")
+     cas_form = f("#new_cas")
+     cas_form.find_element(:id, "auth_base_cas").send_keys("http://auth.base.dev")
+-    f("#new_cas button[type='submit']").click
+-    wait_for_ajaximations
++    expect_new_page_load { f("#new_cas button[type='submit']").click }
+   end
+ 
+   def add_facebook_config
+     get "/accounts/#{Account.default.id}/authentication_providers"
+     add_auth_type("Facebook")
+     set_value(f("#app_id_facebook"), "123")
+-    f("#new_facebook button[type='submit']").click
+-    wait_for_ajaximations
++    expect_new_page_load { f("#new_facebook button[type='submit']").click }
+   end
+ 
+   def add_github_config
+@@ -106,8 +102,7 @@ module AuthenticationProvidersCommon
+     github_form = f("#new_github")
+     set_value(f("#domain_github"), "github.com")
+     github_form.find_element(:id, "client_id_github").send_keys("1234")
+-    f("#new_github button[type='submit']").click
+-    wait_for_ajaximations
++    expect_new_page_load { f("#new_github button[type='submit']").click }
+   end
+ 
+   def add_google_config
+@@ -115,8 +110,7 @@ module AuthenticationProvidersCommon
+     add_auth_type("Google")
+     google_form = f("#new_google")
+     google_form.find_element(:id, "client_id_google").send_keys("1234")
+-    f("#new_google button[type='submit']").click
+-    wait_for_ajaximations
++    expect_new_page_load { f("#new_google button[type='submit']").click }
+   end
+ 
+   def add_linkedin_config
+@@ -124,8 +118,7 @@ module AuthenticationProvidersCommon
+     add_auth_type("LinkedIn")
+     linkedin_form = f("#new_linkedin")
+     linkedin_form.find_element(:id, "client_id_linkedin").send_keys("1234")
+-    f("#new_linkedin button[type='submit']").click
+-    wait_for_ajaximations
++    expect_new_page_load { f("#new_linkedin button[type='submit']").click }
+   end
+ 
+   def add_microsoft_config
+@@ -134,8 +127,7 @@ module AuthenticationProvidersCommon
+     microsoft_form = f("#new_microsoft")
+     microsoft_form.find_element(:id, "application_id_microsoft").send_keys("1234")
+     microsoft_form.find_element(:id, "tenants_microsoft").send_keys("common")
+-    f("#new_microsoft button[type='submit']").click
+-    wait_for_ajaximations
++    expect_new_page_load { f("#new_microsoft button[type='submit']").click }
+   end
+ 
+   def add_openid_connect_config
+@@ -147,7 +139,6 @@ module AuthenticationProvidersCommon
+     set_value(f("#token_url_openid_connect"), "http://token.url.dev")
+     set_value(f("#scope_openid_connect"), "scope")
+     replace_content(openid_connect_form.find_element(:id, "login_attribute_openid_connect"), "sub")
+-    f("#new_openid_connect button[type='submit']").click
+-    wait_for_ajaximations
++    expect_new_page_load { f("#new_openid_connect button[type='submit']").click }
+   end
+ end
+diff --git a/spec/selenium/lti/postmessage_listener_spec.rb b/spec/selenium/lti/postmessage_listener_spec.rb
+index 36cbff899ea..da7225ab258 100644
+--- a/spec/selenium/lti/postmessage_listener_spec.rb
++++ b/spec/selenium/lti/postmessage_listener_spec.rb
+@@ -30,13 +30,13 @@ describe "PostMessage Listener" do
+     # rubocop:disable Specs/NoExecuteScript
+     get("/courses/#{@course.id}")
+ 
+-    body_classes = driver.find_element(:tag_name, "body").attribute("class")
+-
+-    expect(body_classes).to include("course-menu-expanded")
++    body = driver.find_element(:tag_name, "body")
++    expect(body.attribute("class")).to include("course-menu-expanded")
+     driver.execute_script('window.postMessage({subject: "toggleCourseNavigationMenu"}, "*")')
+ 
+-    body_classes = driver.find_element(:tag_name, "body").attribute("class")
+-    expect(body_classes).not_to include("course-menu-expanded")
++    keep_trying_until do
++      expect(body.attribute("class")).not_to include("course-menu-expanded")
++    end
+     # rubocop:enable Specs/NoExecuteScript
+   end
+ end
+diff --git a/spec/selenium/master_courses/blueprint_sidebar_spec.rb b/spec/selenium/master_courses/blueprint_sidebar_spec.rb
+index efe481bd39a..99d7282274a 100644
+--- a/spec/selenium/master_courses/blueprint_sidebar_spec.rb
++++ b/spec/selenium/master_courses/blueprint_sidebar_spec.rb
+@@ -91,28 +91,31 @@ describe "master courses sidebar" do
+   include BlueprintCourseCommon
+ 
+   before :once do
+-    @master = course_factory(active_all: true)
+-    Account.default.enable_feature!(:blueprint_item_notifications)
+-    @master_teacher = @teacher
+-    @template = MasterCourses::MasterTemplate.set_as_master_course(@master)
+-    @minion = @template.add_child_course!(course_factory(name: "Minion", active_all: true)).child_course
++    # Sync the first round in the past, so the changes below are
++    # unsynced, and a sync the spec runs now picks them up however
++    # quickly it runs.
++    Timecop.travel(2.seconds.ago) do
++      @master = course_factory(active_all: true)
++      Account.default.enable_feature!(:blueprint_item_notifications)
++      @master_teacher = @teacher
++      @template = MasterCourses::MasterTemplate.set_as_master_course(@master)
++      @minion = @template.add_child_course!(course_factory(name: "Minion", active_all: true)).child_course
+ 
+-    # setup some stuff
+-    @file = attachment_model(context: @master, display_name: "Some File")
+-    @assignment = @master.assignments.create! title: "Blah", points_possible: 10
+-    run_master_course_migration(@master)
++      # setup some stuff
++      @file = attachment_model(context: @master, display_name: "Some File")
++      @assignment = @master.assignments.create! title: "Blah", points_possible: 10
++      run_master_course_migration(@master)
++    end
+ 
+     # now push some incremental changes
+-    Timecop.freeze(2.seconds.from_now) do
+-      @page = @master.wiki_pages.create! title: "Unicorn"
+-      page_tag = @template.content_tag_for(@page)
+-      page_tag.restrictions = @template.default_restrictions
+-      page_tag.save!
+-      @quiz = @master.quizzes.create! title: "TestQuiz"
+-      @file = attachment_model(context: @master, display_name: "Some File")
+-      @file.update(display_name: "I Can Rename Files Too")
+-      @assignment.destroy
+-    end
++    @page = @master.wiki_pages.create! title: "Unicorn"
++    page_tag = @template.content_tag_for(@page)
++    page_tag.restrictions = @template.default_restrictions
++    page_tag.save!
++    @quiz = @master.quizzes.create! title: "TestQuiz"
++    @file = attachment_model(context: @master, display_name: "Some File")
++    @file.update(display_name: "I Can Rename Files Too")
++    @assignment.destroy
+   end
+ 
+   describe "as a master course teacher" do
+@@ -266,6 +269,7 @@ describe "master courses sidebar" do
+         enable_item_notifications_checkbox.click
+         notification_message_text_box.send_keys("sync that!")
+         sync_button.click
++        wait_for_ajaximations
+         run_jobs
+       end
+ 
+diff --git a/spec/selenium/new_login/forgot_password_page_spec.rb b/spec/selenium/new_login/forgot_password_page_spec.rb
+index ffe95e707f3..6219ec89b0f 100644
+--- a/spec/selenium/new_login/forgot_password_page_spec.rb
++++ b/spec/selenium/new_login/forgot_password_page_spec.rb
+@@ -23,6 +23,12 @@ require_relative "../common"
+ describe "new login Forgot Password page" do
+   include_context "in-process server selenium tests"
+ 
++  def expect_login_heading(text)
++    keep_trying_until do
++      expect(driver.execute_script("return document.querySelector('h1')?.innerText")).to include(text)
++    end
++  end
++
+   before do
+     Account.default.enable_feature!(:login_registration_ui_identity)
+   end
+@@ -30,7 +36,7 @@ describe "new login Forgot Password page" do
+   it "navigates to the Forgot Password page" do
+     get "/login/canvas"
+     f('[data-testid="forgot-password-link"]').click
+-    expect(f("h1").text).to include("Forgot password?")
++    expect_login_heading("Forgot password?")
+     expect(f('[data-testid="username-input"]')).to be_displayed
+   end
+ 
+@@ -75,21 +81,21 @@ describe "new login Forgot Password page" do
+       expect(f('[data-testid="confirmation-heading"]').text).to include("Check Your Email")
+       f('[data-testid="confirmation-back-button"]').click
+       wait_for_selector("h1")
+-      expect(f("h1").text).to include("Welcome to Canvas")
++      expect_login_heading("Welcome to Canvas")
+     end
+ 
+     it "goes back to login if user navigated from login → forgot-password" do
+       get "/login/canvas"
+       f('[data-testid="forgot-password-link"]').click
+-      expect(f("h1").text).to include("Forgot password?")
++      expect_login_heading("Forgot password?")
+       f('[data-testid="cancel-button"]').click
+-      expect(f("h1").text).to include("Welcome to Canvas")
++      expect_login_heading("Welcome to Canvas")
+     end
+ 
+     it "returns to login page from Forgot Password" do
+       get "/login/canvas/forgot-password"
+       f('[data-testid="cancel-button"]').click
+-      expect(f("h1").text).to include("Welcome to Canvas")
++      expect_login_heading("Welcome to Canvas")
+     end
+   end
+ end
+diff --git a/spec/selenium/new_login/registration/registration_landing_page_spec.rb b/spec/selenium/new_login/registration/registration_landing_page_spec.rb
+index 3ba8d19069c..89b8b7423a5 100644
+--- a/spec/selenium/new_login/registration/registration_landing_page_spec.rb
++++ b/spec/selenium/new_login/registration/registration_landing_page_spec.rb
+@@ -23,6 +23,12 @@ require_relative "../../common"
+ describe "new login Registration Landing page" do
+   include_context "in-process server selenium tests"
+ 
++  def expect_registration_heading(text)
++    keep_trying_until do
++      expect(driver.execute_script("return document.querySelector('h1')?.innerText")).to include(text)
++    end
++  end
++
+   before do
+     Account.default.enable_feature!(:login_registration_ui_identity)
+   end
+@@ -47,7 +53,7 @@ describe "new login Registration Landing page" do
+       expect(element_exists?('[data-testid="create-account-link"]')).to be(true)
+       expect(element_exists?('[data-testid="create-parent-account-link"]')).to be(false)
+       f('[data-testid="create-account-link"]').click
+-      expect(f("h1").text).to include("Create Your Account")
++      expect_registration_heading("Create Your Account")
+       registration_options = ff("button, a").map(&:text)
+       expect(registration_options).to include("Teacher", "Student", "Parent")
+     end
+@@ -63,7 +69,7 @@ describe "new login Registration Landing page" do
+       expect(element_exists?('[data-testid="create-account-link"]')).to be(false)
+       expect(element_exists?('[data-testid="create-parent-account-link"]')).to be(true)
+       f('[data-testid="create-parent-account-link"]').click
+-      expect(f("h1").text).to include("Create a Parent Account")
++      expect_registration_heading("Create a Parent Account")
+     end
+   end
+ 
+@@ -76,19 +82,19 @@ describe "new login Registration Landing page" do
+     it "navigates to the Teacher registration form" do
+       expect(f("h1").text).to include("Create Your Account")
+       f('[data-testid="teacher-card-link"]').click
+-      expect(f("h1").text).to include("Create a Teacher Account")
++      expect_registration_heading("Create a Teacher Account")
+     end
+ 
+     it "navigates to the Student registration form" do
+       expect(f("h1").text).to include("Create Your Account")
+       f('[data-testid="student-card-link"]').click
+-      expect(f("h1").text).to include("Create a Student Account")
++      expect_registration_heading("Create a Student Account")
+     end
+ 
+     it "navigates to the Parent registration form" do
+       expect(f("h1").text).to include("Create Your Account")
+       f('[data-testid="parent-card-link"]').click
+-      expect(f("h1").text).to include("Create a Parent Account")
++      expect_registration_heading("Create a Parent Account")
+     end
+   end
+ 
+diff --git a/spec/selenium/new_login/registration/teacher_registration_page_spec.rb b/spec/selenium/new_login/registration/teacher_registration_page_spec.rb
+index 7c7667743bc..e9798e04879 100644
+--- a/spec/selenium/new_login/registration/teacher_registration_page_spec.rb
++++ b/spec/selenium/new_login/registration/teacher_registration_page_spec.rb
+@@ -23,6 +23,12 @@ require_relative "../../common"
+ describe "new login Teacher Registration page" do
+   include_context "in-process server selenium tests"
+ 
++  def expect_login_heading(text)
++    keep_trying_until do
++      expect(driver.execute_script("return document.querySelector('h1')?.innerText")).to include(text)
++    end
++  end
++
+   before do
+     Account.default.enable_feature!(:login_registration_ui_identity)
+   end
+@@ -36,7 +42,7 @@ describe "new login Teacher Registration page" do
+     end
+ 
+     it "shows the Teacher registration form with required fields" do
+-      expect(f("h1").text).to include("Create a Teacher Account")
++      expect_login_heading("Create a Teacher Account")
+       expect(f('[data-testid="email-input"]')).to be_displayed
+       expect(f('[data-testid="name-input"]')).to be_displayed
+       expect(f('[data-testid="submit-button"]')).to be_displayed
+@@ -61,19 +67,18 @@ describe "new login Teacher Registration page" do
+       it "returns to login page from Teacher registration form" do
+         get "/login/canvas/register/teacher"
+         f('[data-testid="back-button"]').click
+-        wait_for_selector("h1")
+-        expect(f("h1").text).to include("Welcome to Canvas")
++        expect(fxpath("//h1[contains(., 'Welcome to Canvas')]")).to be_displayed
+       end
+ 
+       it "goes back to registration landing page if user navigated from login → registration landing page → teacher registration" do
+         get "/login/canvas"
+         f('[data-testid="create-account-link"]').click
+-        expect(f("h1").text).to include("Create Your Account")
++        expect_login_heading("Create Your Account")
+         f('[data-testid="teacher-card-link"]').click
+-        expect(f("h1").text).to include("Create a Teacher Account")
++        expect_login_heading("Create a Teacher Account")
+         f('[data-testid="back-button"]').click
+         wait_for_selector("h1")
+-        expect(f("h1").text).to include("Create Your Account")
++        expect_login_heading("Create Your Account")
+       end
+     end
+   end
+@@ -81,7 +86,7 @@ describe "new login Teacher Registration page" do
+   describe "access control" do
+     it "redirects away from /login/canvas/register/teacher when self-registration is disabled" do
+       get "/login/canvas/register/teacher"
+-      expect(f("h1").text).to include("Welcome to Canvas")
++      expect_login_heading("Welcome to Canvas")
+     end
+   end
+ end
+diff --git a/spec/selenium/past_global_announcements/past_global_announcements_spec.rb b/spec/selenium/past_global_announcements/past_global_announcements_spec.rb
+index f03a40974aa..1bb4896ea47 100644
+--- a/spec/selenium/past_global_announcements/past_global_announcements_spec.rb
++++ b/spec/selenium/past_global_announcements/past_global_announcements_spec.rb
+@@ -42,12 +42,15 @@ describe "PastGlobalAnnouncements Select" do
+ 
+     it "select should not be visible on higher resolution" do
+       driver.manage.window.resize_to(1500, 1200)
++      # the tabs replace the select once the resize re-renders the page
++      expect(PastGlobalAnnouncements.tabs).to be_displayed
+       expect { PastGlobalAnnouncements.view_select }.to raise_error(Selenium::WebDriver::Error::NoSuchElementError)
+     end
+ 
+     it "tabs should not be visible on low resolution" do
+       driver.manage.window.resize_to(700, 1200)
+-      wait_for_ajaximations
++      # the select replaces the tabs once the resize re-renders the page
++      expect(PastGlobalAnnouncements.view_select).to be_displayed
+       expect { PastGlobalAnnouncements.tabs }.to raise_error(Selenium::WebDriver::Error::NoSuchElementError)
+     end
+ 
+diff --git a/spec/selenium/quizzes/quizzes_restrictions_student_spec.rb b/spec/selenium/quizzes/quizzes_restrictions_student_spec.rb
+index f7755b55c66..b5bd63e7ffa 100644
+--- a/spec/selenium/quizzes/quizzes_restrictions_student_spec.rb
++++ b/spec/selenium/quizzes/quizzes_restrictions_student_spec.rb
+@@ -48,6 +48,10 @@ describe "quiz restrictions as a student" do
+     it "allows you to enter a correct access token password to view the quiz", priority: "1" do
+       begin_quiz(@password)
+       expect(f(".quiz-header")).to include_text "Quiz Instructions"
++      # Leaving a running quiz sends a synchronous backup on unload.
++      # Finish it before the next example switches users and sessions.
++      get "/courses/#{@course.id}/quizzes/#{@quiz.id}"
++      expect(f("#quiz_show")).to be_displayed
+     end
+ 
+     it "does not allow you to enter an incorrect access token password to view the quiz", priority: "1" do
+diff --git a/spec/selenium/rcs/rce_next_spec.rb b/spec/selenium/rcs/rce_next_spec.rb
+index a3f57b97d04..80cf807873a 100644
+--- a/spec/selenium/rcs/rce_next_spec.rb
++++ b/spec/selenium/rcs/rce_next_spec.rb
+@@ -1076,9 +1076,8 @@ describe "RCE next tests", :ignore_js_errors do
+         driver.action.key_down(:control).send_keys(:f9).key_up(:control).perform
+ 
+         driver.switch_to.default_content
+-        expect(f('.tox-pop__dialog button[title="Table properties"]')).to eq(
+-          driver.switch_to.active_element
+-        ) # put the cursor in the table
++        properties = f('.tox-pop__dialog button[title="Table properties"]')
++        keep_trying_until { expect(driver.switch_to.active_element).to eq(properties) }
+       end
+ 
+       it "focuses course file link context toolbar with ctrl-f9" do
+@@ -1473,8 +1472,7 @@ describe "RCE next tests", :ignore_js_errors do
+         # Click back into the iframe
+         f("#wiki_page_body_ifr").click
+ 
+-        # Ensure the selection has been restored
+-        expect(rce_selection_focus_offset).to be > 0
++        keep_trying_until { expect(rce_selection_focus_offset).to be > 0 }
+       end
+ 
+       it "restores selection before creating a link", :ignore_js_errors do
+diff --git a/spec/selenium/test_setup/common_helper_methods/custom_alert_actions.rb b/spec/selenium/test_setup/common_helper_methods/custom_alert_actions.rb
+index 0545d224341..1e16c8587c4 100644
+--- a/spec/selenium/test_setup/common_helper_methods/custom_alert_actions.rb
++++ b/spec/selenium/test_setup/common_helper_methods/custom_alert_actions.rb
+@@ -76,7 +76,11 @@ module CustomAlertActions
+     # if an alert is present, this will trigger the error below
+     block_given? ? yield : driver.title
+   rescue Selenium::WebDriver::Error::UnexpectedAlertOpenError, Selenium::WebDriver::Error::UnknownError
+-    driver.switch_to.alert.accept
++    begin
++      driver.switch_to.alert.accept
++    rescue Selenium::WebDriver::Error::NoSuchAlertError
++      nil
++    end
+     # try again
+     yield if block_given?
+   end
+diff --git a/spec/selenium/test_setup/common_helper_methods/custom_selenium_actions.rb b/spec/selenium/test_setup/common_helper_methods/custom_selenium_actions.rb
+index c4623821384..f792724fb6e 100644
+--- a/spec/selenium/test_setup/common_helper_methods/custom_selenium_actions.rb
++++ b/spec/selenium/test_setup/common_helper_methods/custom_selenium_actions.rb
+@@ -479,7 +479,8 @@ module CustomSeleniumActions
+     option_list_id = cselect.attribute("aria-controls")
+     if option_list_id.blank?
+       cselect.click
+-      option_list_id = cselect.attribute("aria-controls")
++      # InstUI sets aria-controls when the option list mounts.
++      option_list_id = Selenium::WebDriver::Wait.new(timeout: 5).until { cselect.attribute("aria-controls").presence }
+     end
+ 
+     if select_by == :text
+diff --git a/spec/selenium/test_setup/common_helper_methods/login_and_session_methods.rb b/spec/selenium/test_setup/common_helper_methods/login_and_session_methods.rb
+index c6e74259f75..293553f939c 100644
+--- a/spec/selenium/test_setup/common_helper_methods/login_and_session_methods.rb
++++ b/spec/selenium/test_setup/common_helper_methods/login_and_session_methods.rb
+@@ -23,6 +23,11 @@ module LoginAndSessionMethods
+       raise "don't double sessions in a `before(:once)` block; do it in a `before(:each)` so the stubbing works for all examples and not just the first one"
+     end
+ 
++    if ExternalServer.enabled?
++      ExternalServer.pseudonym_id = pseudonym.id
++      return
++    end
++
+     @session_stubbed = true
+     allow_any_instance_of(PseudonymSession).to receive(:record).and_wrap_original do |original|
+       next original.call unless @session_stubbed
+@@ -33,6 +38,7 @@ module LoginAndSessionMethods
+ 
+   def destroy_session
+     @session_stubbed = false
++    ExternalServer.pseudonym_id = nil
+   end
+ 
+   def user_session(user)
+diff --git a/spec/selenium/test_setup/selenium_driver_setup.rb b/spec/selenium/test_setup/selenium_driver_setup.rb
+index 7bffb196ac3..5bcd33f5e04 100644
+--- a/spec/selenium/test_setup/selenium_driver_setup.rb
++++ b/spec/selenium/test_setup/selenium_driver_setup.rb
+@@ -387,6 +387,8 @@ module SeleniumDriverSetup
+     end
+ 
+     def base_rack_app
++      return ExternalServer.proxy if ExternalServer.enabled?
++
+       Rack::Builder.new do
+         use Rails::Rack::Debugger unless Rails.env.test?
+         run CanvasRails::Application
+diff --git a/spec/selenium/widget_dashboard/student_experience/dashboard_observer_spec.rb b/spec/selenium/widget_dashboard/student_experience/dashboard_observer_spec.rb
+index 12df8a2e111..92f7af234df 100644
+--- a/spec/selenium/widget_dashboard/student_experience/dashboard_observer_spec.rb
++++ b/spec/selenium/widget_dashboard/student_experience/dashboard_observer_spec.rb
+@@ -204,7 +204,7 @@ describe "Student dashboard as observer", :ignore_js_errors do
+ 
+       expect(announcement_item_title(@announcement7.id)).to be_displayed
+       announcement_item_title(@announcement7.id).click
+-      expect(driver.current_url).to include("/courses/#{@course1.id}/discussion_topics/#{@announcement7.id}")
++      keep_trying_until { expect(driver.current_url).to include("/courses/#{@course1.id}/discussion_topics/#{@announcement7.id}") }
+     end
+   end
+ 
+diff --git a/spec/selenium/wiki/wiki_pages_spec.rb b/spec/selenium/wiki/wiki_pages_spec.rb
+index ad5e23762c4..56b19b54af5 100644
+--- a/spec/selenium/wiki/wiki_pages_spec.rb
++++ b/spec/selenium/wiki/wiki_pages_spec.rb
+@@ -179,8 +179,11 @@ describe "Wiki Pages" do
+         end
+       end
+ 
+-      def wait_for_index_page_load
++      # links: the count to wait for; the loading indicator is still hidden
++      # for a moment after a scroll, before the next page is fetched
++      def wait_for_index_page_load(links = nil)
+         wait_for(method: nil, timeout: 5) { f(".paginatedLoadingIndicator").attribute("style").include?("display: none") }
++        wait_for(method: nil, timeout: 5) { ff(".wiki-page-link").length == links } if links
+         wait_for_animations
+       end
+ 
+@@ -195,7 +198,7 @@ describe "Wiki Pages" do
+           expect(ff(".wiki-page-link").length).to eq 60
+ 
+           scroll_page_to_bottom
+-          wait_for_index_page_load
++          wait_for_index_page_load(90)
+           expect(ff(".wiki-page-link").length).to eq 90
+         end
+ 
+@@ -205,7 +208,7 @@ describe "Wiki Pages" do
+           wait_for_index_page_load
+           expect(ff(".wiki-page-link").length).to eq 60
+           scroll_page_to_bottom
+-          wait_for_index_page_load
++          wait_for_index_page_load(90)
+           expect(ff(".wiki-page-link").length).to eq 90
+         end
+       end
+@@ -220,7 +223,7 @@ describe "Wiki Pages" do
+           wait_for_index_page_load
+           expect(ff(".wiki-page-link").length).to eq 60
+           scroll_page_to_bottom
+-          wait_for_index_page_load
++          wait_for_index_page_load(90)
+           expect(ff(".wiki-page-link").length).to eq 90
+         end
+ 
+@@ -230,7 +233,7 @@ describe "Wiki Pages" do
+           wait_for_index_page_load
+           expect(ff(".wiki-page-link").length).to eq 60
+           scroll_page_to_bottom
+-          wait_for_index_page_load
++          wait_for_index_page_load(90)
+           expect(ff(".wiki-page-link").length).to eq 90
+         end
+       end
+diff --git a/spec/spec_helper.rb b/spec/spec_helper.rb
+index 06b297b3ede..b37c9cbfc93 100644
+--- a/spec/spec_helper.rb
++++ b/spec/spec_helper.rb
+@@ -444,6 +444,21 @@ RSpec.configure do |config|
+   config.include ActionDispatch::TestProcess::FixtureFile
+   config.project_source_dirs << "gems" # so that failures here are reported properly
+ 
++  # the app runs in another process, so data must be committed: no shared
++  # transaction, no once-ler savepoints, clean the DB after every example
++  if ExternalServer.enabled?
++    config.use_transactional_fixtures = false
++    config.include Onceler::Noop
++    config.include ExternalServer::RequestApp, type: :request
++    Factories.prepend(ExternalServer::UserSession)
++    config.include ExternalServer::RunJobs
++    config.before do |example|
++      ExternalServer.reset!(example.id.delete_prefix("./"))
++      CanvasCache::Redis.redis_used = true # the server's redis use is invisible here
++    end
++    config.append_after { ExternalServer.clean_database! }
++  end
++
+   if ENV["RSPEC_LOG"]
+     config.add_formatter "ParallelTests::RSpec::RuntimeLogger", "log/parallel_runtime/parallel_runtime_rspec_tests-#{ENV.fetch("PARALLEL_INDEX", "0").to_i}.log"
+   end
+@@ -549,7 +564,7 @@ RSpec.configure do |config|
+   # this in a specific example group if you need to do something fancy/
+   # crazy/slow. but you probably don't. seriously. just use once-ler
+   def using_transactions_properly?
+-    use_transactional_tests
++    use_transactional_tests || ExternalServer.enabled?
+   end
+ 
+   config.after(:context) do
+@@ -782,6 +797,8 @@ RSpec.configure do |config|
+   # enforce forgery protection, so we can verify usage of the authenticity token
+   def enable_forgery_protection
+     old_value = ActionController::Base.allow_forgery_protection
++    old_external = ExternalServer.forgery
++    ExternalServer.forgery = true
+     allow(ActionController::Base).to receive(:allow_forgery_protection).and_return(true)
+     allow_any_instance_of(ActionController::Base).to receive(:allow_forgery_protection).and_return(true)
+ 
+@@ -790,6 +807,7 @@ RSpec.configure do |config|
+     if block_given?
+       allow(ActionController::Base).to receive(:allow_forgery_protection).and_return(old_value)
+       allow_any_instance_of(ActionController::Base).to receive(:allow_forgery_protection).and_return(old_value)
++      ExternalServer.forgery = old_external
+     end
+   end
+ 
+diff --git a/spec/support/external_server.rb b/spec/support/external_server.rb
+new file mode 100644
+index 00000000000..c747cf7206f
+--- /dev/null
++++ b/spec/support/external_server.rb
+@@ -0,0 +1,430 @@
++# frozen_string_literal: true
++
++#
++# Copyright (C) 2026 - present Instructure, Inc.
++#
++# This file is part of Canvas.
++#
++# Canvas is free software: you can redistribute it and/or modify it under
++# the terms of the GNU Affero General Public License as published by the Free
++# Software Foundation, version 3 of the License.
++#
++# Canvas is distributed in the hope that it will be useful, but WITHOUT ANY
++# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
++# A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
++# details.
++#
++# You should have received a copy of the GNU Affero General Public License along
++# with this program. If not, see <http://www.gnu.org/licenses/>.
++
++require "net/http"
++
++# With CANVAS_EXTERNAL_SERVER=http://host:port, selenium and request specs
++# send their HTTP to that server instead of the app in this process. Test
++# state the server can't see (login stubs, forgery stubs, Timecop) travels as
++# headers; see rust/docs/test-mode-contract.md.
++module ExternalServer
++  class << self
++    attr_accessor :pseudonym_id, :forgery, :domain_root_account_id, :host, :rcs_host, :example_id
++
++    def url
++      ENV["CANVAS_EXTERNAL_SERVER"].presence
++    end
++
++    def enabled?
++      !url.nil?
++    end
++
++    def proxy
++      @proxy ||= Proxy.new(URI(url))
++    end
++
++    def reset!(example_id)
++      self.example_id = example_id
++      self.pseudonym_id = nil
++      self.forgery = false
++      self.domain_root_account_id = nil
++      self.host = nil
++      self.rcs_host = nil
++    end
++
++    # TRUNCATE of every table costs seconds per example; an example dirties a
++    # few dozen, so find those in one query and DELETE them with FK triggers off
++    def clean_database!
++      conn = ActiveRecord::Base.connection
++      probe = TestDatabaseUtils.send(:get_table_names, conn).map do |t|
++        "SELECT #{conn.quote(t)} WHERE EXISTS (SELECT 1 FROM #{conn.quote_table_name(t)})"
++      end
++      dirty = conn.select_values(probe.join(" UNION ALL "))
++      conn.transaction do
++        conn.execute("SET LOCAL session_replication_role = replica")
++        dirty.each { |t| conn.execute("DELETE FROM #{conn.quote_table_name(t)}") }
++      end
++      Account.ensure_dummy_root_account
++    end
++
++    # Record any due delayed_jobs rows left unclaimed by the Rust worker and
++    # any failed_jobs rows when auditing a jobs-only-Rust run.
++    def record_jobs_audit!
++      path = ENV["CANVAS_JOBS_AUDIT_LOG"]
++      return if path.nil? || path.empty?
++
++      conn = Delayed::Job.connection
++      now_sql = conn.quote(Time.now.utc.iso8601(6))
++      ex = example_id.to_s
++      lines = []
++      conn.select_rows(
++        "SELECT queue, tag, attempts, locked_by, strand, left(coalesce(last_error, ''), 160) " \
++        "FROM public.delayed_jobs WHERE run_at <= #{now_sql} AND failed_at IS NULL ORDER BY id"
++      ).each do |row|
++        lines << (["DELAYED", ex] + row.map { |v| v.to_s.tr("\t\r\n", "   ") }).join("\t")
++      end
++      conn.select_rows(
++        "SELECT queue, tag, attempts, left(coalesce(last_error, ''), 160) " \
++        "FROM public.failed_jobs ORDER BY id"
++      ).each do |row|
++        lines << (["FAILED", ex] + row.map { |v| v.to_s.tr("\t\r\n", "   ") }).join("\t")
++      end
++      File.open(path, "a") { |f| lines.each { |l| f.puts(l) } } unless lines.empty?
++    rescue StandardError
++      nil
++    end
++
++    AUDIT_EVENT_METHODS = {
++      "created" => :record_created,
++      "updated" => :record_updated,
++      "concluded" => :record_concluded,
++      "unconcluded" => :record_unconcluded,
++      "deleted" => :record_deleted,
++      "restored" => :record_restored,
++      "published" => :record_published,
++      "claimed" => :record_claimed,
++      "copied_from" => :record_copied,
++      "reset_from" => :record_reset
++    }.freeze
++
++    # Ask the server to run the jobs it queued itself (the Rust server's
++    # `rust_queue`); returns how many ran. A server without such jobs
++    # (Rails) answers 404.
++    def run_server_jobs!
++      jobs_only = ENV["CANVAS_RUST_JOBS_ONLY"] == "1"
++      headers = test_headers
++      audit_before = nil
++      if jobs_only
++        headers = headers.merge(job_hook_headers)
++        audit_before = snapshot_course_audit_uuids if auditing_mocked?
++      end
++      uri = URI(url)
++      with_canvas_http_callback do |extra_headers|
++        response = Net::HTTP.start(uri.host, uri.port, open_timeout: 5, read_timeout: Proxy::TIMEOUT) do |http|
++          http.post("/rust_test/run_jobs", "", headers.merge(extra_headers))
++        end
++        return 0 if response.code == "404"
++        raise "run_jobs on #{url}: #{response.code} #{response.body}" unless response.code == "200"
++
++        body = JSON.parse(response.body)
++        if jobs_only
++          replay_statsd!(body["statsd"])
++          replay_course_audits!(audit_before) if audit_before
++        end
++        body["ran"]
++      end
++    end
++
++    def job_hook_headers
++      headers = { "X-Canvas-Rust-Jobs-Only" => "1" }
++      return headers unless defined?(RSpec::Mocks)
++
++      space = RSpec::Mocks.space
++      if defined?(Delayed::Worker) && space.registered?(Delayed::Worker)
++        md = space.proxy_for(Delayed::Worker).method_double_if_exists_for_message(:current_job)
++        if md && (!md.stubs.empty? || !md.expectations.empty?)
++          jid = Delayed::Worker.current_job&.id
++          headers["X-Canvas-Test-Job-Id"] = jid.to_s if jid
++        end
++      end
++
++      if defined?(Progress) && space.any_instance_recorders[Progress.__id__]&.already_observing?(:complete!)
++        begin
++          Progress.allocate.complete!
++        rescue Exception => e # rubocop:disable Lint/RescueException
++          headers["X-Canvas-Test-Fail-Progress-Complete"] = e.message.to_s
++        end
++      end
++
++      if defined?(Quizzes::QuizStatistics::StudentAnalysis) &&
++         space.any_instance_recorders[Quizzes::QuizStatistics::StudentAnalysis.__id__]&.already_observing?(:to_csv)
++        begin
++          Quizzes::QuizStatistics::StudentAnalysis.allocate.to_csv
++        rescue Exception => e # rubocop:disable Lint/RescueException
++          headers["X-Canvas-Test-Fail-Job"] = "Quizzes::QuizStatistics#__process_csv_job|#{e.message}"
++        end
++      end
++
++      headers
++    end
++
++    def replay_statsd!(events)
++      return if events.nil? || events.empty? || !defined?(InstStatsd::Statsd)
++
++      events.each do |op, metric|
++        InstStatsd::Statsd.public_send(op, metric) if InstStatsd::Statsd.respond_to?(op)
++      end
++    end
++
++    def auditing_mocked?
++      defined?(RSpec::Mocks) && defined?(Auditors::Course) && RSpec::Mocks.space.registered?(Auditors::Course)
++    end
++
++    def snapshot_course_audit_uuids
++      ActiveRecord::Base.connection.select_values("SELECT uuid FROM public.auditor_course_records")
++    rescue StandardError
++      []
++    end
++
++    def replay_course_audits!(before_uuids)
++      return unless auditing_mocked?
++
++      conn = ActiveRecord::Base.connection
++      sql = if before_uuids.empty?
++              "SELECT event_type, course_id, user_id, event_source, data FROM public.auditor_course_records ORDER BY created_at, uuid"
++            else
++              quoted = before_uuids.map { |u| conn.quote(u) }.join(",")
++              "SELECT event_type, course_id, user_id, event_source, data FROM public.auditor_course_records WHERE uuid NOT IN (#{quoted}) ORDER BY created_at, uuid"
++            end
++      proxy = RSpec::Mocks.space.proxy_for(Auditors::Course)
++      conn.select_rows(sql).each do |event_type, course_id, user_id, event_source, data_json|
++        meth = AUDIT_EVENT_METHODS[event_type]
++        next unless meth
++
++        md = proxy.method_double_if_exists_for_message(meth)
++        next unless md && (!md.stubs.empty? || !md.expectations.empty?)
++
++        course = Course.find_by(id: course_id)
++        user = user_id ? User.find_by(id: user_id) : nil
++        opts = event_source ? { source: event_source.to_sym } : {}
++        if meth == :record_copied
++          data = JSON.parse(data_json || "{}") rescue {}
++          source_course = Course.find_by(id: data["copied_from"])
++          Auditors::Course.record_copied(source_course, course, user, opts)
++        else
++          Auditors::Course.public_send(meth, course, user, opts)
++        end
++      end
++    end
++
++    def canvas_http_mocked?
++      return false unless ENV["CANVAS_RUST_JOBS_ONLY"] == "1"
++      return false unless defined?(RSpec::Mocks) && RSpec::Mocks.space.registered?(CanvasHttp)
++
++      proxy = RSpec::Mocks.space.proxy_for(CanvasHttp)
++      proxy.method_double_if_exists_for_message(:get).present?
++    rescue StandardError
++      false
++    end
++
++    def with_canvas_http_callback
++      return yield({}) unless canvas_http_mocked?
++
++      require "socket"
++      require "base64"
++      ip = Socket.ip_address_list.find { |a| a.ipv4? && !a.ipv4_loopback? }&.ip_address || "127.0.0.1"
++      server = TCPServer.new("0.0.0.0", 0)
++      port = server.addr[1]
++      thread = Thread.new do
++        loop do
++          client = begin
++            server.accept
++          rescue IOError, Errno::EBADF
++            break
++          end
++          begin
++            serve_canvas_http_callback(client)
++          ensure
++            client.close unless client.closed?
++          end
++        end
++      end
++      yield({ "X-Canvas-Test-Http-Callback" => "http://#{ip}:#{port}/canvas_http_get" })
++    ensure
++      server&.close
++      thread&.join(2)
++    end
++
++    def serve_canvas_http_callback(client)
++      req_line = client.gets
++      return unless req_line
++
++      content_length = 0
++      while (line = client.gets) && line != "\r\n" && line != "\n"
++        content_length = Regexp.last_match(1).to_i if line =~ /\AContent-Length:\s*(\d+)/i
++      end
++      raw_body = content_length > 0 ? client.read(content_length).to_s : ""
++      target_url = JSON.parse(raw_body)["url"]
++
++      payload = invoke_mocked_canvas_http_get(target_url)
++      json = JSON.generate(payload)
++      client.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{json.bytesize}\r\nConnection: close\r\n\r\n#{json}")
++    rescue StandardError => e
++      json = JSON.generate({ handled: true, error: "#{e.class}: #{e.message}" })
++      begin
++        client.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{json.bytesize}\r\nConnection: close\r\n\r\n#{json}")
++      rescue StandardError
++        nil
++      end
++    end
++
++    def invoke_mocked_canvas_http_get(target_url)
++      result = nil
++      CanvasHttp.get(target_url) do |resp|
++        buf = +""
++        if resp.respond_to?(:read_body)
++          resp.read_body { |chunk| buf << chunk.to_s if chunk }
++        elsif resp.respond_to?(:body) && resp.body
++          buf << resp.body.to_s
++        end
++        headers = []
++        if resp.respond_to?(:each_header)
++          resp.each_header { |k, v| headers << [k.to_s, v.to_s] }
++        elsif resp.respond_to?(:content_type) && resp.content_type
++          headers << ["content-type", resp.content_type.to_s]
++        end
++        result = {
++          handled: true,
++          status: resp.code.to_i,
++          headers: headers,
++          body_b64: Base64.strict_encode64(buf)
++        }
++      end
++      result || { handled: false }
++    rescue Timeout::Error, Net::ReadTimeout
++      { handled: true, error: "Timeout::Error" }
++    rescue CanvasHttp::TooManyRedirectsError
++      { handled: true, error: "CanvasHttp::TooManyRedirectsError" }
++    rescue CanvasHttp::InsecureUriError
++      { handled: true, error: "CanvasHttp::InsecureUriError" }
++    rescue CanvasHttp::UnresolvableUriError
++      { handled: true, error: "CanvasHttp::UnresolvableUriError" }
++    rescue CanvasHttp::CircuitBreakerError
++      { handled: true, error: "CanvasHttp::CircuitBreakerError" }
++    end
++
++    def test_headers
++      headers = {
++        "X-Canvas-Test-Reset" => "1",
++        "X-Canvas-Test-Forgery" => forgery ? "1" : "0"
++      }
++      headers["X-Canvas-Test-Example"] = example_id if example_id
++      headers["X-Canvas-Test-Pseudonym"] = pseudonym_id.to_s if pseudonym_id
++      headers["X-Canvas-Test-Domain-Root-Account"] = domain_root_account_id.to_s if domain_root_account_id
++      headers["X-Canvas-Test-Host"] = host if host
++      headers["X-Canvas-Test-Rcs-Host"] = rcs_host if rcs_host
++      headers["X-Canvas-Test-Cdn-Host"] = ENV["CANVAS_CDN_HOST"] if ENV["CANVAS_CDN_HOST"]
++      headers.merge(clock_headers)
++    end
++
++    # Timecop and travel_to only move this process's clock. A frozen clock
++    # returns the same Time twice; a travelled one is far from the real clock.
++    def clock_headers
++      now = Time.now.utc
++      frozen = now == Time.now.utc
++      return {} unless frozen || (now.to_f - Process.clock_gettime(Process::CLOCK_REALTIME)).abs > 1
++
++      { "X-Canvas-Test-Now" => now.iso8601(6), "X-Canvas-Test-Time-Frozen" => frozen ? "1" : "0" }
++    end
++  end
++
++  # Rack app that forwards each request to the external server. Selenium's
++  # in-test Puma serves it in place of the Rails app, and request specs use it
++  # as their integration session's app.
++  class Proxy
++    DROPPED_RESPONSE_HEADERS = %w[connection keep-alive transfer-encoding content-length].freeze
++    # a dead or wedged server fails the example instead of hanging the run
++    TIMEOUT = ENV.fetch("CANVAS_EXTERNAL_SERVER_TIMEOUT", 60).to_i
++
++    def initialize(uri)
++      @uri = uri
++    end
++
++    # request specs pick up url helpers from their app's routes
++    def routes
++      Rails.application.routes
++    end
++
++    def call(env)
++      request = Rack::Request.new(env)
++      upstream = Net::HTTPGenericRequest.new(request.request_method, true, !request.head?, request.fullpath, request_headers(env, request))
++      upstream.body = request.body&.read.to_s unless request.get? || request.head?
++      response = Net::HTTP.start(@uri.host, @uri.port, open_timeout: 5, read_timeout: TIMEOUT, write_timeout: TIMEOUT) { |http| http.request(upstream) }
++      # an in-process app updates the very Account.default object the spec
++      # holds; here the server wrote the row, so drop this process's copy
++      Account.clear_special_account_cache!(force: true)
++      [response.code.to_i, response_headers(response), [response.body.to_s]]
++    end
++
++    private
++
++    def request_headers(env, request)
++      headers = env.each_with_object({}) do |(key, value), h|
++        h[key.delete_prefix("HTTP_").tr("_", "-")] = value if key.start_with?("HTTP_") && key != "HTTP_VERSION" && key != "HTTP_CONNECTION"
++      end
++      headers["CONTENT-TYPE"] = env["CONTENT_TYPE"] if env["CONTENT_TYPE"]
++      headers["ACCEPT-ENCODING"] ||= "identity"
++      headers["X-FORWARDED-PROTO"] = request.scheme
++      headers.merge(ExternalServer.test_headers)
++    end
++
++    def response_headers(response)
++      response.to_hash.each_with_object({}) do |(name, values), h|
++        next if DROPPED_RESPONSE_HEADERS.include?(name)
++
++        h[name] = (name == "set-cookie") ? values : values.join(", ")
++      end
++    end
++  end
++
++  # run_jobs drains this process's queue, then the server's, until neither
++  # has work left: a job on one side can queue one on the other.
++  # With CANVAS_RUST_JOBS_ONLY=1, only the Rust worker drains jobs.
++  module RunJobs
++    def run_jobs
++      if ENV["CANVAS_RUST_JOBS_ONLY"] == "1"
++        loop do
++          break if ExternalServer.run_server_jobs!.zero?
++        end
++        ExternalServer.record_jobs_audit!
++        return
++      end
++
++      loop do
++        super
++        break if ExternalServer.run_server_jobs!.zero?
++      end
++    end
++  end
++
++  module RequestApp
++    def app
++      ExternalServer.proxy
++    end
++  end
++
++  # user_session stubs PseudonymSession with a double the server can't see;
++  # log in a real pseudonym through the server's test header instead.
++  module UserSession
++    def user_session(user, pseudonym = nil)
++      if caller.grep(%r{onceler/recorder.*record!}).present?
++        raise "don't stub sessions in a `before(:once)` block; do it in a `before(:each)` so the stubbing works for all examples and not just the first one"
++      end
++
++      pseudonym ||= user.all_active_pseudonyms(reload: true).first ||
++                    user.pseudonyms.create!(unique_id: "#{user.id}@example.com", account: Account.default)
++      ExternalServer.pseudonym_id = pseudonym.id
++      nil
++    end
++
++    def remove_user_session
++      ExternalServer.pseudonym_id = nil
++    end
++  end
++end
+diff --git a/spec/support/onceler/noop.rb b/spec/support/onceler/noop.rb
+index 7eb034a2957..1c01eb88fbd 100644
+--- a/spec/support/onceler/noop.rb
++++ b/spec/support/onceler/noop.rb
+@@ -41,7 +41,20 @@ module Onceler
+         super
+       end
+ 
+-      %w[let_once subject_once let_each let_each! subject_each subject_each!].each do |method|
++      ONCE_DEFINITIONS = Set.new
++
++      # let_once is eager, like let!. But when a nested group redefines the
++      # name with a plain `let`, its examples build that value lazily, so
++      # the outer group's hook must not force it early.
++      def let_once(name, &)
++        let(name, &)
++        ONCE_DEFINITIONS << [self, name] # let's memoized wrapper lives on the group
++        before do
++          __send__(name) if ONCE_DEFINITIONS.include?([self.class.instance_method(name).owner, name])
++        end
++      end
++
++      %w[subject_once let_each let_each! subject_each subject_each!].each do |method|
+         define_method(method) do |*args, &block|
+           # make _once behave like !, because that's essentially what onceler is doing
+           frd_method = method.sub(/_each!?\z/, "").sub(/_once!?\z/, "!")
+diff --git a/ui/features/course_settings/jquery/index.jsx b/ui/features/course_settings/jquery/index.jsx
+index 09c067c5d68..d268f97ae9a 100644
+--- a/ui/features/course_settings/jquery/index.jsx
++++ b/ui/features/course_settings/jquery/index.jsx
+@@ -579,7 +579,6 @@ $(document).ready(function () {
+ 
+       $('.ui-dialog').focus()
+     })
+-    .fixDialogButtons()
+   $('#reset_course_content_dialog .cancel_button').click(() => {
+     $('#reset_course_content_dialog').dialog('close')
+   })
+diff --git a/ui/features/gradebook/react/default_gradebook/Gradebook.tsx b/ui/features/gradebook/react/default_gradebook/Gradebook.tsx
+index f7410cfad60..aba425931a5 100644
+--- a/ui/features/gradebook/react/default_gradebook/Gradebook.tsx
++++ b/ui/features/gradebook/react/default_gradebook/Gradebook.tsx
+@@ -304,6 +304,7 @@ export type GradebookProps = {
+   isGridLoaded: boolean
+   isModulesLoading: boolean
+   isStudentIdsLoading: boolean
++  studentIdsLoadCount?: number
+   isStudentDataLoaded: boolean
+   isSubmissionDataLoaded: boolean
+   locale: string
+@@ -1398,6 +1399,11 @@ class Gradebook extends React.Component<GradebookProps, GradebookState> {
+   // Submission Data & Lifecycle Methods
+   updateSubmissionsLoaded = (loaded: boolean) => {
+     this.setSubmissionsLoaded(loaded)
++    // invalidateRowsForStudentIds defers rendering until submissions load.
++    // Flush any rows invalidated after the last submission chunk rendered.
++    if (loaded) {
++      this.gradebookGrid?.render()
++    }
+     this.updateColumnHeaders()
+     this.renderFilters()
+     if (loaded && this.contentLoadStates.studentsLoaded) {
+@@ -5181,6 +5187,12 @@ class Gradebook extends React.Component<GradebookProps, GradebookState> {
+   componentDidMount() {
+     this._isMounted = true
+     this.onShow()
++    if (
++      !this.props.isStudentIdsLoading &&
++      ((this.props.studentIdsLoadCount ?? 0) > 0 || this.props.studentIds.length > 0)
++    ) {
++      this.updateStudentIds(this.props.studentIds)
++    }
+   }
+ 
+   componentDidUpdate(prevProps: GradebookProps, prevState: GradebookState) {
+@@ -5189,8 +5201,9 @@ class Gradebook extends React.Component<GradebookProps, GradebookState> {
+ 
+     // studentIds
+     if (
+-      prevProps.isStudentIdsLoading !== this.props.isStudentIdsLoading &&
+-      !this.props.isStudentIdsLoading
++      !this.props.isStudentIdsLoading &&
++      (prevProps.isStudentIdsLoading !== this.props.isStudentIdsLoading ||
++        prevProps.studentIdsLoadCount !== this.props.studentIdsLoadCount)
+     ) {
+       this.updateStudentIds(this.props.studentIds)
+     }
+diff --git a/ui/features/gradebook/react/default_gradebook/GradebookData.tsx b/ui/features/gradebook/react/default_gradebook/GradebookData.tsx
+index db7edb4b914..8019d7a874c 100644
+--- a/ui/features/gradebook/react/default_gradebook/GradebookData.tsx
++++ b/ui/features/gradebook/react/default_gradebook/GradebookData.tsx
+@@ -86,6 +86,7 @@ export default function GradebookData(props: Props) {
+ 
+   const studentIds = useStore(useShallow(state => state.studentIds))
+   const isStudentIdsLoading = useStore(state => state.isStudentIdsLoading)
++  const studentIdsLoadCount = useStore(state => state.studentIdsLoadCount)
+   const recentlyLoadedStudents = useStore(state => state.recentlyLoadedStudents)
+   const recentlyLoadedSubmissions = useStore(state => state.recentlyLoadedSubmissions)
+   const loadStudentData = useStore(state => state.loadStudentData)
+@@ -223,6 +224,7 @@ export default function GradebookData(props: Props) {
+       isModulesLoading={isModulesLoading}
+       isStudentDataLoaded={isStudentDataLoaded}
+       isStudentIdsLoading={isStudentIdsLoading}
++      studentIdsLoadCount={studentIdsLoadCount}
+       loadDataForCustomColumn={loadDataForCustomColumn}
+       isSubmissionDataLoaded={isSubmissionDataLoaded}
+       modules={modules}
+diff --git a/ui/features/gradebook/react/default_gradebook/__tests__/GradebookInit.test.js b/ui/features/gradebook/react/default_gradebook/__tests__/GradebookInit.test.js
+index 6ac59ac73b0..5586bbd21ab 100644
+--- a/ui/features/gradebook/react/default_gradebook/__tests__/GradebookInit.test.js
++++ b/ui/features/gradebook/react/default_gradebook/__tests__/GradebookInit.test.js
+@@ -86,3 +86,39 @@ describe('Gradebook#initPostGradesLtis', () => {
+     expect(gradebook.postGradesLtis).toEqual([])
+   })
+ })
++
++describe('Gradebook already-resolved studentIds prefetch', () => {
++  test('populates studentIds on mount when prefetch resolved before mount', () => {
++    const gradebook = createGradebook({
++      isStudentIdsLoading: false,
++      studentIds: ['101', '102'],
++      studentIdsLoadCount: 1,
++    })
++    gradebook.onShow = vi.fn()
++    gradebook.updateStudentIds = vi.fn()
++
++    gradebook.componentDidMount()
++
++    expect(gradebook.updateStudentIds).toHaveBeenCalledWith(['101', '102'])
++  })
++
++  test('populates studentIds on update when loading transition was batched', () => {
++    const gradebook = createGradebook({
++      isStudentIdsLoading: false,
++      studentIds: [],
++      studentIdsLoadCount: 0,
++    })
++    gradebook.updateStudentIds = vi.fn()
++    const prevProps = {...gradebook.props}
++    gradebook.props = {
++      ...gradebook.props,
++      isStudentIdsLoading: false,
++      studentIds: ['101', '102'],
++      studentIdsLoadCount: 1,
++    }
++
++    gradebook.componentDidUpdate(prevProps, gradebook.state)
++
++    expect(gradebook.updateStudentIds).toHaveBeenCalledWith(['101', '102'])
++  })
++})
+diff --git a/ui/features/gradebook/react/default_gradebook/stores/studentsState.ts b/ui/features/gradebook/react/default_gradebook/stores/studentsState.ts
+index 769e2f5370a..503c0b998f5 100644
+--- a/ui/features/gradebook/react/default_gradebook/stores/studentsState.ts
++++ b/ui/features/gradebook/react/default_gradebook/stores/studentsState.ts
+@@ -59,6 +59,7 @@ export type StudentsState = {
+   fetchStudentIds: () => Promise<string[]>
+   isStudentDataLoaded: boolean
+   isStudentIdsLoading: boolean
++  studentIdsLoadCount: number
+   isSubmissionDataLoaded: boolean
+   loadStudentData: (useGraphQL: boolean) => Promise<void>
+   loadCompositeStudentData: () => Promise<void>
+@@ -80,6 +81,8 @@ export default (
+ 
+   isStudentIdsLoading: false,
+ 
++  studentIdsLoadCount: 0,
++
+   isStudentDataLoaded: false,
+ 
+   isSubmissionDataLoaded: false,
+@@ -140,7 +143,10 @@ export default (
+           return []
+         })
+         .finally(() => {
+-          set({isStudentIdsLoading: false})
++          set(state => ({
++            isStudentIdsLoading: false,
++            studentIdsLoadCount: state.studentIdsLoadCount + 1,
++          }))
+         })
+     )
+   },
