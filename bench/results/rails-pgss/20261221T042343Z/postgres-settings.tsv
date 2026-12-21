@@ -1,0 +1,27 @@
+application_name	psql		client
+checkpoint_timeout	900	s	command line
+DateStyle	ISO, MDY		configuration file
+default_text_search_config	pg_catalog.english		configuration file
+dynamic_shared_memory_type	posix		configuration file
+effective_cache_size	4194304	8kB	command line
+effective_io_concurrency	200		command line
+lc_messages	en_US.utf8		configuration file
+lc_monetary	en_US.utf8		configuration file
+lc_numeric	en_US.utf8		configuration file
+lc_time	en_US.utf8		configuration file
+listen_addresses	*		configuration file
+log_timezone	Etc/UTC		configuration file
+maintenance_work_mem	1048576	kB	command line
+max_connections	200		command line
+max_locks_per_transaction	640		command line
+max_stack_depth	5120	kB	configuration file
+max_wal_size	8192	MB	command line
+min_wal_size	80	MB	configuration file
+pg_stat_statements.max	10000		command line
+random_page_cost	1.1		command line
+shared_buffers	1048576	8kB	command line
+shared_preload_libraries	pg_stat_statements		command line
+synchronous_commit	on		database
+TimeZone	Etc/UTC		configuration file
+work_mem	16384	kB	command line
+on

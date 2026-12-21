@@ -1,0 +1,4 @@
+Levels 4, 8, 12 and 16 users in this run were interfered: other work on
+the host (not the bench) used 5-13 cores during them, per the per-second
+host CPU log. Only 24, 32 and 48 users are used from this run. The four
+interfered levels were rerun alone in ../../rails-slo-rerun/.

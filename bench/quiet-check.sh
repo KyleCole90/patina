@@ -13,6 +13,9 @@ max_busy=${QUIET_MAX_BUSY:-5}
 # stack and test servers, which are idle unless a job drives them (and then a
 # Runner.Worker or the busy check catches it).
 allowed='^(bench-|canvas-lms-|canvas-test-server$|canvas-rust-test-server$)'
+# QUIET_ALLOW: extra container names someone else owns and the bench must
+# not stop (e.g. an idle spec slot); the busy check still catches their CPU.
+for n in ${QUIET_ALLOW:-}; do allowed="$allowed|^$n\$"; done
 fail=0
 
 workers=$(pgrep -ax Runner.Worker || true)

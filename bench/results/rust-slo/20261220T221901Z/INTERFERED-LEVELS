@@ -1,0 +1,4 @@
+Levels 24, 192 and 256 users in this run were interfered: other work on
+the host used more than the 5% allowance during them, per the per-second
+host CPU log. They were rerun alone in ../../rust-slo-rerun/. All other
+levels in this run are clean and used.

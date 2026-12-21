@@ -1,0 +1,61 @@
+## date
+Mon Dec 21 09:28:08 AM UTC 2026
+## git
+be1c10cb9faa143b43107987b06cdc5fce43bcea
+ M rust/bench/endpoints.json
+ M rust/bench/k6/lib.js
+ M rust/bench/quiet-check.sh
+ M rust/bench/run.sh
+ M rust/crates/db/src/shards.rs
+ M rust/crates/server/src/main.rs
+?? rust/FINDINGS.md
+?? rust/bench/findings.html
+?? rust/bench/results/ab-gnu/
+?? rust/bench/results/ab-musl/
+?? rust/bench/results/cause-gnu/
+?? rust/bench/results/cause-musl/
+?? rust/bench/results/pool-24/
+?? rust/bench/results/pool-48/
+?? rust/bench/results/pool-96/
+?? rust/bench/results/rails-pgss/
+?? rust/bench/results/rails-slo-rerun/
+?? rust/bench/results/rails-slo/
+?? rust/bench/results/rails/20261218T164909Z-smoke/
+?? rust/bench/results/rails/20261219T004205Z/
+## uptime / load average
+ 04:28:08 up 11 days, 17:53,  1 user,  load average: 0.09, 3.52, 7.29
+0.09 3.52 7.29 1/1990 952859
+## cpu
+32
+CPU(s):                                  32
+Model name:                              AMD RYZEN AI MAX+ 395 w/ Radeon 8060S
+Thread(s) per core:                      2
+CPU(s) scaling MHz:                      65%
+CPU max MHz:                             5187.5000
+CPU min MHz:                             625.0000
+## governor
+     32 performance
+## memory
+               total        used        free      shared  buff/cache   available
+Mem:             125          24          47           1          60         100
+Swap:            250          12         238
+## kernel
+Linux omarchy 7.2.15-1-omarchy #1 SMP PREEMPT_DYNAMIC Mon, 02 Nov 2026 10:32:17 +0000 x86_64 GNU/Linux
+## docker containers
+bench-server	canvas-lms-web	Up 2 minutes
+bench-postgres	canvas-bench/postgres:14	Up 10 minutes
+canvas-rce-api-11	instructure/canvas-rce-api	Up 46 hours
+canvas-selenium-11	selenium/standalone-chromium:145.0	Up 46 hours
+bench-redis	7958cfbb9d15	Up 10 minutes
+canvas-lms-web-run-42c4f5561378	canvas-lms-web	Up 3 days
+canvas-lms-redis-1	redis:alpine	Up 3 days
+canvas-lms-postgres-1	canvas-lms-postgres	Up 3 days
+canvas-rust-test-server	canvas-lms-web	Up 10 days
+canvas-test-server	canvas-lms-web	Up 10 days
+## runner jobs
+none
+## images
+pg=canvas-bench/postgres:14 redis=redis@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3 k6=grafana/k6@sha256:3d8e5c7f1d53ec59408c2ffbd9943602a0985ffcbd4a2430ec00f3ffca89796e
+## dump
+fc4e136cad52f7a54d1e67f2a3e3e7ffb4682d581e9c2bed9eb0e6727712b9e0  canvas_bench.dump
+96958717e6733d5328215c44902d54b075f0ec9743a7cc1ef84f8d4e47a074fc  fixtures.json

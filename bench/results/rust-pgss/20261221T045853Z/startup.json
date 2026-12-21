@@ -1,0 +1,7 @@
+{
+  "first_success_ms": 1797829179420,
+  "attempts": 56,
+  "endpoint": "release_notes_unread",
+  "container_started_at": "2026-12-21T04:59:39.272971168Z",
+  "startup_seconds": 0.148
+}

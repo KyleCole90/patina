@@ -1,0 +1,4 @@
+rails	1	DRAIN	660	27.756	21.605	1082956	pg_cpu_s=2.32616
+rust	1		pg_cpu_s=4.27035
+rails	2	DRAIN	660	28.104	21.591	1092280	pg_cpu_s=2.30991
+rust	2		pg_cpu_s=4.26688

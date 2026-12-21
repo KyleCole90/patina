@@ -1,11 +1,12 @@
-# Rails vs Rust Canvas: first comparison (interim)
+# Rails vs Rust Canvas: comparison
 
-Measured 2026-12-19 on rust-port `be1c10cb9fa` plus the bench commit
-`d592684166f`. This is the **interim** report. The SLO capacity sweep,
-Postgres load per request (pg_stat_statements) and the jobs drain still need
-a quiet host and are **PENDING**. The SLO figures below are coarse: they come
-from the main protocol's 1, 8, 32 and 128-user points. Charts:
-[bench/findings.html](bench/findings.html).
+Measured 2026-12-19 to 2026-12-21 on one host. Rust binary: glibc release
+build of rust-port `be1c10cb9fa` plus the bench knobs in `d592684166f`
+(`/scratch/cargo/bench-compare/gnu/release/canvas-server` and
+`canvas-jobs`). Rails: image `canvas-lms-web` `3f0ac75f3e59`, same source
+tree. The benched Rust is older than checkpoint 35 (`0964ffea9a7`); the
+port has changed since, so read the parity negatives below as true of the
+benched SHA. Charts: [bench/findings.html](bench/findings.html).
 
 ## Headline
 
@@ -14,25 +15,32 @@ and Redis), with the same data and request mix:
 
 | | Rails | Rust | Rust / Rails |
 |---|---:|---:|---:|
-| Peak throughput (32 and 128 users) | 137–142 req/s | 508–515 req/s | **3.7x** |
-| Throughput at p99 < 1 s (32 users) | 138 req/s | 510 req/s | 3.7x |
-| App-server threads per 1,000 req/s at p99 < 1 s | 150.6 | 17.7 | **0.12x** |
-| Postgres threads per 1,000 req/s at p99 < 1 s | 13.1 | 15.8 | **1.20x (worse)** |
-| Server + Postgres threads per 1,000 req/s at p99 < 1 s | 163.8 | 33.5 | **0.20x** |
+| Peak throughput (SLO sweep) | 141 req/s | 518 req/s | **3.7x** |
+| Capacity at p99 < 500 ms (SLO sweep) | 62.5 req/s (8 users) | 425.4 req/s (16 users) | **6.8x** |
+| Capacity at p99 < 1 s (SLO sweep) | 138.2 req/s (24 users) | 518.0 req/s (32 users) | **3.75x** |
+| Server + Postgres threads per 1k req/s, p99 < 500 ms | 123.8 | 31.6 | **0.26x** |
+| Server + Postgres threads per 1k req/s, p99 < 1 s | 166.1 | 33.0 | **0.20x** |
+| Postgres threads per 1k req/s, p99 < 1 s | 13.3 | 15.6 | **1.17x (worse)** |
+| Postgres statements per request (32 users) | 53.6 | 106.7 | **2.0x (worse)** |
+| Jobs: worker CPU per job (660 jobs, 2 types) | 32.7 ms | 7.7 ms | **0.24x** |
+| Jobs: Postgres CPU per job | 3.5 ms | 6.5 ms | **1.86x (worse)** |
+| Jobs worker peak memory | 1.08 GB | 9 MB | ~0.008x |
 | Server RSS at saturation | 28–29 GB (25 procs) | 0.41–0.52 GB (1 proc) | ~0.02x |
 | Startup to first good request | 33.9–36.8 s | 0.15 s | ~0.004x |
 
-For the cost model's example fleet, serving 5,000 req/s at p99 < 1 s, the
-Rust **web tier** needs about **0.12x** the instances of Rails: 8 instead of
-68 `c7g.4xlarge` or `m7i.4xlarge`. Its **Postgres tier** needs about
-**1.14x** more. Web and database together cost **0.32–0.38x** as much, or
-**0.20x** counted in vCPUs. Jobs workers are not in the model yet (pending).
+For the cost model's example fleet (5,000 req/s at p99 < 1 s, jobs
+included), the Rust **web + jobs tier** needs 8 instead of 69 `c7g.4xlarge`
+or `m7i.4xlarge` (**0.12x**). Its **Postgres tier** needs 8 instead of 7
+RDS `db.r7g.4xlarge`-equivalents (**1.14x**). Altogether Rust costs
+**0.37x** (c7g) or **0.31x** (m7i) as much per month, **0.20x** counted in
+vCPUs.
 
-Verdict: Rust is faster and much cheaper on the app tier. It pushes slightly
-more load onto Postgres per request, and its writes are slower under load.
-The Rust run's protocol verdict is INVALID, because of one 500 in a warmup
-caused by a real race bug (see Negatives). All 12 measured Rust runs had
-zero unexpected responses.
+Verdict: Rust is much faster and much cheaper on the app and jobs tiers.
+It pushes about 2x the statements onto Postgres, mostly uncached
+configuration lookups, which makes the database the biggest line in the
+Rust bill. Its writes slow down more under load. The main Rust protocol run
+is INVALID because of one 500 in a warmup, caused by a real race bug (see
+Negatives); all measured Rust runs had zero unexpected responses.
 
 ## Method
 
@@ -55,15 +63,35 @@ zero unexpected responses.
     456 / 449. 48 measured best. Rails holds at most 24 connections.
   - The static **musl** build (the repo's default) was rejected: at 32 users
     it does 32.5 req/s vs 485 for glibc (see Negatives).
-- Order: Rails, Rust, Rails, each 4 levels x (60 s warmup + 3 x 5 min).
+- Main protocol order: Rails, Rust, Rails, each 4 levels x (60 s warmup + 3 x 5 min).
   Every 200 is checked (status, non-empty body, GraphQL `data` with no
   `errors`).
 - Correctness probe: each endpoint is sent once as each role (75 requests).
   Rust matched Rails on all 75 statuses, and every body was within 0.5–2x.
-- Host noise: host CPU was logged every second. For every measured run, CPU
-  not used by the bench containers stayed under 1 core (0.1–0.95). All 48
-  measured runs are clean. An earlier attempt and the first SLO sweep ran
-  during other work, were flagged and discarded.
+- Host noise: host CPU was logged every second. A run counts as
+  interfered if CPU outside the bench containers exceeds 1 core plus 5% of
+  the bench's own use. Every run started only after 3 quiet checks 60 s
+  apart. All 48 main-protocol runs are clean. Interfered SLO levels were
+  set aside and rerun alone (`results/*-slo-rerun/`; each interfered run
+  dir has an `INTERFERED-LEVELS` note). An earlier attempt and the first
+  SLO sweep ran during other work and were discarded.
+- `quiet-check.sh` gained `QUIET_ALLOW`: container names someone else owns
+  that the bench must not stop (an idle spec slot here). Their CPU still
+  counts in the busy check.
+- SLO sweep: one 2-minute run per level, Rails at 4–48 users, Rust at
+  8–256 users. Capacity is the highest-throughput level that meets the SLO.
+- Postgres per request: a bench Postgres with `pg_stat_statements`
+  (only for this step), reset, then 120 s of the same k6 mix at 32 users
+  per target. Statements and exec time are divided by k6's request count.
+- Jobs: an 8-minute, 32-user Rails run enqueued 660 jobs from real writes:
+  394 `Submission#context_module_action` and 266
+  `DiscussionTopic::MaterializedView#update_materialized_view`. That queue
+  was saved as a template database. Each drain starts from a fresh copy,
+  pinned to the same cores, one worker, run twice per side. Rails:
+  `Delayed::Worker#run` in process, process CPU clock, `VmHWM`. Rust:
+  `canvas-jobs drain` with `RUST_JOBS_ONLY`, container cgroup `cpu.stat`
+  and `memory.peak`. All four drains finished all 660 with 0 failed.
+  Postgres CPU is the Postgres container's cgroup delta.
 - Harness changes for this comparison (`d592684166f`):
   - The GraphQL read is now the Grades page's `GetAssignments` document. The
     old bench-written query is something Rust doesn't answer (it only answers
@@ -102,25 +130,47 @@ It is about 100x smaller than the Rails/Rust gap.
 - Rails is CPU-bound in Ruby: 21 of 24 threads go to Puma at 32+ users.
 - Rust flattens at about 510 req/s with only about 18.7 of 24 threads busy
   (10.3 server, 8.3 Postgres), so it is not CPU-bound. Pool size is not the
-  limit (48 beat 96). Its Postgres threads per request rise with concurrency
-  (12.0 to 16.2 per 1k req/s from 8 to 128 users), and its writes slow
-  sharply under load. That suggests contention in Postgres (locks or
-  connections), but it is **not confirmed**: pg_stat_statements and a
-  profile are pending. Rust's capacity figures are therefore lower bounds.
+  limit (48 beat 96). Its Postgres threads per request rise with
+  concurrency (12.0 to 16.2 per 1k req/s from 8 to 128 users), and its
+  writes slow sharply under load. pg_stat_statements shows Rust sends 2x
+  the statements per request, about 51 of them repeated config lookups
+  (see Negatives). That is consistent with Postgres-side contention as the
+  limiter, but no lock or wait profile was taken, so it is **not
+  confirmed**. Rust's capacity figures are lower bounds.
 
-**Coarse SLO capacity** (highest protocol point that meets the SLO; both
-Rails runs must pass):
+**SLO sweep** (one 2-minute run per level, all levels clean; req/s and p99):
+
+| users | 4 | 8 | 12 | 16 | 24 | 32 | 48 | 64 | 96 | 128 | 192 | 256 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Rails req/s | 38.5 | 62.5 | 82.7 | 108.3 | 138.2 | 137.2 | 140.9 | | | | | |
+| Rails p99 ms | 413 | 446 | 571 | 520 | 619 | 992 | 1,119 | | | | | |
+| Rust req/s | | 287.8 | | 425.4 | 486.7 | 518.0 | 505.3 | 516.9 | 514.7 | 515.4 | 504.9 | 499.9 |
+| Rust p99 ms | | 292 | | 394 | 503 | 623 | 911 | 1,218 | 1,839 | 2,444 | 3,764 | 5,052 |
 
 | SLO | target | point | req/s | server thr / 1k req/s | pg thr / 1k req/s |
 |---|---|---:|---:|---:|---:|
-| p99 < 500 ms | Rails | 8 users | 68 | 103.8 | 10.1 |
-| p99 < 500 ms | Rust | 8 users | 290 | 12.8 | 12.0 |
-| p99 < 1 s | Rails | 32 users | 138 | 150.6 | 13.1 |
-| p99 < 1 s | Rust | 32 users | 510 | 17.7 | 15.8 |
+| p99 < 500 ms | Rails | 8 users | 62.5 | 112.8 | 11.0 |
+| p99 < 500 ms | Rust | 16 users | 425.4 | 16.6 | 14.9 |
+| p99 < 1 s | Rails | 24 users | 138.2 | 152.7 | 13.3 |
+| p99 < 1 s | Rust | 32 users | 518.0 | 17.4 | 15.6 |
 
-The true capacity lies between protocol points. Both targets meet p99 <
-500 ms at 8 users and miss it at 32. The SLO sweep (4 to 256 users) will
-pin it down. It is PENDING.
+Rails' p99 is not monotonic at 12/16 users (571 then 520 ms) because each
+level is a single 2-minute run; the SLO point (8 users) is the last level
+before the first miss either way.
+
+**Postgres per request** (32 users, 120 s, 0 unexpected responses):
+
+| | requests | statements / req | pg exec ms / req |
+|---|---:|---:|---:|
+| Rails | 16,252 | 53.6 | 1.54 |
+| Rust | 60,293 | 106.7 | 2.88 |
+
+**Jobs drain** (660 jobs, one serial worker, 2 runs each):
+
+| | wall s | worker CPU s | CPU ms / job | peak memory | pg CPU s | pg ms / job |
+|---|---:|---:|---:|---:|---:|---:|
+| Rails `delayed_job` | 27.8 / 28.1 | 21.6 / 21.6 | 32.7 | 1.08 / 1.09 GB (VmHWM) | 2.33 / 2.31 | 3.5 |
+| Rust `canvas-jobs` | 14.1 / 13.3 | 5.2 / 5.0 | 7.7 | 8.7 / 9.3 MB (cgroup peak) | 4.35 / 4.29 | 6.5 |
 
 **Memory.**
 - Rails: about 1.1–1.27 GB per Puma worker, 20.7 GB idle-ish (1 user) to
@@ -147,9 +197,14 @@ pin it down. It is PENDING.
 Every value here is an assumption and is labelled as one.
 
 - **Fleet:** the web tier must serve X = 5,000 req/s at p99 < 1 s.
-- **Capacity:** the coarse p99 < 1 s point above. App threads per 1k req/s:
-  Rails 150.6, Rust 17.7. Postgres plus Redis threads per 1k req/s: Rails
-  13.98, Rust 15.89.
+- **Capacity:** the SLO sweep's p99 < 1 s point. App threads per 1k req/s:
+  Rails 152.7, Rust 17.4. Postgres plus Redis threads per 1k req/s: Rails
+  14.2, Rust 15.7.
+- **Jobs:** the jobgen run made 660 jobs of the two measured types from
+  about 66k Rails requests, so 5,000 req/s makes about 50 jobs/s. Each side
+  pays its measured worker CPU per job, and its Postgres CPU per job is
+  added to the DB tier. The jobs worker vCPU is added to the web instances.
+  Only these two job types are counted.
 - **vCPU:** 1 measured hardware thread = 1 vCPU. On m7i a vCPU is a
   hyperthread, like the bench host. On c7g (Graviton, arm64) a vCPU is a
   full core, and our numbers come from x86 (Zen 5). Treating them as equal
@@ -170,33 +225,43 @@ Every value here is an assumption and is labelled as one.
 
 | tier | Rails | Rust | Rust / Rails |
 |---|---:|---:|---:|
-| Web vCPU needed | 1,076 | 126 | 0.12 |
-| Web instances, `c7g.4xlarge` | 68 ($28,791/mo) | 8 ($3,387/mo) | 0.12 |
-| Web instances, `m7i.4xlarge` | 68 ($40,030/mo) | 8 ($4,709/mo) | 0.12 |
-| Postgres vCPU needed | 100 | 113 | 1.14 |
+| Web vCPU needed | 1,091 | 124 | 0.11 |
+| Jobs worker vCPU needed (~50 jobs/s) | 2.35 | 0.55 | 0.24 |
+| Web + jobs instances, `c7g.4xlarge` | 69 ($29,215/mo) | 8 ($3,387/mo) | 0.12 |
+| Web + jobs instances, `m7i.4xlarge` | 69 ($40,618/mo) | 8 ($4,709/mo) | 0.12 |
+| Postgres + Redis vCPU needed (web + jobs) | 101.6 | 112.6 | 1.11 |
 | RDS `db.r7g.4xlarge`-equivalents | 7 ($9,760/mo) | 8 ($11,154/mo) | 1.14 |
-| Jobs workers | PENDING | PENDING | |
-| **Total, c7g + RDS** | **$38,551/mo** | **$14,541/mo** | **0.38** |
-| **Total, m7i + RDS** | **$49,790/mo** | **$15,863/mo** | **0.32** |
-| Total vCPU (web + DB) | 1,176 | 240 | 0.20 |
+| **Total, c7g + RDS** | **$38,975/mo** | **$14,541/mo** | **0.37** |
+| **Total, m7i + RDS** | **$50,378/mo** | **$15,864/mo** | **0.31** |
+| Total vCPU (web + jobs + DB) | 1,195 | 238 | 0.20 |
 
 The fleet ratio (Rust / Rails) is the headline: about **0.12 on the web
 tier** and **0.2–0.4 overall**. Once the web tier shrinks, the database
-dominates the Rust bill, so its 1.2x higher Postgres load per request is
-the biggest lever left. A single Postgres can't really be split into
+dominates the Rust bill, so its higher Postgres load per request (1.17x
+CPU, 2x statements) is the biggest lever left. Caching the config lookups
+named in Negatives would likely remove most of it; that is not measured. A single Postgres can't really be split into
 "8 instances". The DB row is CPU-equivalents; Canvas shards its databases.
 
 ## Negatives
 
 - **Postgres does more work per request in Rust.**
-  - 15.8 vs 13.1 threads per 1k req/s at p99 < 1 s (1.20x).
-  - The gap grows with concurrency: 7.4 vs 6.7 at 1 user, 16.2 vs 13.0 at
-    128 users.
-  - The query-count comparison (pg_stat_statements) is PENDING. Until it
-    runs, we can't say whether Rust issues more queries or heavier ones.
-  - In the cost model this makes the RDS tier about 14% bigger.
-- **Rust plateaus with idle CPU.** At about 510 req/s, roughly 5 of 24
-  threads are idle, and the limiter is unidentified (see Limiters).
+  - 15.6 vs 13.3 threads per 1k req/s at p99 < 1 s (1.17x); the gap grows
+    with concurrency (7.4 vs 6.7 at 1 user, 16.2 vs 13.0 at 128 users).
+  - 106.7 vs 53.6 statements per request (2.0x), 2.88 vs 1.54 ms of
+    Postgres execution time per request (1.9x).
+  - Cause: about 51 of Rust's statements per request are configuration
+    lookups that Rails serves from its caches: `settings` 11.2,
+    `feature_flags` 9.6, the recursive account chain 9.4, accounts by id
+    7.5, brand chain / course account / brand md5 3.4 each, account chain
+    2.1, page-view settings 1.1. Rails' top statements are per-request data
+    reads.
+  - Jobs show the same pattern: 6.5 vs 3.5 ms of Postgres CPU per job
+    (1.86x), though Rust's worker CPU per job is 0.24x.
+  - In the cost model this makes the RDS tier one instance (14%) bigger.
+- **Rust plateaus with idle CPU.** At about 510–518 req/s, roughly 5 of 24
+  threads are idle, and the limiter is not confirmed (see Limiters). Past
+  32 users extra users only add queueing: p99 reaches 5 s at 256 users
+  while throughput stays flat.
 - **Endpoints where Rust is slower:**
 
   | Endpoint | Load | Rails p50 | Rust p50 | Rust / Rails |
@@ -241,7 +306,7 @@ the biggest lever left. A single Postgres can't really be split into
     module markup differs.
   - Bodies are 22% smaller, but whitespace-collapsed they differ by only
     3%. Most of the size gap is Rails' ERB indentation, not missing work.
-- **GraphQL is not a general engine.** Rust answers only documents that fit
+- **GraphQL is not a general engine (at the benched SHA).** Rust answers only documents that fit
   a registered UI document. The bench's own hand-written query got 500
   ("outside the ported fields"). Any client sending an unregistered query
   (integrations, mobile apps, new UI code) gets 500 until someone ports
@@ -251,8 +316,9 @@ the biggest lever left. A single Postgres can't really be split into
   (`updateAssignment`), CreateSubmission, five Gradebook reads,
   GetDashboardCards and GetDashboardActivityStreamSummary,
   GetUserCoursesWithGradesConnection, and CreateSpeedGraderSubmissionComment.
-- **Still not ported or unverified** (`rust/docs/cp29.md`, remaining work;
-  cp30 has not landed):
+- **Still not ported or unverified at the benched SHA** (`rust/docs/cp29.md`).
+  Checkpoint 35 (`0964ffea9a7`) reports these closed and 11,087 of 11,090
+  GraphQL fields matching Rails; that newer build was not benchmarked:
   - Jobs:
     - BackgroundJob ErrorReport parity is missing.
     - Kinesis failures fail the Rust job, where Rails delivers
@@ -281,15 +347,17 @@ the biggest lever left. A single Postgres can't really be split into
 
 ## Caveats
 
-- **Interim.** These steps are PENDING a quiet host:
-  - the SLO capacity sweep (4–48 users for Rails, 8–256 for Rust, 2 min per
-    level)
-  - pg_stat_statements calls per request
-  - the jobs drain (2–3 job types, delayed_job vs `RUST_JOBS_ONLY`,
-    CPU-seconds per job and RSS)
-
-  The first SLO sweep ran while wave 32 started (other processes used
-  14–22 cores) and was discarded.
+- **Benched SHA.** All runs use the same binaries and image, from
+  `be1c10cb9fa` + `d592684166f`, not the cp35 build. Later parity fixes may
+  change per-endpoint costs in either direction.
+- **SLO sweep is one run per level.** Two minutes, no replicates, so
+  capacity sits between levels (Rust's p99 < 500 ms point is between 16
+  and 24 users, Rails' between 8 and 12).
+- **Jobs cover two job types.** They are the two types the bench writes
+  enqueue in volume. Rails' 1.08 GB is a fully booted worker, which is what
+  a real `delayed_job` process holds; Rust's 9 MB is the drain container's
+  cgroup peak. The drains have no interference windows; each ran after the
+  quiet check, and the replicates agree within 6%.
 - **Run counts.**
   - One Rust protocol run (3 measured runs per level) between two Rails
     runs. Rust's run-to-run range is within 2.1% at every level.
@@ -301,9 +369,10 @@ the biggest lever left. A single Postgres can't really be split into
   less than Rust does.
 - **The cost model is the crudest part.**
   - It treats x86 hardware threads as AWS vCPUs.
-  - It uses coarse SLO points, list prices from memory, and a 70%
+  - It uses one-run SLO points, list prices from memory, and a 70%
     utilization target.
-  - It covers no jobs tier, caches or CDN.
+  - The jobs tier counts only the two measured job types. Caches and CDN
+    are not modelled.
 - **Coverage.** The mix covers 54% of the suite's traffic (25 endpoints),
   with GraphQL represented by one read and one write. Endpoints outside the
   mix weren't measured.

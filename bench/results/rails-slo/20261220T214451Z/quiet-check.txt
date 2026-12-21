@@ -1,0 +1,5 @@
+ok: no Runner.Worker process
+ok: only bench and dev-stack containers
+ok: load average 0.82 5.75 6.79
+ok: host CPU 4.5% busy over 5s
+QUIET
